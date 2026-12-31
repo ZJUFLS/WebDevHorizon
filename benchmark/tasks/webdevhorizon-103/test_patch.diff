@@ -1,0 +1,139 @@
+diff --git a/spree/admin/spec/requests/spree/admin/option_types_pagination_spec.rb b/spree/admin/spec/requests/spree/admin/option_types_pagination_spec.rb
+new file mode 100644
+index 0000000..ccdd07d
+--- /dev/null
++++ b/spree/admin/spec/requests/spree/admin/option_types_pagination_spec.rb
+@@ -0,0 +1,133 @@
++require 'spec_helper'
++
++RSpec.describe 'Admin option type pagination', type: :request do
++  stub_authorization!
++
++  def option_value_name_inputs
++    Nokogiri::HTML(response.body)
++      .css('input[name^="option_type[option_values_attributes]"][name$="[name]"]')
++      .reject { |node| node.ancestors('template').any? }
++  end
++
++  # Enabled previous/next navigation link, identified by its accessible name
++  # (aria-label, title or visible text) or rel attribute rather than by one exact label.
++  # Disabled or absent controls are not returned.
++  def navigation_link(document, direction)
++    pattern = direction == :next ? /\bnext\b/i : /\bprev(ious)?\b/i
++    rel = direction == :next ? 'next' : 'prev'
++
++    document.css('a[href]').reject { |node| node.ancestors('template').any? || node['aria-disabled'] == 'true' }.find do |node|
++      name = [node['aria-label'], node['title'], node.text].compact.join(' ')
++      name.match?(pattern) || node['rel'].to_s.split.include?(rel)
++    end
++  end
++
++  it 'test_C1_paginates_option_values_and_preserves_small_lists_PRVerify' do
++    paginated_type = create(:option_type, name: 'paginated-colors', presentation: 'Paginated colors')
++    51.times do |index|
++      create(
++        :option_value,
++        option_type: paginated_type,
++        name: "paged-value-#{index + 1}",
++        presentation: "Paged value #{index + 1}",
++        position: index + 1
++      )
++    end
++
++    get spree.edit_admin_option_type_path(paginated_type)
++
++    expect(response).to have_http_status(:ok)
++    expect(option_value_name_inputs.length).to eq(50)
++    expect(Nokogiri::HTML(response.body).text).to match(/\b51\b/)
++
++    first_page_names = option_value_name_inputs.map { |input| input['value'] }
++    first_page = Nokogiri::HTML(response.body)
++    next_page_link = navigation_link(first_page, :next)
++    expect(next_page_link).not_to be_nil
++    expect(next_page_link['href']).not_to be_empty
++    expect(navigation_link(first_page, :previous)).to be_nil
++
++    get next_page_link['href']
++
++    expect(response).to have_http_status(:ok)
++    expect(option_value_name_inputs.length).to eq(1)
++
++    second_page = Nokogiri::HTML(response.body)
++    previous_page_link = navigation_link(second_page, :previous)
++    expect(previous_page_link).not_to be_nil
++    expect(previous_page_link['href']).not_to be_empty
++    expect(navigation_link(second_page, :next)).to be_nil
++
++    get previous_page_link['href']
++    expect(response).to have_http_status(:ok)
++    expect(option_value_name_inputs.map { |input| input['value'] }).to eq(first_page_names)
++    expect(option_value_name_inputs.length).to eq(50)
++
++    small_type = create(:option_type, name: 'small-colors', presentation: 'Small colors')
++    49.times do |index|
++      create(
++        :option_value,
++        option_type: small_type,
++        name: "small-value-#{index + 1}",
++        presentation: "Small value #{index + 1}",
++        position: index + 1
++      )
++    end
++
++    get spree.edit_admin_option_type_path(small_type)
++
++    expect(response).to have_http_status(:ok)
++    expect(option_value_name_inputs.length).to eq(49)
++    expect(Nokogiri::HTML(response.body).text).to match(/\b49\b/)
++
++    small_page = Nokogiri::HTML(response.body)
++    expect(navigation_link(small_page, :previous)).to be_nil
++    expect(navigation_link(small_page, :next)).to be_nil
++  end
++
++  it 'test_C2_saves_only_values_rendered_on_current_page_PRVerify' do
++    option_type = create(:option_type, name: 'materials', presentation: 'Materials')
++    values = 51.times.map do |index|
++      create(
++        :option_value,
++        option_type: option_type,
++        name: "material-#{index + 1}",
++        presentation: "Material #{index + 1}",
++        position: index + 1
++      )
++    end
++    first_value = values.first
++    last_value = values.last
++    original_first_name = first_value.name
++
++    get spree.edit_admin_option_type_path(option_type)
++    next_link = navigation_link(Nokogiri::HTML(response.body), :next)
++    expect(next_link).not_to be_nil
++    get next_link['href']
++
++    document = Nokogiri::HTML(response.body)
++    displayed_ids = document.css('input[type="hidden"]').filter_map do |input|
++      input['value'] if input['name']&.match?(/\Aoption_type\[option_values_attributes\]\[\d+\]\[id\]\z/)
++    end
++    expect(displayed_ids).to eq([last_value.id.to_s])
++    attributes = displayed_ids.each_with_index.to_h do |id, index|
++      [index.to_s, { id: id, name: "edited-#{id}" }]
++    end
++
++    patch spree.admin_option_type_path(option_type), params: {
++      option_type: { option_values_attributes: attributes }
++    }
++
++    expect(response).to have_http_status(:redirect)
++    expect(first_value.reload.name).to eq(original_first_name)
++    expect(last_value.reload.name).to eq("edited-#{last_value.id}")
++  end
++
++  # P2P from spree/admin/spec/requests/spree/admin/errors_spec.rb:5
++  it 'renders 404 template for code 404_PRVerify' do
++    get '/admin/errors?code=404'
++
++    expect(response.status).to eq(404)
++    expect(response).to render_template('spree/admin/errors/404')
++  end
++end

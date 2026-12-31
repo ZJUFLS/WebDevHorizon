@@ -1,0 +1,643 @@
+diff --git a/packages/core/admin/admin/src/pages/Settings/pages/ApplicationInfo/tests/ApplicationInfoPage.plan.spec.tsx b/packages/core/admin/admin/src/pages/Settings/pages/ApplicationInfo/tests/ApplicationInfoPage.plan.spec.tsx
+new file mode 100644
+index 0000000..a664e04
+--- /dev/null
++++ b/packages/core/admin/admin/src/pages/Settings/pages/ApplicationInfo/tests/ApplicationInfoPage.plan.spec.tsx
+@@ -0,0 +1,176 @@
++import fs from 'fs';
++import { renderAdmin } from '../../../../../render';
++import { AppInfoProvider } from '../../../../../features/AppInfo';
++
++let mockProjectResponse: unknown;
++let mockProjectFailure = false;
++jest.mock('../../../../../utils/getFetchClient', () => {
++  const actual = jest.requireActual('../../../../../utils/getFetchClient');
++  return { ...actual, getFetchClient: () => {
++    const client = actual.getFetchClient();
++    return { ...client, get: (url: string, ...args: unknown[]) => {
++      if (url !== '/admin/project-type') return client.get(url, ...args);
++      return mockProjectFailure
++        ? Promise.reject(new Error('project-type request failed'))
++        : Promise.resolve({ data: mockProjectResponse });
++    } };
++  } };
++});
++jest.mock('../../../../../StrapiApp', () => ({
++  StrapiApp: class {
++    async register() {} async bootstrap() {} async loadTrads() {}
++    render() { return null; }
++  },
++}));
++import { cleanup, waitFor } from '@testing-library/react';
++import { render } from '@tests/utils';
++
++import { ApplicationInfoPage } from '../ApplicationInfoPage';
++import { LogoInput } from '../components/LogoInput';
++
++const CUSTOM_IMAGE_FIXTURES = {
++  ext: '.jpeg',
++  height: 250,
++  name: 'custom.jpeg',
++  size: 46.26,
++  url: 'uploads/custom.jpeg',
++  width: 340,
++};
++
++const normalize = (value: string | null | undefined) => (value ?? '').replace(/\s+/g, ' ').trim();
++
++// Matches any element whose whole text reads exactly `text`, however the markup is split.
++const hasExactText = (text: string) => (_content: string, element: Element | null) =>
++  normalize(element?.textContent) === text;
++
++const renderPage = async () => {
++  await renderAdmin(document.createElement('div'), { plugins: {}, customisations: {} } as any);
++  return render(<AppInfoProvider {...window.strapi}><ApplicationInfoPage /></AppInfoProvider>);
++};
++
++describe('ApplicationInfoPage plan information', () => {
++  afterEach(() => {
++    mockProjectFailure = false;
++    cleanup();
++  });
++
++  it('test_C1_shows_current_community_growth_or_enterprise_plan_PRVerify', async () => {
++    const cases = JSON.parse(fs.readFileSync('/tmp/trust-plan-110.responses.json', 'utf8'));
++    expect(cases).toHaveLength(4);
++    for (const item of cases) {
++      mockProjectResponse = item.response;
++      await renderAdmin(document.createElement('div'), { plugins: {}, customisations: {} } as any);
++      const { queryByText, queryAllByText, unmount } = render(
++        <AppInfoProvider {...window.strapi}><ApplicationInfoPage /></AppInfoProvider>
++      );
++      // The request replaces the edition label with a "current plan" value; the old label is "current edition".
++      await waitFor(() => expect(queryByText(/^\s*current plan\s*$/i)).toBeInTheDocument());
++      await waitFor(() => expect(queryAllByText(item.expected).length).toBeGreaterThan(0));
++      expect(queryByText('current edition')).not.toBeInTheDocument();
++      expect(queryByText('Community Edition')).not.toBeInTheDocument();
++      expect(queryByText('Enterprise Edition')).not.toBeInTheDocument();
++      unmount();
++    }
++  });
++
++  it('test_C6_settings_page_marks_trial_plans_PRVerify', async () => {
++    const cases = JSON.parse(fs.readFileSync('/tmp/trust-plan-110.trial-responses.json', 'utf8'));
++    expect(cases).toHaveLength(3);
++    for (const item of cases) {
++      mockProjectResponse = item.response;
++      const { queryByText, queryAllByText, unmount } = await renderPage();
++      await waitFor(() => expect(queryByText(/^\s*current plan\s*$/i)).toBeInTheDocument());
++      await waitFor(() => expect(queryAllByText(hasExactText(item.expected)).length).toBeGreaterThan(0));
++      if (!item.isTrial) {
++        expect(document.body.textContent).not.toContain('(trial)');
++      }
++      unmount();
++    }
++  });
++
++  it('test_C7_settings_page_shows_community_without_active_license_PRVerify', async () => {
++    const inactiveResponses = [
++      {
++        data: {
++          isEE: false,
++          isTrial: true,
++          planPriceId: 'CMS-Growth-Monthly',
++          plan: 'Community',
++          features: [],
++          flags: {},
++          ai: { enabled: false },
++        },
++      },
++      {
++        data: {
++          isEE: false,
++          isTrial: false,
++          planPriceId: 'enterprise_yearly',
++          plan: 'Community',
++          features: [],
++          flags: {},
++          ai: { enabled: false },
++        },
++      },
++    ];
++
++    for (const response of inactiveResponses) {
++      mockProjectResponse = response;
++      const { queryByText, queryAllByText, unmount } = await renderPage();
++      await waitFor(() => expect(queryByText(/^\s*current plan\s*$/i)).toBeInTheDocument());
++      await waitFor(() => expect(queryAllByText('Community').length).toBeGreaterThan(0));
++      expect(queryAllByText(hasExactText('Growth')).length).toBe(0);
++      expect(queryAllByText(hasExactText('Enterprise')).length).toBe(0);
++      expect(document.body.textContent).not.toContain('(trial)');
++      unmount();
++    }
++
++    // The project-type request itself fails: no license information is available.
++    mockProjectFailure = true;
++    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
++    try {
++      const { queryByText, queryAllByText, unmount } = await renderPage();
++      await waitFor(() => expect(queryByText(/^\s*current plan\s*$/i)).toBeInTheDocument());
++      await waitFor(() => expect(queryAllByText('Community').length).toBeGreaterThan(0));
++      expect(document.body.textContent).not.toContain('(trial)');
++      unmount();
++    } finally {
++      consoleError.mockRestore();
++    }
++  });
++
++  // P2P from packages/core/admin/admin/src/pages/Settings/pages/ApplicationInfo/components/tests/LogoInput.test.tsx:94
++  it('should render disabled actions if no update permissions_PRVerify', () => {
++    const { getByRole } = render(
++      <LogoInput
++        canUpdate={false}
++        customLogo={CUSTOM_IMAGE_FIXTURES}
++        defaultLogo="/admin/defaultLogo.png"
++        label="logo input label"
++        onChangeLogo={jest.fn()}
++      />
++    );
++
++    expect(getByRole('button', { name: 'Change logo' })).toHaveAttribute('aria-disabled', 'true');
++    expect(getByRole('button', { name: 'Reset logo' })).toHaveAttribute('aria-disabled', 'true');
++  });
++
++  // P2P from packages/core/admin/admin/src/pages/Settings/pages/ApplicationInfo/components/tests/LogoInput.test.tsx:76
++  it('should call onResetMenuLogo callback_PRVerify', async () => {
++    const onChangeLogoSpy = jest.fn();
++    const { getByRole, user } = render(
++      <LogoInput
++        canUpdate
++        customLogo={CUSTOM_IMAGE_FIXTURES}
++        defaultLogo="/admin/defaultLogo.png"
++        label="logo input label"
++        onChangeLogo={onChangeLogoSpy}
++      />
++    );
++
++    await user.click(getByRole('button', { name: 'Reset logo' }));
++
++    expect(onChangeLogoSpy).toHaveBeenCalledTimes(1);
++    expect(onChangeLogoSpy.mock.calls[0]).toEqual([null]);
++  });
++});
+diff --git a/packages/core/admin/server/src/controllers/tests/plan-bootstrap.PRVerify.test.ts b/packages/core/admin/server/src/controllers/tests/plan-bootstrap.PRVerify.test.ts
+new file mode 100644
+index 0000000..2e46c7c
+--- /dev/null
++++ b/packages/core/admin/server/src/controllers/tests/plan-bootstrap.PRVerify.test.ts
+@@ -0,0 +1,232 @@
++import fs from 'fs';
++// `@strapi/utils` is only used by unrelated controller methods and by request validation schemas
++// built at module load; a chainable stub keeps those imports inert. Project-type derivation is untouched.
++jest.mock(
++  '@strapi/utils',
++  () => {
++    const chain: any = new Proxy(function stub() {}, {
++      get: (_target, prop) => (typeof prop === 'symbol' || prop === 'then' ? undefined : chain),
++      apply: () => chain,
++    });
++    const known: Record<string, unknown> = { __esModule: true, env: () => undefined };
++    return new Proxy(known, {
++      get: (target, prop) => {
++        if (typeof prop === 'symbol') return undefined;
++        return prop in target ? target[prop] : chain;
++      },
++    });
++  },
++  { virtual: true }
++);
++import controller from '../../../../ee/server/src/controllers/admin';
++
++type Case = {
++  licensed: boolean;
++  priceId?: string;
++  isTrial?: boolean;
++  active?: boolean;
++  expected: string;
++};
++
++// Builds the public `strapi` surface the project-type endpoint reads (core/src/ee/index.ts getters).
++const createStrapi = (item: Case, overrides: Record<string, unknown> = {}) => {
++  const active = item.active ?? item.licensed;
++  return {
++    EE: active,
++    ee: {
++      isEE: active,
++      planPriceId: item.priceId,
++      isTrial: item.isTrial ?? false,
++      type: item.licensed ? 'gold' : undefined,
++      seats: undefined,
++      subscriptionId: undefined,
++      features: { isEnabled: () => false, list: () => [], get: () => undefined },
++      ...overrides,
++    },
++    config: { get: (_: string, fallback: unknown) => fallback },
++  } as any;
++};
++
++const callEndpoint = async (strapiMock: any) => {
++  const original = global.strapi;
++  try {
++    global.strapi = strapiMock;
++    return await controller.getProjectType();
++  } finally {
++    if (original) global.strapi = original;
++  }
++};
++
++it('trust110_project_type_response_fixtures', async () => {
++  const cases: Case[] = [
++    { licensed: false, expected: 'Community' },
++    { licensed: true, priceId: 'CMS-GrOwTh-Yearly', expected: 'Growth' },
++    { licensed: true, priceId: 'enterprise_monthly', expected: 'Enterprise' },
++    { licensed: true, expected: 'Enterprise' },
++  ];
++  const trialCases: Case[] = [
++    { licensed: true, priceId: 'cms-growth-trial', isTrial: true, expected: 'Growth (trial)' },
++    { licensed: true, priceId: 'cms-enterprise-trial', isTrial: true, expected: 'Enterprise (trial)' },
++    { licensed: true, priceId: 'Growth_Monthly', isTrial: false, expected: 'Growth' },
++  ];
++  const outputs = [];
++  for (const item of cases) {
++    // Execute the production response builder; no precomputed plan values.
++    const response = await callEndpoint(createStrapi(item));
++    outputs.push({ ...item, response });
++  }
++  fs.writeFileSync('/tmp/trust-plan-110.responses.json', JSON.stringify(outputs));
++  const trialOutputs = [];
++  for (const item of trialCases) {
++    const response = await callEndpoint(createStrapi(item));
++    trialOutputs.push({ ...item, response });
++  }
++  fs.writeFileSync('/tmp/trust-plan-110.trial-responses.json', JSON.stringify(trialOutputs));
++});
++
++describe('project-type endpoint plan information', () => {
++  it('test_C3_project_type_returns_plan_and_nullable_price_id_PRVerify', async () => {
++    const cases = [
++      { item: { licensed: false }, plan: 'Community', planPriceId: null },
++      { item: { licensed: true, priceId: 'CMS-GrOwTh-Yearly' }, plan: 'Growth', planPriceId: 'CMS-GrOwTh-Yearly' },
++      { item: { licensed: true, priceId: 'enterprise_monthly' }, plan: 'Enterprise', planPriceId: 'enterprise_monthly' },
++      { item: { licensed: true }, plan: 'Enterprise', planPriceId: null },
++      { item: { licensed: true, priceId: 'cms-growth-trial', isTrial: true }, plan: 'Growth', planPriceId: 'cms-growth-trial' },
++      { item: { licensed: true, priceId: 'Enterprise-Trial', isTrial: true }, plan: 'Enterprise', planPriceId: 'Enterprise-Trial' },
++    ];
++
++    for (const { item, plan, planPriceId } of cases) {
++      const response: any = await callEndpoint(createStrapi(item as Case));
++      const data = response.data;
++
++      expect(Object.prototype.hasOwnProperty.call(data, 'planPriceId')).toBe(true);
++      expect(data.planPriceId).toStrictEqual(planPriceId);
++      expect(data.plan).toBe(plan);
++      expect(data.isEE).toBe(item.licensed);
++      expect(data.isTrial).toBe((item as Case).isTrial ?? false);
++      expect(data.features).toEqual([]);
++      expect(data.flags).toEqual({});
++      expect(data.ai).toEqual({ enabled: false });
++    }
++  });
++
++  it('test_C4_project_type_ignores_price_id_of_inactive_license_PRVerify', async () => {
++    for (const priceId of ['CMS-Growth-Monthly', 'enterprise_yearly']) {
++      const response: any = await callEndpoint(
++        createStrapi({ licensed: true, active: false, priceId, isTrial: true, expected: 'Community' })
++      );
++      const data = response.data;
++
++      expect(data.isEE).toBe(false);
++      expect(Object.prototype.hasOwnProperty.call(data, 'planPriceId')).toBe(true);
++      expect(data.planPriceId).toBeNull();
++      expect(data.plan).toBe('Community');
++    }
++  });
++
++  it('test_C5_project_type_fallback_and_community_build_report_community_PRVerify', async () => {
++    const failing = createStrapi(
++      { licensed: true, priceId: 'cms-growth-yearly', expected: 'Community' },
++      {
++        features: {
++          isEnabled: () => false,
++          get: () => undefined,
++          list: () => {
++            throw new Error('license information unavailable');
++          },
++        },
++      }
++    );
++    const fallback: any = await callEndpoint(failing);
++
++    expect(fallback.data.isEE).toBe(false);
++    expect(Object.prototype.hasOwnProperty.call(fallback.data, 'planPriceId')).toBe(true);
++    expect(fallback.data.planPriceId).toBeNull();
++    expect(fallback.data.plan).toBe('Community');
++    expect(fallback.data.features).toEqual([]);
++
++    // eslint-disable-next-line @typescript-eslint/no-var-requires
++    const communityController = require('../admin').default;
++    const original = global.strapi;
++    let community: any;
++    try {
++      // A Community build: the license service exists but no license is active.
++      global.strapi = {
++        EE: false,
++        ee: {
++          isEE: false,
++          planPriceId: undefined,
++          isTrial: false,
++          type: undefined,
++          features: { isEnabled: () => false, list: () => [], get: () => undefined },
++        },
++        config: { get: (_: string, fallbackValue: unknown) => fallbackValue },
++      } as any;
++      community = await communityController.getProjectType();
++    } finally {
++      if (original) global.strapi = original;
++    }
++
++    expect(community.data.isEE).toBe(false);
++    expect(Object.prototype.hasOwnProperty.call(community.data, 'planPriceId')).toBe(true);
++    expect(community.data.planPriceId).toBeNull();
++    expect(community.data.plan).toBe('Community');
++    expect(community.data.features).toEqual([]);
++  });
++});
++
++describe('Admin Controller', () => {
++  let adminController: any;
++
++  beforeAll(() => {
++    // eslint-disable-next-line @typescript-eslint/no-var-requires
++    adminController = require('../admin').default;
++  });
++
++  // P2P from packages/core/admin/server/src/controllers/__tests__/admin.test.ts:52 (test at :73)
++  describe('information', () => {
++    beforeAll(() => {
++      global.strapi = {
++        config: {
++          get: jest.fn(
++            (key: string, value) =>
++              ({
++                autoReload: undefined,
++                'info.strapi': '1.0.0',
++                'info.dependencies': {
++                  dependency: '1.0.0',
++                },
++                uuid: 'testuuid',
++                environment: 'development',
++              })[key] || value
++          ),
++        },
++        EE: true,
++      } as any;
++    });
++
++    test('Returns application information_PRVerify', async () => {
++      const result = await adminController.information();
++
++      expect((global.strapi.config.get as jest.Mock).mock.calls).toEqual([
++        ['environment'],
++        ['autoReload', false],
++        ['info.strapi', null],
++        ['info.dependencies', {}],
++        ['uuid', null],
++      ]);
++      expect(result.data).toBeDefined();
++      expect(result.data).toMatchObject({
++        currentEnvironment: 'development',
++        autoReload: false,
++        strapiVersion: '1.0.0',
++        projectId: 'testuuid',
++        dependencies: {
++          dependency: '1.0.0',
++        },
++        nodeVersion: process.version,
++        communityEdition: false,
++      });
++    });
++  });
++});
+diff --git a/packages/core/admin/trust110-front.config.cjs b/packages/core/admin/trust110-front.config.cjs
+new file mode 100644
+index 0000000..32c6de8
+--- /dev/null
++++ b/packages/core/admin/trust110-front.config.cjs
+@@ -0,0 +1,6 @@
++const original = require('/testbed/packages/core/admin/jest.config.front.js');
++module.exports = {
++  ...original,
++  rootDir: '/testbed/packages/core/admin',
++  transform: { '^.+\\.(t|j)sx?$': '/testbed/packages/core/admin/trust110-transform.cjs' },
++};
+diff --git a/packages/core/admin/trust110-transform.cjs b/packages/core/admin/trust110-transform.cjs
+new file mode 100644
+index 0000000..34a06ed
+--- /dev/null
++++ b/packages/core/admin/trust110-transform.cjs
+@@ -0,0 +1,11 @@
++const swc = require('/testbed/node_modules/@swc/jest').createTransformer({ jsc: { transform: { react: { runtime: 'automatic' } } } });
++module.exports = {
++  process(source, filename, ...rest) {
++    // Jest runs CommonJS; disable Vite's development-only hot-reload hook.
++    // The production response parsing and plan classification are untouched.
++    if (filename === '/testbed/packages/core/admin/admin/src/render.ts') {
++      source = source.replace(/import\.meta\.hot/g, 'undefined');
++    }
++    return swc.process(source, filename, ...rest);
++  },
++};
+diff --git a/packages/core/core/src/utils/startup-logger.plan.spec.ts b/packages/core/core/src/utils/startup-logger.plan.spec.ts
+new file mode 100644
+index 0000000..0e0ae58
+--- /dev/null
++++ b/packages/core/core/src/utils/startup-logger.plan.spec.ts
+@@ -0,0 +1,188 @@
++import { createStartupLogger } from './startup-logger';
++
++const stripAnsi = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, '');
++
++const productionEE = (licensed: boolean, priceId?: string | null, isTrial = false) => {
++  let result: any;
++  const original = global.strapi;
++  const oldLicense = process.env.STRAPI_LICENSE;
++  const oldDisable = process.env.STRAPI_DISABLE_EE;
++  delete process.env.STRAPI_LICENSE;
++  delete process.env.STRAPI_DISABLE_EE;
++  try {
++    global.strapi = { eventHub: { emit: jest.fn() } } as any;
++    jest.isolateModules(() => {
++      // Only supply verified license input; production init and every getter run.
++      jest.doMock('../ee/license', () => ({
++        ...jest.requireActual('../ee/license'),
++        readLicense: () => licensed ? 'fixture-license' : undefined,
++        verifyLicense: () => ({ isTrial, planPriceId: priceId }),
++      }));
++      jest.doMock('./fetch', () => ({ createStrapiFetch: jest.fn() }));
++      jest.doMock('./cron', () => ({ shiftCronExpression: jest.fn() }));
++      result = require('../ee').default;
++      result.init('/tmp/plan-test-project');
++    });
++    expect(result.isEE).toBe(licensed);
++    return result;
++  } finally {
++    if (original) global.strapi = original;
++    if (oldLicense === undefined) delete process.env.STRAPI_LICENSE;
++    else process.env.STRAPI_LICENSE = oldLicense;
++    if (oldDisable === undefined) delete process.env.STRAPI_DISABLE_EE;
++    else process.env.STRAPI_DISABLE_EE = oldDisable;
++  }
++};
++
++const createApp = (licensed: boolean, priceId?: string | null, isTrial = false, ee?: unknown) => {
++  const info = jest.fn();
++  const warn = jest.fn();
++  const error = jest.fn();
++  const debug = jest.fn();
++  const configValues: Record<string, unknown> = {
++    'server.url': 'http://localhost:1337',
++    'admin.url': 'http://localhost:1337/admin',
++    'info.displayName': 'Plan test project',
++  };
++
++  const app = {
++    EE: licensed,
++    ee: ee === undefined ? productionEE(licensed, priceId, isTrial) : ee,
++    config: {
++      launchedAt: Date.now(),
++      environment: 'test',
++      info: { strapi: '5.50.2' },
++      get: (key: string) => configValues[key],
++    },
++    db: {
++      getInfo: () => ({ client: 'sqlite', displayName: 'plan-test.db' }),
++    },
++    dirs: {
++      app: { root: '/tmp/plan-test-project' },
++    },
++    log: { info, warn, error, debug },
++  };
++
++  return { app, logMocks: [info, warn, error, debug] };
++};
++
++describe('startup logger plan information', () => {
++  it('test_C2_reports_plan_row_for_all_license_categories_PRVerify', () => {
++    const consoleLog = jest.spyOn(console, 'log').mockImplementation(() => undefined);
++
++    try {
++      const cases = [
++        { licensed: false, priceId: undefined, expected: 'Community' },
++        { licensed: true, priceId: 'CMS-GrOwTh-Yearly', expected: 'Growth' },
++        { licensed: true, priceId: 'enterprise_monthly', expected: 'Enterprise' },
++        { licensed: true, priceId: undefined, expected: 'Enterprise' },
++      ];
++
++      for (const testCase of cases) {
++        consoleLog.mockClear();
++        const { app, logMocks } = createApp(testCase.licensed, testCase.priceId);
++        const startupLogger = createStartupLogger(
++          app as unknown as Parameters<typeof createStartupLogger>[0]
++        );
++        const logStats = (startupLogger as { logStats?: () => void }).logStats;
++
++        expect(typeof logStats).toBe('function');
++        if (typeof logStats === 'function') {
++          logStats();
++        }
++
++        const output = stripAnsi(
++          [consoleLog, ...logMocks]
++            .flatMap((mock) => mock.mock.calls)
++            .flatMap((call) => call)
++            .map(String)
++            .join('\n')
++        );
++
++        expect(output).toMatch(new RegExp(`Plan[^\\n]*${testCase.expected}`));
++        expect(output).not.toMatch(/Edition[^\n]*(Community|Enterprise)/);
++      }
++    } finally {
++      consoleLog.mockRestore();
++    }
++  });
++
++  const runLogStats = (app: any, logMocks: jest.Mock[], consoleLog: jest.SpyInstance) => {
++    consoleLog.mockClear();
++    const original = global.strapi;
++    try {
++      // Some implementations read the global `strapi`; it is the same instance as `app`.
++      global.strapi = app;
++      const startupLogger = createStartupLogger(
++        app as unknown as Parameters<typeof createStartupLogger>[0]
++      );
++      startupLogger.logStats();
++    } finally {
++      global.strapi = original;
++    }
++
++    return stripAnsi(
++      [consoleLog, ...logMocks]
++        .flatMap((mock) => mock.mock.calls)
++        .flatMap((call) => call)
++        .map(String)
++        .join('\n')
++    );
++  };
++
++  it('test_C8_startup_plan_row_marks_trial_licenses_PRVerify', () => {
++    const consoleLog = jest.spyOn(console, 'log').mockImplementation(() => undefined);
++
++    try {
++      const cases = [
++        { priceId: 'cms-growth-trial', isTrial: true, expected: 'Growth \\(trial\\)' },
++        { priceId: 'Enterprise-Trial', isTrial: true, expected: 'Enterprise \\(trial\\)' },
++        { priceId: undefined, isTrial: true, expected: 'Enterprise \\(trial\\)' },
++        { priceId: 'cms-growth-yearly', isTrial: false, expected: 'Growth' },
++      ];
++
++      for (const testCase of cases) {
++        const { app, logMocks } = createApp(true, testCase.priceId, testCase.isTrial);
++        const output = runLogStats(app, logMocks, consoleLog);
++
++        expect(output).toMatch(new RegExp(`Plan[^\\n]*${testCase.expected}`));
++        if (!testCase.isTrial) {
++          expect(output).not.toMatch(/\(trial\)/);
++        }
++        expect(output).not.toMatch(/Edition[^\n]*(Community|Enterprise)/);
++      }
++    } finally {
++      consoleLog.mockRestore();
++    }
++  });
++
++  it('test_C9_startup_plan_row_ignores_inactive_license_PRVerify', () => {
++    const consoleLog = jest.spyOn(console, 'log').mockImplementation(() => undefined);
++
++    try {
++      const leftovers = [
++        { isEE: false, isTrial: true, planPriceId: 'CMS-Growth-Monthly' },
++        { isEE: false, isTrial: false, planPriceId: 'enterprise_yearly' },
++      ];
++
++      for (const leftover of leftovers) {
++        // License no longer active, but the license service still reports old values.
++        const ee = {
++          ...leftover,
++          type: undefined,
++          seats: undefined,
++          subscriptionId: undefined,
++          features: { isEnabled: () => false, list: () => [], get: () => undefined },
++        };
++        const { app, logMocks } = createApp(false, undefined, false, ee);
++        const output = runLogStats(app, logMocks, consoleLog);
++
++        expect(output).toMatch(/Plan[^\n]*Community/);
++        expect(output).not.toMatch(/Plan[^\n]*(Growth|Enterprise)/);
++        expect(output).not.toMatch(/\(trial\)/);
++      }
++    } finally {
++      consoleLog.mockRestore();
++    }
++  });
++});

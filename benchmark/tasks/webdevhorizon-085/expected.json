@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_opens_conditional_format_and_children_dialog_PRVerify",
+    "test_C2_reports_settings_and_email_background_export_guidance_PRVerify",
+    "test_C2_lists_background_export_under_document_title_PRVerify",
+    "test_C3_creates_operations_for_supported_formats_and_errors_without_one_PRVerify",
+    "test_C4_background_export_describes_document_operation_PRVerify",
+    "test_C5_completed_background_export_archives_published_subtree_PRVerify",
+    "test_C6_requires_download_permission_for_every_export_PRVerify",
+    "test_C7_rejects_invalid_background_exports_without_creating_operations_PRVerify",
+    "test_C8_confirm_button_says_export_only_when_children_are_included_PRVerify",
+    "test_C9_pdf_downloads_alone_and_failed_requests_report_errors_PRVerify"
+  ],
+  "instance_id": "t-0d2eb498b739b333c9cb",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should return published document_PRVerify",
+    "should return document text with accept=text/markdown_PRVerify",
+    "should not return published document in collection not a member of_PRVerify"
+  ],
+  "scoped_test_files": [
+    "app/actions/definitions/documents.PRVerify.test.tsx",
+    "server/routes/api/documents/documents.export.PRVerify.test.ts"
+  ]
+}

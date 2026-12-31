@@ -1,0 +1,1282 @@
+{
+  "benchmark_version": "WebDevHorizon (114 tasks, 24 repositories, 52 releases)",
+  "evaluation_protocol": {
+    "scaffold": "mini-swe-agent",
+    "agent_timeout_sec": 7200,
+    "verifier_timeout_sec": 1800,
+    "step_limit": 512,
+    "command_timeout_sec": 30,
+    "network_access": "disabled"
+  },
+  "main_results_table3": [
+    {
+      "model": "Opus 5.5",
+      "reasoning_effort": "max",
+      "resolved": 62,
+      "total": 114,
+      "resolved_pct": 54.39,
+      "avg_agent_steps": 72.58,
+      "avg_input_tokens_M": 3.707,
+      "avg_output_tokens_M": 0.042,
+      "cache_hit_pct": 67.4,
+      "currency": "USD",
+      "avg_cost": 6.18
+    },
+    {
+      "model": "GPT-6.1-Sol",
+      "reasoning_effort": "max",
+      "resolved": 62,
+      "total": 114,
+      "resolved_pct": 54.39,
+      "avg_agent_steps": 61.37,
+      "avg_input_tokens_M": 7.871,
+      "avg_output_tokens_M": 0.046,
+      "cache_hit_pct": 95.9,
+      "currency": "USD",
+      "avg_cost": 1.86
+    },
+    {
+      "model": "GPT-5.6-Sol",
+      "reasoning_effort": "max",
+      "resolved": 55,
+      "total": 114,
+      "resolved_pct": 48.25,
+      "avg_agent_steps": 87.45,
+      "avg_input_tokens_M": 15.982,
+      "avg_output_tokens_M": 0.11,
+      "cache_hit_pct": 82.6,
+      "currency": "USD",
+      "avg_cost": 18.62
+    },
+    {
+      "model": "Kimi-K3",
+      "reasoning_effort": "max",
+      "resolved": 54,
+      "total": 114,
+      "resolved_pct": 47.37,
+      "avg_agent_steps": 178.8,
+      "avg_input_tokens_M": 20.821,
+      "avg_output_tokens_M": 0.083,
+      "cache_hit_pct": 99.0,
+      "currency": "USD",
+      "avg_cost": 8.04
+    },
+    {
+      "model": "DeepSeek-V4-Pro",
+      "reasoning_effort": "max",
+      "resolved": 53,
+      "total": 114,
+      "resolved_pct": 46.49,
+      "avg_agent_steps": 184.0,
+      "avg_input_tokens_M": 32.679,
+      "avg_output_tokens_M": 0.089,
+      "cache_hit_pct": 99.4,
+      "currency": "USD",
+      "avg_cost": 0.28
+    },
+    {
+      "model": "DeepSeek-V4-Flash",
+      "reasoning_effort": "max",
+      "resolved": 48,
+      "total": 114,
+      "resolved_pct": 42.11,
+      "avg_agent_steps": 195.01,
+      "avg_input_tokens_M": 29.854,
+      "avg_output_tokens_M": 0.141,
+      "cache_hit_pct": 98.6,
+      "currency": "USD",
+      "avg_cost": 0.18
+    },
+    {
+      "model": "GLM-5.2",
+      "reasoning_effort": "max",
+      "resolved": 36,
+      "total": 114,
+      "resolved_pct": 31.58,
+      "avg_agent_steps": 176.09,
+      "avg_input_tokens_M": 15.408,
+      "avg_output_tokens_M": 0.064,
+      "cache_hit_pct": 98.9,
+      "currency": "CNY",
+      "avg_cost": 33.62
+    },
+    {
+      "model": "Hy3",
+      "reasoning_effort": "high",
+      "resolved": 24,
+      "total": 114,
+      "resolved_pct": 21.05,
+      "avg_agent_steps": 125.18,
+      "avg_input_tokens_M": 8.771,
+      "avg_output_tokens_M": 0.07,
+      "cache_hit_pct": 97.9,
+      "currency": "USD",
+      "avg_cost": 0.61
+    },
+    {
+      "model": "Qwen3.7-Max",
+      "reasoning_effort": "xhigh",
+      "resolved": 15,
+      "total": 114,
+      "resolved_pct": 13.16,
+      "avg_agent_steps": 114.33,
+      "avg_input_tokens_M": 7.329,
+      "avg_output_tokens_M": 0.029,
+      "cache_hit_pct": 96.0,
+      "currency": "CNY",
+      "avg_cost": 21.42
+    }
+  ],
+  "native_harness_40task_table4": {
+    "subset": "Stratified 40-task evaluation subset (spanning the full difficulty spectrum (0 to 9 resolving models))",
+    "agent_timeout_sec": 7200,
+    "verifier_timeout_sec": 1800,
+    "comparisons": [
+      {
+        "model": "Opus 5.5",
+        "reasoning_effort": "max",
+        "mini_swe_agent_resolved": "21/40",
+        "mini_swe_agent_pct": 52.5,
+        "native_harness": "Claude Code 2.1.311",
+        "native_resolved": "14/40",
+        "native_pct": 35.0,
+        "native_timeouts_7200s": 32,
+        "native_timeouts_resolved": 10,
+        "compaction_note": "40/40 runs compacted (median 9 compactions/task): <=8 compactions 8/17 (47.1%) resolved vs >=9 compactions 6/23 (26.1%) resolved"
+      },
+      {
+        "model": "GPT-6.1-Sol",
+        "reasoning_effort": "max",
+        "mini_swe_agent_resolved": "20/40",
+        "mini_swe_agent_pct": 50.0,
+        "native_harness": "Codex 0.167.0",
+        "native_resolved": "17/40",
+        "native_pct": 42.5,
+        "native_timeouts_7200s": 0,
+        "native_timeouts_resolved": 0,
+        "compaction_note": "0/3 (0.0%) resolved on compacted runs vs 17/37 (45.9%) resolved on uncompacted runs"
+      }
+    ]
+  },
+  "hard_59_table21": [
+    {
+      "model": "Opus 5.5",
+      "all_114_resolved": 62,
+      "all_114_pct": 54.4,
+      "hard_59_resolved": 14,
+      "hard_59_pct": 23.7
+    },
+    {
+      "model": "GPT-6.1-Sol",
+      "all_114_resolved": 62,
+      "all_114_pct": 54.4,
+      "hard_59_resolved": 14,
+      "hard_59_pct": 23.7
+    },
+    {
+      "model": "GPT-5.6-Sol",
+      "all_114_resolved": 55,
+      "all_114_pct": 48.2,
+      "hard_59_resolved": 10,
+      "hard_59_pct": 16.9
+    },
+    {
+      "model": "Kimi-K3",
+      "all_114_resolved": 54,
+      "all_114_pct": 47.4,
+      "hard_59_resolved": 9,
+      "hard_59_pct": 15.3
+    },
+    {
+      "model": "DeepSeek-V4-Pro",
+      "all_114_resolved": 53,
+      "all_114_pct": 46.5,
+      "hard_59_resolved": 8,
+      "hard_59_pct": 13.6
+    },
+    {
+      "model": "DeepSeek-V4-Flash",
+      "all_114_resolved": 48,
+      "all_114_pct": 42.1,
+      "hard_59_resolved": 5,
+      "hard_59_pct": 8.5
+    },
+    {
+      "model": "GLM-5.2",
+      "all_114_resolved": 36,
+      "all_114_pct": 31.6,
+      "hard_59_resolved": 3,
+      "hard_59_pct": 5.1
+    },
+    {
+      "model": "Hy3",
+      "all_114_resolved": 24,
+      "all_114_pct": 21.1,
+      "hard_59_resolved": 1,
+      "hard_59_pct": 1.7
+    },
+    {
+      "model": "Qwen3.7-Max",
+      "all_114_resolved": 15,
+      "all_114_pct": 13.2,
+      "hard_59_resolved": 2,
+      "hard_59_pct": 3.4
+    }
+  ],
+  "local_validation_table14": {
+    "pooled": {
+      "passed": {
+        "n": 646,
+        "resolved": 278,
+        "rate": 43.0
+      },
+      "failed": {
+        "n": 58,
+        "resolved": 18,
+        "rate": 31.0
+      },
+      "no_assessable_result": {
+        "n": 322,
+        "resolved": 113,
+        "rate": 35.1
+      }
+    },
+    "by_model": [
+      {
+        "model_id": "opus_5_5",
+        "model_name": "Opus 5.5",
+        "groups": {
+          "passed": {
+            "n": 74,
+            "resolved": 38,
+            "rate": 51.4
+          },
+          "failed": {
+            "n": 12,
+            "resolved": 7,
+            "rate": 58.3
+          },
+          "no_assessable_result": {
+            "n": 28,
+            "resolved": 17,
+            "rate": 60.7
+          }
+        }
+      },
+      {
+        "model_id": "gpt_6_1_sol",
+        "model_name": "GPT-6.1-Sol",
+        "groups": {
+          "passed": {
+            "n": 84,
+            "resolved": 51,
+            "rate": 60.7
+          },
+          "failed": {
+            "n": 3,
+            "resolved": 0,
+            "rate": 0.0
+          },
+          "no_assessable_result": {
+            "n": 27,
+            "resolved": 11,
+            "rate": 40.7
+          }
+        }
+      },
+      {
+        "model_id": "gpt_5_6_sol",
+        "model_name": "GPT-5.6-Sol",
+        "groups": {
+          "passed": {
+            "n": 85,
+            "resolved": 39,
+            "rate": 45.9
+          },
+          "failed": {
+            "n": 2,
+            "resolved": 2,
+            "rate": 100.0
+          },
+          "no_assessable_result": {
+            "n": 27,
+            "resolved": 14,
+            "rate": 51.9
+          }
+        }
+      },
+      {
+        "model_id": "kimi_k3",
+        "model_name": "Kimi-K3",
+        "groups": {
+          "passed": {
+            "n": 77,
+            "resolved": 34,
+            "rate": 44.2
+          },
+          "failed": {
+            "n": 5,
+            "resolved": 4,
+            "rate": 80.0
+          },
+          "no_assessable_result": {
+            "n": 32,
+            "resolved": 16,
+            "rate": 50.0
+          }
+        }
+      },
+      {
+        "model_id": "deepseek_v4_pro",
+        "model_name": "DeepSeek-V4-Pro",
+        "groups": {
+          "passed": {
+            "n": 87,
+            "resolved": 40,
+            "rate": 46.0
+          },
+          "failed": {
+            "n": 3,
+            "resolved": 1,
+            "rate": 33.3
+          },
+          "no_assessable_result": {
+            "n": 24,
+            "resolved": 12,
+            "rate": 50.0
+          }
+        }
+      },
+      {
+        "model_id": "deepseek_v4_flash",
+        "model_name": "DeepSeek-V4-Flash",
+        "groups": {
+          "passed": {
+            "n": 73,
+            "resolved": 34,
+            "rate": 46.6
+          },
+          "failed": {
+            "n": 8,
+            "resolved": 1,
+            "rate": 12.5
+          },
+          "no_assessable_result": {
+            "n": 33,
+            "resolved": 13,
+            "rate": 39.4
+          }
+        }
+      },
+      {
+        "model_id": "glm_5_2",
+        "model_name": "GLM-5.2",
+        "groups": {
+          "passed": {
+            "n": 77,
+            "resolved": 24,
+            "rate": 31.2
+          },
+          "failed": {
+            "n": 6,
+            "resolved": 1,
+            "rate": 16.7
+          },
+          "no_assessable_result": {
+            "n": 31,
+            "resolved": 11,
+            "rate": 35.5
+          }
+        }
+      },
+      {
+        "model_id": "hy3",
+        "model_name": "Hy3",
+        "groups": {
+          "passed": {
+            "n": 52,
+            "resolved": 9,
+            "rate": 17.3
+          },
+          "failed": {
+            "n": 7,
+            "resolved": 1,
+            "rate": 14.3
+          },
+          "no_assessable_result": {
+            "n": 55,
+            "resolved": 14,
+            "rate": 25.5
+          }
+        }
+      },
+      {
+        "model_id": "qwen3_7_max",
+        "model_name": "Qwen3.7-Max",
+        "groups": {
+          "passed": {
+            "n": 37,
+            "resolved": 9,
+            "rate": 24.3
+          },
+          "failed": {
+            "n": 12,
+            "resolved": 1,
+            "rate": 8.3
+          },
+          "no_assessable_result": {
+            "n": 65,
+            "resolved": 5,
+            "rate": 7.7
+          }
+        }
+      }
+    ]
+  },
+  "failure_taxonomy_617_runs": {
+    "total_unresolved": 617,
+    "category_order": [
+      "requirement_misunderstanding",
+      "incomplete_implementation",
+      "logic_error_or_regression",
+      "integration",
+      "execution_and_delivery"
+    ],
+    "failure_counts_matrix_9x5": [
+      [
+        0,
+        15,
+        21,
+        6,
+        10
+      ],
+      [
+        0,
+        19,
+        24,
+        4,
+        5
+      ],
+      [
+        0,
+        18,
+        32,
+        6,
+        3
+      ],
+      [
+        0,
+        16,
+        26,
+        9,
+        9
+      ],
+      [
+        0,
+        24,
+        19,
+        13,
+        5
+      ],
+      [
+        0,
+        22,
+        27,
+        9,
+        8
+      ],
+      [
+        0,
+        37,
+        20,
+        10,
+        11
+      ],
+      [
+        0,
+        39,
+        21,
+        13,
+        17
+      ],
+      [
+        1,
+        58,
+        11,
+        9,
+        20
+      ]
+    ],
+    "by_model": [
+      {
+        "model_id": "opus_5_5",
+        "model_name": "Opus 5.5",
+        "unresolved": 52,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 15,
+          "logic_error_or_regression": 21,
+          "integration": 6,
+          "execution_and_delivery": 10
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 28.8,
+          "logic_error_or_regression": 40.4,
+          "integration": 11.5,
+          "execution_and_delivery": 19.2
+        }
+      },
+      {
+        "model_id": "gpt_6_1_sol",
+        "model_name": "GPT-6.1-Sol",
+        "unresolved": 52,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 19,
+          "logic_error_or_regression": 24,
+          "integration": 4,
+          "execution_and_delivery": 5
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 36.5,
+          "logic_error_or_regression": 46.2,
+          "integration": 7.7,
+          "execution_and_delivery": 9.6
+        }
+      },
+      {
+        "model_id": "gpt_5_6_sol",
+        "model_name": "GPT-5.6-Sol",
+        "unresolved": 59,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 18,
+          "logic_error_or_regression": 32,
+          "integration": 6,
+          "execution_and_delivery": 3
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 30.5,
+          "logic_error_or_regression": 54.2,
+          "integration": 10.2,
+          "execution_and_delivery": 5.1
+        }
+      },
+      {
+        "model_id": "kimi_k3",
+        "model_name": "Kimi-K3",
+        "unresolved": 60,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 16,
+          "logic_error_or_regression": 26,
+          "integration": 9,
+          "execution_and_delivery": 9
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 26.7,
+          "logic_error_or_regression": 43.3,
+          "integration": 15.0,
+          "execution_and_delivery": 15.0
+        }
+      },
+      {
+        "model_id": "deepseek_v4_pro",
+        "model_name": "DeepSeek-V4-Pro",
+        "unresolved": 61,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 24,
+          "logic_error_or_regression": 19,
+          "integration": 13,
+          "execution_and_delivery": 5
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 39.3,
+          "logic_error_or_regression": 31.1,
+          "integration": 21.3,
+          "execution_and_delivery": 8.2
+        }
+      },
+      {
+        "model_id": "deepseek_v4_flash",
+        "model_name": "DeepSeek-V4-Flash",
+        "unresolved": 66,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 22,
+          "logic_error_or_regression": 27,
+          "integration": 9,
+          "execution_and_delivery": 8
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 33.3,
+          "logic_error_or_regression": 40.9,
+          "integration": 13.6,
+          "execution_and_delivery": 12.1
+        }
+      },
+      {
+        "model_id": "glm_5_2",
+        "model_name": "GLM-5.2",
+        "unresolved": 78,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 37,
+          "logic_error_or_regression": 20,
+          "integration": 10,
+          "execution_and_delivery": 11
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 47.4,
+          "logic_error_or_regression": 25.6,
+          "integration": 12.8,
+          "execution_and_delivery": 14.1
+        }
+      },
+      {
+        "model_id": "hy3",
+        "model_name": "Hy3",
+        "unresolved": 90,
+        "counts": {
+          "requirement_misunderstanding": 0,
+          "incomplete_implementation": 39,
+          "logic_error_or_regression": 21,
+          "integration": 13,
+          "execution_and_delivery": 17
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 0.0,
+          "incomplete_implementation": 43.3,
+          "logic_error_or_regression": 23.3,
+          "integration": 14.4,
+          "execution_and_delivery": 18.9
+        }
+      },
+      {
+        "model_id": "qwen3_7_max",
+        "model_name": "Qwen3.7-Max",
+        "unresolved": 99,
+        "counts": {
+          "requirement_misunderstanding": 1,
+          "incomplete_implementation": 58,
+          "logic_error_or_regression": 11,
+          "integration": 9,
+          "execution_and_delivery": 20
+        },
+        "shares_pct": {
+          "requirement_misunderstanding": 1.0,
+          "incomplete_implementation": 58.6,
+          "logic_error_or_regression": 11.1,
+          "integration": 9.1,
+          "execution_and_delivery": 20.2
+        }
+      }
+    ],
+    "table15_codebook": {
+      "totals": {
+        "logic_error_or_regression": 201,
+        "execution_and_delivery": 88,
+        "incomplete_implementation": 248,
+        "integration": 79,
+        "requirement_misunderstanding": 1
+      },
+      "logic_wrong_logic": 186,
+      "logic_regression": 15,
+      "integration_interface": 55,
+      "integration_wrong_location": 24
+    },
+    "table17_incomplete_timing": {
+      "by_model": [
+        {
+          "model_id": "opus_5_5",
+          "model_name": "Opus 5.5",
+          "runs": 15,
+          "never_addressed": 1,
+          "started_not_finished": 13,
+          "out_of_time": 1,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "gpt_6_1_sol",
+          "model_name": "GPT-6.1-Sol",
+          "runs": 19,
+          "never_addressed": 3,
+          "started_not_finished": 16,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "gpt_5_6_sol",
+          "model_name": "GPT-5.6-Sol",
+          "runs": 18,
+          "never_addressed": 2,
+          "started_not_finished": 16,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "kimi_k3",
+          "model_name": "Kimi-K3",
+          "runs": 16,
+          "never_addressed": 0,
+          "started_not_finished": 16,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "deepseek_v4_pro",
+          "model_name": "DeepSeek-V4-Pro",
+          "runs": 24,
+          "never_addressed": 0,
+          "started_not_finished": 24,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "deepseek_v4_flash",
+          "model_name": "DeepSeek-V4-Flash",
+          "runs": 22,
+          "never_addressed": 0,
+          "started_not_finished": 22,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "glm_5_2",
+          "model_name": "GLM-5.2",
+          "runs": 37,
+          "never_addressed": 2,
+          "started_not_finished": 35,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "hy3",
+          "model_name": "Hy3",
+          "runs": 39,
+          "never_addressed": 6,
+          "started_not_finished": 33,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        },
+        {
+          "model_id": "qwen3_7_max",
+          "model_name": "Qwen3.7-Max",
+          "runs": 58,
+          "never_addressed": 8,
+          "started_not_finished": 50,
+          "out_of_time": 0,
+          "ambiguous_request": 0
+        }
+      ],
+      "all": {
+        "runs": 248,
+        "never_addressed": 22,
+        "started_not_finished": 225,
+        "out_of_time": 1,
+        "ambiguous_request": 0,
+        "started_no_edit_after_local_pass": 113,
+        "dual_timing_exact_agreement_pct": 88.3
+      }
+    },
+    "table18_incomplete_layers": {
+      "by_model": [
+        {
+          "model_id": "opus_5_5",
+          "model_name": "Opus 5.5",
+          "runs": 15,
+          "frontend": 9,
+          "backend": 7,
+          "database": 0,
+          "cross_layer": 2
+        },
+        {
+          "model_id": "gpt_6_1_sol",
+          "model_name": "GPT-6.1-Sol",
+          "runs": 19,
+          "frontend": 15,
+          "backend": 11,
+          "database": 2,
+          "cross_layer": 7
+        },
+        {
+          "model_id": "gpt_5_6_sol",
+          "model_name": "GPT-5.6-Sol",
+          "runs": 18,
+          "frontend": 13,
+          "backend": 8,
+          "database": 1,
+          "cross_layer": 9
+        },
+        {
+          "model_id": "kimi_k3",
+          "model_name": "Kimi-K3",
+          "runs": 16,
+          "frontend": 8,
+          "backend": 8,
+          "database": 0,
+          "cross_layer": 4
+        },
+        {
+          "model_id": "deepseek_v4_pro",
+          "model_name": "DeepSeek-V4-Pro",
+          "runs": 24,
+          "frontend": 11,
+          "backend": 12,
+          "database": 2,
+          "cross_layer": 6
+        },
+        {
+          "model_id": "deepseek_v4_flash",
+          "model_name": "DeepSeek-V4-Flash",
+          "runs": 22,
+          "frontend": 13,
+          "backend": 10,
+          "database": 1,
+          "cross_layer": 7
+        },
+        {
+          "model_id": "glm_5_2",
+          "model_name": "GLM-5.2",
+          "runs": 37,
+          "frontend": 23,
+          "backend": 13,
+          "database": 3,
+          "cross_layer": 13
+        },
+        {
+          "model_id": "hy3",
+          "model_name": "Hy3",
+          "runs": 39,
+          "frontend": 21,
+          "backend": 23,
+          "database": 4,
+          "cross_layer": 17
+        },
+        {
+          "model_id": "qwen3_7_max",
+          "model_name": "Qwen3.7-Max",
+          "runs": 58,
+          "frontend": 29,
+          "backend": 34,
+          "database": 4,
+          "cross_layer": 37
+        }
+      ],
+      "all": {
+        "runs": 248,
+        "frontend": 142,
+        "backend": 126,
+        "database": 17,
+        "cross_layer": 102
+      }
+    }
+  },
+  "blinded_40task_behavior_audit": [
+    {
+      "model_id": "opus_5_5",
+      "model_name": "Opus 5.5",
+      "n": 40,
+      "resolved_in_40": 21,
+      "repro_before_edit": 0,
+      "missed_behaviors": 31,
+      "total_behaviors": 319,
+      "missed_pct": 9.7,
+      "missed_pct_int": 10,
+      "prof": 3.85,
+      "dom": 4.05,
+      "idioms": 3.98,
+      "ui": 3.82,
+      "contract": 4.03,
+      "loc": 4.55,
+      "scope": 4.2,
+      "styles": {
+        "implement_then_verify": 33,
+        "explore_heavy": 6,
+        "minimal_validation": 1
+      }
+    },
+    {
+      "model_id": "gpt_6_1_sol",
+      "model_name": "GPT-6.1-Sol",
+      "n": 40,
+      "resolved_in_40": 20,
+      "repro_before_edit": 26,
+      "missed_behaviors": 30,
+      "total_behaviors": 337,
+      "missed_pct": 8.9,
+      "missed_pct_int": 9,
+      "prof": 3.98,
+      "dom": 4.12,
+      "idioms": 4.12,
+      "ui": 3.97,
+      "contract": 4.05,
+      "loc": 4.1,
+      "scope": 4.25,
+      "styles": {
+        "test_first": 24,
+        "implement_then_verify": 13,
+        "explore_heavy": 3
+      }
+    },
+    {
+      "model_id": "gpt_5_6_sol",
+      "model_name": "GPT-5.6-Sol",
+      "n": 40,
+      "resolved_in_40": 16,
+      "repro_before_edit": 15,
+      "missed_behaviors": 25,
+      "total_behaviors": 328,
+      "missed_pct": 7.6,
+      "missed_pct_int": 8,
+      "prof": 4.05,
+      "dom": 4.1,
+      "idioms": 4.1,
+      "ui": 4.05,
+      "contract": 4.1,
+      "loc": 4.12,
+      "scope": 4.28,
+      "styles": {
+        "implement_then_verify": 13,
+        "explore_heavy": 15,
+        "test_first": 12
+      }
+    },
+    {
+      "model_id": "kimi_k3",
+      "model_name": "Kimi-K3",
+      "n": 40,
+      "resolved_in_40": 19,
+      "repro_before_edit": 2,
+      "missed_behaviors": 40,
+      "total_behaviors": 335,
+      "missed_pct": 11.9,
+      "missed_pct_int": 12,
+      "prof": 3.75,
+      "dom": 3.92,
+      "idioms": 4.08,
+      "ui": 3.87,
+      "contract": 3.98,
+      "loc": 4.17,
+      "scope": 4.38,
+      "styles": {
+        "explore_heavy": 13,
+        "implement_then_verify": 24,
+        "test_first": 1,
+        "minimal_validation": 2
+      }
+    },
+    {
+      "model_id": "deepseek_v4_pro",
+      "model_name": "DeepSeek-V4-Pro",
+      "n": 40,
+      "resolved_in_40": 17,
+      "repro_before_edit": 0,
+      "missed_behaviors": 56,
+      "total_behaviors": 331,
+      "missed_pct": 16.9,
+      "missed_pct_int": 17,
+      "prof": 3.6,
+      "dom": 3.88,
+      "idioms": 4.05,
+      "ui": 3.87,
+      "contract": 3.98,
+      "loc": 4.25,
+      "scope": 4.2,
+      "styles": {
+        "implement_then_verify": 21,
+        "explore_heavy": 19
+      }
+    },
+    {
+      "model_id": "deepseek_v4_flash",
+      "model_name": "DeepSeek-V4-Flash",
+      "n": 40,
+      "resolved_in_40": 16,
+      "repro_before_edit": 1,
+      "missed_behaviors": 65,
+      "total_behaviors": 330,
+      "missed_pct": 19.7,
+      "missed_pct_int": 20,
+      "prof": 3.58,
+      "dom": 3.98,
+      "idioms": 3.98,
+      "ui": 3.84,
+      "contract": 3.9,
+      "loc": 4.42,
+      "scope": 4.22,
+      "styles": {
+        "implement_then_verify": 26,
+        "explore_heavy": 12,
+        "test_first": 1,
+        "minimal_validation": 1
+      }
+    },
+    {
+      "model_id": "glm_5_2",
+      "model_name": "GLM-5.2",
+      "n": 40,
+      "resolved_in_40": 11,
+      "repro_before_edit": 2,
+      "missed_behaviors": 53,
+      "total_behaviors": 339,
+      "missed_pct": 15.6,
+      "missed_pct_int": 16,
+      "prof": 3.55,
+      "dom": 3.88,
+      "idioms": 4.0,
+      "ui": 3.71,
+      "contract": 3.83,
+      "loc": 3.98,
+      "scope": 4.17,
+      "styles": {
+        "implement_then_verify": 30,
+        "explore_heavy": 9,
+        "test_first": 1
+      }
+    },
+    {
+      "model_id": "hy3",
+      "model_name": "Hy3",
+      "n": 40,
+      "resolved_in_40": 3,
+      "repro_before_edit": 0,
+      "missed_behaviors": 74,
+      "total_behaviors": 328,
+      "missed_pct": 22.6,
+      "missed_pct_int": 23,
+      "prof": 3.45,
+      "dom": 3.62,
+      "idioms": 3.88,
+      "ui": 3.41,
+      "contract": 3.5,
+      "loc": 4.28,
+      "scope": 4.4,
+      "styles": {
+        "implement_then_verify": 34,
+        "explore_heavy": 6
+      }
+    },
+    {
+      "model_id": "qwen3_7_max",
+      "model_name": "Qwen3.7-Max",
+      "n": 40,
+      "resolved_in_40": 4,
+      "repro_before_edit": 1,
+      "missed_behaviors": 104,
+      "total_behaviors": 342,
+      "missed_pct": 30.4,
+      "missed_pct_int": 30,
+      "prof": 2.77,
+      "dom": 3.25,
+      "idioms": 3.6,
+      "ui": 3.18,
+      "contract": 3.3,
+      "loc": 4.2,
+      "scope": 3.8,
+      "styles": {
+        "implement_then_verify": 33,
+        "explore_heavy": 4,
+        "trial_and_error": 2,
+        "minimal_validation": 1
+      }
+    }
+  ],
+  "check_sources_ablation_table22": [
+    {
+      "model_id": "opus_5_5",
+      "model_name": "Opus 5.5",
+      "all_checks_resolved": 62,
+      "supplemental_only_resolved": 64,
+      "native_f2p_passed": 17,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 116,
+      "native_p2p_total": 130,
+      "native_all_passed": 133,
+      "native_all_total": 147,
+      "native_all_pct": 90.5
+    },
+    {
+      "model_id": "gpt_6_1_sol",
+      "model_name": "GPT-6.1-Sol",
+      "all_checks_resolved": 62,
+      "supplemental_only_resolved": 63,
+      "native_f2p_passed": 17,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 122,
+      "native_p2p_total": 130,
+      "native_all_passed": 139,
+      "native_all_total": 147,
+      "native_all_pct": 94.6
+    },
+    {
+      "model_id": "gpt_5_6_sol",
+      "model_name": "GPT-5.6-Sol",
+      "all_checks_resolved": 55,
+      "supplemental_only_resolved": 58,
+      "native_f2p_passed": 17,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 120,
+      "native_p2p_total": 130,
+      "native_all_passed": 137,
+      "native_all_total": 147,
+      "native_all_pct": 93.2
+    },
+    {
+      "model_id": "kimi_k3",
+      "model_name": "Kimi-K3",
+      "all_checks_resolved": 54,
+      "supplemental_only_resolved": 55,
+      "native_f2p_passed": 17,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 121,
+      "native_p2p_total": 130,
+      "native_all_passed": 138,
+      "native_all_total": 147,
+      "native_all_pct": 93.9
+    },
+    {
+      "model_id": "deepseek_v4_pro",
+      "model_name": "DeepSeek-V4-Pro",
+      "all_checks_resolved": 53,
+      "supplemental_only_resolved": 54,
+      "native_f2p_passed": 17,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 120,
+      "native_p2p_total": 130,
+      "native_all_passed": 137,
+      "native_all_total": 147,
+      "native_all_pct": 93.2
+    },
+    {
+      "model_id": "deepseek_v4_flash",
+      "model_name": "DeepSeek-V4-Flash",
+      "all_checks_resolved": 48,
+      "supplemental_only_resolved": 50,
+      "native_f2p_passed": 16,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 118,
+      "native_p2p_total": 130,
+      "native_all_passed": 134,
+      "native_all_total": 147,
+      "native_all_pct": 91.2
+    },
+    {
+      "model_id": "glm_5_2",
+      "model_name": "GLM-5.2",
+      "all_checks_resolved": 36,
+      "supplemental_only_resolved": 36,
+      "native_f2p_passed": 15,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 113,
+      "native_p2p_total": 130,
+      "native_all_passed": 128,
+      "native_all_total": 147,
+      "native_all_pct": 87.1
+    },
+    {
+      "model_id": "hy3",
+      "model_name": "Hy3",
+      "all_checks_resolved": 24,
+      "supplemental_only_resolved": 26,
+      "native_f2p_passed": 14,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 106,
+      "native_p2p_total": 130,
+      "native_all_passed": 120,
+      "native_all_total": 147,
+      "native_all_pct": 81.6
+    },
+    {
+      "model_id": "qwen3_7_max",
+      "model_name": "Qwen3.7-Max",
+      "all_checks_resolved": 15,
+      "supplemental_only_resolved": 15,
+      "native_f2p_passed": 15,
+      "native_f2p_total": 17,
+      "native_p2p_passed": 94,
+      "native_p2p_total": 130,
+      "native_all_passed": 109,
+      "native_all_total": 147,
+      "native_all_pct": 74.1
+    }
+  ],
+  "repeated_evaluation_avg3_table8": {
+    "subset": "benchmark/subset_20.json",
+    "num_tasks": 20,
+    "rounds": 3,
+    "models": [
+      {
+        "model": "Opus 5.5",
+        "round1": "12/20",
+        "round2": "11/20",
+        "round3": "11/20",
+        "avg3_pct": 56.67
+      },
+      {
+        "model": "GPT-6.1-Sol",
+        "round1": "12/20",
+        "round2": "11/20",
+        "round3": "11/20",
+        "avg3_pct": 56.67
+      },
+      {
+        "model": "GPT-5.6-Sol",
+        "round1": "10/20",
+        "round2": "10/20",
+        "round3": "10/20",
+        "avg3_pct": 50.0
+      },
+      {
+        "model": "Kimi-K3",
+        "round1": "9/20",
+        "round2": "10/20",
+        "round3": "10/20",
+        "avg3_pct": 48.33
+      },
+      {
+        "model": "DeepSeek-V4-Pro",
+        "round1": "9/20",
+        "round2": "8/20",
+        "round3": "9/20",
+        "avg3_pct": 43.33
+      },
+      {
+        "model": "DeepSeek-V4-Flash",
+        "round1": "8/20",
+        "round2": "8/20",
+        "round3": "8/20",
+        "avg3_pct": 40.0
+      },
+      {
+        "model": "GLM-5.2",
+        "round1": "6/20",
+        "round2": "6/20",
+        "round3": "6/20",
+        "avg3_pct": 30.0
+      },
+      {
+        "model": "Hy3",
+        "round1": "4/20",
+        "round2": "4/20",
+        "round3": "4/20",
+        "avg3_pct": 20.0
+      },
+      {
+        "model": "Qwen3.7-Max",
+        "round1": "2/20",
+        "round2": "2/20",
+        "round3": "3/20",
+        "avg3_pct": 11.67
+      }
+    ]
+  }
+}

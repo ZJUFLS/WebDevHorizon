@@ -1,0 +1,35 @@
+{
+  "fail_to_pass": [
+    "test_C1_carousel_signed_remote_thumbnail_uses_anonymous_only_PRVerify",
+    "test_C1_asset_detail_signed_remote_preview_uses_anonymous_only_PRVerify",
+    "test_C2_asset_detail_preserves_signed_url_and_busts_unsigned_url_PRVerify",
+    "test_C3_asset_card_signed_remote_thumbnail_uses_anonymous_only_PRVerify",
+    "test_C3_table_signed_remote_thumbnail_uses_anonymous_only_PRVerify",
+    "test_C3_grid_signed_remote_thumbnail_uses_anonymous_only_PRVerify",
+    "test_C1_ai_card_signed_remote_thumbnail_uses_anonymous_only_PRVerify",
+    "test_C4_server_sign_file_urls_is_immutable_handles_formats_and_skips_unsigned_providers_PRVerify",
+    "test_C4_server_sign_file_urls_is_idempotent_across_repeated_and_list_calls_PRVerify",
+    "test_C4_server_bulk_move_signs_private_files_and_preserves_non_private_files_PRVerify",
+    "test_C4_server_content_api_find_and_find_one_sign_idempotently_PRVerify",
+    "test_C5_crop_editor_preserves_signed_and_local_urls_and_busts_unsigned_urls_PRVerify",
+    "test_C5_asset_detail_preserves_signed_urls_for_video_audio_and_pdf_PRVerify",
+    "test_C5_local_replacement_overlay_omits_crossorigin_even_when_asset_was_signed_PRVerify",
+    "test_C5_ai_card_local_overlay_and_server_signed_file_PRVerify",
+    "test_C6_e2e_bulk_move_private_and_local_files_render_correctly_across_admin_views_PRVerify",
+    "test_C6_e2e_admin_list_and_public_provider_responses_render_consistently_PRVerify"
+  ],
+  "instance_id": "t-d2add64db2fcf58136fa",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should render with an asset_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/core/upload/admin/src/components/AssetCard/tests/ImageAssetCard.test.tsx",
+    "packages/core/upload/admin/src/components/MediaLibraryInput/Carousel/tests/CarouselAssets.test.tsx",
+    "packages/core/upload/admin/src/components/TableList/tests/PreviewCell.test.tsx",
+    "packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.test.tsx",
+    "packages/core/upload/admin/src/future/pages/Assets/tests/AssetsGrid.test.tsx",
+    "packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.PRVerify.test.tsx",
+    "packages/core/upload/admin/src/ai/components/tests/AIAssetCard.PRVerify.test.tsx"
+  ]
+}

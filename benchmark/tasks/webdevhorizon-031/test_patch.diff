@@ -1,0 +1,1156 @@
+diff --git a/packages/app-tests/e2e/envelopes/signing-reminders.spec.ts b/packages/app-tests/e2e/envelopes/signing-reminders.spec.ts
+new file mode 100644
+index 0000000..7a5ed90
+--- /dev/null
++++ b/packages/app-tests/e2e/envelopes/signing-reminders.spec.ts
+@@ -0,0 +1,1119 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import { pathToFileURL } from 'node:url';
++
++import { expect, test } from '@playwright/test';
++import type { Locator, Page } from '@playwright/test';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { jobs } from '@documenso/lib/jobs/client';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { getTeamSettings } from '@documenso/lib/server-only/team/get-team-settings';
++import { DOCUMENT_AUDIT_LOG_TYPE, DOCUMENT_EMAIL_TYPE } from '@documenso/lib/types/document-audit-logs';
++import { mapSecondaryIdToDocumentId } from '@documenso/lib/utils/envelope';
++import {
++  BackgroundJobStatus,
++  DocumentStatus,
++  EnvelopeType,
++  RecipientRole,
++  SendStatus,
++  SigningStatus,
++} from '@documenso/prisma/client';
++import { prisma } from '@documenso/prisma';
++import { seedPendingDocumentWithFullFields } from '@documenso/prisma/seed/documents';
++import { seedUser } from '@documenso/prisma/seed/users';
++import type {
++  TCreateEnvelopePayload,
++  TCreateEnvelopeResponse,
++} from '@documenso/trpc/server/envelope-router/create-envelope.types';
++import type { TDistributeEnvelopeRequest } from '@documenso/trpc/server/envelope-router/distribute-envelope.types';
++
++import { apiSignin } from '../fixtures/authentication';
++import { openDocumentEnvelopeEditor } from '../fixtures/envelope-editor';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++const baseUrl = `${WEBAPP_BASE_URL}/api/v2-beta`;
++
++const examplePdf = fs.readFileSync(path.join(__dirname, '../../../../assets/example.pdf'));
++
++// The request names no labels for the reminder control, only "signing reminder period"
++// and "an option to turn reminders off", so wording is matched loosely.
++const REMINDER_LABEL = /^(default )?(signing )?reminders?( period| settings| schedule)?:?$/i;
++const OFF_OPTION = /\b(off|disabled?|never|none)\b|no reminders?|(don'?t|do not) (send|remind)|turn(ed)? off/i;
++const INHERIT_OPTION = /inherit|use (the )?(organisation|team)|use .*default/i;
++
++// Find the control group of the reminder picker: the closest ancestor of the reminder
++// label that contains a combobox. Buttons/tabs/options named "Reminders" are skipped.
++const findReminderScope = async (page: Page): Promise<Locator | null> => {
++  const labels = await page.getByText(REMINDER_LABEL).all();
++
++  for (const label of labels) {
++    if (!(await label.isVisible())) continue;
++    if (await label.evaluate((node) => !!node.closest('button,[role="tab"],[role="option"],[role="combobox"]'))) continue;
++
++    let scope = label.locator('xpath=..');
++
++    for (let depth = 0; depth < 5; depth++) {
++      if (await scope.getByRole('combobox').count()) return scope;
++      scope = scope.locator('xpath=..');
++    }
++  }
++
++  return null;
++};
++
++const reminderScope = async (page: Page) => {
++  const tab = page.getByRole('button', { name: /^(signing )?reminders$/i });
++  if (await tab.isVisible()) await tab.click();
++
++  await expect.poll(async () => (await findReminderScope(page)) !== null, { timeout: 15_000 }).toBe(true);
++
++  const scope = (await findReminderScope(page))!;
++  await expect(scope.getByRole('combobox').first()).toBeVisible();
++  return scope;
++};
++
++// Rough length in days of a preset option label such as "Every 2 days" or "Every week".
++const periodInDays = (label: string) => {
++  const counted = label.match(/(\d+)\s*(day|week|month)s?\b/i);
++  const unitDays = (unit: string) => (/^day/i.test(unit) ? 1 : /^week/i.test(unit) ? 7 : 30);
++
++  if (counted) return Number(counted[1]) * unitDays(counted[2]);
++  if (/\b(day|daily)\b/i.test(label)) return 1;
++  if (/\b(week|weekly)\b/i.test(label)) return 7;
++  if (/\bmonth(ly)?\b/i.test(label)) return 30;
++
++  return null;
++};
++
++type ReminderChoice = { label: string; days: number; custom: boolean };
++
++// Turn reminders on with a period of about `days` days. The picker may offer a list of
++// ready-made periods or a custom amount; both shapes are driven. Options listed in
++// `avoid` are not picked, so two calls can end up with visibly different choices.
++const configureReminderPeriodInDays = async (page: Page, days: number, avoid: string[] = []): Promise<ReminderChoice> => {
++  const scope = await reminderScope(page);
++  const trigger = scope.getByRole('combobox').first();
++
++  await trigger.click();
++  const names = (await page.getByRole('option').allInnerTexts()).map((name) => name.trim()).filter(Boolean);
++  await page.keyboard.press('Escape');
++
++  const usable = names.filter((name) => !OFF_OPTION.test(name) && !INHERIT_OPTION.test(name) && !avoid.includes(name));
++  expect(usable.length, 'the reminder picker offers a way to turn reminders on').toBeGreaterThan(0);
++
++  const pick = async (name: string) => {
++    await trigger.click();
++    await page.getByRole('option', { name, exact: true }).click();
++  };
++
++  const exact = usable.find((name) => periodInDays(name) === days);
++
++  if (exact) {
++    await pick(exact);
++    return { label: exact, days, custom: false };
++  }
++
++  let fallback: string | null = null;
++
++  for (const name of usable) {
++    await pick(name);
++
++    if (await scope.getByRole('spinbutton').count()) {
++      await scope.getByRole('spinbutton').first().fill(String(days));
++
++      // Only drive a unit selector when the picker offers one next to the amount.
++      if ((await scope.getByRole('combobox').count()) > 1) {
++        await scope.getByRole('combobox').nth(1).click();
++        await page.getByRole('option', { name: /^Days?$/i }).click();
++      }
++
++      return { label: name, days, custom: true };
++    }
++
++    fallback ??= name;
++  }
++
++  await pick(fallback!);
++
++  return { label: fallback!, days: periodInDays(fallback!) ?? days, custom: false };
++};
++
++// The picker shows the choice that was made, whichever shape it has.
++const expectReminderDisplay = (display: { mode: string; text: string }, choice: ReminderChoice) => {
++  expect(display.mode).not.toMatch(OFF_OPTION);
++
++  if (choice.custom) {
++    expect(display.text).toMatch(new RegExp(`(^|\\D)${choice.days}(\\D|$)`));
++  } else {
++    expect(display.mode.replace(/\s+/g, ' ')).toContain(choice.label.replace(/\s+/g, ' '));
++  }
++};
++
++const chooseReminderOff = async (page: Page) => {
++  await (await reminderScope(page)).getByRole('combobox').first().click();
++  await page.getByRole('option', { name: OFF_OPTION }).first().click();
++};
++
++const readReminderDisplay = async (page: Page) => {
++  const scope = await reminderScope(page);
++  const mode = (await scope.getByRole('combobox').first().innerText()).trim();
++  const all = await scope.getByRole('combobox').allInnerTexts();
++  const amounts = await scope.getByRole('spinbutton').evaluateAll((nodes) => nodes.map((node) => (node as HTMLInputElement).value));
++
++  return { mode, text: [...all, ...amounts].join(' ') };
++};
++
++const openDocumentSettings = async (page: Page) => {
++  await page.getByRole('button', { name: /Document Settings|Settings/ }).click();
++  await expect(page.getByRole('heading', { name: 'Document Settings' })).toBeVisible();
++};
++
++// Open a draft in the editor and return what its reminder picker shows.
++const readEnvelopeReminderDisplay = async (page: Page, teamUrl: string, envelopeId: string, email: string) => {
++  await apiSignin({ page, email, redirectPath: `/t/${teamUrl}/documents/${envelopeId}/edit?step=uploadAndRecipients` });
++  await openDocumentSettings(page);
++
++  return await readReminderDisplay(page);
++};
++
++// Create a new document through the public API so organisation/team defaults are applied
++// by the application's own creation path.
++const createDocumentViaApi = async (
++  request: import('@playwright/test').APIRequestContext,
++  token: string,
++  title: string,
++) => {
++  const formData = new FormData();
++  formData.append('payload', JSON.stringify({ type: 'DOCUMENT', title }));
++  formData.append('files', new File([examplePdf], 'example.pdf', { type: 'application/pdf' }));
++
++  const response = await request.post(`${WEBAPP_BASE_URL}/api/v2-beta/envelope/create`, {
++    headers: { Authorization: `Bearer ${token}` },
++    multipart: formData,
++  });
++
++  expect(response.ok()).toBeTruthy();
++
++  const { id }: { id: string } = await response.json();
++
++  return id;
++};
++
++// Outgoing mail is observed at the SMTP boundary. The verifier points the app's SMTP
++// transport at a capture server that appends one JSON line per accepted message.
++const SMTP_LOG = process.env.PRVERIFY_SMTP_LOG ?? '/logs/verifier/smtp.jsonl';
++
++const mailsTo = (email: string) => {
++  if (!fs.existsSync(SMTP_LOG)) return [];
++
++  return fs
++    .readFileSync(SMTP_LOG, 'utf8')
++    .split('\n')
++    .filter(Boolean)
++    .flatMap((line) => {
++      try {
++        return [JSON.parse(line) as { recipients: string[]; message: string }];
++      } catch {
++        return [];
++      }
++    })
++    .filter((mail) => mail.recipients.some((recipient) => recipient.toLowerCase().includes(email.toLowerCase())));
++};
++
++// Run every cron-scheduled job once, as the scheduler would when its slot comes up.
++// Job definitions are discovered from the jobs definitions directory, so this works for
++// any new sweep regardless of its file or job name.
++const triggerAllCronJobs = async () => {
++  const definitionRoot = path.resolve(__dirname, '../../../lib/jobs/definitions');
++  const files: string[] = [];
++  const walk = (directory: string) => {
++    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
++      const full = path.join(directory, entry.name);
++      if (entry.isDirectory()) walk(full);
++      else if (/\.ts$/.test(entry.name) && !/\.handler\.ts$/.test(entry.name) && /cron\s*:/.test(fs.readFileSync(full, 'utf8'))) files.push(full);
++    }
++  };
++  walk(definitionRoot);
++
++  const names = new Set<string>();
++  for (const file of files) {
++    for (const value of Object.values(await import(pathToFileURL(file).href))) {
++      const trigger = (value as { trigger?: { name?: string; cron?: string } } | null)?.trigger;
++      if (trigger?.cron && trigger.name) names.add(trigger.name);
++    }
++  }
++
++  expect(names.size, 'cron-scheduled jobs must be registered').toBeGreaterThan(0);
++
++  for (const name of names) {
++    // eslint-disable-next-line @typescript-eslint/no-explicit-any
++    await jobs.triggerJob({ name, payload: {} } as any);
++  }
++};
++
++// Wait until the background job queue is idle (jobs may enqueue further jobs).
++const waitForJobsIdle = async (since: Date) => {
++  let idleChecks = 0;
++  const deadline = Date.now() + 40_000;
++
++  while (idleChecks < 3 && Date.now() < deadline) {
++    await new Promise((resolve) => setTimeout(resolve, 1000));
++
++    const active = await prisma.backgroundJob.count({
++      where: {
++        submittedAt: { gte: since },
++        status: { in: [BackgroundJobStatus.PENDING, BackgroundJobStatus.PROCESSING] },
++      },
++    });
++
++    idleChecks = active === 0 ? idleChecks + 1 : 0;
++  }
++};
++
++// Simulate the passage of time for one envelope: every timestamp stored for the envelope,
++// its recipients and their audit trail moves back by `ms`. Whatever the implementation
++// stored to schedule reminders (sent time, due time) moves with it.
++const travelForward = async (envelopeId: string, ms: number) => {
++  const secs = Number(ms) / 1000;
++
++  const timestampColumns = async (table: string) => {
++    const rows = await prisma.$queryRaw<{ column_name: string }[]>`
++      SELECT column_name FROM information_schema.columns
++      WHERE table_schema = current_schema() AND table_name = ${table} AND data_type LIKE 'timestamp%'`;
++    return rows.map((row) => row.column_name);
++  };
++
++  const tablesWith = async (column: string) => {
++    const rows = await prisma.$queryRaw<{ table_name: string }[]>`
++      SELECT table_name FROM information_schema.columns
++      WHERE table_schema = current_schema() AND column_name = ${column}`;
++    return rows.map((row) => row.table_name);
++  };
++
++  const shift = async (table: string, where: string) => {
++    const columns = await timestampColumns(table);
++    if (!columns.length) return;
++    const assignments = columns.map((column) => `"${column}" = "${column}" - make_interval(secs => ${secs})`).join(', ');
++    await prisma.$executeRawUnsafe(`UPDATE "${table}" SET ${assignments} WHERE ${where}`, envelopeId);
++  };
++
++  await shift('Envelope', '"id" = $1');
++
++  for (const table of await tablesWith('envelopeId')) {
++    if (table === 'Envelope') continue;
++    await shift(table, '"envelopeId" = $1');
++  }
++
++  for (const table of await tablesWith('recipientId')) {
++    if (table === 'Recipient') continue;
++    await shift(table, `"recipientId" IN (SELECT "id" FROM "Recipient" WHERE "envelopeId" = $1)`);
++  }
++};
++
++// Wait for the signing request mail and audit record of every recipient, then let the
++// send jobs settle so any reminder scheduling that follows the send has been written.
++const waitForSigningRequests = async (envelopeId: string, recipients: { id: number; email: string }[]) => {
++  await expect
++    .poll(
++      async () => {
++        const logs = await prisma.documentAuditLog.findMany({
++          where: { envelopeId, type: DOCUMENT_AUDIT_LOG_TYPE.EMAIL_SENT },
++        });
++        const audited = recipients.every((recipient) =>
++          logs.some((log) => {
++            const data = log.data as { emailType?: string; recipientId?: number };
++            return data.emailType === DOCUMENT_EMAIL_TYPE.SIGNING_REQUEST && data.recipientId === recipient.id;
++          }),
++        );
++        return audited && recipients.every((recipient) => mailsTo(recipient.email).length >= 1);
++      },
++      { timeout: 45_000 },
++    )
++    .toBe(true);
++
++  await new Promise((resolve) => setTimeout(resolve, 3000));
++};
++
++const MINUTE = 60 * 1000;
++const DAY = 24 * 60 * MINUTE;
++
++const sendDocumentViaApi = async (
++  request: import('@playwright/test').APIRequestContext,
++  token: string,
++  document: { secondaryId: string },
++  data: Record<string, unknown> = {},
++) => {
++  const response = await request.post(
++    `${WEBAPP_BASE_URL}/api/v1/documents/${mapSecondaryIdToDocumentId(document.secondaryId)}/send`,
++    {
++      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
++      data,
++    },
++  );
++
++  expect(response.status()).toBe(200);
++};
++
++test('test_C1_organisation_and_team_defaults_apply_to_new_documents_PRVerify', async ({ page, request }) => {
++  const { user, organisation, team } = await seedUser({ isPersonalOrganisation: false });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/o/${organisation.url}/settings/document`,
++  });
++
++  await expect(page.getByRole('button', { name: 'Update' }).first()).toBeVisible();
++  const organisationChoice = await configureReminderPeriodInDays(page, 4);
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your document preferences have been updated').first()).toBeVisible();
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: 'signing-reminder-defaults-test',
++    expiresIn: null,
++  });
++
++  // A document created after the organisation default was saved shows that default.
++  const organisationDefaultDocumentId = await createDocumentViaApi(request, token, `[TEST] Organisation default ${Date.now()}`);
++  const organisationDefault = await readEnvelopeReminderDisplay(page, team.url, organisationDefaultDocumentId, user.email);
++  expectReminderDisplay(organisationDefault, organisationChoice);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/settings/document`,
++  });
++
++  await expect(page.getByRole('button', { name: 'Update' }).first()).toBeVisible();
++  const teamChoice = await configureReminderPeriodInDays(page, 3, organisationChoice.custom ? [] : [organisationChoice.label]);
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your document preferences have been updated').first()).toBeVisible();
++
++  // The team default takes precedence for documents created in the team afterwards.
++  const teamDefaultDocumentId = await createDocumentViaApi(request, token, `[TEST] Team default ${Date.now()}`);
++  const teamDefault = await readEnvelopeReminderDisplay(page, team.url, teamDefaultDocumentId, user.email);
++  expectReminderDisplay(teamDefault, teamChoice);
++});
++
++test('test_C2_author_can_disable_and_persist_signing_reminders_in_envelope_settings_PRVerify', async ({ page, request }) => {
++  const surface = await openDocumentEnvelopeEditor(page);
++
++  await openDocumentSettings(surface.root);
++  await chooseReminderOff(surface.root);
++  await surface.root.getByRole('button', { name: 'Update' }).click();
++  await expect(surface.root.getByRole('heading', { name: 'Document Settings' })).toBeHidden({ timeout: 15_000 });
++
++  // The choice is saved with the envelope: it is still there after reloading the editor.
++  await expect(async () => {
++    await surface.root.reload();
++    await openDocumentSettings(surface.root);
++    expect((await readReminderDisplay(surface.root)).mode).toMatch(OFF_OPTION);
++  }).toPass({ timeout: 30_000 });
++
++  // The original editor fixture is blank. Send a separate valid draft with
++  // real recipient fields, using the same UI to persist the disabled choice.
++  const { user, team } = await seedUser();
++  const recipientEmail = `reminder-disabled-${Date.now()}@example.com`;
++  const { document, recipients } = await seedPendingDocumentWithFullFields({
++    owner: user,
++    teamId: team.id,
++    recipients: [recipientEmail],
++    updateDocumentOptions: { title: 'Disabled Reminder Test Document' },
++    recipientsCreateOptions: [{ sendStatus: SendStatus.NOT_SENT, signedAt: null, role: 'SIGNER' }],
++  });
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { status: DocumentStatus.DRAFT, internalVersion: 2 },
++  });
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${document.id}/edit?step=uploadAndRecipients`,
++  });
++  await openDocumentSettings(page);
++  await chooseReminderOff(page);
++  await page.getByRole('button', { name: 'Update' }).click();
++  await expect(page.getByRole('heading', { name: 'Document Settings' })).toBeHidden({ timeout: 15_000 });
++
++  // Reopen to observe the saved value before sending, rather than racing save.
++  await expect(async () => {
++    await page.reload();
++    await openDocumentSettings(page);
++    expect((await readReminderDisplay(page)).mode).toMatch(OFF_OPTION);
++  }).toPass({ timeout: 30_000 });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: 'disabled-signing-reminder-test',
++    expiresIn: null,
++  });
++  await sendDocumentViaApi(request, token, document);
++  await waitForSigningRequests(document.id, [{ id: recipients[0].id, email: recipientEmail }]);
++
++  const sentRecipient = await prisma.recipient.findUniqueOrThrow({ where: { id: recipients[0].id } });
++  expect(sentRecipient.sendStatus).toBe(SendStatus.SENT);
++  expect(sentRecipient.signingStatus).toBe(SigningStatus.NOT_SIGNED);
++  expect(sentRecipient.sentAt).not.toBeNull();
++
++  // Reminders are off: no reminder is mailed however much time passes.
++  const mailsAfterSend = mailsTo(recipientEmail).length;
++  const startedAt = new Date();
++  await travelForward(document.id, 60 * DAY);
++  await triggerAllCronJobs();
++  await waitForJobsIdle(startedAt);
++  expect(mailsTo(recipientEmail).length).toBe(mailsAfterSend);
++});
++
++test('test_C3_pending_unsigned_recipient_is_scheduled_for_configured_reminder_email_PRVerify', async ({ request, page }) => {
++  const { user, team } = await seedUser();
++  const unsignedEmail = `reminder-unsigned-${Date.now()}@example.com`;
++  const signedEmail = `reminder-signed-${Date.now()}@example.com`;
++  const { document } = await seedPendingDocumentWithFullFields({
++    owner: user,
++    recipients: [unsignedEmail, signedEmail],
++    teamId: team.id,
++    updateDocumentOptions: {
++      title: 'Automated Reminder Test Document',
++    },
++    recipientsCreateOptions: [
++      {
++        // The seed marks recipients as SENT; keep these unsent so the send
++        // route mails the signing requests.
++        sendStatus: SendStatus.NOT_SENT,
++      },
++      {
++        sendStatus: SendStatus.NOT_SENT,
++      },
++    ],
++  });
++
++  // The seed always sets PENDING. Configure the draft before exercising the
++  // real public send route; pending documents redirect away from the editor.
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { status: DocumentStatus.DRAFT, internalVersion: 2 },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${document.id}/edit?step=uploadAndRecipients`,
++  });
++  await openDocumentSettings(page);
++  const choice = await configureReminderPeriodInDays(page, 1);
++  const period = choice.days * DAY;
++  await page.getByRole('button', { name: 'Update' }).click();
++  await expect(page.getByRole('heading', { name: 'Document Settings' })).toBeHidden({ timeout: 15_000 });
++
++  // Make sure the choice is saved before the document is sent.
++  await expect(async () => {
++    await page.reload();
++    await openDocumentSettings(page);
++    const saved = await readReminderDisplay(page);
++    expectReminderDisplay(saved, choice);
++  }).toPass({ timeout: 30_000 });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: 'signing-reminder-test',
++    expiresIn: null,
++  });
++
++  await sendDocumentViaApi(request, token, document);
++
++  const unsignedRecipient = await prisma.recipient.findFirstOrThrow({
++    where: { envelopeId: document.id, email: unsignedEmail },
++  });
++  const signedRecipient = await prisma.recipient.findFirstOrThrow({
++    where: { envelopeId: document.id, email: signedEmail },
++  });
++
++  await waitForSigningRequests(document.id, [
++    { id: unsignedRecipient.id, email: unsignedEmail },
++    { id: signedRecipient.id, email: signedEmail },
++  ]);
++
++  const sentRecipients = await prisma.recipient.findMany({ where: { envelopeId: document.id } });
++  expect(sentRecipients).toHaveLength(2);
++  for (const sent of sentRecipients) expect(sent.sentAt).not.toBeNull();
++
++  const unsignedMailsBefore = mailsTo(unsignedEmail).length;
++  const signedMailsBefore = mailsTo(signedEmail).length;
++
++  // Just under the configured period: no reminder is due yet.
++  const notDueSince = new Date();
++  await travelForward(document.id, period - 5 * MINUTE);
++  await triggerAllCronJobs();
++  await waitForJobsIdle(notDueSince);
++  expect(mailsTo(unsignedEmail).length).toBe(unsignedMailsBefore);
++  expect(mailsTo(signedEmail).length).toBe(signedMailsBefore);
++
++  // One recipient completes their part, then the configured period has elapsed.
++  await prisma.recipient.update({
++    where: { id: signedRecipient.id },
++    data: { signedAt: new Date(), signingStatus: SigningStatus.SIGNED },
++  });
++  await travelForward(document.id, 10 * MINUTE);
++
++  const dueSince = new Date();
++  await triggerAllCronJobs();
++  await expect.poll(() => mailsTo(unsignedEmail).length, { timeout: 60_000 }).toBe(unsignedMailsBefore + 1);
++  await waitForJobsIdle(dueSince);
++
++  // Exactly one reminder reached the recipient who has not signed; none reached the one who has.
++  expect(mailsTo(unsignedEmail).length).toBe(unsignedMailsBefore + 1);
++  expect(mailsTo(signedEmail).length).toBe(signedMailsBefore);
++});
++
++// ---------------------------------------------------------------------------
++// Reminder schedule, eligibility and email content.
++// ---------------------------------------------------------------------------
++
++const UNIT_TEXT = /^\s*(day|week|month)(s|\(s\))?\s*$/i;
++const UNIT_OPTION = {
++  day: /^\s*days?(\(s\))?\s*$/i,
++  week: /^\s*weeks?(\(s\))?\s*$/i,
++  month: /^\s*months?(\(s\))?\s*$/i,
++};
++
++// The unit choice that sits next to the reminder amount.
++const reminderUnitTrigger = (scope: Locator) => scope.getByRole('combobox').filter({ hasText: UNIT_TEXT }).first();
++
++// Turn reminders on and enter an exact amount and unit through the number field and the
++// unit choice of the reminder picker.
++const setReminderAmountAndUnit = async (page: Page, amount: number, unit: keyof typeof UNIT_OPTION) => {
++  const scope = await reminderScope(page);
++  const trigger = scope.getByRole('combobox').first();
++
++  await trigger.click();
++  const names = (await page.getByRole('option').allInnerTexts()).map((name) => name.trim()).filter(Boolean);
++  await page.keyboard.press('Escape');
++
++  const usable = names.filter((name) => !OFF_OPTION.test(name) && !INHERIT_OPTION.test(name));
++  expect(usable.length, 'the reminder picker offers a way to turn reminders on').toBeGreaterThan(0);
++
++  for (const name of usable) {
++    await trigger.click();
++    await page.getByRole('option', { name, exact: true }).click();
++    if (await scope.getByRole('spinbutton').count()) break;
++  }
++
++  const amountInput = scope.getByRole('spinbutton').first();
++  await expect(amountInput, 'the reminder period is entered as a number').toBeVisible();
++  await amountInput.fill(String(amount));
++
++  const unitTrigger = reminderUnitTrigger(scope);
++  await expect(unitTrigger, 'the reminder period has a unit choice').toBeVisible();
++  await unitTrigger.click();
++  await expect(page.getByRole('option', { name: UNIT_OPTION.day })).toBeVisible();
++  await expect(page.getByRole('option', { name: UNIT_OPTION.week })).toBeVisible();
++  await expect(page.getByRole('option', { name: UNIT_OPTION.month })).toBeVisible();
++  await page.getByRole('option', { name: UNIT_OPTION[unit] }).click();
++
++  await expect(amountInput).toHaveValue(String(amount));
++  await expect(unitTrigger).toHaveText(UNIT_OPTION[unit]);
++};
++
++// Seed a draft with unsent recipients, choose its reminder setting in the editor, save,
++// and confirm the saved choice after reloading. Returns everything needed to send it.
++const prepareDraftWithReminder = async (
++  page: Page,
++  options: {
++    emails: string[];
++    title: string;
++    configure: (page: Page) => Promise<ReminderChoice>;
++    verifySaved?: (page: Page, choice: ReminderChoice) => Promise<void>;
++  },
++) => {
++  const { user, team } = await seedUser();
++  const { document } = await seedPendingDocumentWithFullFields({
++    owner: user,
++    teamId: team.id,
++    recipients: options.emails,
++    updateDocumentOptions: { title: options.title },
++    recipientsCreateOptions: options.emails.map(() => ({ sendStatus: SendStatus.NOT_SENT })),
++  });
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { status: DocumentStatus.DRAFT, internalVersion: 2 },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${document.id}/edit?step=uploadAndRecipients`,
++  });
++  await openDocumentSettings(page);
++  const choice = await options.configure(page);
++  await page.getByRole('button', { name: 'Update' }).click();
++  await expect(page.getByRole('heading', { name: 'Document Settings' })).toBeHidden({ timeout: 15_000 });
++
++  await expect(async () => {
++    await page.reload();
++    await openDocumentSettings(page);
++    if (options.verifySaved) await options.verifySaved(page, choice);
++    else expectReminderDisplay(await readReminderDisplay(page), choice);
++  }).toPass({ timeout: 30_000 });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: `signing-reminder-${Date.now()}`,
++    expiresIn: null,
++  });
++
++  const recipients = await prisma.recipient.findMany({
++    where: { envelopeId: document.id },
++    orderBy: { id: 'asc' },
++  });
++
++  return { document, token, choice, recipients };
++};
++
++// Run the scheduled jobs and wait for everything they started to finish.
++const runScheduledJobs = async (times = 1) => {
++  const since = new Date();
++  for (let run = 0; run < times; run++) await triggerAllCronJobs();
++  await waitForJobsIdle(since);
++};
++
++const decodeQuotedPrintable = (text: string) =>
++  Buffer.from(
++    text
++      .replace(/=\r?\n/g, '')
++      .replace(/=([0-9A-F]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))),
++    'latin1',
++  ).toString('utf8');
++
++const decodeHeaderValue = (value: string) =>
++  value
++    .replace(/\?=\s+=\?/g, '?==?')
++    .replace(/=\?[^?]+\?([BbQq])\?([^?]*)\?=/g, (_, encoding: string, data: string) =>
++      encoding.toUpperCase() === 'B'
++        ? Buffer.from(data, 'base64').toString('utf8')
++        : decodeQuotedPrintable(data.replace(/_/g, ' ')),
++    );
++
++const splitMimeEntity = (raw: string) => {
++  const normalized = raw.replace(/\r\n/g, '\n');
++  const index = normalized.indexOf('\n\n');
++  const head = index === -1 ? normalized : normalized.slice(0, index);
++  const body = index === -1 ? '' : normalized.slice(index + 2);
++  const headers: Record<string, string> = {};
++
++  for (const line of head.replace(/\n(?=[ \t])/g, '').split('\n')) {
++    const colon = line.indexOf(':');
++    if (colon > 0) headers[line.slice(0, colon).trim().toLowerCase()] ??= line.slice(colon + 1).trim();
++  }
++
++  return { headers, body };
++};
++
++// Decoded text of every part of a MIME entity, without the message headers.
++const mimeBodyText = (raw: string): string => {
++  const { headers, body } = splitMimeEntity(raw);
++  const type = headers['content-type'] ?? 'text/plain';
++  const boundary = type.match(/boundary="?([^";]+)"?/i)?.[1];
++
++  if (/^multipart\//i.test(type) && boundary) {
++    return body
++      .split(`--${boundary}`)
++      .slice(1)
++      .filter((part) => !part.startsWith('--'))
++      .map((part) => mimeBodyText(part.replace(/^\n/, '')))
++      .join('\n');
++  }
++
++  const encoding = (headers['content-transfer-encoding'] ?? '').toLowerCase();
++  const decoded =
++    encoding === 'base64'
++      ? Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8')
++      : encoding === 'quoted-printable'
++        ? decodeQuotedPrintable(body)
++        : body;
++
++  return decoded
++    .replace(/&quot;/g, '"')
++    .replace(/&#x27;|&#39;/g, "'")
++    .replace(/&amp;/g, '&');
++};
++
++const parseMail = (mail: { recipients: string[]; message: string }) => {
++  const { headers } = splitMimeEntity(mail.message);
++
++  return {
++    recipients: mail.recipients,
++    subject: decodeHeaderValue(headers['subject'] ?? '').replace(/\s+/g, ' ').trim(),
++    body: mimeBodyText(mail.message),
++  };
++};
++
++// Send a two-recipient document with a one-day reminder, let the first reminder become
++// due and return the reminder mail each recipient received.
++const collectFirstReminders = async (page: Page, request: import('@playwright/test').APIRequestContext, prefix: string) => {
++  const suffix = Date.now();
++  const title = `Quarterly Supplier Agreement ${suffix}`;
++  const emails = [`${prefix}-first-${suffix}@example.com`, `${prefix}-second-${suffix}@example.com`];
++
++  const { document, token, choice, recipients } = await prepareDraftWithReminder(page, {
++    emails,
++    title,
++    configure: async (p) => await configureReminderPeriodInDays(p, 1),
++  });
++
++  await sendDocumentViaApi(request, token, document);
++  await waitForSigningRequests(
++    document.id,
++    recipients.map((recipient) => ({ id: recipient.id, email: recipient.email })),
++  );
++
++  const before = emails.map((email) => mailsTo(email).length);
++
++  await travelForward(document.id, choice.days * DAY + 10 * MINUTE);
++  const since = new Date();
++  await triggerAllCronJobs();
++  await expect
++    .poll(() => emails.every((email, index) => mailsTo(email).length > before[index]), { timeout: 60_000 })
++    .toBe(true);
++  await waitForJobsIdle(since);
++
++  return {
++    title,
++    recipients: recipients.map((recipient, index) => {
++      const fresh = mailsTo(recipient.email).slice(before[index]);
++      expect(fresh, `exactly one reminder reaches ${recipient.email}`).toHaveLength(1);
++
++      return { email: recipient.email, token: recipient.token, mail: parseMail(fresh[0]) };
++    }),
++  };
++};
++
++test('test_C4_reminder_period_amount_and_unit_are_saved_and_honoured_PRVerify', async ({ page, request }) => {
++  test.setTimeout(120_000);
++
++  const email = `reminder-amount-${Date.now()}@example.com`;
++
++  const { document, token } = await prepareDraftWithReminder(page, {
++    emails: [email],
++    title: 'Reminder Amount Test Document',
++    configure: async (p) => {
++      await setReminderAmountAndUnit(p, 10, 'day');
++      return { label: '', days: 10, custom: true };
++    },
++    verifySaved: async (p) => {
++      const scope = await reminderScope(p);
++      expect((await readReminderDisplay(p)).mode).not.toMatch(OFF_OPTION);
++      await expect(scope.getByRole('spinbutton').first()).toHaveValue('10');
++      await expect(reminderUnitTrigger(scope)).toHaveText(UNIT_OPTION.day);
++    },
++  });
++
++  await sendDocumentViaApi(request, token, document);
++  const recipient = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: document.id, email } });
++  await waitForSigningRequests(document.id, [{ id: recipient.id, email }]);
++  const before = mailsTo(email).length;
++
++  // Ten minutes before ten days have passed: nothing is due yet.
++  await travelForward(document.id, 10 * DAY - 10 * MINUTE);
++  await runScheduledJobs();
++  expect(mailsTo(email).length).toBe(before);
++
++  // Ten days have passed: exactly one reminder.
++  await travelForward(document.id, 20 * MINUTE);
++  const since = new Date();
++  await triggerAllCronJobs();
++  await expect.poll(() => mailsTo(email).length, { timeout: 60_000 }).toBe(before + 1);
++  await waitForJobsIdle(since);
++  expect(mailsTo(email).length).toBe(before + 1);
++});
++
++test('test_C5_reminders_repeat_each_period_without_duplicates_until_signed_PRVerify', async ({ page, request }) => {
++  test.setTimeout(120_000);
++
++  const email = `reminder-repeat-${Date.now()}@example.com`;
++
++  const { document, token, choice } = await prepareDraftWithReminder(page, {
++    emails: [email],
++    title: 'Repeating Reminder Test Document',
++    configure: async (p) => await configureReminderPeriodInDays(p, 1),
++  });
++  const period = choice.days * DAY;
++
++  await sendDocumentViaApi(request, token, document);
++  const recipient = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: document.id, email } });
++  await waitForSigningRequests(document.id, [{ id: recipient.id, email }]);
++  const before = mailsTo(email).length;
++
++  // First reminder. The scheduled job runs twice in a row; still only one email.
++  await travelForward(document.id, period + 10 * MINUTE);
++  const since = new Date();
++  await triggerAllCronJobs();
++  await triggerAllCronJobs();
++  await expect.poll(() => mailsTo(email).length, { timeout: 60_000 }).toBe(before + 1);
++  await waitForJobsIdle(since);
++  expect(mailsTo(email).length).toBe(before + 1);
++
++  // Running the job again right away sends nothing new.
++  await runScheduledJobs();
++  expect(mailsTo(email).length).toBe(before + 1);
++
++  // Just under one more period after the first reminder: not due yet.
++  await travelForward(document.id, period - 20 * MINUTE);
++  await runScheduledJobs();
++  expect(mailsTo(email).length).toBe(before + 1);
++
++  // One full period after the first reminder: the second reminder.
++  await travelForward(document.id, 30 * MINUTE);
++  const secondSince = new Date();
++  await triggerAllCronJobs();
++  await expect.poll(() => mailsTo(email).length, { timeout: 60_000 }).toBe(before + 2);
++  await waitForJobsIdle(secondSince);
++  expect(mailsTo(email).length).toBe(before + 2);
++
++  // After the recipient signs, reminders stop.
++  await prisma.recipient.update({
++    where: { id: recipient.id },
++    data: { signedAt: new Date(), signingStatus: SigningStatus.SIGNED },
++  });
++  await travelForward(document.id, 2 * period + 10 * MINUTE);
++  await runScheduledJobs();
++  expect(mailsTo(email).length).toBe(before + 2);
++});
++
++test('test_C6_recipients_never_emailed_a_signing_request_get_no_reminders_PRVerify', async ({ page, request }) => {
++  test.setTimeout(120_000);
++
++  const email = `reminder-no-email-${Date.now()}@example.com`;
++
++  const { document, token, choice } = await prepareDraftWithReminder(page, {
++    emails: [email],
++    title: 'Manual Distribution Reminder Test Document',
++    configure: async (p) => await configureReminderPeriodInDays(p, 1),
++  });
++
++  // Sent through the public API with signing request emails turned off.
++  await sendDocumentViaApi(request, token, document, { sendEmail: false });
++  await expect
++    .poll(async () => (await prisma.envelope.findUniqueOrThrow({ where: { id: document.id } })).status)
++    .toBe(DocumentStatus.PENDING);
++  await new Promise((resolve) => setTimeout(resolve, 3000));
++  expect(mailsTo(email)).toHaveLength(0);
++
++  await travelForward(document.id, 3 * choice.days * DAY + 10 * MINUTE);
++  await runScheduledJobs();
++  expect(mailsTo(email)).toHaveLength(0);
++});
++
++test('test_C7_no_reminder_after_the_recipient_signing_deadline_has_passed_PRVerify', async ({ page, request }) => {
++  test.setTimeout(120_000);
++
++  const email = `reminder-expired-${Date.now()}@example.com`;
++
++  const { document, token, choice } = await prepareDraftWithReminder(page, {
++    emails: [email],
++    title: 'Expired Reminder Test Document',
++    configure: async (p) => await configureReminderPeriodInDays(p, 2),
++  });
++
++  // The document expires one day after it is sent, before the first reminder is due.
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { documentMeta: { update: { envelopeExpirationPeriod: { unit: 'day', amount: 1 } } } },
++  });
++
++  await sendDocumentViaApi(request, token, document);
++  const recipient = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: document.id, email } });
++  await waitForSigningRequests(document.id, [{ id: recipient.id, email }]);
++
++  const sent = await prisma.recipient.findUniqueOrThrow({ where: { id: recipient.id } });
++  expect(sent.expiresAt).not.toBeNull();
++  expect(sent.expiresAt!.getTime()).toBeLessThan(Date.now() + choice.days * DAY - 6 * 60 * MINUTE);
++
++  const before = mailsTo(email).length;
++
++  await travelForward(document.id, choice.days * DAY + 10 * MINUTE);
++  await runScheduledJobs();
++  expect(mailsTo(email).length).toBe(before);
++});
++
++test('test_C8_reminder_subject_names_the_document_and_goes_only_to_its_recipient_PRVerify', async ({ page, request }) => {
++  test.setTimeout(120_000);
++
++  const { title, recipients } = await collectFirstReminders(page, request, 'reminder-subject');
++
++  for (const { email, mail } of recipients) {
++    expect(mail.recipients).toHaveLength(1);
++    expect(mail.recipients[0].toLowerCase()).toContain(email.toLowerCase());
++    expect(mail.subject.startsWith('Reminder:'), `subject "${mail.subject}"`).toBe(true);
++    expect(mail.subject).toContain(title);
++  }
++});
++
++test('test_C9_reminder_body_is_a_reminder_with_the_recipients_own_signing_link_PRVerify', async ({ page, request }) => {
++  test.setTimeout(120_000);
++
++  const { title, recipients } = await collectFirstReminders(page, request, 'reminder-body');
++
++  for (const [index, { token, mail }] of recipients.entries()) {
++    const other = recipients[1 - index];
++
++    expect(mail.body).toMatch(/remind/i);
++    expect(mail.body).toContain(title);
++    expect(mail.body).toContain(`/sign/${token}`);
++    expect(mail.body).not.toContain(`/sign/${other.token}`);
++  }
++});
++
++// P2P from packages/app-tests/e2e/envelopes/envelope-expiration-settings.spec.ts:86
++test('[ENVELOPE_EXPIRATION]: team inherits expiration from organisation_PRVerify', async () => {
++  const { organisation, team } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  // Set org expiration to 2 weeks directly.
++  await prisma.organisationGlobalSettings.update({
++    where: { id: organisation.organisationGlobalSettingsId },
++    data: { envelopeExpirationPeriod: { unit: 'week', amount: 2 } },
++  });
++
++  // Verify team settings inherit the org setting.
++  const teamSettings = await getTeamSettings({ teamId: team.id });
++
++  expect(teamSettings.envelopeExpirationPeriod).toEqual({ unit: 'week', amount: 2 });
++});
++
++// P2P from packages/app-tests/e2e/envelopes/envelope-expiration-settings.spec.ts:102
++test('[ENVELOPE_EXPIRATION]: team overrides organisation expiration_PRVerify', async ({ page }) => {
++  const { user, organisation, team } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  // Set org expiration to 2 weeks.
++  await prisma.organisationGlobalSettings.update({
++    where: { id: organisation.organisationGlobalSettingsId },
++    data: { envelopeExpirationPeriod: { unit: 'week', amount: 2 } },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/settings/document`,
++  });
++
++  await expect(page.getByRole('button', { name: 'Update' }).first()).toBeVisible();
++
++  // Scope to the "Default Envelope Expiration" form field section.
++  const expirationSection = page.getByText('Default Envelope Expiration').locator('..');
++
++  // The expiration picker mode select should show "Inherit from organisation" by default.
++  const modeTrigger = expirationSection.locator('button[role="combobox"]').first();
++  await expect(modeTrigger).toBeVisible();
++
++  // Switch to custom duration.
++  await modeTrigger.click();
++  await page.getByRole('option', { name: 'Custom duration' }).click();
++
++  // Set to 5 days.
++  const amountInput = expirationSection.getByRole('spinbutton');
++  await amountInput.clear();
++  await amountInput.fill('5');
++
++  const unitTrigger = expirationSection
++    .locator('button[role="combobox"]')
++    .filter({ hasText: /Months|Days|Weeks|Years/ });
++  await unitTrigger.click();
++  await page.getByRole('option', { name: 'Days' }).click();
++
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your document preferences have been updated').first()).toBeVisible();
++
++  // Verify team setting is overridden.
++  const teamSettings = await getTeamSettings({ teamId: team.id });
++
++  expect(teamSettings.envelopeExpirationPeriod).toEqual({ unit: 'day', amount: 5 });
++});
++
++// P2P from packages/app-tests/e2e/envelopes/envelope-expiration-send.spec.ts:101
++test('[ENVELOPE_EXPIRATION]: sending document with custom org expiration period_PRVerify', async ({
++  request,
++}) => {
++  const { user, organisation, team } = await seedUser();
++
++  // Set org expiration to 7 days.
++  await prisma.organisationGlobalSettings.update({
++    where: { id: organisation.organisationGlobalSettingsId },
++    data: { envelopeExpirationPeriod: { unit: 'day', amount: 7 } },
++  });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: 'test-expiration-custom',
++    expiresIn: null,
++  });
++
++  const createPayload: TCreateEnvelopePayload = {
++    type: EnvelopeType.DOCUMENT,
++    title: '[TEST] Custom Expiration Send Test',
++    recipients: [
++      {
++        email: 'signer-custom@test.documenso.com',
++        name: 'Signer Custom',
++        role: RecipientRole.SIGNER,
++        fields: [
++          {
++            type: 'SIGNATURE',
++            page: 1,
++            positionX: 10,
++            positionY: 10,
++            width: 10,
++            height: 5,
++            fieldMeta: { type: 'signature' },
++          },
++        ],
++      },
++    ],
++  };
++
++  const formData = new FormData();
++  formData.append('payload', JSON.stringify(createPayload));
++  formData.append('files', new File([examplePdf], 'example.pdf', { type: 'application/pdf' }));
++
++  const createRes = await request.post(`${baseUrl}/envelope/create`, {
++    headers: { Authorization: `Bearer ${token}` },
++    multipart: formData,
++  });
++
++  expect(createRes.ok()).toBeTruthy();
++
++  const { id: envelopeId }: TCreateEnvelopeResponse = await createRes.json();
++
++  const distributeRes = await request.post(`${baseUrl}/envelope/distribute`, {
++    headers: { Authorization: `Bearer ${token}` },
++    data: { envelopeId } satisfies TDistributeEnvelopeRequest,
++  });
++
++  expect(distributeRes.ok()).toBeTruthy();
++
++  const recipients = await prisma.recipient.findMany({
++    where: { envelopeId },
++  });
++
++  expect(recipients.length).toBe(1);
++  expect(recipients[0].expiresAt).not.toBeNull();
++
++  // 7 days expiration.
++  const expiresAt = recipients[0].expiresAt!;
++  const now = new Date();
++  const diffMs = expiresAt.getTime() - now.getTime();
++  const diffDays = diffMs / (1000 * 60 * 60 * 24);
++
++  expect(diffDays).toBeGreaterThan(6);
++  expect(diffDays).toBeLessThan(8);
++});
+diff --git a/packages/app-tests/smtp-capture.PRVerify.mjs b/packages/app-tests/smtp-capture.PRVerify.mjs
+new file mode 100644
+index 0000000..cbf80a5
+--- /dev/null
++++ b/packages/app-tests/smtp-capture.PRVerify.mjs
+@@ -0,0 +1,25 @@
++import net from 'node:net';
++import fs from 'node:fs';
++const server = net.createServer((socket) => {
++  socket.setEncoding('utf8');
++  socket.write('220 localhost PRVerify SMTP ready\r\n');
++  let buffer = '', data = false, message = [], recipients = [];
++  socket.on('data', chunk => {
++    buffer += chunk;
++    let offset;
++    while ((offset = buffer.indexOf('\n')) !== -1) {
++      const line = buffer.slice(0, offset).replace(/\r$/, ''); buffer = buffer.slice(offset + 1);
++      if (data) {
++        if (line === '.') {
++          fs.appendFileSync('/logs/verifier/smtp.jsonl', JSON.stringify({ recipients, message: message.join('\n') }) + '\n');
++          data = false; message = []; recipients = []; socket.write('250 accepted\r\n');
++        } else message.push(line.replace(/^\.\./, '.'));
++      } else if (/^(EHLO|HELO)/i.test(line)) socket.write('250-localhost\r\n250 AUTH PLAIN\r\n');
++      else if (/^AUTH PLAIN/i.test(line)) socket.write('235 authenticated\r\n');
++      else if (/^DATA/i.test(line)) { data = true; socket.write('354 end with dot\r\n'); }
++      else if (/^QUIT/i.test(line)) socket.end('221 bye\r\n');
++      else { if (/^RCPT TO:/i.test(line)) recipients.push(line.slice(8)); socket.write('250 OK\r\n'); }
++    }
++  });
++});
++server.listen(2500, '127.0.0.1', () => fs.writeFileSync('/tmp/prverify-smtp-ready', 'ready'));

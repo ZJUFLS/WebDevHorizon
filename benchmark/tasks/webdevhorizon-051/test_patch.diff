@@ -1,0 +1,475 @@
+diff --git a/server/src/controllers/validation-error.contract.spec.ts b/server/src/controllers/validation-error.contract.spec.ts
+new file mode 100644
+index 0000000..1b2dffe
+--- /dev/null
++++ b/server/src/controllers/validation-error.contract.spec.ts
+@@ -0,0 +1,282 @@
++import { BadRequestException, UnauthorizedException } from '@nestjs/common';
++import { AlbumController } from 'src/controllers/album.controller';
++import { AssetMediaController } from 'src/controllers/asset-media.controller';
++import { AuthController } from 'src/controllers/auth.controller';
++import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto';
++import { AssetMetadataKey } from 'src/enum';
++import { LoggingRepository } from 'src/repositories/logging.repository';
++import { AlbumService } from 'src/services/album.service';
++import { AssetMediaService } from 'src/services/asset-media.service';
++import { AuthService } from 'src/services/auth.service';
++import request from 'supertest';
++import { factory } from 'test/small.factory';
++import { automock, ControllerContext, controllerSetup, mockBaseService } from 'test/utils';
++import { describe, expect, it, beforeAll, beforeEach } from 'vitest';
++
++describe('validation error response contract', () => {
++  let ctx: ControllerContext;
++  const service = mockBaseService(AuthService);
++
++  beforeAll(async () => {
++    ctx = await controllerSetup(AuthController, [{ provide: AuthService, useValue: service }]);
++    return () => ctx.close();
++  });
++
++  beforeEach(() => {
++    service.resetAllMocks();
++    ctx.reset();
++  });
++
++  it('test_C1_returns_structured_validation_errors_and_plain_business_bad_request_PRVerify', async () => {
++    const validationResponse = await request(ctx.getHttpServer()).post('/auth/login').send({});
++
++    expect(validationResponse.status).toBe(400);
++    expect(validationResponse.body.message).toBe('Validation failed');
++    expect(Array.isArray(validationResponse.body.errors)).toBe(true);
++    expect(validationResponse.body.errors.length).toBeGreaterThan(0);
++    for (const error of validationResponse.body.errors) {
++      expect(typeof error.code).toBe('string');
++      expect(Array.isArray(error.path)).toBe(true);
++      expect(typeof error.message).toBe('string');
++    }
++    expect(validationResponse.body.errors).toEqual(
++      expect.arrayContaining([
++        expect.objectContaining({ path: ['email'] }),
++        expect.objectContaining({ path: ['password'] }),
++      ]),
++    );
++
++    service.login.mockRejectedValue(new BadRequestException('Business rule rejected request'));
++    const businessResponse = await request(ctx.getHttpServer())
++      .post('/auth/login')
++      .send({ email: 'admin@immich.cloud', password: 'password' });
++
++    expect(businessResponse.status).toBe(400);
++    expect(businessResponse.body).toEqual({ message: 'Business rule rejected request' });
++    expect(businessResponse.body.errors).toBeUndefined();
++  });
++
++  it('should be an authenticated route_PRVerify', async () => {
++    await request(ctx.getHttpServer()).post('/auth/logout');
++    expect(ctx.authenticate).toHaveBeenCalled();
++  });
++
++  // P2P from server/src/controllers/auth.controller.spec.ts:181
++  it('should be an authenticated route for change password_PRVerify', async () => {
++    await request(ctx.getHttpServer())
++      .post('/auth/change-password')
++      .send({ password: 'password', newPassword: 'Password1234', invalidateSessions: false });
++    expect(ctx.authenticate).toHaveBeenCalled();
++  });
++});
++
++describe('nested validation error response contract', () => {
++  let ctx: ControllerContext;
++  const service = mockBaseService(AlbumService);
++
++  beforeAll(async () => {
++    ctx = await controllerSetup(AlbumController, [{ provide: AlbumService, useValue: service }]);
++    return () => ctx.close();
++  });
++
++  beforeEach(() => {
++    service.resetAllMocks();
++    ctx.reset();
++    ctx.authenticate.mockResolvedValue(factory.auth());
++  });
++
++  it('test_C3_returns_one_entry_per_nested_field_with_exact_shape_PRVerify', async () => {
++    const response = await request(ctx.getHttpServer())
++      .post('/albums')
++      .send({
++        albumUsers: [{}, { userId: 'not-a-uuid', role: 'editor' }],
++      });
++
++    expect(response.status).toBe(400);
++    expect(response.body.message).toBe('Validation failed');
++    expect(response.body.error).toBeUndefined();
++    expect(response.body.statusCode).toBeUndefined();
++    expect(Object.keys(response.body).sort()).toEqual(['errors', 'message']);
++
++    const errors = response.body.errors;
++    expect(Array.isArray(errors)).toBe(true);
++    for (const error of errors) {
++      expect(Object.keys(error).sort()).toEqual(['code', 'message', 'path']);
++      expect(typeof error.code).toBe('string');
++      expect(error.code.length).toBeGreaterThan(0);
++      expect(Array.isArray(error.path)).toBe(true);
++      expect(typeof error.message).toBe('string');
++      expect(error.message.length).toBeGreaterThan(0);
++    }
++
++    const paths = errors.map((error: { path: unknown[] }) => error.path);
++    expect(paths).toContainEqual(['albumName']);
++    expect(paths).toContainEqual(['albumUsers', 0, 'userId']);
++    expect(paths).toContainEqual(['albumUsers', 0, 'role']);
++    expect(paths).toContainEqual(['albumUsers', 1, 'userId']);
++    expect(paths).not.toContainEqual(['albumUsers', 1, 'role']);
++
++    const nested = errors.find(
++      (error: { path: unknown[] }) =>
++        Array.isArray(error.path) && error.path.length === 3 && error.path[0] === 'albumUsers' && error.path[1] === 0,
++    );
++    expect(nested).toBeTruthy();
++    expect(typeof nested.path[1]).toBe('number');
++  });
++
++  it('test_C4_query_validation_is_structured_and_business_errors_stay_plain_PRVerify', async () => {
++    const queryResponse = await request(ctx.getHttpServer()).get('/albums?shared=invalid');
++    expect(queryResponse.status).toBe(400);
++    expect(queryResponse.body.message).toBe('Validation failed');
++    expect(queryResponse.body.errors).toEqual(
++      expect.arrayContaining([expect.objectContaining({ path: ['shared'], code: expect.any(String), message: expect.any(String) })]),
++    );
++    for (const error of queryResponse.body.errors) {
++      expect(Object.keys(error).sort()).toEqual(['code', 'message', 'path']);
++    }
++
++    service.getAll.mockRejectedValue(new BadRequestException('Album filter rejected'));
++    const business = await request(ctx.getHttpServer()).get('/albums?shared=true');
++    expect(business.status).toBe(400);
++    expect(business.body).toEqual({ message: 'Album filter rejected' });
++    expect(business.body.errors).toBeUndefined();
++
++    service.getAll.mockRejectedValue(
++      new BadRequestException({ message: 'Album filter rejected', errors: ['shared cannot be used here'] }),
++    );
++    const businessWithExtraFields = await request(ctx.getHttpServer()).get('/albums?shared=true');
++    expect(businessWithExtraFields.status).toBe(400);
++    expect(businessWithExtraFields.body).toEqual({ message: 'Album filter rejected' });
++
++    service.getAll.mockRejectedValue(new UnauthorizedException('Not allowed'));
++    const unauthorized = await request(ctx.getHttpServer()).get('/albums?shared=false');
++    expect(unauthorized.status).toBe(401);
++    expect(unauthorized.body.errors).toBeUndefined();
++    expect(unauthorized.body.message).toBe('Not allowed');
++  });
++
++  it('test_C7_album_user_id_param_failures_use_structured_body_PRVerify', async () => {
++    const albumId = factory.uuid();
++
++    const schemaParam = await request(ctx.getHttpServer()).get('/albums/not-a-uuid');
++    expect(schemaParam.status).toBe(400);
++    const idEntry = (schemaParam.body.errors ?? []).find(
++      (error: { path: unknown[] }) => Array.isArray(error.path) && error.path.length === 1 && error.path[0] === 'id',
++    );
++    expect(idEntry).toBeTruthy();
++
++    const removeResponse = await request(ctx.getHttpServer()).delete(`/albums/${albumId}/user/not-a-uuid`);
++    expect(removeResponse.status).toBe(400);
++    expect(removeResponse.body).toEqual({
++      message: 'Validation failed',
++      errors: [{ code: idEntry.code, path: ['userId'], message: expect.any(String) }],
++    });
++    expect(removeResponse.body.errors[0].message.length).toBeGreaterThan(0);
++    expect(service.removeUser).not.toHaveBeenCalled();
++
++    const updateResponse = await request(ctx.getHttpServer())
++      .put(`/albums/${albumId}/user/12345`)
++      .send({ role: 'editor' });
++    expect(updateResponse.status).toBe(400);
++    expect(updateResponse.body).toEqual({
++      message: 'Validation failed',
++      errors: [{ code: idEntry.code, path: ['userId'], message: expect.any(String) }],
++    });
++    expect(service.updateUser).not.toHaveBeenCalled();
++
++    service.removeUser.mockResolvedValue(undefined);
++    const leave = await request(ctx.getHttpServer()).delete(`/albums/${albumId}/user/me`);
++    expect(leave.status).toBe(204);
++    expect(service.removeUser).toHaveBeenCalledWith(expect.anything(), albumId, 'me');
++
++    const userId = factory.uuid();
++    service.updateUser.mockResolvedValue(undefined);
++    const update = await request(ctx.getHttpServer())
++      .put(`/albums/${albumId}/user/${userId}`)
++      .send({ role: 'viewer' });
++    expect(update.status).toBe(204);
++    expect(service.updateUser).toHaveBeenCalledWith(expect.anything(), albumId, userId, { role: 'viewer' });
++  });
++});
++
++const makeUploadDto = (options?: { omit: string }): Record<string, any> => {
++  const dto: Record<string, any> = {
++    fileCreatedAt: new Date().toISOString(),
++    fileModifiedAt: new Date().toISOString(),
++    isFavorite: 'false',
++  };
++
++  const omit = options?.omit;
++  if (omit) {
++    delete dto[omit];
++  }
++
++  return dto;
++};
++
++describe('upload validation error response contract', () => {
++  let ctx: ControllerContext;
++  const assetData = Buffer.from('123');
++  const filename = 'example.png';
++  const service = mockBaseService(AssetMediaService);
++
++  beforeAll(async () => {
++    ctx = await controllerSetup(AssetMediaController, [
++      { provide: LoggingRepository, useValue: automock(LoggingRepository, { strict: false }) },
++      { provide: AssetMediaService, useValue: service },
++    ]);
++    return () => ctx.close();
++  });
++
++  beforeEach(() => {
++    service.resetAllMocks();
++    service.uploadAsset.mockResolvedValue({ status: AssetMediaStatus.DUPLICATE, id: factory.uuid() });
++
++    ctx.reset();
++  });
++
++  it('test_C8_upload_without_asset_file_is_a_validation_failure_PRVerify', async () => {
++    const noFile = await request(ctx.getHttpServer()).post('/assets').field(makeUploadDto());
++    expect(noFile.status).toBe(400);
++    expect(noFile.body).toEqual({
++      message: 'Validation failed',
++      errors: [{ code: expect.any(String), path: ['assetData'], message: expect.any(String) }],
++    });
++    expect(noFile.body.errors[0].code.length).toBeGreaterThan(0);
++    expect(noFile.body.errors[0].message.length).toBeGreaterThan(0);
++
++    const sidecarOnly = await request(ctx.getHttpServer())
++      .post('/assets')
++      .attach('sidecarData', Buffer.from('<x:xmpmeta />'), 'example.xmp')
++      .field(makeUploadDto());
++    expect(sidecarOnly.status).toBe(400);
++    expect(sidecarOnly.body).toEqual({
++      message: 'Validation failed',
++      errors: [{ code: expect.any(String), path: ['assetData'], message: expect.any(String) }],
++    });
++    expect(sidecarOnly.body.errors[0].message.length).toBeGreaterThan(0);
++
++    expect(service.uploadAsset).not.toHaveBeenCalled();
++  });
++
++  // P2P from server/src/controllers/asset-media.controller.spec.ts:52
++  it('should accept metadata_PRVerify', async () => {
++    const mobileMetadata = { key: AssetMetadataKey.MobileApp, value: { iCloudId: '123' } };
++    const { status } = await request(ctx.getHttpServer())
++      .post('/assets')
++      .attach('assetData', assetData, filename)
++      .field({
++        ...makeUploadDto(),
++        metadata: JSON.stringify([mobileMetadata]),
++      });
++
++    expect(service.uploadAsset).toHaveBeenCalledWith(
++      undefined,
++      expect.objectContaining({ metadata: [mobileMetadata] }),
++      expect.objectContaining({ originalName: 'example.png' }),
++      undefined,
++    );
++
++    expect(status).toBe(200);
++  });
++});
+diff --git a/web/src/lib/utils/handle-error.prverify.spec.ts b/web/src/lib/utils/handle-error.prverify.spec.ts
+new file mode 100644
+index 0000000..d6e6e20
+--- /dev/null
++++ b/web/src/lib/utils/handle-error.prverify.spec.ts
+@@ -0,0 +1,181 @@
++import { isHttpError } from '@immich/sdk';
++import { toastManager } from '@immich/ui';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { handleError as handleClientError } from '../../hooks.client';
++import { getServerErrorMessage, handleError } from './handle-error';
++
++vi.mock('@immich/sdk', async () => {
++  const sdk = await vi.importActual<typeof import('@immich/sdk')>('@immich/sdk');
++  return {
++    ...sdk,
++    isHttpError: vi.fn(),
++  };
++});
++
++vi.mock('@immich/ui', () => ({
++  toastManager: {
++    danger: vi.fn(),
++  },
++}));
++
++// The field path must read as albums[0].name or albums.0.name (separators required, order albums, 0, name).
++const albumNamePath = /albums(?:\[0\]|[.\s/:>,]+0)[\].\s/:>,]+name/;
++
++describe('handle-error structured server validation messages', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    vi.mocked(isHttpError).mockReturnValue(true);
++    vi.spyOn(console, 'error').mockImplementation(() => undefined);
++  });
++
++  afterEach(() => {
++    vi.restoreAllMocks();
++  });
++
++  it('test_C2_web_shows_structured_validation_path_and_message_PRVerify', () => {
++    const error = {
++      message: 'Request failed',
++      data: {
++        message: 'Validation failed',
++        errors: [
++          {
++            code: 'invalid_type',
++            path: ['albums', 0, 'name'],
++            message: 'Expected a non-empty album name',
++          },
++        ],
++      },
++    };
++
++    const serverMessage = getServerErrorMessage(error);
++
++    expect(serverMessage).toMatch(albumNamePath);
++    expect(serverMessage).toContain('Expected a non-empty album name');
++
++    const handledMessage = handleError(error, 'Unable to save album');
++
++    expect(handledMessage).toMatch(albumNamePath);
++    expect(handledMessage).toContain('Expected a non-empty album name');
++    expect(toastManager.danger).toHaveBeenCalledWith(expect.stringMatching(albumNamePath));
++    expect(toastManager.danger).toHaveBeenCalledWith(
++      expect.stringContaining('Expected a non-empty album name'),
++    );
++  });
++
++  it('test_P1_web_preserves_plain_server_error_message_PRVerify', () => {
++    const error = {
++      message: 'Request failed',
++      data: {
++        message: 'Business rule rejected request',
++      },
++    };
++
++    expect(getServerErrorMessage(error)).toBe('Business rule rejected request');
++
++    const handledMessage = handleError(error, 'Unable to save album');
++
++    expect(handledMessage).toContain('Business rule rejected request');
++    expect(handledMessage).not.toContain('undefined');
++    expect(handledMessage).not.toContain('[object Object]');
++    expect(toastManager.danger).toHaveBeenCalledWith(expect.stringContaining('Business rule rejected request'));
++  });
++
++  it('test_C5_web_lists_every_nested_path_and_does_not_truncate_PRVerify', () => {
++    const longMessage = 'Expected a UUID for this album user but received a value that is far longer than seventy five characters';
++    const error = {
++      message: 'Request failed',
++      data: JSON.stringify({
++        message: 'Validation failed',
++        errors: [
++          { code: 'invalid_type', path: ['albumUsers', 0, 'userId'], message: longMessage },
++          { code: 'invalid_type', path: ['albumUsers', 1, 'role'], message: 'Invalid option' },
++          { code: 'custom', path: [], message: 'Request body is incomplete' },
++        ],
++      }),
++    };
++
++    const serverMessage = getServerErrorMessage(error);
++    expect(serverMessage).toBe(
++      `Validation failed: albumUsers[0].userId: ${longMessage}, albumUsers[1].role: Invalid option, Request body is incomplete`,
++    );
++
++    const handledMessage = handleError(error, 'Unable to save album');
++    expect(handledMessage).toContain(longMessage);
++    expect(handledMessage).toContain('albumUsers[0].userId');
++    expect(handledMessage).toContain('albumUsers[1].role');
++    expect(handledMessage).toContain('Request body is incomplete');
++    expect(handledMessage).not.toContain('albumUsers.0');
++    expect(handledMessage!.indexOf(longMessage)).toBeLessThan(handledMessage!.indexOf('albumUsers[1].role'));
++    expect(toastManager.danger).toHaveBeenCalledWith(expect.stringContaining(longMessage));
++    expect(String(vi.mocked(toastManager.danger).mock.calls[0][0]).length).toBeGreaterThan(75);
++  });
++
++  it('test_C6_web_skips_toast_when_notify_is_false_and_keeps_plain_limit_PRVerify', () => {
++    const validation = {
++      message: 'Request failed',
++      data: {
++        message: 'Validation failed',
++        errors: [{ code: 'too_small', path: ['description'], message: 'Too small' }],
++      },
++    };
++    const quiet = handleError(validation, 'Unable to save album', { notify: false });
++    expect(quiet).toContain('description: Too small');
++    expect(toastManager.danger).not.toHaveBeenCalled();
++
++    const plain = {
++      message: 'Request failed',
++      data: { message: 'B'.repeat(120) },
++    };
++    const handled = handleError(plain, 'Unable to save album');
++    expect(handled).toContain('B'.repeat(75));
++    expect(handled).not.toContain('B'.repeat(76));
++    expect(handled).toContain('(Immich Server Error)');
++  });
++
++  it('test_C9_client_error_hook_shows_the_same_validation_details_PRVerify', async () => {
++    vi.spyOn(console, 'log').mockImplementation(() => undefined);
++    const longMessage = 'Album user ids must be valid UUIDs, and this message is longer than seventy five characters';
++    const body = {
++      message: 'Validation failed',
++      errors: [
++        { code: 'invalid_format', path: ['albumUsers', 1, 'userId'], message: longMessage },
++        { code: 'custom', path: [], message: 'At least one field must be provided' },
++      ],
++    };
++
++    const objectError = { name: 'HttpError', message: 'Request failed', status: 400, data: body };
++    const fromObject = await handleClientError({
++      error: objectError,
++      event: {} as never,
++      status: 500,
++      message: 'Internal Error',
++    });
++    expect(fromObject).toBeTruthy();
++    expect(fromObject!.message).toBe(getServerErrorMessage(objectError));
++    expect(fromObject!.message).toContain(longMessage);
++    expect(fromObject!.message).toContain('At least one field must be provided');
++    expect((fromObject as { code?: unknown }).code).toBe(400);
++
++    const stringError = { name: 'HttpError', message: 'Request failed', status: 400, data: JSON.stringify(body) };
++    const fromString = await handleClientError({
++      error: stringError,
++      event: {} as never,
++      status: 500,
++      message: 'Internal Error',
++    });
++    expect(fromString!.message).toBe(getServerErrorMessage(stringError));
++    expect(fromString!.message).toContain(longMessage);
++    expect(fromString!.message).toContain('At least one field must be provided');
++    expect((fromString as { code?: unknown }).code).toBe(400);
++
++    const plainError = {
++      name: 'HttpError',
++      message: 'Request failed',
++      status: 403,
++      data: { message: 'Not allowed to view this album' },
++    };
++    const fromPlain = await handleClientError({ error: plainError, event: {} as never, status: 500, message: 'Internal Error' });
++    expect(fromPlain!.message).toBe('Not allowed to view this album');
++    expect((fromPlain as { code?: unknown }).code).toBe(403);
++  });
++});

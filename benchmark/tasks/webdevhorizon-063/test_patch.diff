@@ -1,0 +1,812 @@
+diff --git a/resources/assets/js/components/album/AlbumContextMenu.PRVerify.spec.ts b/resources/assets/js/components/album/AlbumContextMenu.PRVerify.spec.ts
+new file mode 100644
+index 0000000..447ab41
+--- /dev/null
++++ b/resources/assets/js/components/album/AlbumContextMenu.PRVerify.spec.ts
+@@ -0,0 +1,318 @@
++import { describe, expect, it, vi } from 'vite-plus/test'
++import { screen, waitFor } from '@testing-library/vue'
++import { createHarness } from '@/__tests__/TestHarness'
++import factory from '@/__tests__/factory'
++import { downloadService } from '@/services/downloadService'
++import { playableStore } from '@/stores/playableStore'
++import { albumStore } from '@/stores/albumStore'
++import { artistStore } from '@/stores/artistStore'
++import { commonStore } from '@/stores/commonStore'
++import { acl } from '@/services/acl'
++import { usePolicies } from '@/composables/usePolicies'
++import ArtistContextMenu from '@/components/artist/ArtistContextMenu.vue'
++import RadioStationContextMenu from '@/components/radio/RadioStationContextMenu.vue'
++import AlbumScreen from '@/components/screens/AlbumScreen.vue'
++import ArtistScreen from '@/components/screens/ArtistScreen.vue'
++
++const openModalMock = vi.fn()
++
++vi.mock('@/composables/useModal', () => ({
++  useModal: () => ({
++    openModal: openModalMock,
++  }),
++}))
++
++import Component from './AlbumContextMenu.vue'
++
++describe('albumContextMenu PR verification', () => {
++  const h = createHarness({
++    beforeEach: () => openModalMock.mockClear(),
++  })
++
++  const createEditableAlbum = () =>
++    Object.assign(
++      h.factory('album', {
++        name: 'IV',
++        favorite: false,
++      }),
++      {
++        permissions: { edit: true },
++      },
++    )
++
++  const renderComponent = async (album?: Album) => {
++    h.mock(acl, 'checkResourcePermission').mockReturnValue(true)
++
++    if (!vi.isMockFunction(playableStore.fetchSongsForAlbum)) {
++      h.mock(playableStore, 'fetchSongsForAlbum').mockResolvedValue([])
++    }
++
++    album = album || createEditableAlbum()
++
++    const rendered = h.actingAsAdmin().render(Component, {
++      props: {
++        album,
++      },
++    })
++
++    return {
++      ...rendered,
++      album,
++    }
++  }
++
++  it('test_C2_shows_edit_immediately_without_permission_request_PRVerify', () => {
++    const checkMock = h.mock(acl, 'checkResourcePermission').mockReturnValue(false)
++    h.mock(playableStore, 'fetchSongsForAlbum').mockResolvedValue([])
++
++    const album = createEditableAlbum()
++
++    h.actingAsAdmin().render(Component, {
++      props: {
++        album,
++      },
++    })
++
++    expect(screen.queryByText('Edit…')).not.toBeNull()
++    expect(checkMock).not.toHaveBeenCalled()
++  })
++
++  // P2P from resources/assets/js/components/album/AlbumContextMenu.spec.ts:87
++  it('downloads_PRVerify', async () => {
++    const downloadMock = h.mock(downloadService, 'fromAlbum')
++    const { album } = await renderComponent()
++
++    await h.user.click(screen.getByText('Download'))
++
++    expect(downloadMock).toHaveBeenCalledWith(album)
++  })
++
++  // P2P from resources/assets/js/components/album/AlbumContextMenu.spec.ts:96
++  it('does not have an option to download if downloading is disabled_PRVerify', async () => {
++    commonStore.state.allows_download = false
++    await renderComponent()
++
++    expect(screen.queryByText('Download')).toBeNull()
++  })
++
++  // P2P from resources/assets/js/components/album/AlbumContextMenu.spec.ts:103
++  it('does not have an option to download or go to Unknown Album and Artist_PRVerify', async () => {
++    await renderComponent(factory.states('unknown')('album'))
++
++    expect(screen.queryByText('Go to Album')).toBeNull()
++    expect(screen.queryByText('Go to Artist')).toBeNull()
++    expect(screen.queryByText('Download')).toBeNull()
++  })
++
++  it('test_H8_usePolicies_checks_embedded_permissions_synchronously_with_safe_fallback_and_preserves_user_acl', async () => {
++    const checkMock = h.mock(acl, 'checkResourcePermission').mockResolvedValue(true)
++    const { currentUserCan } = usePolicies()
++
++    const editableAlbum = Object.assign(h.factory('album'), { permissions: { edit: true } })
++    const readonlyAlbum = Object.assign(h.factory('album'), { permissions: { edit: false } })
++    const embedAlbum = h.factory('album') as Album & { permissions?: { edit: boolean } }
++    delete embedAlbum.permissions
++
++    const editableArtist = Object.assign(h.factory('artist'), { permissions: { edit: true } })
++    const readonlyArtist = Object.assign(h.factory('artist'), { permissions: { edit: false } })
++    const embedArtist = h.factory('artist') as Artist & { permissions?: { edit: boolean } }
++    delete embedArtist.permissions
++
++    const fullStation = Object.assign(h.factory('radio-station'), {
++      permissions: { edit: true, delete: true },
++    })
++    const editOnlyStation = Object.assign(h.factory('radio-station'), {
++      permissions: { edit: true, delete: false },
++    })
++    const deleteOnlyStation = Object.assign(h.factory('radio-station'), {
++      permissions: { edit: false, delete: true },
++    })
++    const bareStation = h.factory('radio-station') as RadioStation & {
++      permissions?: { edit: boolean; delete: boolean }
++    }
++    delete bareStation.permissions
++
++    expect(currentUserCan.editAlbum(editableAlbum)).toBe(true)
++    expect(currentUserCan.editAlbum(readonlyAlbum)).toBe(false)
++    expect(currentUserCan.editAlbum(embedAlbum)).toBe(false)
++
++    expect(currentUserCan.editArtist(editableArtist)).toBe(true)
++    expect(currentUserCan.editArtist(readonlyArtist)).toBe(false)
++    expect(currentUserCan.editArtist(embedArtist)).toBe(false)
++
++    expect(currentUserCan.editRadioStation(fullStation)).toBe(true)
++    expect(currentUserCan.deleteRadioStation(fullStation)).toBe(true)
++    expect(currentUserCan.editRadioStation(editOnlyStation)).toBe(true)
++    expect(currentUserCan.deleteRadioStation(editOnlyStation)).toBe(false)
++    expect(currentUserCan.editRadioStation(deleteOnlyStation)).toBe(false)
++    expect(currentUserCan.deleteRadioStation(deleteOnlyStation)).toBe(true)
++    expect(currentUserCan.editRadioStation(bareStation)).toBe(false)
++    expect(currentUserCan.deleteRadioStation(bareStation)).toBe(false)
++
++    expect(checkMock).not.toHaveBeenCalled()
++
++    const user = h.factory('user')
++    await expect(currentUserCan.editUser(user)).resolves.toBe(true)
++    expect(checkMock).toHaveBeenCalledWith('user', user.id, 'edit')
++
++    checkMock.mockResolvedValueOnce(false)
++    await expect(currentUserCan.deleteUser(user)).resolves.toBe(false)
++    expect(checkMock).toHaveBeenCalledWith('user', user.id, 'delete')
++  })
++
++  it('test_H9_album_context_menu_hides_edit_when_denied_or_missing_and_reacts_to_prop_change', async () => {
++    const checkMock = h.mock(acl, 'checkResourcePermission').mockResolvedValue(true)
++    h.mock(playableStore, 'fetchSongsForAlbum').mockResolvedValue([])
++
++    const readonlyAlbum = Object.assign(h.factory('album', { name: 'Readonly' }), {
++      permissions: { edit: false },
++    })
++
++    const { rerender } = h.actingAsAdmin().render(Component, {
++      props: { album: readonlyAlbum },
++    })
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(checkMock).not.toHaveBeenCalled()
++
++    const editableAlbum = Object.assign(h.factory('album', { name: 'Editable' }), {
++      permissions: { edit: true },
++    })
++    await rerender({ album: editableAlbum })
++    expect(screen.queryByText('Edit…')).not.toBeNull()
++
++    const noPermAlbum = h.factory('album', { name: 'NoPerm' }) as Album & { permissions?: { edit: boolean } }
++    delete noPermAlbum.permissions
++    await rerender({ album: noPermAlbum })
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(checkMock).not.toHaveBeenCalled()
++  })
++
++  it('test_H10_artist_context_menu_renders_edit_synchronously_and_reactively_without_acl', async () => {
++    const checkMock = h.mock(acl, 'checkResourcePermission').mockResolvedValue(false)
++
++    const editableArtist = Object.assign(h.factory('artist', { name: 'Editable Artist' }), {
++      permissions: { edit: true },
++    })
++
++    const { rerender } = h.actingAsAdmin().render(ArtistContextMenu, {
++      props: { artist: editableArtist },
++    })
++
++    expect(screen.queryByText('Edit…')).not.toBeNull()
++    expect(checkMock).not.toHaveBeenCalled()
++
++    const readonlyArtist = Object.assign(h.factory('artist', { name: 'Readonly Artist' }), {
++      permissions: { edit: false },
++    })
++    await rerender({ artist: readonlyArtist })
++    expect(screen.queryByText('Edit…')).toBeNull()
++
++    const noPermArtist = h.factory('artist', { name: 'Embed Artist' }) as Artist & {
++      permissions?: { edit: boolean }
++    }
++    delete noPermArtist.permissions
++    await rerender({ artist: noPermArtist })
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(checkMock).not.toHaveBeenCalled()
++  })
++
++  it('test_H11_radio_station_context_menu_evaluates_edit_and_delete_independently_and_reactively_without_acl', async () => {
++    const checkMock = h.mock(acl, 'checkResourcePermission').mockResolvedValue(false)
++
++    const editOnlyStation = Object.assign(h.factory('radio-station', { favorite: false }), {
++      permissions: { edit: true, delete: false },
++    })
++
++    const { rerender } = h.actingAsAdmin().render(RadioStationContextMenu, {
++      props: { station: editOnlyStation },
++    })
++
++    expect(screen.queryByText('Edit…')).not.toBeNull()
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(checkMock).not.toHaveBeenCalled()
++
++    const deleteOnlyStation = Object.assign(h.factory('radio-station', { favorite: false }), {
++      permissions: { edit: false, delete: true },
++    })
++    await rerender({ station: deleteOnlyStation })
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(screen.queryByText('Delete')).not.toBeNull()
++
++    const bothAllowedStation = Object.assign(h.factory('radio-station', { favorite: false }), {
++      permissions: { edit: true, delete: true },
++    })
++    await rerender({ station: bothAllowedStation })
++    expect(screen.queryByText('Edit…')).not.toBeNull()
++    expect(screen.queryByText('Delete')).not.toBeNull()
++
++    const noPermStation = h.factory('radio-station', { favorite: false }) as RadioStation & {
++      permissions?: { edit: boolean; delete: boolean }
++    }
++    delete noPermStation.permissions
++    await rerender({ station: noPermStation })
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(checkMock).not.toHaveBeenCalled()
++  })
++
++  it('test_H12_album_and_artist_screens_load_without_acl_permission_requests', async () => {
++    const checkMock = h.mock(acl, 'checkResourcePermission').mockResolvedValue(true)
++    commonStore.state.uses_last_fm = false
++
++    const album = Object.assign(
++      h.factory('album', {
++        name: 'Screen Album',
++        artist_id: 'artist-1',
++        artist_name: 'Screen Artist',
++      }),
++      { permissions: { edit: true } },
++    )
++    const resolveAlbumMock = h.mock(albumStore, 'resolve').mockResolvedValue(album)
++    const fetchAlbumSongsMock = h.mock(playableStore, 'fetchSongsForAlbum').mockResolvedValue(h.factory('song', 2))
++
++    h.visit(`albums/${album.id}/songs`)
++    const albumRendered = h.actingAsAdmin().render(AlbumScreen, {
++      global: {
++        stubs: {
++          SongList: h.stub('song-list'),
++          AlbumCard: h.stub('album-card'),
++          AlbumInfo: h.stub('album-info'),
++        },
++      },
++    })
++
++    await waitFor(() => {
++      expect(resolveAlbumMock).toHaveBeenCalledWith(album.id)
++      expect(fetchAlbumSongsMock).toHaveBeenCalledWith(album.id)
++    })
++    await h.tick()
++    expect(checkMock).not.toHaveBeenCalled()
++    albumRendered.unmount()
++
++    const artist = Object.assign(h.factory('artist', { name: 'Screen Artist' }), {
++      permissions: { edit: true },
++    })
++    const resolveArtistMock = h.mock(artistStore, 'resolve').mockResolvedValue(artist)
++    const fetchArtistSongsMock = h.mock(playableStore, 'fetchSongsForArtist').mockResolvedValue(h.factory('song', 2))
++
++    h.visit(`artists/${artist.id}/songs`)
++    h.actingAsAdmin().render(ArtistScreen, {
++      global: {
++        stubs: {
++          ArtistInfo: h.stub('artist-info'),
++          SongList: h.stub('song-list'),
++          AlbumCard: h.stub('album-card'),
++          ArtistEventList: h.stub('artist-event-list'),
++        },
++      },
++    })
++
++    await waitFor(() => {
++      expect(resolveArtistMock).toHaveBeenCalledWith(artist.id)
++      expect(fetchArtistSongsMock).toHaveBeenCalledWith(artist.id)
++    })
++    await h.tick()
++    expect(checkMock).not.toHaveBeenCalled()
++  })
++})
+diff --git a/tests/Feature/AlbumPermissionsPRVerifyTest.php b/tests/Feature/AlbumPermissionsPRVerifyTest.php
+new file mode 100644
+index 0000000..0a41017
+--- /dev/null
++++ b/tests/Feature/AlbumPermissionsPRVerifyTest.php
+@@ -0,0 +1,316 @@
++<?php
++
++namespace Tests\Feature;
++
++use App\Http\Resources\AlbumResource;
++use App\Http\Resources\ArtistResource;
++use App\Http\Resources\RadioStationResource;
++use App\Models\Album;
++use App\Models\Artist;
++use App\Models\Embed;
++use App\Models\Organization;
++use App\Models\RadioStation;
++use App\Models\Song;
++use App\Values\EmbedOptions;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\Http;
++use PHPUnit\Framework\Attributes\Test;
++use Tests\TestCase;
++
++use function Tests\create_admin;
++use function Tests\create_user;
++use function Tests\minimal_base64_encoded_image;
++
++class AlbumPermissionsPRVerifyTest extends TestCase
++{
++    #[Test]
++    public function test_C1_album_api_exposes_requester_edit_permission_PRVerify(): void
++    {
++        $album = Album::factory()->createOne();
++        $embed = Embed::factory()->createOne([
++            'embeddable_type' => 'album',
++            'embeddable_id' => $album->id,
++        ]);
++
++        $this
++            ->getJson("api/embeds/{$embed->id}/" . EmbedOptions::make())
++            ->assertSuccessful()
++            ->assertJsonPath('embed.embeddable.id', $album->id)
++            ->assertJsonMissingPath('embed.embeddable.permissions');
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/albums/{$album->id}", create_admin())
++            ->assertJsonPath('permissions.edit', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/albums/{$album->id}", create_user())
++            ->assertJsonPath('permissions.edit', false);
++
++        $unknownAlbum = Album::factory()->createOne(['name' => Album::UNKNOWN_NAME]);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/albums/{$unknownAlbum->id}", create_admin())
++            ->assertJsonPath('permissions.edit', false);
++    }
++
++    #[Test]
++    public function test_H1_album_listing_overview_and_update_expose_permissions(): void
++    {
++        $artist = Artist::factory()->createOne();
++        $album = Album::factory()->for($artist)->createOne();
++        Song::factory()->for($album)->for($artist)->createOne();
++
++        $admin = create_admin();
++        $user = create_user();
++
++        $this
++            ->getAs('api/albums', $admin)
++            ->assertOk()
++            ->assertJsonStructure(AlbumResource::PAGINATION_JSON_STRUCTURE)
++            ->assertJsonPath('data.0.permissions.edit', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('api/albums', $user)
++            ->assertOk()
++            ->assertJsonStructure(AlbumResource::PAGINATION_JSON_STRUCTURE)
++            ->assertJsonPath('data.0.permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$artist->id}/albums", $admin)
++            ->assertOk()
++            ->assertJsonStructure(['*' => AlbumResource::JSON_STRUCTURE])
++            ->assertJsonPath('0.permissions.edit', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('api/overview', $user)
++            ->assertOk()
++            ->assertJsonPath('recently_added_albums.0.permissions.edit', false)
++            ->assertJsonPath('recently_added_artists.0.permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->putAs(
++                "api/albums/{$album->id}",
++                [
++                    'name' => 'Renamed Album',
++                    'year' => 2024,
++                ],
++                $admin,
++            )
++            ->assertOk()
++            ->assertJsonStructure(AlbumResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true);
++    }
++
++    #[Test]
++    public function test_H2_artist_api_exposes_requester_permissions_and_omits_on_embed(): void
++    {
++        $artist = Artist::factory()->createOne();
++        $embed = Embed::factory()->createOne([
++            'embeddable_type' => 'artist',
++            'embeddable_id' => $artist->id,
++        ]);
++
++        $this
++            ->getJson("api/embeds/{$embed->id}/" . EmbedOptions::make())
++            ->assertSuccessful()
++            ->assertJsonPath('embed.embeddable.id', $artist->id)
++            ->assertJsonMissingPath('embed.embeddable.permissions');
++
++        $admin = create_admin();
++        $user = create_user();
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$artist->id}", $admin)
++            ->assertOk()
++            ->assertJsonStructure(ArtistResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$artist->id}", $user)
++            ->assertOk()
++            ->assertJsonStructure(ArtistResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('api/artists', $admin)
++            ->assertOk()
++            ->assertJsonStructure(ArtistResource::PAGINATION_JSON_STRUCTURE)
++            ->assertJsonPath('data.0.permissions.edit', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('api/artists', $user)
++            ->assertOk()
++            ->assertJsonStructure(ArtistResource::PAGINATION_JSON_STRUCTURE)
++            ->assertJsonPath('data.0.permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->putAs("api/artists/{$artist->id}", ['name' => 'Updated Artist Name'], $admin)
++            ->assertOk()
++            ->assertJsonStructure(ArtistResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true);
++
++        $unknownArtist = Artist::factory()->createOne(['name' => Artist::UNKNOWN_NAME]);
++        $variousArtist = Artist::factory()->createOne(['name' => Artist::VARIOUS_NAME]);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$unknownArtist->id}", $admin)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$variousArtist->id}", $admin)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++    }
++
++    #[Test]
++    public function test_H3_radio_station_api_exposes_edit_and_delete_permissions_by_role_and_org(): void
++    {
++        Http::fake(['*' => Http::response('', 200, ['Content-Type' => 'audio/mpeg'])]);
++
++        $owner = create_user();
++        $peerUser = create_user();
++        $sameOrgAdmin = create_admin();
++        $otherOrgAdmin = create_admin([
++            'organization_id' => Organization::factory(),
++        ]);
++
++        $createdResponse = $this
++            ->postAs(
++                '/api/radio/stations',
++                [
++                    'url' => 'https://93.184.216.34/stream',
++                    'name' => 'Community FM',
++                    'logo' => minimal_base64_encoded_image(),
++                    'description' => 'Community stream',
++                    'is_public' => true,
++                ],
++                $owner,
++            )
++            ->assertCreated()
++            ->assertJsonStructure(RadioStationResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true);
++
++        $stationId = $createdResponse->json('id');
++        $station = RadioStation::findOrFail($stationId);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('/api/radio/stations', $owner)
++            ->assertOk()
++            ->assertJsonStructure(['*' => RadioStationResource::JSON_STRUCTURE])
++            ->assertJsonPath('0.id', $stationId)
++            ->assertJsonPath('0.permissions.edit', true)
++            ->assertJsonPath('0.permissions.delete', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('/api/radio/stations', $peerUser)
++            ->assertOk()
++            ->assertJsonStructure(['*' => RadioStationResource::JSON_STRUCTURE])
++            ->assertJsonPath('0.id', $stationId)
++            ->assertJsonPath('0.permissions.edit', false)
++            ->assertJsonPath('0.permissions.delete', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('/api/radio/stations', $sameOrgAdmin)
++            ->assertOk()
++            ->assertJsonStructure(['*' => RadioStationResource::JSON_STRUCTURE])
++            ->assertJsonPath('0.id', $stationId)
++            ->assertJsonPath('0.permissions.edit', true)
++            ->assertJsonPath('0.permissions.delete', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->putAs(
++                "/api/radio/stations/{$stationId}",
++                [
++                    'url' => 'https://93.184.216.34/stream-v2',
++                    'name' => 'Community FM v2',
++                    'description' => 'Updated stream',
++                    'is_public' => true,
++                ],
++                $sameOrgAdmin,
++            )
++            ->assertOk()
++            ->assertJsonStructure(RadioStationResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true);
++
++        // Verify explicit user scoping via RadioStationResource::for($user) including cross-org denial
++        $otherOrgPayload = RadioStationResource::make($station)
++            ->for($otherOrgAdmin)
++            ->toArray(Request::create('/api/radio/stations'));
++        self::assertSame(['edit' => false, 'delete' => false], $otherOrgPayload['permissions']);
++
++        $ownerPayload = RadioStationResource::make($station)
++            ->for($owner)
++            ->toArray(Request::create('/api/radio/stations'));
++        self::assertSame(['edit' => true, 'delete' => true], $ownerPayload['permissions']);
++
++        $sameOrgAdminPayload = RadioStationResource::make($station)
++            ->for($sameOrgAdmin)
++            ->toArray(Request::create('/api/radio/stations'));
++        self::assertSame(['edit' => true, 'delete' => true], $sameOrgAdminPayload['permissions']);
++
++        $peerPayload = RadioStationResource::make($station)
++            ->for($peerUser)
++            ->toArray(Request::create('/api/radio/stations'));
++        self::assertSame(['edit' => false, 'delete' => false], $peerPayload['permissions']);
++    }
++
++    #[Test]
++    public function test_H4_resource_for_user_scoping_and_user_resource_preservation(): void
++    {
++        $album = Album::factory()->createOne();
++        $artist = Artist::factory()->createOne();
++        $admin = create_admin();
++        $user = create_user();
++
++        $request = Request::create('/api/albums');
++
++        self::assertSame(
++            ['edit' => true],
++            AlbumResource::make($album)->for($admin)->toArray($request)['permissions'],
++        );
++        self::assertSame(
++            ['edit' => false],
++            AlbumResource::make($album)->for($user)->toArray($request)['permissions'],
++        );
++
++        self::assertSame(
++            ['edit' => true],
++            ArtistResource::make($artist)->for($admin)->toArray($request)['permissions'],
++        );
++        self::assertSame(
++            ['edit' => false],
++            ArtistResource::make($artist)->for($user)->toArray($request)['permissions'],
++        );
++
++        // UserResource keeps its own role-permission string list untouched
++        app('auth')->forgetGuards();
++        $mePermissions = $this
++            ->getAs('api/me', $admin)
++            ->assertOk()
++            ->json('permissions');
++
++        self::assertIsArray($mePermissions);
++        self::assertTrue(array_is_list($mePermissions));
++    }
++}
+diff --git a/tests/Feature/KoelPlus/AlbumPermissionsPRVerifyTest.php b/tests/Feature/KoelPlus/AlbumPermissionsPRVerifyTest.php
+new file mode 100644
+index 0000000..7b9388c
+--- /dev/null
++++ b/tests/Feature/KoelPlus/AlbumPermissionsPRVerifyTest.php
+@@ -0,0 +1,160 @@
++<?php
++
++namespace Tests\Feature\KoelPlus;
++
++use App\Http\Resources\AlbumResource;
++use App\Http\Resources\ArtistResource;
++use App\Http\Resources\RadioStationResource;
++use App\Models\Album;
++use App\Models\Artist;
++use App\Models\Organization;
++use App\Models\RadioStation;
++use App\Models\Song;
++use Illuminate\Http\Request;
++use PHPUnit\Framework\Attributes\Test;
++use Tests\PlusTestCase;
++
++use function Tests\create_admin;
++use function Tests\create_user;
++
++class AlbumPermissionsPRVerifyTest extends PlusTestCase
++{
++    #[Test]
++    public function test_C1_album_api_allows_owner_to_edit_PRVerify(): void
++    {
++        $album = Album::factory()->createOne();
++
++        $this
++            ->getAs("api/albums/{$album->id}", $album->user)
++            ->assertJsonPath('permissions.edit', true);
++    }
++
++    #[Test]
++    public function test_H5_plus_album_permissions_enforce_ownership_over_admin_and_unknown(): void
++    {
++        $owner = create_user();
++        $otherUser = create_user();
++        $nonOwnerAdmin = create_admin();
++
++        $artist = Artist::factory()->for($owner)->createOne();
++        $album = Album::factory()->for($owner)->for($artist)->createOne();
++        // Public song makes the album accessible to other users in the same org
++        Song::factory()->for($owner, 'owner')->for($album)->for($artist)->public()->createOne();
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/albums/{$album->id}", $owner)
++            ->assertOk()
++            ->assertJsonStructure(AlbumResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/albums/{$album->id}", $nonOwnerAdmin)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/albums/{$album->id}", $otherUser)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++
++        $unknownAlbum = Album::factory()->for($owner)->for($artist)->createOne(['name' => Album::UNKNOWN_NAME]);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/albums/{$unknownAlbum->id}", $owner)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++    }
++
++    #[Test]
++    public function test_H6_plus_artist_permissions_enforce_ownership_and_special_artists(): void
++    {
++        $owner = create_user();
++        $otherUser = create_user();
++        $nonOwnerAdmin = create_admin();
++
++        $artist = Artist::factory()->for($owner)->createOne();
++        $album = Album::factory()->for($owner)->for($artist)->createOne();
++        Song::factory()->for($owner, 'owner')->for($album)->for($artist)->public()->createOne();
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$artist->id}", $owner)
++            ->assertOk()
++            ->assertJsonStructure(ArtistResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$artist->id}", $nonOwnerAdmin)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$artist->id}", $otherUser)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++
++        $unknownArtist = Artist::factory()->for($owner)->createOne(['name' => Artist::UNKNOWN_NAME]);
++        $variousArtist = Artist::factory()->for($owner)->createOne(['name' => Artist::VARIOUS_NAME]);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$unknownArtist->id}", $owner)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs("api/artists/{$variousArtist->id}", $owner)
++            ->assertOk()
++            ->assertJsonPath('permissions.edit', false);
++    }
++
++    #[Test]
++    public function test_H7_plus_radio_station_permissions_respect_owner_same_org_admin_and_cross_org_boundary(): void
++    {
++        $owner = create_user();
++        $peerUser = create_user();
++        $sameOrgAdmin = create_admin();
++        $otherOrgAdmin = create_admin([
++            'organization_id' => Organization::factory(),
++        ]);
++
++        $station = RadioStation::factory()->for($owner)->createOne(['is_public' => true]);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('/api/radio/stations', $owner)
++            ->assertOk()
++            ->assertJsonStructure(['*' => RadioStationResource::JSON_STRUCTURE])
++            ->assertJsonPath('0.id', $station->id)
++            ->assertJsonPath('0.permissions.edit', true)
++            ->assertJsonPath('0.permissions.delete', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('/api/radio/stations', $sameOrgAdmin)
++            ->assertOk()
++            ->assertJsonPath('0.id', $station->id)
++            ->assertJsonPath('0.permissions.edit', true)
++            ->assertJsonPath('0.permissions.delete', true);
++
++        app('auth')->forgetGuards();
++        $this
++            ->getAs('/api/radio/stations', $peerUser)
++            ->assertOk()
++            ->assertJsonPath('0.id', $station->id)
++            ->assertJsonPath('0.permissions.edit', false)
++            ->assertJsonPath('0.permissions.delete', false);
++
++        $otherOrgPayload = RadioStationResource::make($station)
++            ->for($otherOrgAdmin)
++            ->toArray(Request::create('/api/radio/stations'));
++        self::assertSame(['edit' => false, 'delete' => false], $otherOrgPayload['permissions']);
++    }
++}

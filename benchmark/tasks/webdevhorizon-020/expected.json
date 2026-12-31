@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_downloads_envelope_audit_log_pdf_PRVerify",
+    "test_C2_downloads_completed_envelope_certificate_pdf_PRVerify",
+    "test_C2_refuses_pending_and_cancelled_envelopes_PRVerify",
+    "test_C3_scopes_certificate_and_audit_log_downloads_to_visible_team_PRVerify",
+    "test_C4_download_file_names_and_no_store_caching_PRVerify",
+    "test_C5_audit_log_downloads_at_every_status_and_shows_current_status_PRVerify",
+    "test_C6_certificate_for_rejected_envelope_and_refusal_of_unfinished_envelopes_PRVerify",
+    "test_C7_error_responses_are_json_with_status_and_code_PRVerify",
+    "test_C8_openapi_document_describes_pdf_download_endpoints_PRVerify"
+  ],
+  "instance_id": "t-cc9a8a10c14ce950c5de",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "should reject unauthenticated requests_PRVerify",
+    "should block unauthorized access to envelope audit logs endpoint_PRVerify",
+    "should allow authorized access to envelope audit logs endpoint_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/api/v2/envelope-pdf-downloads.spec.ts"
+  ]
+}

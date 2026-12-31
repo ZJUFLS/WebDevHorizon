@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_regex_search_type_and_limited_results_PRVerify",
+    "test_C1_regex_search_no_results_message_PRVerify",
+    "test_C2_email_search_is_exact_and_describes_exact_matching_PRVerify",
+    "test_H1_regex_case_insensitive_option_and_checkbox_state_PRVerify",
+    "test_H2_regex_scope_filtering_and_invalid_scope_validation_PRVerify",
+    "test_H3_regex_ordering_desc_and_truncation_total_count_PRVerify",
+    "test_H4_invalid_regex_pattern_recovery_and_length_limit_PRVerify",
+    "test_H5_unknown_search_type_and_exact_deleted_user_audit_log_PRVerify",
+    "test_H6_regex_csv_export_endpoint_and_ui_link_PRVerify"
+  ],
+  "instance_id": "t-c2de2d4e4db0edd1a2f7",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_email_search_page_loads_PRVerify",
+    "test_email_search_empty_query_PRVerify",
+    "test_email_search_requires_login_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/admin/test_email_search.py",
+    "tests/admin/test_email_search_prverify.py"
+  ]
+}

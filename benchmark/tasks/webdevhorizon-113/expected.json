@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_custom_images_and_omission_PRVerify",
+    "test_C2_titles_follow_corresponding_flags_PRVerify",
+    "test_C3_light_and_dark_favicons_match_color_scheme_PRVerify",
+    "test_C4_proconnect_visibility_follows_home_option_PRVerify",
+    "test_C5_missing_image_entries_use_no_builtin_branding_PRVerify",
+    "test_C6_proconnect_switched_only_by_home_option_PRVerify",
+    "test_C7_favicons_published_independently_from_configuration_PRVerify",
+    "test_C8_footer_logo_options_and_partial_entries_PRVerify",
+    "test_C9_backend_config_sanitization_and_e2e_branding_PRVerify",
+    "test_C10_backend_config_fallback_and_cache_refresh_PRVerify"
+  ],
+  "instance_id": "t-fa9c42fff223259584e0",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "it checks FRONTEND_CSS_URL config_PRVerify",
+    "it checks FRONTEND_JS_URL config_PRVerify",
+    "checks the footer is not displayed if no config_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/frontend/apps/e2e/__tests__/app-impress/theme-customization.spec.ts"
+  ]
+}

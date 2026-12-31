@@ -1,0 +1,29 @@
+{
+  "fail_to_pass": [
+    "tests/test_display_name_claims.py::test_C1_goals_use_display_name_and_fallback_PRVerify",
+    "tests/test_report_service.py::test_net_worth_composition_uses_display_name",
+    "tests/test_display_name_claims.py::test_C2_net_worth_composition_uses_display_name_and_fallback_PRVerify",
+    "tests/test_display_name_claims.py::test_H1_account_display_name_create_update_normalization_and_validation",
+    "tests/test_display_name_claims.py::test_H2_search_accounts_matches_display_name_returns_resolved_label_and_orders",
+    "tests/test_display_name_claims.py::test_H3_transactions_csv_export_uses_resolved_display_name",
+    "tests/test_display_name_claims.py::test_H4_import_logs_use_resolved_display_name",
+    "tests/test_display_name_claims.py::test_H5_goals_and_net_worth_trim_whitespace_and_cover_credit_card_and_goal_detail",
+    "C3 link-transfer anchor prefers the custom display name in real DOM",
+    "C4 transaction account column prefers the custom display name in real DOM",
+    "C5 account filter prefers the custom display name in real DOM",
+    "H6 link-transfer picker searches by account display name and confirm view shows FROM/TO display names",
+    "H7 whitespace-only display_name falls back to underlying account name across column, filter, and link-transfer confirm"
+  ],
+  "instance_id": "t-252bd2e0385d8e04dba1",
+  "log_parser": "pytest_playwright",
+  "pass_to_pass": [
+    "tests/test_display_name_claims.py::test_net_worth_composition_includes_accounts_PRVerify",
+    "tests/test_display_name_claims.py::test_net_worth_weekly_interval_PRVerify",
+    "P2 plain account name remains visible across anchor, column, and filter"
+  ],
+  "scoped_test_files": [
+    "backend/tests/test_report_service.py",
+    "backend/tests/test_display_name_claims.py",
+    "frontend/tests/display-name-ui.prverify.spec.cjs"
+  ]
+}

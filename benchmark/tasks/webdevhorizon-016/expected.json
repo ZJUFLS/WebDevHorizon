@@ -1,0 +1,30 @@
+{
+  "fail_to_pass": [
+    "test_C1_normalizes_and_rejects_redirect_targets_PRVerify",
+    "test_C2_exposes_redirect_resolution_endpoint_PRVerify",
+    "test_C3_prepares_safe_tfa_navigation_targets_PRVerify",
+    "test_C4_waits_for_validated_redirect_before_cancel_navigation_PRVerify",
+    "test_C4_falls_back_after_invalid_redirect_PRVerify",
+    "test_C4_carries_allowlisted_redirect_and_provider_through_tfa_callback_PRVerify",
+    "test_C4_normalizes_openid_redirect_through_tfa_callback_PRVerify",
+    "test_C4_normalizes_saml_relay_state_through_acs_PRVerify",
+    "test_C4_waits_for_validated_redirect_after_enable_PRVerify",
+    "test_C4_uses_full_page_navigation_for_valid_external_target_PRVerify",
+    "test_C4_normalizes_empty_openid_redirect_to_root_PRVerify"
+  ],
+  "instance_id": "t-ee354ed556cd597c2f44",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "falls back to PUBLIC_URL when AUTH_ALLOWED_PUBLIC_URLS is not set_PRVerify",
+    "test_C4_rejects_unlisted_target_at_sso_entry_PRVerify"
+  ],
+  "scoped_test_files": [
+    "api/src/controllers/utils.pr-verify.test.ts",
+    "app/src/composables/use-safe-redirect.pr-verify.test.ts",
+    "app/src/routes/tfa-setup.pr-verify.test.ts",
+    "api/src/auth/drivers/oauth2-redirect.pr-verify.test.ts",
+    "api/src/auth/drivers/openid-redirect.pr-verify.test.ts",
+    "api/src/auth/drivers/saml-redirect.pr-verify.test.ts",
+    "app/src/routes/tfa-setup-completion.pr-verify.test.ts"
+  ]
+}

@@ -1,0 +1,1049 @@
+diff --git a/server/src/controllers/api-key.prverify.spec.ts b/server/src/controllers/api-key.prverify.spec.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/server/src/controllers/api-key.prverify.spec.ts
+@@ -0,0 +1,492 @@
++import { spawnSync } from 'node:child_process';
++import { join } from 'node:path';
++import { ApiKeyController } from 'src/controllers/api-key.controller';
++import { Permission } from 'src/enum';
++import { ApiKeyService } from 'src/services/api-key.service';
++import request from 'supertest';
++import { ApiKeyFactory } from 'test/factories/api-key.factory';
++import { AuthFactory } from 'test/factories/auth.factory';
++import { factory, newUuid } from 'test/small.factory';
++import { ControllerContext, controllerSetup, mockBaseService, newTestService, ServiceMocks } from 'test/utils';
++
++describe(`${ApiKeyController.name} PR verification`, () => {
++  let ctx: ControllerContext;
++  const service = mockBaseService(ApiKeyService);
++
++  beforeAll(async () => {
++    ctx = await controllerSetup(ApiKeyController, [{ provide: ApiKeyService, useValue: service }]);
++    return () => ctx.close();
++  });
++
++  beforeEach(() => {
++    service.resetAllMocks();
++    ctx.reset();
++  });
++
++  describe('POST /api-keys', () => {
++    // P2P from server/src/controllers/api-key.controller.spec.ts:23
++    it('should be an authenticated route_PRVerify', async () => {
++      await request(ctx.getHttpServer()).post('/api-keys').send({ name: 'API Key' });
++      expect(ctx.authenticate).toHaveBeenCalled();
++    });
++  });
++
++  describe('PUT /api-keys/:id', () => {
++    // P2P from server/src/controllers/api-key.controller.spec.ts:49
++    it('should require a valid uuid_PRVerify', async () => {
++      const { status, body } = await request(ctx.getHttpServer()).get(`/api-keys/123`);
++      expect(status).toBe(400);
++      expect(body).toEqual(factory.responses.badRequest(['[id] Invalid UUID']));
++    });
++
++    // P2P from server/src/controllers/api-key.controller.spec.ts:70
++    it('should allow updating just the name_PRVerify', async () => {
++      const { status } = await request(ctx.getHttpServer())
++        .put(`/api-keys/${factory.uuid()}`)
++        .send({ name: 'new name' });
++      expect(status).toBe(200);
++    });
++  });
++
++  describe('Hardened API key behavior', () => {
++    let realCtx: ControllerContext;
++    let mocks: ServiceMocks;
++
++    beforeAll(async () => {
++      const testService = newTestService(ApiKeyService);
++      mocks = testService.mocks;
++      realCtx = await controllerSetup(ApiKeyController, [{ provide: ApiKeyService, useValue: testService.sut }]);
++      return () => realCtx.close();
++    });
++
++    beforeEach(() => {
++      realCtx.reset();
++      mocks.apiKey.create.mockReset();
++      mocks.apiKey.getById.mockReset();
++      mocks.apiKey.update.mockReset();
++      mocks.apiKey.delete.mockReset();
++      mocks.apiKey.getByUserId.mockReset();
++      mocks.crypto.randomBytesAsText.mockReset();
++      mocks.crypto.hashSha256.mockReset();
++      mocks.crypto.hashSha256.mockImplementation((input: string) => Buffer.from(`${input} (hashed)`));
++    });
++
++    it('test_C2_rotates_owned_api_key_secret_and_preserves_metadata_PRVerify', async () => {
++      const auth = AuthFactory.create();
++      const oldHash = Buffer.from('previous-secret (hashed)');
++      const createdAt = new Date('2025-01-01T00:00:00.000Z');
++      const oldUpdatedAt = new Date('2025-01-02T00:00:00.000Z');
++      const newUpdatedAt = new Date('2025-06-01T12:00:00.000Z');
++      const targetKey = ApiKeyFactory.create({
++        userId: auth.user.id,
++        name: 'CI Deploy Key',
++        permissions: [Permission.AssetRead, Permission.AssetUpload],
++        key: oldHash,
++        createdAt,
++        updatedAt: oldUpdatedAt,
++      });
++
++      realCtx.authenticate.mockResolvedValue(auth);
++      mocks.apiKey.getById.mockResolvedValue(targetKey);
++      mocks.crypto.randomBytesAsText.mockReturnValue('rotated-secret-value');
++      mocks.apiKey.update.mockImplementation(async (_userId, _id, dto) => ({
++        ...targetKey,
++        ...dto,
++        updatedAt: newUpdatedAt,
++      }));
++
++      const response = await request(realCtx.getHttpServer()).post(`/api-keys/${targetKey.id}/rotate`);
++
++      expect([200, 201]).toContain(response.status);
++      expect(realCtx.authenticate).toHaveBeenCalledWith(
++        expect.objectContaining({
++          metadata: expect.objectContaining({ permission: Permission.ApiKeyUpdate }),
++        }),
++      );
++      expect(response.body.secret).toBe('rotated-secret-value');
++      expect(response.body.apiKey).toEqual(
++        expect.objectContaining({
++          id: targetKey.id,
++          name: 'CI Deploy Key',
++          permissions: [Permission.AssetRead, Permission.AssetUpload],
++          updatedAt: newUpdatedAt.toISOString(),
++        }),
++      );
++
++      expect(mocks.apiKey.update).toHaveBeenCalledTimes(1);
++      const [calledUserId, calledId, updatePayload] = mocks.apiKey.update.mock.calls[0];
++      expect(calledUserId).toBe(auth.user.id);
++      expect(calledId).toBe(targetKey.id);
++      expect(updatePayload.key).toEqual(Buffer.from('rotated-secret-value (hashed)'));
++      expect(updatePayload.key).not.toEqual(oldHash);
++
++      // Invalid UUID param must be rejected with 400.
++      const invalidUuidResponse = await request(realCtx.getHttpServer()).post('/api-keys/not-a-uuid/rotate');
++      expect(invalidUuidResponse.status).toBe(400);
++    });
++
++    it('test_C3_blocks_privilege_escalation_and_foreign_key_rotation_PRVerify', async () => {
++      // Case 1: Caller API key lacks Permission.AssetDelete held by the target key -> reject with 400 or 403.
++      const limitedAuth = AuthFactory.from()
++        .apiKey({ permissions: [Permission.ApiKeyUpdate] })
++        .build();
++      const higherPrivKey = ApiKeyFactory.create({
++        userId: limitedAuth.user.id,
++        name: 'Higher Priv Key',
++        permissions: [Permission.ApiKeyUpdate, Permission.AssetDelete],
++      });
++
++      realCtx.authenticate.mockResolvedValue(limitedAuth);
++      mocks.apiKey.getById.mockResolvedValue(higherPrivKey);
++
++      const escalateRes = await request(realCtx.getHttpServer()).post(`/api-keys/${higherPrivKey.id}/rotate`);
++      expect([400, 403]).toContain(escalateRes.status);
++      expect(mocks.apiKey.update).not.toHaveBeenCalled();
++
++      // Case 2: Missing / foreign key (getById returns undefined for caller's userId) -> reject with 400 or 404.
++      const ownerAuth = AuthFactory.create();
++      const foreignKeyId = newUuid();
++      realCtx.authenticate.mockResolvedValue(ownerAuth);
++      mocks.apiKey.getById.mockResolvedValue(undefined);
++
++      const missingRes = await request(realCtx.getHttpServer()).post(`/api-keys/${foreignKeyId}/rotate`);
++      expect([400, 404]).toContain(missingRes.status);
++      expect(mocks.apiKey.getById).toHaveBeenCalledWith(ownerAuth.user.id, foreignKeyId);
++      expect(mocks.apiKey.update).not.toHaveBeenCalled();
++    });
++
++    it('test_C4_deduplicates_permissions_on_create_and_update_PRVerify', async () => {
++      const auth = AuthFactory.create();
++      realCtx.authenticate.mockResolvedValue(auth);
++
++      // 1. Create with duplicate permissions -> persisted deduplicated, preserving unique permissions.
++      mocks.crypto.randomBytesAsText.mockReturnValue('created-secret');
++      mocks.apiKey.create.mockImplementation(async (dto) =>
++        ApiKeyFactory.create({
++          userId: auth.user.id,
++          name: dto.name,
++          permissions: dto.permissions as Permission[],
++          key: dto.key,
++        }),
++      );
++
++      const createRes = await request(realCtx.getHttpServer())
++        .post('/api-keys')
++        .send({
++          name: 'Dedup Create Key',
++          permissions: [Permission.AssetRead, Permission.AssetRead, Permission.AssetUpload, Permission.AssetRead],
++        });
++
++      expect([200, 201]).toContain(createRes.status);
++      expect(mocks.apiKey.create).toHaveBeenCalledWith(
++        expect.objectContaining({
++          permissions: [Permission.AssetRead, Permission.AssetUpload],
++        }),
++      );
++      expect(createRes.body.apiKey.permissions).toEqual([Permission.AssetRead, Permission.AssetUpload]);
++
++      // 2. Create with empty permissions array -> 400.
++      const emptyCreateRes = await request(realCtx.getHttpServer())
++        .post('/api-keys')
++        .send({ name: 'Empty Key', permissions: [] });
++      expect(emptyCreateRes.status).toBe(400);
++
++      // 3. Update with duplicate permissions -> persisted deduplicated.
++      const existing = ApiKeyFactory.create({
++        userId: auth.user.id,
++        name: 'Existing Key',
++        permissions: [Permission.AssetRead],
++      });
++      mocks.apiKey.getById.mockResolvedValue(existing);
++      mocks.apiKey.update.mockImplementation(async (_userId, _id, dto) => ({
++        ...existing,
++        name: dto.name ?? existing.name,
++        permissions: (dto.permissions ?? existing.permissions) as Permission[],
++      }));
++
++      const updateRes = await request(realCtx.getHttpServer())
++        .put(`/api-keys/${existing.id}`)
++        .send({
++          name: 'Updated Key',
++          permissions: [Permission.AssetRead, Permission.AssetRead],
++        });
++
++      expect(updateRes.status).toBe(200);
++      expect(mocks.apiKey.update).toHaveBeenCalledWith(
++        auth.user.id,
++        existing.id,
++        expect.objectContaining({
++          permissions: [Permission.AssetRead],
++        }),
++      );
++      expect(updateRes.body.permissions).toEqual([Permission.AssetRead]);
++
++      // 4. Update with empty permissions array -> 400.
++      mocks.apiKey.update.mockClear();
++      const emptyUpdateRes = await request(realCtx.getHttpServer())
++        .put(`/api-keys/${existing.id}`)
++        .send({ permissions: [] });
++      expect(emptyUpdateRes.status).toBe(400);
++      expect(mocks.apiKey.update).not.toHaveBeenCalled();
++    });
++    it('test_C5_collapses_all_permission_on_create_and_update_PRVerify', async () => {
++      const auth = AuthFactory.create();
++      realCtx.authenticate.mockResolvedValue(auth);
++
++      // Create: duplicates removed, and `all` alongside other permissions is stored as exactly ["all"].
++      mocks.crypto.randomBytesAsText.mockReturnValue('all-secret');
++      mocks.apiKey.create.mockImplementation(async (dto) =>
++        ApiKeyFactory.create({
++          userId: auth.user.id,
++          name: dto.name,
++          permissions: dto.permissions as Permission[],
++          key: dto.key,
++        }),
++      );
++
++      const createRes = await request(realCtx.getHttpServer())
++        .post('/api-keys')
++        .send({
++          name: 'Admin Key',
++          permissions: [Permission.AssetRead, Permission.All, Permission.AssetUpload, Permission.All],
++        });
++
++      expect([200, 201]).toContain(createRes.status);
++      expect(mocks.apiKey.create).toHaveBeenCalledTimes(1);
++      expect(mocks.apiKey.create.mock.calls[0][0].permissions).toEqual([Permission.All]);
++      expect(createRes.body.apiKey.permissions).toEqual([Permission.All]);
++
++      // Update: same canonical form is persisted.
++      const existing = ApiKeyFactory.create({
++        userId: auth.user.id,
++        name: 'Scoped Key',
++        permissions: [Permission.AssetRead],
++      });
++      mocks.apiKey.getById.mockResolvedValue(existing);
++      mocks.apiKey.update.mockImplementation(async (_userId, _id, dto) => ({
++        ...existing,
++        name: dto.name ?? existing.name,
++        permissions: (dto.permissions ?? existing.permissions) as Permission[],
++      }));
++
++      const updateRes = await request(realCtx.getHttpServer())
++        .put(`/api-keys/${existing.id}`)
++        .send({ permissions: [Permission.AssetUpload, Permission.All, Permission.AssetUpload] });
++
++      expect(updateRes.status).toBe(200);
++      expect(mocks.apiKey.update).toHaveBeenCalledTimes(1);
++      const [updUserId, updId, updPayload] = mocks.apiKey.update.mock.calls[0];
++      expect(updUserId).toBe(auth.user.id);
++      expect(updId).toBe(existing.id);
++      expect(updPayload.permissions).toEqual([Permission.All]);
++      expect(updateRes.body.permissions).toEqual([Permission.All]);
++    });
++
++    it('test_C6_reports_canonical_permissions_for_stored_keys_PRVerify', async () => {
++      const auth = AuthFactory.create();
++      // Rows written before canonicalization existed.
++      const duplicated = ApiKeyFactory.create({
++        userId: auth.user.id,
++        name: 'Legacy Duplicates',
++        permissions: [Permission.AssetRead, Permission.AssetUpload, Permission.AssetRead, Permission.AssetUpload],
++      });
++      const mixedAll = ApiKeyFactory.create({
++        userId: auth.user.id,
++        name: 'Legacy Mixed All',
++        permissions: [Permission.AssetRead, Permission.All, Permission.AlbumRead],
++      });
++      realCtx.authenticate.mockResolvedValue(auth);
++
++      // GET /api-keys
++      mocks.apiKey.getByUserId.mockResolvedValue([duplicated, mixedAll]);
++      const listRes = await request(realCtx.getHttpServer()).get('/api-keys');
++      expect(listRes.status).toBe(200);
++      expect(listRes.body.map((key: { id: string; permissions: string[] }) => [key.id, key.permissions])).toEqual([
++        [duplicated.id, [Permission.AssetRead, Permission.AssetUpload]],
++        [mixedAll.id, [Permission.All]],
++      ]);
++
++      // GET /api-keys/:id
++      mocks.apiKey.getById.mockResolvedValue(duplicated);
++      const getRes = await request(realCtx.getHttpServer()).get(`/api-keys/${duplicated.id}`);
++      expect(getRes.status).toBe(200);
++      expect(getRes.body.permissions).toEqual([Permission.AssetRead, Permission.AssetUpload]);
++
++      // GET /api-keys/me (authenticated with the legacy key itself)
++      const keyAuth = AuthFactory.from({ id: auth.user.id }).apiKey({ id: mixedAll.id, permissions: [Permission.All] }).build();
++      realCtx.authenticate.mockResolvedValue(keyAuth);
++      mocks.apiKey.getById.mockResolvedValue(mixedAll);
++      const meRes = await request(realCtx.getHttpServer()).get('/api-keys/me');
++      expect(meRes.status).toBe(200);
++      expect(meRes.body.permissions).toEqual([Permission.All]);
++
++      // POST /api-keys/:id/rotate on a legacy key
++      realCtx.authenticate.mockResolvedValue(auth);
++      mocks.apiKey.getById.mockResolvedValue(duplicated);
++      mocks.crypto.randomBytesAsText.mockReturnValue('rotated-legacy-secret');
++      mocks.apiKey.update.mockImplementation(async (_userId, _id, dto) => ({ ...duplicated, ...dto }));
++      const rotateRes = await request(realCtx.getHttpServer()).post(`/api-keys/${duplicated.id}/rotate`);
++      expect([200, 201]).toContain(rotateRes.status);
++      expect(rotateRes.body.secret).toBe('rotated-legacy-secret');
++      expect(rotateRes.body.apiKey.permissions).toEqual([Permission.AssetRead, Permission.AssetUpload]);
++    });
++
++    it('test_C7_trims_and_validates_api_key_names_PRVerify', async () => {
++      const auth = AuthFactory.create();
++      realCtx.authenticate.mockResolvedValue(auth);
++      mocks.crypto.randomBytesAsText.mockReturnValue('named-secret');
++      mocks.apiKey.create.mockImplementation(async (dto) =>
++        ApiKeyFactory.create({
++          userId: auth.user.id,
++          name: dto.name,
++          permissions: dto.permissions as Permission[],
++          key: dto.key,
++        }),
++      );
++
++      // Create: surrounding whitespace is removed.
++      const trimmedRes = await request(realCtx.getHttpServer())
++        .post('/api-keys')
++        .send({ name: '  Deploy Bot  ', permissions: [Permission.AssetRead] });
++      expect([200, 201]).toContain(trimmedRes.status);
++      expect(mocks.apiKey.create.mock.calls[0][0].name).toBe('Deploy Bot');
++      expect(trimmedRes.body.apiKey.name).toBe('Deploy Bot');
++
++      // Create: whitespace-only name falls back to the default.
++      const blankRes = await request(realCtx.getHttpServer())
++        .post('/api-keys')
++        .send({ name: '   ', permissions: [Permission.AssetRead] });
++      expect([200, 201]).toContain(blankRes.status);
++      expect(mocks.apiKey.create.mock.calls[1][0].name).toBe('API Key');
++      expect(blankRes.body.apiKey.name).toBe('API Key');
++
++      // Update: surrounding whitespace is removed.
++      const existing = ApiKeyFactory.create({
++        userId: auth.user.id,
++        name: 'Original Name',
++        permissions: [Permission.AssetRead],
++      });
++      mocks.apiKey.getById.mockResolvedValue(existing);
++      mocks.apiKey.update.mockImplementation(async (_userId, _id, dto) => ({
++        ...existing,
++        name: dto.name ?? existing.name,
++      }));
++      const renameRes = await request(realCtx.getHttpServer())
++        .put(`/api-keys/${existing.id}`)
++        .send({ name: '\tRenamed Key  ' });
++      expect(renameRes.status).toBe(200);
++      expect(mocks.apiKey.update).toHaveBeenCalledTimes(1);
++      expect(mocks.apiKey.update.mock.calls[0][2].name).toBe('Renamed Key');
++      expect(renameRes.body.name).toBe('Renamed Key');
++
++      // Update: blank names are rejected and nothing is modified.
++      mocks.apiKey.update.mockClear();
++      for (const name of ['', '   ']) {
++        const res = await request(realCtx.getHttpServer())
++          .put(`/api-keys/${existing.id}`)
++          .send({ name, permissions: [Permission.AssetRead] });
++        expect(res.status).toBe(400);
++      }
++      expect(mocks.apiKey.update).not.toHaveBeenCalled();
++    });
++
++    it('test_C8_rejects_update_without_changes_PRVerify', async () => {
++      const auth = AuthFactory.create();
++      realCtx.authenticate.mockResolvedValue(auth);
++      const existing = ApiKeyFactory.create({
++        userId: auth.user.id,
++        name: 'Untouched Key',
++        permissions: [Permission.AssetRead],
++      });
++      mocks.apiKey.getById.mockResolvedValue(existing);
++      mocks.apiKey.update.mockResolvedValue(existing);
++
++      const res = await request(realCtx.getHttpServer()).put(`/api-keys/${existing.id}`).send({});
++
++      expect(res.status).toBe(400);
++      expect(mocks.apiKey.update).not.toHaveBeenCalled();
++      expect(mocks.apiKey.delete).not.toHaveBeenCalled();
++    });
++  });
++});
++
++describe(`${ApiKeyService.name} PR verification`, () => {
++  let sut: ApiKeyService;
++  let mocks: ServiceMocks;
++
++  beforeEach(() => {
++    ({ sut, mocks } = newTestService(ApiKeyService));
++  });
++
++  // P2P from server/src/services/api-key.service.spec.ts:131
++  it('should prevent adding a new permission_PRVerify', async () => {
++    const permissions = [Permission.ApiKeyCreate, Permission.ApiKeyUpdate, Permission.AssetRead];
++    const auth = AuthFactory.from().apiKey({ permissions }).build();
++    const apiKey = ApiKeyFactory.create({ userId: auth.user.id, permissions });
++
++    mocks.apiKey.getById.mockResolvedValue(apiKey);
++
++    await expect(sut.update(auth, apiKey.id, { permissions: [Permission.AssetCopy] })).rejects.toThrow(
++      'Cannot grant permissions you do not have',
++    );
++
++    expect(mocks.apiKey.update).not.toHaveBeenCalled();
++  });
++
++  // P2P from server/src/services/api-key.service.spec.ts:203
++  it('should delete a key_PRVerify', async () => {
++    const auth = AuthFactory.create();
++    const apiKey = ApiKeyFactory.create({ userId: auth.user.id });
++
++    mocks.apiKey.getById.mockResolvedValue(apiKey);
++    mocks.apiKey.delete.mockResolvedValue();
++
++    await sut.delete(auth, apiKey.id);
++
++    expect(mocks.apiKey.delete).toHaveBeenCalledWith(auth.user.id, apiKey.id);
++  });
++});
++
++describe('Web API key UI and TypeScript SDK PR verification', () => {
++  const runWebPrVerifyTest = (testNamePattern: string) => {
++    const webDir = join(__dirname, '../../../web');
++    const vitestBin = join(webDir, 'node_modules/.bin/vitest');
++    const result = spawnSync(
++      vitestBin,
++      [
++        'run',
++        '--config',
++        'vitest.prverify.config.ts',
++        'src/lib/components/user-settings-page/user-api-key-list.prverify.spec.ts',
++        '-t',
++        testNamePattern,
++      ],
++      {
++        cwd: webDir,
++        encoding: 'utf8',
++        timeout: 120_000,
++      },
++    );
++    if (result.status !== 0) {
++      throw new Error(
++        `Web PRVerify test "${testNamePattern}" failed (exit ${result.status}):\n${result.stdout ?? ''}\n${result.stderr ?? ''}`,
++      );
++    }
++  };
++
++  it(
++    'test_C9_ts_sdk_and_web_rotate_api_key_flow_PRVerify',
++    () => {
++      runWebPrVerifyTest('rotate_api_key_flow');
++    },
++    120_000,
++  );
++
++  it(
++    'test_C10_web_api_key_edit_and_create_validation_PRVerify',
++    () => {
++      runWebPrVerifyTest('edit_and_create_validation');
++    },
++    120_000,
++  );
++});
+diff --git a/server/src/open-api-api-key-schema-names.spec.ts b/server/src/open-api-api-key-schema-names.spec.ts
+new file mode 100644
+index 0000000..971b3c5
+--- /dev/null
++++ b/server/src/open-api-api-key-schema-names.spec.ts
+@@ -0,0 +1,129 @@
++import { ClsService } from 'nestjs-cls';
++import { Test } from '@nestjs/testing';
++import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
++import { cleanupOpenApiDoc } from 'nestjs-zod';
++import { readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { ApiKeyController } from 'src/controllers/api-key.controller';
++import * as apiKeyDtos from 'src/dtos/api-key.dto';
++import { Permission } from 'src/enum';
++import { AuthService } from 'src/services/auth.service';
++import { ApiKeyService } from 'src/services/api-key.service';
++import { LoggingRepository } from 'src/repositories/logging.repository';
++
++describe('OpenAPI API key schema names', () => {
++  it('test_C1_exposes_Api_key_schema_names_PRVerify', async () => {
++    const specificationPath = join(__dirname, '../../open-api/immich-openapi-specs.json');
++    const specification = JSON.parse(readFileSync(specificationPath, 'utf8')) as {
++      components?: { schemas?: Record<string, unknown> };
++      paths?: Record<string, Record<string, any>>;
++    };
++    const schemas = specification?.components?.schemas ?? {};
++    const schemaNames = Object.keys(schemas);
++
++    expect(schemaNames).toEqual(
++      expect.arrayContaining([
++        'ApiKeyCreateDto',
++        'ApiKeyCreateResponseDto',
++        'ApiKeyResponseDto',
++        'ApiKeyUpdateDto',
++      ]),
++    );
++    expect(schemaNames).not.toEqual(
++      expect.arrayContaining([
++        'APIKeyCreateDto',
++        'APIKeyCreateResponseDto',
++        'APIKeyResponseDto',
++        'APIKeyUpdateDto',
++      ]),
++    );
++
++    const serializedSpecification = JSON.stringify(specification);
++    expect(serializedSpecification).toContain('#/components/schemas/ApiKeyCreateDto');
++    expect(serializedSpecification).toContain('#/components/schemas/ApiKeyCreateResponseDto');
++    expect(serializedSpecification).toContain('#/components/schemas/ApiKeyResponseDto');
++    expect(serializedSpecification).toContain('#/components/schemas/ApiKeyUpdateDto');
++    expect(serializedSpecification).not.toMatch(
++      /#\/components\/schemas\/APIKey(?:Create|CreateResponse|Response|Update)Dto/,
++    );
++
++    // Checked-in OpenAPI specification must declare POST /api-keys/{id}/rotate returning ApiKeyCreateResponseDto.
++    const specRotateOp = specification.paths?.['/api-keys/{id}/rotate']?.post;
++    expect(specRotateOp).toBeDefined();
++    expect(specRotateOp?.['x-immich-permission']).toBe(Permission.ApiKeyUpdate);
++    const specRotateResponses = specRotateOp?.responses ?? {};
++    const specRotateSuccess = specRotateResponses['200'] ?? specRotateResponses['201'];
++    expect(specRotateSuccess?.content?.['application/json']?.schema?.['$ref']).toBe(
++      '#/components/schemas/ApiKeyCreateResponseDto',
++    );
++
++    // The public schema artifact alone cannot prove that generated clients
++    // consume its names. Check the checked-in Dart SDK's four model classes,
++    // request/response signatures, rotate endpoint, and runtime deserializer registrations.
++    const generatedRoot = join(__dirname, '../../mobile/openapi/lib');
++    const modelFiles = [
++      ['api_key_create_dto.dart', 'ApiKeyCreateDto'],
++      ['api_key_create_response_dto.dart', 'ApiKeyCreateResponseDto'],
++      ['api_key_response_dto.dart', 'ApiKeyResponseDto'],
++      ['api_key_update_dto.dart', 'ApiKeyUpdateDto'],
++    ];
++    const oldSchemaName = /\bAPIKey(?:Create|CreateResponse|Response|Update)Dto\b/;
++    for (const [fileName, schemaName] of modelFiles) {
++      const model = readFileSync(join(generatedRoot, 'model', fileName), 'utf8');
++      expect(model).toContain(`class ${schemaName}`);
++      expect(model).not.toMatch(oldSchemaName);
++    }
++    const api = readFileSync(join(generatedRoot, 'api/api_keys_api.dart'), 'utf8');
++    const client = readFileSync(join(generatedRoot, 'api_client.dart'), 'utf8');
++    for (const [, schemaName] of modelFiles) {
++      expect(api).toContain(schemaName);
++      expect(client).toContain(`case '${schemaName}':`);
++    }
++    expect(api).not.toMatch(oldSchemaName);
++    expect(client).not.toMatch(oldSchemaName);
++
++    // Dart SDK must expose a POST /api-keys/{id}/rotate client call returning ApiKeyCreateResponseDto.
++    expect(api).toMatch(/\/api-keys\/\{id\}\/rotate/);
++    expect(api).toMatch(/Future<ApiKeyCreateResponseDto\?>\s+\w*rotate\w*\s*\(/i);
++
++    // The schema names and rotate route the server itself generates (same Nest swagger + nestjs-zod
++    // pipeline that produces the checked-in artifact) must agree with the artifact.
++    const moduleRef = await Test.createTestingModule({
++      controllers: [ApiKeyController],
++      providers: [
++        { provide: LoggingRepository, useValue: LoggingRepository.create() },
++        { provide: ClsService, useValue: { getId: vi.fn() } },
++        { provide: AuthService, useValue: { authenticate: vi.fn() } },
++        { provide: ApiKeyService, useValue: {} },
++      ],
++    }).compile();
++    const app = moduleRef.createNestApplication();
++    await app.init();
++    try {
++      const document = cleanupOpenApiDoc(
++        SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('Immich').build(), {
++          operationIdFactory: (controllerKey: string, methodKey: string) => methodKey,
++          ignoreGlobalPrefix: true,
++          // Response DTOs are only discovered by the build-time swagger plugin, so register every
++          // DTO the module exports, whatever the TypeScript class names are.
++          extraModels: Object.values(apiKeyDtos).filter((value) => typeof value === 'function') as Function[],
++        }),
++      );
++      const generatedNames = Object.keys(document.components?.schemas ?? {});
++      expect(generatedNames).toEqual(
++        expect.arrayContaining(['ApiKeyCreateDto', 'ApiKeyCreateResponseDto', 'ApiKeyResponseDto', 'ApiKeyUpdateDto']),
++      );
++      expect(generatedNames).not.toEqual(
++        expect.arrayContaining(['APIKeyCreateDto', 'APIKeyCreateResponseDto', 'APIKeyResponseDto', 'APIKeyUpdateDto']),
++      );
++      expect(JSON.stringify(document)).not.toMatch(oldSchemaName);
++
++      // Live Swagger document must expose POST /api-keys/{id}/rotate protected by Permission.ApiKeyUpdate.
++      const liveRotateOp = (document.paths?.['/api-keys/{id}/rotate'] as Record<string, any> | undefined)?.post;
++      expect(liveRotateOp).toBeDefined();
++      expect(liveRotateOp?.['x-immich-permission']).toBe(Permission.ApiKeyUpdate);
++    } finally {
++      await app.close();
++    }
++  });
++});
+diff --git a/web/vitest.prverify.config.ts b/web/vitest.prverify.config.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/web/vitest.prverify.config.ts
+@@ -0,0 +1,15 @@
++import base from './vite.config';
++import { fileURLToPath } from 'node:url';
++import { mergeConfig } from 'vite';
++
++// Resolve @immich/sdk directly from its workspace TypeScript source so candidate SDK changes take effect without a prior build step.
++export default mergeConfig(base, {
++  resolve: {
++    alias: [
++      {
++        find: /^@immich\/sdk$/,
++        replacement: fileURLToPath(new URL('../open-api/typescript-sdk/src/index.ts', import.meta.url)),
++      },
++    ],
++  },
++});
+diff --git a/web/src/lib/components/user-settings-page/user-api-key-list.prverify.svelte b/web/src/lib/components/user-settings-page/user-api-key-list.prverify.svelte
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/web/src/lib/components/user-settings-page/user-api-key-list.prverify.svelte
+@@ -0,0 +1,15 @@
++<script lang="ts">
++  import type { ApiKeyResponseDto } from '@immich/sdk';
++  import { TooltipProvider } from '@immich/ui';
++  import UserApiKeyList from './user-api-key-list.svelte';
++
++  type Props = {
++    keys: ApiKeyResponseDto[];
++  };
++
++  let { keys = $bindable() }: Props = $props();
++</script>
++
++<TooltipProvider>
++  <UserApiKeyList bind:keys />
++</TooltipProvider>
+diff --git a/web/src/lib/components/user-settings-page/user-api-key-list.prverify.spec.ts b/web/src/lib/components/user-settings-page/user-api-key-list.prverify.spec.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/web/src/lib/components/user-settings-page/user-api-key-list.prverify.spec.ts
+@@ -0,0 +1,368 @@
++import { readFileSync } from 'node:fs';
++import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
++import { addMessages, init, locale as i18nLocale } from 'svelte-i18n';
++import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
++import * as sdk from '@immich/sdk';
++import { Permission, type ApiKeyResponseDto } from '@immich/sdk';
++import { setTranslations } from '@immich/ui';
++import { locale as prefsLocale } from '$lib/stores/preferences.store';
++import UserApiKeyList from './user-api-key-list.prverify.svelte';
++
++type RecordedRequest = {
++  method: string;
++  url: string;
++  body: any;
++};
++
++const jsonResponse = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), {
++    status,
++    headers: { 'content-type': 'application/json' },
++  });
++
++const findDialogButton = (pattern: RegExp) => {
++  const buttons = screen.queryAllByRole('button', { name: pattern });
++  const outsideTable = buttons.filter((button) => !button.closest('table'));
++  return outsideTable.at(-1);
++};
++
++describe('UserApiKeyList PR verification', () => {
++  beforeAll(async () => {
++    addMessages('en', JSON.parse(readFileSync('../i18n/en.json', 'utf8')));
++    await init({ fallbackLocale: 'en', initialLocale: 'en' });
++    await i18nLocale.set('en');
++    prefsLocale.set('en-US');
++    setTranslations({
++      cancel: 'Cancel',
++      close: 'Close',
++      confirm: 'Confirm',
++      save: 'Save',
++      prompt_default: 'Are you sure you want to do this?',
++      toast_success_title: 'Success',
++      toast_info_title: 'Info',
++      toast_warning_title: 'Warning',
++      toast_danger_title: 'Error',
++    });
++  });
++
++  beforeEach(() => {
++    prefsLocale.set('en-US');
++    if (typeof navigator !== 'undefined' && !navigator.clipboard) {
++      Object.defineProperty(navigator, 'clipboard', {
++        value: { writeText: vi.fn(async () => {}) },
++        configurable: true,
++      });
++    }
++  });
++
++  afterEach(() => {
++    cleanup();
++    // Clear any imperative modals/toasts mounted onto document.body between tests
++    document.body.innerHTML = '';
++    vi.unstubAllGlobals();
++    vi.restoreAllMocks();
++  });
++
++  it('rotate_api_key_flow', async () => {
++    const keyA: ApiKeyResponseDto = {
++      id: '11111111-1111-4111-8111-111111111111',
++      name: 'CI Deploy Key',
++      permissions: [Permission.AssetRead, Permission.AssetUpload],
++      createdAt: '2025-01-01T00:00:00.000Z',
++      updatedAt: '2025-01-02T00:00:00.000Z',
++    };
++    const keyB: ApiKeyResponseDto = {
++      id: '22222222-2222-4222-8222-222222222222',
++      name: 'Backup Key',
++      permissions: [Permission.AssetRead],
++      createdAt: '2025-02-01T00:00:00.000Z',
++      updatedAt: '2025-02-02T00:00:00.000Z',
++    };
++
++    const requests: RecordedRequest[] = [];
++    let rotateResponseFactory: (id: string) => Response = (id) =>
++      jsonResponse(
++        {
++          secret: 'sdk-probe-secret-value',
++          apiKey: { ...keyA, id, updatedAt: '2025-06-15T12:00:00.000Z' },
++        },
++        201,
++      );
++
++    vi.stubGlobal(
++      'fetch',
++      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
++        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
++        const method = (init?.method ?? 'GET').toUpperCase();
++        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
++        requests.push({ method, url, body });
++
++        const rotateMatch = url.match(/\/api-keys\/([^/?]+)\/rotate$/);
++        if (method === 'POST' && rotateMatch) {
++          return rotateResponseFactory(decodeURIComponent(rotateMatch[1]));
++        }
++        return jsonResponse({ message: `Unexpected ${method} ${url}` }, 404);
++      }),
++    );
++
++    // 1. TypeScript SDK must expose rotateApiKey sending POST /api-keys/{id}/rotate.
++    const rotateApiKeyFn = (sdk as Record<string, unknown>).rotateApiKey as
++      | ((params: { id: string }) => Promise<{ secret: string; apiKey: ApiKeyResponseDto }>)
++      | undefined;
++    expect(typeof rotateApiKeyFn).toBe('function');
++
++    const sdkResult = await rotateApiKeyFn!({ id: keyA.id });
++    expect(sdkResult.secret).toBe('sdk-probe-secret-value');
++    expect(sdkResult.apiKey.id).toBe(keyA.id);
++    expect(requests).toHaveLength(1);
++    expect(requests[0].method).toBe('POST');
++    expect(requests[0].url).toMatch(new RegExp(`/api-keys/${keyA.id}/rotate$`));
++
++    // 2. Render production UserApiKeyList and verify updatedAt column is shown.
++    requests.length = 0;
++    const { container } = render(UserApiKeyList, { props: { keys: [structuredClone(keyA), structuredClone(keyB)] } });
++
++    const getRowByKeyName = (name: string) => {
++      const cell = screen.getByText(name);
++      const row = cell.closest('tr');
++      expect(row).not.toBeNull();
++      return row!;
++    };
++
++    const rowAInitial = getRowByKeyName('CI Deploy Key');
++    expect(rowAInitial.textContent).toContain('Jan 2, 2025');
++    expect(container.querySelectorAll('tbody tr')).toHaveLength(2);
++
++    // 3. Clicking Rotate and canceling confirmation must NOT call rotate endpoint or open secret modal.
++    const rotateBtnA = within(rowAInitial).getByRole('button', { name: /rotate/i });
++    await fireEvent.click(rotateBtnA);
++
++    const cancelBtn = await waitFor(() => {
++      const btn = findDialogButton(/cancel/i);
++      expect(btn).toBeDefined();
++      return btn!;
++    });
++    await fireEvent.click(cancelBtn);
++
++    await waitFor(() => {
++      expect(findDialogButton(/cancel/i)).toBeUndefined();
++    });
++    expect(requests).toHaveLength(0);
++    expect(getRowByKeyName('CI Deploy Key').textContent).toContain('Jan 2, 2025');
++
++    // 4. Clicking Rotate and confirming calls POST /api-keys/:id/rotate, shows secret once, and updates row in place.
++    rotateResponseFactory = () =>
++      jsonResponse(
++        {
++          secret: 'rotated-plaintext-secret-999',
++          apiKey: {
++            ...keyA,
++            updatedAt: '2025-06-15T12:00:00.000Z',
++          },
++        },
++        201,
++      );
++
++    await fireEvent.click(within(getRowByKeyName('CI Deploy Key')).getByRole('button', { name: /rotate/i }));
++
++    const confirmBtn = await waitFor(() => {
++      const btn = findDialogButton(/confirm|rotate|yes|continue/i);
++      expect(btn).toBeDefined();
++      return btn!;
++    });
++    await fireEvent.click(confirmBtn);
++
++    await waitFor(() => {
++      expect(requests.some((r) => r.method === 'POST' && r.url.endsWith(`/api-keys/${keyA.id}/rotate`))).toBe(true);
++    });
++
++    // Newly generated plaintext secret must be displayed in the secret modal so the user can copy it.
++    await waitFor(() => {
++      const byValue = screen.queryByDisplayValue('rotated-plaintext-secret-999');
++      const byText = screen.queryByText(/rotated-plaintext-secret-999/);
++      expect(byValue ?? byText).not.toBeNull();
++    });
++    expect(findDialogButton(/copy/i)).toBeDefined();
++
++    // Dismiss the secret modal.
++    const doneBtn = findDialogButton(/done|close/i);
++    expect(doneBtn).toBeDefined();
++    await fireEvent.click(doneBtn!);
++
++    await waitFor(() => {
++      expect(screen.queryByDisplayValue('rotated-plaintext-secret-999')).toBeNull();
++    });
++
++    // Key row must be updated in place (new updatedAt, preserved name & permissions, still exactly 2 rows).
++    const rowAAfter = getRowByKeyName('CI Deploy Key');
++    expect(rowAAfter.textContent).toContain('Jun 15, 2025');
++    expect(rowAAfter.textContent).toContain(Permission.AssetRead);
++    expect(rowAAfter.textContent).toContain(Permission.AssetUpload);
++    expect(container.querySelectorAll('tbody tr')).toHaveLength(2);
++    expect(getRowByKeyName('Backup Key').textContent).toContain('Feb 2, 2025');
++
++    // 5. Server rejection on rotation must surface error feedback, not open secret modal, and keep row intact.
++    requests.length = 0;
++    rotateResponseFactory = () =>
++      jsonResponse(
++        {
++          message: 'Cannot rotate an API key with permissions you do not have',
++          statusCode: 403,
++        },
++        403,
++      );
++
++    await fireEvent.click(within(getRowByKeyName('Backup Key')).getByRole('button', { name: /rotate/i }));
++    const confirmBtnB = await waitFor(() => {
++      const btn = findDialogButton(/confirm|rotate|yes|continue/i);
++      expect(btn).toBeDefined();
++      return btn!;
++    });
++    await fireEvent.click(confirmBtnB);
++
++    await waitFor(() => {
++      expect(requests.some((r) => r.method === 'POST' && r.url.endsWith(`/api-keys/${keyB.id}/rotate`))).toBe(true);
++    });
++    await waitFor(() => {
++      expect(document.body.textContent).toMatch(/cannot rotate|unable to rotate|error/i);
++    });
++    expect(screen.queryByDisplayValue('rotated-plaintext-secret-999')).toBeNull();
++    expect(findDialogButton(/copy/i)).toBeUndefined();
++    expect(getRowByKeyName('Backup Key').textContent).toContain('Feb 2, 2025');
++    expect(container.querySelectorAll('tbody tr')).toHaveLength(2);
++  });
++
++  it('edit_and_create_validation', async () => {
++    const keyA: ApiKeyResponseDto = {
++      id: '11111111-1111-4111-8111-111111111111',
++      name: 'Original Key',
++      permissions: [Permission.AssetRead],
++      createdAt: '2025-01-01T00:00:00.000Z',
++      updatedAt: '2025-01-02T00:00:00.000Z',
++    };
++
++    const requests: RecordedRequest[] = [];
++    let currentKeys: ApiKeyResponseDto[] = [structuredClone(keyA)];
++
++    vi.stubGlobal(
++      'fetch',
++      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
++        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
++        const method = (init?.method ?? 'GET').toUpperCase();
++        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
++        requests.push({ method, url, body });
++
++        if (method === 'PUT' && url.endsWith(`/api-keys/${keyA.id}`)) {
++          const updated: ApiKeyResponseDto = {
++            ...keyA,
++            name: body.name ?? keyA.name,
++            permissions: body.permissions ?? keyA.permissions,
++            updatedAt: '2025-07-20T00:00:00.000Z',
++          };
++          currentKeys = currentKeys.map((k) => (k.id === updated.id ? updated : k));
++          return jsonResponse(updated, 200);
++        }
++
++        if (method === 'POST' && url.endsWith('/api-keys')) {
++          const created: ApiKeyResponseDto = {
++            id: '33333333-3333-4333-8333-333333333333',
++            name: body.name?.trim() || 'API Key',
++            permissions: body.permissions,
++            createdAt: '2025-08-01T00:00:00.000Z',
++            updatedAt: '2025-08-01T00:00:00.000Z',
++          };
++          currentKeys = [...currentKeys, created];
++          return jsonResponse({ secret: 'created-plaintext-secret-777', apiKey: created }, 201);
++        }
++
++        if (method === 'GET' && url.endsWith('/api-keys')) {
++          return jsonResponse(currentKeys, 200);
++        }
++
++        return jsonResponse({ message: `Unexpected ${method} ${url}` }, 404);
++      }),
++    );
++
++    const { container } = render(UserApiKeyList, { props: { keys: [structuredClone(keyA)] } });
++
++    const rowA = screen.getByText('Original Key').closest('tr')!;
++    await fireEvent.click(within(rowA).getByRole('button', { name: /edit/i }));
++
++    // 1. Edit modal: whitespace-only name must be rejected client-side without calling PUT.
++    const editNameInput = (await screen.findByDisplayValue('Original Key')) as HTMLInputElement;
++    await fireEvent.input(editNameInput, { target: { value: '   ' } });
++    await fireEvent.change(editNameInput, { target: { value: '   ' } });
++
++    const saveBtn = findDialogButton(/^save$/i);
++    expect(saveBtn).toBeDefined();
++    await fireEvent.click(saveBtn!);
++    await new Promise((resolve) => setTimeout(resolve, 50));
++
++    expect(requests.filter((r) => r.method === 'PUT')).toHaveLength(0);
++    expect(editNameInput).toBeInTheDocument();
++    expect(editNameInput.value).toBe('   ');
++
++    // 2. Edit modal: empty permissions must be rejected client-side without calling PUT.
++    await fireEvent.input(editNameInput, { target: { value: 'Valid Name' } });
++    await fireEvent.change(editNameInput, { target: { value: 'Valid Name' } });
++
++    const assetReadCheckbox = screen.getByLabelText(Permission.AssetRead);
++    expect(assetReadCheckbox).toBeChecked();
++    await fireEvent.click(assetReadCheckbox);
++    expect(assetReadCheckbox).not.toBeChecked();
++
++    await fireEvent.click(findDialogButton(/^save$/i)!);
++    await new Promise((resolve) => setTimeout(resolve, 50));
++
++    expect(requests.filter((r) => r.method === 'PUT')).toHaveLength(0);
++
++    // 3. Edit modal: surrounding whitespace is trimmed before PUT, row updates in place, modal closes.
++    await fireEvent.click(assetReadCheckbox);
++    expect(assetReadCheckbox).toBeChecked();
++    await fireEvent.input(editNameInput, { target: { value: '  Renamed Deploy Key  ' } });
++    await fireEvent.change(editNameInput, { target: { value: '  Renamed Deploy Key  ' } });
++
++    await fireEvent.click(findDialogButton(/^save$/i)!);
++
++    await waitFor(() => {
++      expect(requests.filter((r) => r.method === 'PUT')).toHaveLength(1);
++    });
++    const putReq = requests.find((r) => r.method === 'PUT')!;
++    expect(putReq.body.name).toBe('Renamed Deploy Key');
++    expect(putReq.body.permissions).toEqual([Permission.AssetRead]);
++
++    await waitFor(() => {
++      expect(screen.queryByText('Renamed Deploy Key')).not.toBeNull();
++    });
++    const updatedRow = screen.getByText('Renamed Deploy Key').closest('tr')!;
++    expect(updatedRow.textContent).toContain('Jul 20, 2025');
++    expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
++
++    // 4. Create modal: whitespace-only name falls back to "API Key" (or omits name) and shows the secret modal.
++    await fireEvent.click(screen.getByRole('button', { name: /new api key/i }));
++
++    const createNameInput = (await screen.findByDisplayValue('API Key')) as HTMLInputElement;
++    await fireEvent.input(createNameInput, { target: { value: '   ' } });
++    await fireEvent.change(createNameInput, { target: { value: '   ' } });
++
++    const createAssetRead = screen.getByLabelText(Permission.AssetRead) as HTMLInputElement;
++    await fireEvent.click(createAssetRead);
++
++    const createBtn = findDialogButton(/^create$/i);
++    expect(createBtn).toBeDefined();
++    await fireEvent.click(createBtn!);
++
++    await waitFor(() => {
++      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1);
++    });
++    const postReq = requests.find((r) => r.method === 'POST')!;
++    expect(postReq.body.name === 'API Key' || postReq.body.name === undefined).toBe(true);
++    expect(postReq.body.permissions).toEqual([Permission.AssetRead]);
++
++    await waitFor(() => {
++      const byValue = screen.queryByDisplayValue('created-plaintext-secret-777');
++      const byText = screen.queryByText(/created-plaintext-secret-777/);
++      expect(byValue ?? byText).not.toBeNull();
++    });
++  });
++});

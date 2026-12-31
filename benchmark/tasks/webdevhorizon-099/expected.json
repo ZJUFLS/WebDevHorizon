@@ -1,0 +1,29 @@
+{
+  "fail_to_pass": [
+    "tests/test_custom_domain_enforcement_prverify.py::test_C1_deactivates_and_notifies_after_three_mx_failures_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C2_refuses_inbound_alias_mail_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C3_blocks_catchall_alias_auto_creation_on_unverified_domain_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C4_rejects_api_custom_alias_creation_on_unverified_domain_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C5_reactivation_after_mx_fix_restores_mail_delivery_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C6_dashboard_form_refuses_alias_on_unverified_domain_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C7_alias_options_hide_unverified_custom_domains_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C8_setting_domains_hide_unverified_custom_domains_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C9_random_alias_avoids_unverified_default_domain_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C10_one_click_alias_avoids_unverified_custom_domain_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C11_dashboard_shows_deactivated_domain_and_hides_it_from_alias_creation_PRVerify"
+  ],
+  "instance_id": "t-9a0508eb0c2dab7dccda",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "tests/test_custom_domain_enforcement_prverify.py::test_check_custom_domain_deletes_old_domains_PRVerify",
+    "tests/tasks/test_check_custom_domain.py::test_check_single_custom_domain_resets_on_success",
+    "tests/test_custom_domain_enforcement_prverify.py::test_C2_refuses_alias_replies_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_update_settings_random_alias_default_domain_PRVerify",
+    "tests/test_custom_domain_enforcement_prverify.py::test_without_hostname_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/tasks/test_check_custom_domain.py",
+    "tests/test_email_handler.py",
+    "tests/test_custom_domain_enforcement_prverify.py"
+  ]
+}

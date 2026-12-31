@@ -1,0 +1,37 @@
+{
+  "task_id": "webdevhorizon-062",
+  "ordinal": 62,
+  "instance_id": "jovandeginste_workout-tracker_v2.7.0_t8",
+  "source_task_key": "t-c42a730431ff4821b298",
+  "repository": "jovandeginste/workout-tracker",
+  "upstream_url": "https://github.com/jovandeginste/workout-tracker",
+  "upstream_license": "MIT",
+  "base_commit": "669c40429dd24f45091d1fd38db515773ebae3c2",
+  "release_tag": "v2.7.0",
+  "release_date": "2026-06-25",
+  "release_url": "https://github.com/jovandeginste/workout-tracker/releases/tag/v2.7.0",
+  "pr_urls": [
+    "https://github.com/jovandeginste/workout-tracker/pull/770",
+    "https://github.com/jovandeginste/workout-tracker/pull/784"
+  ],
+  "domain": "Personal applications",
+  "primary_intent": "Interface & visualization",
+  "behavior_categories": "CELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 426,
+  "reference_patch_files_nontest": 47,
+  "reference_patch_lines_nontest": 1189,
+  "target_check_count": 14,
+  "regression_check_count": 7,
+  "log_parser": "gotest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

@@ -1,0 +1,2376 @@
+diff --git a/packages/core/core/src/services/__tests__/ai-runtime-http-background.test.ts b/packages/core/core/src/services/__tests__/ai-runtime-http-background.test.ts
+new file mode 100644
+index 0000000000..b8ec7c20fd
+--- /dev/null
++++ b/packages/core/core/src/services/__tests__/ai-runtime-http-background.test.ts
+@@ -0,0 +1,2370 @@
++import http from 'http';
++import request from 'supertest';
++
++import { errors } from '@strapi/utils';
++
++import { createServer } from '../server';
++import requestCtx from '../request-context';
++import type { Schema, UID } from '@strapi/types';
++import { mergeUnsupportedFields } from '../../../../../plugins/i18n/server/src/services/ai-localizations';
++
++// These HTTP contract checks build fresh production runtimes; give them room on busy CI hosts.
++jest.setTimeout(20000);
++
++type RuntimeMode = {
++  configEnabled: boolean;
++  licenseEnabled: boolean;
++};
++
++const TASK_PATHS = {
++  admin: '../../../../admin/server/src',
++  upload: '../../../../upload/server/src',
++  i18n: '../../../../../plugins/i18n/server/src',
++} as const;
++
++const adminUser = {
++  id: 1,
++  email: 'admin@example.com',
++  firstname: 'Admin',
++  lastname: 'User',
++};
++
++const secondAdminUser = {
++  id: 2,
++  email: 'second-admin@example.com',
++  firstname: 'Second',
++  lastname: 'Admin',
++};
++
++const thirdAdminUser = {
++  id: 3,
++  email: 'third-admin@example.com',
++  firstname: 'Third',
++  lastname: 'Admin',
++};
++
++const ADMIN_BEARERS: Record<string, typeof adminUser> = {
++  'Bearer admin': adminUser,
++  'Bearer admin2': secondAdminUser,
++  'Bearer admin3': thirdAdminUser,
++};
++
++const tryRequire = (path: string): any => {
++  try {
++    // eslint-disable-next-line node/global-require, import/no-dynamic-require
++    return require(path);
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException)?.code === 'MODULE_NOT_FOUND') {
++      return undefined;
++    }
++    throw error;
++  }
++};
++
++const unwrapDefault = (value: any) => value?.default ?? value;
++
++const cloneRoute = (route: any, pluginName: string) => ({
++  ...route,
++  config: { ...(route?.config ?? {}) },
++  info: { ...(route?.info ?? {}), pluginName },
++});
++
++const createAuthServices = () => {
++  const isAuthenticatedAdmin = unwrapDefault(
++    tryRequire(`${TASK_PATHS.admin}/policies/isAuthenticatedAdmin`)
++  );
++
++  return {
++    auth: {
++      register: jest.fn(),
++      async authenticate(ctx: any, next: () => Promise<unknown>) {
++        const user = ADMIN_BEARERS[ctx.get('authorization')];
++        const authenticated = Boolean(user);
++        ctx.state.auth = { authenticated };
++        ctx.state.isAuthenticated = authenticated;
++        if (authenticated) {
++          ctx.state.user = user;
++        }
++        return next();
++      },
++      async verify(auth: { authenticated?: boolean }, config?: unknown) {
++        // Same contract as the real auth service: `auth: false` on a route skips verification.
++        if (config === false) {
++          return;
++        }
++        if (!auth?.authenticated) {
++          throw new errors.UnauthorizedError();
++        }
++      },
++    },
++    policies: {
++      resolve(items: any[] = []) {
++        return items.map((item) => {
++          const name = typeof item === 'string' ? item : item.name;
++          return {
++            config: typeof item === 'string' ? {} : item.config ?? {},
++            handler:
++              name === 'admin::isAuthenticatedAdmin'
++                ? isAuthenticatedAdmin
++                : () => true,
++          };
++        });
++      },
++    },
++  };
++};
++
++// The shared unit setup replaces `service` on every `global.strapi` assignment
++// with a stub that only knows the pre-built admin services. Restore the
++// production lookup so any registered service uid resolves from the registry.
++const assignGlobalStrapi = (runtime: any) => {
++  global.strapi = runtime;
++  if (Object.prototype.hasOwnProperty.call(runtime, 'service')) {
++    delete runtime.service;
++  }
++};
++
++// Use production providers, service registry, and admin registration. Only
++// unrelated authentication/passport and persistence boundaries are fixtures.
++const registerRuntime = (fixture: any) => {
++  const StrapiRuntime = unwrapDefault(require('../../Strapi'));
++  const runtime: any = new StrapiRuntime({ appDir: process.cwd(), distDir: process.cwd() });
++  const coreGet = runtime.get.bind(runtime);
++  for (const [key, value] of Object.entries(fixture)) {
++    if (['ai', 'get', 'service', 'admin'].includes(key)) continue;
++    Object.defineProperty(runtime, key, { value, configurable: true, writable: true });
++  }
++  const authServices = createAuthServices();
++  runtime.get = (name: string, ...args: any[]) => {
++    if (fixture.get) {
++      try { return fixture.get(name); }
++      catch (error) {
++        if (!(error instanceof Error) || !/^Unexpected (background )?runtime service:/.test(error.message)) throw error;
++      }
++    }
++    if (name === 'auth') return authServices.auth;
++    if (name === 'policies') return authServices.policies;
++    return coreGet(name, ...args);
++  };
++  assignGlobalStrapi(runtime);
++  const services = coreGet('services');
++  services.add('admin::', unwrapDefault(require(`${TASK_PATHS.admin}/services`)));
++  services.set('admin::passport', () => ({ init: () => async (_ctx: any, next: any) => next() }));
++  if (fixture.admin?.services?.permission) {
++    services.set('admin::permission', fixture.admin.services.permission);
++  }
++  // Registration installs passport middleware; HTTP tests below mount the
++  // actual Koa routes with the explicit admin-auth transport fixture.
++  Object.defineProperty(runtime, 'server', {
++    value: { api: () => ({ use: jest.fn() }) }, configurable: true, writable: true,
++  });
++  // Baseline admin dependencies must resolve from the same production registry.
++  expect(runtime.get('services')).toBe(services);
++  expect(runtime.service('admin::passport')).toEqual(expect.objectContaining({init: expect.any(Function)}));
++  unwrapDefault(require(`${TASK_PATHS.admin}/register`))({ strapi: runtime });
++  return runtime;
++};
++
++const ADMIN_AI_PATHS = ['/ai-token', '/ai-usage', '/ai-feature-config'];
++
++const flattenRoutes = (routes: any): any[] => {
++  if (Array.isArray(routes)) return routes;
++  return Object.values(routes ?? {}).flatMap((group: any) =>
++    Array.isArray(group) ? group : group?.routes ?? []
++  );
++};
++
++// The request does not say which route group or module wires the admin AI
++// endpoints, so look in every group of the admin routes module and, failing
++// that, in the admin server entry point.
++const findAdminAiSurface = () => {
++  const sources: any[] = [
++    {
++      routes: unwrapDefault(tryRequire(`${TASK_PATHS.admin}/routes`)),
++      controllers: unwrapDefault(tryRequire(`${TASK_PATHS.admin}/controllers`)),
++    },
++  ];
++  try {
++    sources.push(unwrapDefault(tryRequire(TASK_PATHS.admin)) ?? {});
++  } catch (error) {
++    // entry point not loadable in this runtime; module-level sources still apply
++  }
++
++  let controller: any;
++  const found: Record<string, any> = {};
++  for (const source of sources) {
++    controller = controller ?? source?.controllers?.ai;
++    for (const route of flattenRoutes(source?.routes)) {
++      if (ADMIN_AI_PATHS.includes(route?.path) && !found[route.path]) {
++        found[route.path] = route;
++      }
++    }
++  }
++  const routes = ADMIN_AI_PATHS.map((path) => found[path]);
++  return controller && routes.every(Boolean) ? { controller, routes } : undefined;
++};
++
++// In-memory job records: the persistence boundary of the AI job services.
++const createJobStore = (seed: Record<string, any>) => {
++  const records = new Map<number, Record<string, any>>([[seed.id, { ...seed }]]);
++  return {
++    records,
++    get: (id: number) => records.get(id),
++    set: (id: number, updates: Record<string, any>) => {
++      const current = records.get(id) ?? { id };
++      const next = { ...current, ...updates };
++      records.set(id, next);
++      return next;
++    },
++  };
++};
++
++// Resolves when the test calls release(); lets a test hold an AI server reply.
++const createGate = () => {
++  let release = () => {};
++  const promise = new Promise<void>((resolve) => {
++    release = resolve;
++  });
++  return { promise, release: () => release() };
++};
++
++const waitFor = async (condition: () => boolean, timeoutMs = 2000) => {
++  const deadline = Date.now() + timeoutMs;
++  while (!condition()) {
++    if (Date.now() > deadline) {
++      throw new Error('waitFor timed out');
++    }
++    await new Promise((resolve) => setTimeout(resolve, 10));
++  }
++};
++
++// Supertest only sends a request when it is awaited. Start it here, so a test
++// can wait for the AI server request while the reply is held.
++const startRequest = (test: any): Promise<any> => Promise.resolve(test);
++
++const createHttpRuntime = (
++  mode: RuntimeMode,
++  {
++    requireAdminSurface = true,
++    files = [] as Array<Record<string, any>>,
++  }: { requireAdminSurface?: boolean; files?: Array<Record<string, any>> } = {}
++) => {
++  let adminAiController: any;
++  let adminRoutes: any[] | undefined;
++  let hasAdminSurface = false;
++
++  const fetchTransport = jest.fn(async (url: string) => {
++    if (url.endsWith('/auth/getAiJWT')) {
++      return {
++        ok: true,
++        json: async () => ({ jwt: 'runtime-token', expiresAt: '2030-01-01T00:00:00Z' }),
++      };
++    }
++    if (url.endsWith('/cms/ai-data')) {
++      return {
++        ok: true,
++        json: async () => ({
++          data: { cmsAiCreditsUsed: 42 },
++          subscription: {
++            subscriptionId: 'sub-runtime',
++            planPriceId: 'price-runtime',
++            subscriptionStatus: 'active',
++            isActiveSubscription: true,
++            cmsAiEnabled: true,
++            cmsAiCreditsBase: 100,
++            cmsAiCreditsMaxUsage: 200,
++            currentTermStart: '2029-01-01',
++            currentTermEnd: '2030-01-01',
++          },
++        }),
++      };
++    }
++    throw new Error(`Unexpected external AI request: ${url}`);
++  });
++  global.fetch = fetchTransport as any;
++
++  const uploadJobStore = createJobStore({ id: 7, status: 'processing', createdAt: '2030-01-01T00:00:00Z' });
++  const i18nJob = {
++    id: 8,
++    status: 'processing',
++    contentType: 'api::article.article',
++    documentId: 'document-1',
++  };
++  const i18nJobStore = createJobStore(i18nJob);
++  const dbRecorders = new Map<string, Record<string, jest.Mock>>();
++  const dbRecorder = (uid: string) => {
++    if (!dbRecorders.has(uid)) {
++      dbRecorders.set(uid, {
++        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
++        findMany: jest.fn().mockResolvedValue(files),
++        findOne: jest.fn().mockResolvedValue(null),
++        count: jest.fn().mockResolvedValue(files.length),
++        create: jest.fn().mockResolvedValue({ id: 7 }),
++        update: jest.fn().mockResolvedValue({}),
++      });
++    }
++    return dbRecorders.get(uid)!;
++  };
++  const updateFileInfo = jest.fn().mockResolvedValue(undefined);
++  const documentUpdate = jest.fn().mockResolvedValue({});
++  const documentFindOne = jest.fn().mockResolvedValue({ documentId: 'document-1', title: 'Hello' });
++  const documentUse = jest.fn();
++  const pluginServices: Record<string, Record<string, any>> = {
++    upload: {
++      upload: {
++        getSettings: jest.fn().mockResolvedValue({ aiMetadata: true }),
++        updateFileInfo,
++      },
++      aiMetadataJobs: {
++        getLatestActiveJob: jest.fn(() => Promise.resolve(uploadJobStore.get(7))),
++        createJob: jest.fn(async () => {
++          uploadJobStore.set(7, { status: 'processing' });
++          return 7;
++        }),
++        updateJob: jest.fn(async (jobId: number, updates: Record<string, any>) => {
++          uploadJobStore.set(jobId, updates);
++        }),
++      },
++    },
++    i18n: {
++      settings: { getSettings: jest.fn().mockResolvedValue({ aiLocalizations: true }) },
++      locales: {
++        getDefaultLocale: jest.fn().mockResolvedValue('en'),
++        find: jest.fn().mockResolvedValue([{ code: 'en' }, { code: 'fr' }]),
++      },
++      'content-types': { isLocalizedContentType: jest.fn().mockReturnValue(true) },
++      'ai-localization-jobs': {
++        getJobByContentType: jest.fn(() => Promise.resolve(i18nJobStore.get(8))),
++        getJobByDocument: jest.fn(() => Promise.resolve(i18nJobStore.get(8))),
++        upsertJobForDocument: jest.fn(async (job: Record<string, any>) => {
++          i18nJobStore.set(8, { ...i18nJob, ...job });
++          return i18nJobStore.get(8);
++        }),
++      },
++    },
++    'content-manager': {
++      'populate-builder': () => ({
++        populateDeep: () => ({ build: async () => ({}) }),
++      }),
++    },
++  };
++  const pluginControllers: Record<string, Record<string, any>> = {
++    upload: {},
++    i18n: {},
++  };
++  const authServices = createAuthServices();
++  const articleSchema = {
++    uid: 'api::article.article',
++    modelType: 'contentType',
++    attributes: {
++      title: { type: 'string', pluginOptions: { i18n: { localized: true } } },
++      isFeatured: { type: 'boolean', pluginOptions: { i18n: { localized: true } } },
++    },
++  };
++  let projectTypeController: any;
++
++  let runtime: any = {
++    admin: {
++      // The permission boundary is a fixture: every admin request below is allowed.
++      services: {
++        permission: { createPermissionsManager: jest.fn(() => ({ isAllowed: true })) },
++      },
++    },
++    plugins: {
++      upload: { controllers: pluginControllers.upload, services: pluginServices.upload },
++      i18n: { controllers: pluginControllers.i18n, services: pluginServices.i18n },
++      'content-manager': { controllers: {}, services: pluginServices['content-manager'] },
++    },
++    // The persistence boundary of the AI job services.
++    db: { query: dbRecorder },
++    getModel: (uid: string) => (uid === 'api::article.article' ? articleSchema : undefined),
++    documents: Object.assign(
++      jest.fn(() => ({ findOne: documentFindOne, update: documentUpdate })),
++      { use: documentUse }
++    ),
++    config: {
++      get(key: string, defaultValue?: unknown) {
++        if (key === 'admin.ai.enabled') return mode.configEnabled;
++        if (key === 'uuid') return 'runtime-project';
++        if (key === 'server.proxy.koa') return false;
++        if (key === 'server.app.keys') return ['runtime-key'];
++        if (key === 'server.absoluteUrl') return 'http://localhost:1337';
++        if (key === 'admin.flags') return {};
++        return defaultValue;
++      },
++    },
++    ee: {
++      isEE: true,
++      isTrial: false,
++      type: 'enterprise',
++      // Read live so a test can change the license feature after startup.
++      features: {
++        isEnabled: jest.fn(() => mode.licenseEnabled),
++        list: jest.fn(() => (mode.licenseEnabled ? [{ name: 'cms-ai' }] : [])),
++      },
++    },
++    EE: true,
++    dirs: { app: { root: process.cwd() } },
++    log: {
++      debug: jest.fn(),
++      error: jest.fn(),
++      http: jest.fn(),
++      info: jest.fn(),
++      warn: jest.fn(),
++    },
++    // The current HTTP request (its authenticated admin), or the default admin
++    // for direct service calls made outside of a request.
++    requestContext: { get: () => requestCtx.get() ?? { state: { user: adminUser } } },
++    get(name: string) {
++      if (name === 'auth') return authServices.auth;
++      if (name === 'policies') return authServices.policies;
++      throw new Error(`Unexpected runtime service: ${name}`);
++    },
++    middleware: jest.fn(),
++    controller(uid: string) {
++      if (uid === 'admin::ai' || uid === 'ai') return adminAiController;
++      if (uid === 'admin::admin' || uid === 'admin') return projectTypeController;
++      return undefined;
++    },
++    plugin(name: string) {
++      return {
++        controller: (controllerName: string) => pluginControllers[name]?.[controllerName],
++        service: (serviceName: string) => pluginServices[name]?.[serviceName],
++      };
++    },
++  };
++  runtime = registerRuntime(runtime);
++
++  // The admin entry point reads the global strapi at import, so probe it only
++  // once the runtime is registered.
++  const probe = findAdminAiSurface();
++  adminAiController = probe?.controller;
++  adminRoutes = probe?.routes;
++  hasAdminSurface = Boolean(probe);
++  if (requireAdminSurface && !hasAdminSurface) {
++    return undefined;
++  }
++
++  // The controller behind `GET /admin/project-type`: the Enterprise Edition one
++  // when the project has it, otherwise the Community Edition one.
++  const adminRouteSources: any[] = [
++    unwrapDefault(tryRequire(`${TASK_PATHS.admin}/routes`)),
++  ];
++  const projectTypeRoute = adminRouteSources
++    .flatMap((source) => flattenRoutes(source))
++    .find((route: any) => route?.path === '/project-type');
++  projectTypeController =
++    unwrapDefault(tryRequire(`${TASK_PATHS.admin}/../../ee/server/src/controllers/admin`)) ??
++    unwrapDefault(tryRequire(`${TASK_PATHS.admin}/controllers/admin`));
++
++  const createAIMetadataService = tryRequire(
++    `${TASK_PATHS.upload}/services/ai-metadata`
++  )?.createAIMetadataService;
++  const uploadControllers = tryRequire(`${TASK_PATHS.upload}/controllers`)?.controllers;
++  const uploadRoutes = tryRequire(`${TASK_PATHS.upload}/routes/admin`)?.routes?.routes;
++  const createAILocalizationsService = tryRequire(
++    `${TASK_PATHS.i18n}/services/ai-localizations`
++  )?.createAILocalizationsService;
++  const i18nControllersModule = unwrapDefault(
++    tryRequire(`${TASK_PATHS.i18n}/controllers`)
++  );
++  const i18nRoutes = unwrapDefault(tryRequire(`${TASK_PATHS.i18n}/routes/admin`))?.routes;
++
++  if (
++    typeof createAIMetadataService !== 'function' ||
++    typeof createAILocalizationsService !== 'function' ||
++    !uploadControllers ||
++    !Array.isArray(uploadRoutes) ||
++    !i18nControllersModule ||
++    !Array.isArray(i18nRoutes)
++  ) {
++    return undefined;
++  }
++
++  pluginServices.upload.aiMetadata = createAIMetadataService({ strapi: runtime });
++  pluginServices.i18n['ai-localizations'] = createAILocalizationsService({ strapi: runtime });
++  Object.assign(pluginControllers.upload, uploadControllers);
++  Object.assign(pluginControllers.i18n, i18nControllersModule, {
++    'ai-localization-jobs': i18nControllersModule['ai-localization-jobs']({ strapi: runtime }),
++  });
++
++  const uploadLatestRoute = uploadRoutes.find(
++    (route: any) => route.path === '/actions/generate-ai-metadata/latest'
++  );
++  const uploadGenerateRoute = uploadRoutes.find(
++    (route: any) => route.path === '/actions/generate-ai-metadata'
++  );
++  const i18nJobRoutes = i18nRoutes.filter((route: any) =>
++    route.path.startsWith('/ai-localization-jobs/')
++  );
++  if (!uploadLatestRoute || i18nJobRoutes.length !== 2) {
++    return undefined;
++  }
++
++  const server = createServer(runtime);
++  if (hasAdminSurface) {
++    server.routes({
++      type: 'admin',
++      prefix: '/admin',
++      routes: (adminRoutes ?? []).map((route: any) => cloneRoute(route, 'admin')),
++    });
++  }
++  if (projectTypeRoute && projectTypeController) {
++    server.routes({
++      type: 'admin',
++      prefix: '/admin',
++      routes: [cloneRoute(projectTypeRoute, 'admin')],
++    });
++  }
++  server.routes({
++    type: 'admin',
++    prefix: '/upload',
++    routes: [cloneRoute(uploadLatestRoute, 'upload')],
++  });
++  if (uploadGenerateRoute) {
++    server.routes({
++      type: 'admin',
++      prefix: '/upload',
++      routes: [cloneRoute(uploadGenerateRoute, 'upload')],
++    });
++  }
++  server.routes({
++    type: 'admin',
++    prefix: '/i18n',
++    routes: i18nJobRoutes.map((route: any) => cloneRoute(route, 'i18n')),
++  });
++  server.mount();
++
++  return {
++    app: server.app,
++    dbRecorder,
++    documentUpdate,
++    documentUse,
++    fetchTransport,
++    i18nJobStore,
++    mode,
++    pluginServices,
++    strapi: runtime,
++    updateFileInfo,
++    uploadJobStore,
++  };
++};
++
++const createBackgroundRuntime = (
++  mode: RuntimeMode,
++  { emptyStore = false }: { emptyStore?: boolean } = {}
++) => {
++  const cronAdd = jest.fn();
++  const documentUse = jest.fn();
++  const storeSet = jest.fn();
++  const dbQuery = jest.fn(() => ({
++    deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
++    findMany: jest.fn().mockResolvedValue([]),
++    findOne: jest.fn().mockResolvedValue(null),
++    count: jest.fn().mockResolvedValue(0),
++    create: jest.fn().mockResolvedValue({}),
++    update: jest.fn().mockResolvedValue({}),
++  }));
++  const pluginServices: Record<string, Record<string, any>> = {
++    upload: {},
++    i18n: {
++      settings: { getSettings: jest.fn().mockResolvedValue({ aiLocalizations: true }) },
++      'ai-localization-jobs': {},
++    },
++  };
++
++  let runtime: any = {
++    admin: {
++      services: {
++        permission: { actionProvider: { registerMany: jest.fn() } },
++      },
++    },
++    plugins: {
++      upload: { controllers: {}, services: pluginServices.upload },
++      i18n: { controllers: {}, services: pluginServices.i18n },
++    },
++    config: {
++      paths: {},
++      info: { dependencies: {} },
++      get(key: string, defaultValue?: unknown) {
++        if (key === 'admin.ai.enabled') return mode.configEnabled;
++        return defaultValue;
++      },
++    },
++    // Read live so a test can change the license feature after startup.
++    ee: { features: { isEnabled: jest.fn(() => mode.licenseEnabled) } },
++    cron: { add: cronAdd },
++    documents: { use: documentUse },
++    db: { lifecycles: { subscribe: jest.fn() }, query: dbQuery },
++    log: {
++      debug: jest.fn(),
++      error: jest.fn(),
++      http: jest.fn(),
++      info: jest.fn(),
++      warn: jest.fn(),
++    },
++    telemetry: { send: jest.fn() },
++    store({ key }: { key: string }) {
++      const existing =
++        key === 'settings'
++          ? {
++              aiMetadata: true,
++              autoOrientation: false,
++              responsiveDimensions: true,
++              sizeOptimization: true,
++            }
++          : { pageSize: 10, sort: 'createdAt:DESC' };
++      return {
++        get: jest.fn().mockResolvedValue(emptyStore ? null : existing),
++        set: storeSet,
++      };
++    },
++    get(name: string) {
++      if (name === 'webhookStore') return { addAllowedEvent: jest.fn() };
++      throw new Error(`Unexpected background runtime service: ${name}`);
++    },
++    service(uid: string) {
++      if (uid === 'admin::permission') {
++        return { actionProvider: { registerMany: jest.fn() } };
++      }
++      throw new Error(`Unexpected background service: ${uid}`);
++    },
++    plugin(name: string) {
++      return {
++        service: (serviceName: string) => pluginServices[name]?.[serviceName],
++      };
++    },
++  };
++  runtime = registerRuntime(runtime);
++
++  const uploadServices = tryRequire(`${TASK_PATHS.upload}/services`)?.services;
++  const uploadBootstrap = tryRequire(`${TASK_PATHS.upload}/bootstrap`)?.bootstrap;
++  const i18nBootstrap = unwrapDefault(tryRequire(`${TASK_PATHS.i18n}/bootstrap`));
++  const createAILocalizationsService = tryRequire(
++    `${TASK_PATHS.i18n}/services/ai-localizations`
++  )?.createAILocalizationsService;
++
++  if (
++    !uploadServices ||
++    typeof uploadServices.aiMetadataJobs !== 'function' ||
++    typeof uploadBootstrap !== 'function' ||
++    typeof i18nBootstrap !== 'function' ||
++    typeof createAILocalizationsService !== 'function'
++  ) {
++    return undefined;
++  }
++
++  const createAIMetadataService = tryRequire(
++    `${TASK_PATHS.upload}/services/ai-metadata`
++  )?.createAIMetadataService;
++  Object.assign(pluginServices.upload, {
++    upload: { getSettings: jest.fn().mockResolvedValue({ aiMetadata: true }) },
++    ...(typeof createAIMetadataService === 'function'
++      ? { aiMetadata: createAIMetadataService({ strapi: runtime }) }
++      : {}),
++    aiMetadataJobs: uploadServices.aiMetadataJobs({ strapi: runtime }),
++    extensions: { signFileUrlsOnDocumentService: jest.fn() },
++    metrics: { sendUploadPluginMetrics: jest.fn() },
++    weeklyMetrics: { registerCron: jest.fn() },
++  });
++  Object.assign(pluginServices.i18n, {
++    permissions: {
++      sectionsBuilder: { registerLocalesPropertyHandler: jest.fn() },
++      actions: {
++        registerI18nActions: jest.fn().mockResolvedValue(undefined),
++        registerI18nActionsHooks: jest.fn(),
++        updateActionsProperties: jest.fn(),
++      },
++      engine: { registerI18nPermissionsHandlers: jest.fn() },
++    },
++    metrics: { sendDidInitializeEvent: jest.fn() },
++    locales: { initDefaultLocale: jest.fn().mockResolvedValue(undefined) },
++  });
++  const aiLocalizations = createAILocalizationsService({ strapi: runtime });
++  const setupMiddleware = jest.spyOn(aiLocalizations, 'setupMiddleware');
++  const generateDocumentLocalizations = jest
++    .spyOn(aiLocalizations, 'generateDocumentLocalizations')
++    .mockResolvedValue(undefined as any);
++  pluginServices.i18n['ai-localizations'] = aiLocalizations;
++
++  return {
++    cronAdd,
++    dbQuery,
++    documentUse,
++    generateDocumentLocalizations,
++    setupMiddleware,
++    storeSet,
++    runUploadBootstrap: () => {
++      assignGlobalStrapi(runtime);
++      return uploadBootstrap({ strapi: runtime });
++    },
++    runI18nBootstrap: () => {
++      assignGlobalStrapi(runtime);
++      return i18nBootstrap();
++    },
++  };
++};
++
++// Runs every task the code under test registered with the cron service.
++const runRegisteredCronTasks = async (cronAdd: jest.Mock) => {
++  for (const [jobs] of cronAdd.mock.calls) {
++    const entries = typeof jobs === 'function' ? [jobs] : Object.values(jobs ?? {});
++    for (const job of entries as any[]) {
++      const task = typeof job === 'function' ? job : job?.task;
++      if (typeof task === 'function') {
++        await task({ strapi: global.strapi });
++      }
++    }
++  }
++};
++
++// Runs every installed document service middleware for one document action.
++const runDocumentMiddlewares = async (documentUse: jest.Mock, action: string) => {
++  for (const [middleware] of documentUse.mock.calls) {
++    try {
++      await middleware(
++        {
++          action,
++          contentType: { uid: 'api::article.article' },
++          params: { documentId: 'document-1' },
++        },
++        async () => ({ documentId: 'document-1', locale: 'en' })
++      );
++    } catch (error) {
++      // unrelated middleware may need a fuller context than this fixture
++    }
++  }
++};
++
++const lowerKeys = (value: Record<string, unknown>) =>
++  Object.fromEntries(Object.entries(value ?? {}).map(([key, v]) => [key.toLowerCase(), v]));
++
++// Successful AI server replies as the production client code reads them.
++const TOKEN_REPLY = { jwt: 'runtime-token', expiresAt: '2030-01-01T00:00:00Z' };
++const USAGE_REPLY = {
++  data: { cmsAiCreditsUsed: 42 },
++  subscription: {
++    subscriptionId: 'sub-runtime',
++    planPriceId: 'price-runtime',
++    subscriptionStatus: 'active',
++    isActiveSubscription: true,
++    cmsAiEnabled: true,
++    cmsAiCreditsBase: 100,
++    cmsAiCreditsMaxUsage: 200,
++    currentTermStart: '2029-01-01',
++    currentTermEnd: '2030-01-01',
++  },
++};
++const okJson = (body: unknown) => ({
++  ok: true,
++  status: 200,
++  statusText: 'OK',
++  text: async () => JSON.stringify(body),
++  json: async () => body,
++});
++const failingReply = (status = 503) => ({
++  ok: false,
++  status,
++  statusText: 'Service Unavailable',
++  text: async () => JSON.stringify({ error: 'busy' }),
++  json: async () => ({ error: 'busy' }),
++});
++
++// An AI server (and media file) transport whose replies can be held and released per endpoint.
++const createAiServer = () => {
++  const state: {
++    hold: Partial<Record<'token' | 'usage' | 'metadata' | 'localizations', Promise<void>>>;
++    fail: Partial<Record<'token' | 'usage' | 'metadata' | 'localizations', boolean>>;
++    calls: Record<string, number>;
++    started: Partial<Record<'token' | 'usage' | 'metadata' | 'localizations', Promise<void>[]>>;
++  } = { hold: {}, fail: {}, calls: { token: 0, usage: 0, metadata: 0, localizations: 0 }, started: {} };
++  const transport = jest.fn(async (url: string) => {
++    if (url.includes('/uploads/')) {
++      return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) };
++    }
++    const endpoint = url.endsWith('/auth/getAiJWT')
++      ? 'token'
++      : url.endsWith('/cms/ai-data')
++        ? 'usage'
++        : url.endsWith('/media-library/generate-metadata')
++          ? 'metadata'
++          : url.endsWith('/i18n/generate-localizations')
++            ? 'localizations'
++            : undefined;
++    if (!endpoint) {
++      throw new Error(`Unexpected external request: ${url}`);
++    }
++    state.calls[endpoint] += 1;
++    const started = createGate();
++    (state.started[endpoint] ??= []).push(started.promise);
++    started.release();
++    if (state.hold[endpoint]) {
++      await state.hold[endpoint];
++    }
++    if (state.fail[endpoint]) {
++      return failingReply();
++    }
++    if (endpoint === 'token') {
++      return okJson({ ...TOKEN_REPLY, jwt: `token-${state.calls.token}` });
++    }
++    if (endpoint === 'usage') {
++      return okJson(USAGE_REPLY);
++    }
++    if (endpoint === 'metadata') {
++      return okJson({
++        results: [
++          { altText: 'first image', caption: 'first caption' },
++          { altText: 'second image', caption: 'second caption' },
++        ],
++      });
++    }
++    return okJson({ localizations: [{ content: { title: 'Bonjour' }, locale: 'fr' }] });
++  });
++  return {
++    transport,
++    calls: (endpoint: keyof typeof state.calls) => state.calls[endpoint],
++    // Resolves once the code under test has sent its next request for this endpoint.
++    // Every request records a gate when it starts; gates are consumed in order.
++    started: async (endpoint: keyof typeof state.calls) => {
++      const queue = (state.started[endpoint] ??= []);
++      await waitFor(() => queue.length > 0);
++      await queue.shift();
++    },
++    // Holds the reply for this endpoint until the returned gate is released. Only
++    // requests sent after this call are waited for.
++    hold: (endpoint: keyof typeof state.calls) => {
++      const gate = createGate();
++      state.hold[endpoint] = gate.promise;
++      state.started[endpoint] = [];
++      return gate;
++    },
++    fail: (endpoint: keyof typeof state.calls, shouldFail = true) => {
++      state.fail[endpoint] = shouldFail;
++    },
++  };
++};
++
++const IMAGE_FILES = [
++  { id: 11, name: 'a.png', mime: 'image/png', url: '/uploads/a.png', provider: 'local', size: 10 },
++  { id: 12, name: 'b.png', mime: 'image/png', url: '/uploads/b.png', provider: 'local', size: 20 },
++];
++
++// Creates or updates a document through every installed document middleware,
++// as the document service does in production.
++const runDocumentAction = async (
++  documentUse: jest.Mock,
++  action: 'create' | 'update',
++  document: Record<string, unknown>
++) => {
++  for (const [middleware] of documentUse.mock.calls) {
++    await middleware(
++      { action, contentType: { uid: 'api::article.article' }, params: { documentId: 'document-1' } },
++      async () => document
++    );
++  }
++};
++
++// ---------------------------------------------------------------------------
++// Admin panel side: `useAIAvailability()` is rendered against the real server.
++// ---------------------------------------------------------------------------
++
++// A panel implementation may take the admin app's fetch client; answer it with
++// the same server as a plain fetch would reach.
++jest.mock(
++  '@strapi/admin/strapi-admin',
++  () => ({
++    useFetchClient: () => ({
++      get: async (url: string) => {
++        const response = await fetch(`${window.strapi.backendURL}${url}`);
++        return { data: { data: (await response.json()).data } };
++      },
++    }),
++  }),
++  { virtual: true }
++);
++
++const PANEL_HOOK_PATHS = [
++  '../../../../admin/ee/admin/src/hooks/useAIAvailability',
++  '../../../../admin/admin/src/ee',
++];
++
++const loadAvailabilityHook = () => {
++  for (const path of PANEL_HOOK_PATHS) {
++    const loaded = tryRequire(path);
++    const hook = loaded?.useAIAvailability ?? unwrapDefault(loaded)?.useAIAvailability;
++    if (typeof hook === 'function') return hook;
++  }
++  return undefined;
++};
++
++type PanelServerAnswer = { isEE: boolean; features: string[]; aiEnabled: boolean };
++
++// Node's own fetch, kept before any test replaces the global one.
++const originalNodeFetch: typeof fetch = global.fetch;
++
++// The `window.strapi` the admin panel builds when it loads, from the server's
++// answer at that time.
++const panelBootState = (backendURL: string, answer: PanelServerAnswer) => ({
++  backendURL,
++  isEE: answer.isEE,
++  isTrial: false,
++  telemetryDisabled: true,
++  future: { isEnabled: () => false },
++  features: {
++    SSO: 'sso',
++    AUDIT_LOGS: 'audit-logs',
++    REVIEW_WORKFLOWS: 'review-workflows',
++    isEnabled: (name: string) => answer.features.includes(name),
++  },
++  projectType: answer.isEE ? 'Enterprise' : 'Community',
++  flags: { nps: false, promoteEE: true },
++  ai: { enabled: answer.aiEnabled },
++});
++
++// A browser environment for React, installed around the tests that need it.
++const installPanelDom = (backendURL: string, bootAnswer: PanelServerAnswer, transport: any) => {
++  // eslint-disable-next-line @typescript-eslint/no-var-requires
++  const { JSDOM } = require('jsdom');
++  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
++    url: 'http://localhost/',
++    pretendToBeVisual: true,
++  });
++  const { window } = dom;
++  const previous = new Map<string, PropertyDescriptor | undefined>();
++  const setGlobal = (name: string, value: unknown) => {
++    previous.set(name, Object.getOwnPropertyDescriptor(global, name));
++    Object.defineProperty(global, name, { value, configurable: true, writable: true });
++  };
++  setGlobal('window', window);
++  setGlobal('document', window.document);
++  setGlobal('navigator', window.navigator);
++  for (const name of [
++    'HTMLElement',
++    'HTMLIFrameElement',
++    'Element',
++    'Node',
++    'Event',
++    'KeyboardEvent',
++    'MouseEvent',
++    'CustomEvent',
++    'Document',
++    'DocumentFragment',
++    'Text',
++    'Comment',
++    'SVGElement',
++    'MutationObserver',
++    'DocumentType',
++  ]) {
++    if (!(name in global)) {
++      setGlobal(name, (window as any)[name]);
++    }
++  }
++  if (!('getComputedStyle' in global)) {
++    setGlobal('getComputedStyle', window.getComputedStyle.bind(window));
++  }
++  setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
++
++  // Requests to the Strapi server go to the real server; AI server and media
++  // file requests go to the test transport.
++  const serverFetch = originalNodeFetch;
++  const routedFetch = async (url: any, init?: any) => {
++    const target = typeof url === 'string' ? url : String(url?.url ?? url);
++    return target.startsWith(backendURL) ? serverFetch(target, init) : transport(target, init);
++  };
++  window.fetch = routedFetch;
++  global.fetch = routedFetch as any;
++  window.strapi = panelBootState(backendURL, bootAnswer);
++
++  return {
++    restore: () => {
++      for (const [name, descriptor] of previous) {
++        if (descriptor) Object.defineProperty(global, name, descriptor);
++        else delete (global as any)[name];
++      }
++      window.close();
++    },
++  };
++};
++
++const serveApp = (runtime: any) =>
++  new Promise<{ server: http.Server; url: string }>((resolve) => {
++    const server = http.createServer(runtime.app.callback()).listen(0, '127.0.0.1', () => {
++      const address = server.address() as AddressInfo;
++      resolve({ server, url: `http://127.0.0.1:${address.port}` });
++    });
++  });
++
++interface AddressInfo {
++  port: number;
++}
++
++const reactAct = async (run: () => Promise<void> | void) => {
++  // eslint-disable-next-line @typescript-eslint/no-var-requires
++  const React = require('react');
++  const act =
++    React.act ??
++    // eslint-disable-next-line @typescript-eslint/no-var-requires
++    require('react-dom/test-utils').act;
++  return act(async () => {
++    await run();
++  });
++};
++
++// Opens a view that depends on AI being available, waits until the panel has
++// settled, and returns what the view saw.
++const openAiView = async (hook: () => boolean) => {
++  // eslint-disable-next-line @typescript-eslint/no-var-requires
++  const React = require('react');
++  // eslint-disable-next-line @typescript-eslint/no-var-requires
++  const ReactDOMClient = require('react-dom/client');
++  const seen: boolean[] = [];
++  const Probe = () => {
++    seen.push(hook());
++    return null;
++  };
++  const container = document.createElement('div');
++  document.body.appendChild(container);
++  const root = ReactDOMClient.createRoot(container);
++  await reactAct(() => {
++    root.render(React.createElement(Probe));
++  });
++  // Give the panel time to ask the server and re-render; stop early once it did.
++  for (let round = 0; round < 40 && seen.length < 2; round += 1) {
++    await reactAct(() => new Promise((resolve) => setTimeout(resolve, 25)));
++  }
++  await reactAct(() => {
++    root.unmount();
++  });
++  container.remove();
++  return seen[seen.length - 1];
++};
++
++describe('Strapi AI production runtime and HTTP contract', () => {
++  const originalEnv = process.env;
++  const originalFetch = global.fetch;
++
++  beforeEach(() => {
++    // Production permission providers hold module-scoped registration state.
++    // Each test starts a fresh application, so it must get fresh modules too.
++    jest.resetModules();
++    jest.clearAllMocks();
++    process.env = {
++      ...originalEnv,
++      STRAPI_AI_URL: 'https://ai.runtime.test',
++      STRAPI_LICENSE: 'runtime-license',
++    };
++  });
++
++  afterEach(() => {
++    process.env = originalEnv;
++    global.fetch = originalFetch;
++    // @ts-expect-error test isolation
++    delete global.strapi;
++  });
++
++  test('test_C1_production_runtime_namespace_fresh_resolve_PRVerify', () => {
++    const StrapiRuntime = unwrapDefault(tryRequire('../../Strapi'));
++    expect(typeof StrapiRuntime).toBe('function');
++    if (typeof StrapiRuntime !== 'function') return;
++
++    const runtime: any = new StrapiRuntime({
++      appDir: process.cwd(),
++      distDir: process.cwd(),
++    });
++    const namespace = runtime.ai;
++    expect(namespace).toBeDefined();
++    if (!namespace) return;
++
++    // The registered value is opaque to the test: an implementation may hand it out as the service or use it
++    // as a factory for the service, so every property read or call on it yields the same value.
++    const registered = (): any => {
++      const value: any = new Proxy(function registeredAdminService() {}, {
++        get: (_target, prop) =>
++          typeof prop !== 'string' || ['then', 'toJSON', 'asymmetricMatch', '$$typeof'].includes(prop)
++            ? undefined
++            : value,
++        apply: () => value,
++        construct: () => value,
++      });
++      return value;
++    };
++    const firstService = registered();
++    const secondService = registered();
++    let current = firstService;
++    const getSpy = jest.spyOn(runtime, 'get').mockImplementation(() => current);
++    const serviceSpy = jest.spyOn(runtime, 'service').mockImplementation(() => current);
++    try {
++      // Compared with === so that a failure never pretty-prints the proxy.
++      expect(namespace.admin === firstService).toBe(true);
++      const firstCalls = getSpy.mock.calls.length + serviceSpy.mock.calls.length;
++      expect(firstCalls).toBeGreaterThan(0);
++      current = secondService;
++      expect(namespace.admin === secondService).toBe(true);
++      expect(getSpy.mock.calls.length + serviceSpy.mock.calls.length).toBeGreaterThan(firstCalls);
++    } finally {
++      getSpy.mockRestore();
++      serviceSpy.mockRestore();
++    }
++  });
++
++  test('test_C2_authenticated_admin_ai_http_returns_data_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++
++    for (const path of ['/admin/ai-token', '/admin/ai-usage', '/admin/ai-feature-config']) {
++      await request(runtime.app.callback()).get(path).expect(401);
++    }
++    expect(runtime.fetchTransport).not.toHaveBeenCalled();
++
++    const token = await request(runtime.app.callback())
++      .get('/admin/ai-token')
++      .set('Authorization', 'Bearer admin')
++      .expect(200);
++    expect(token.body).toEqual({
++      data: { token: 'runtime-token', expiresAt: '2030-01-01T00:00:00Z' },
++    });
++
++    const usage = await request(runtime.app.callback())
++      .get('/admin/ai-usage')
++      .set('Authorization', 'Bearer admin')
++      .expect(200);
++    expect(usage.body.cmsAiCreditsUsed).toBe(42);
++
++    const featureConfig = await request(runtime.app.callback())
++      .get('/admin/ai-feature-config')
++      .set('Authorization', 'Bearer admin')
++      .expect(200);
++    const featureFlags = Object.fromEntries(
++      Object.entries(featureConfig.body.data).map(([key, value]) => [key.toLowerCase(), value])
++    );
++    expect(featureFlags).toEqual({ isaii18nconfigured: true, isaimedialibraryconfigured: true });
++  });
++
++  test('test_C2_config_and_license_disabled_admin_ai_http_404_PRVerify', async () => {
++    for (const mode of [
++      { configEnabled: false, licenseEnabled: true },
++      { configEnabled: true, licenseEnabled: false },
++    ]) {
++      // Both modes initialize a distinct production service registry.
++      jest.resetModules();
++      const runtime = createHttpRuntime(mode);
++      expect(runtime).toBeDefined();
++      if (!runtime) return;
++
++      const statuses = [];
++      for (const path of ['/admin/ai-token', '/admin/ai-usage', '/admin/ai-feature-config']) {
++        const response = await request(runtime.app.callback())
++          .get(path)
++          .set('Authorization', 'Bearer admin');
++        statuses.push(response.status);
++      }
++      expect(statuses).toEqual([404, 404, 404]);
++      expect(runtime.fetchTransport).not.toHaveBeenCalled();
++    }
++  });
++
++  test('test_C3_disabled_plugin_ai_http_endpoints_404_PRVerify', async () => {
++    for (const mode of [
++      { configEnabled: false, licenseEnabled: true },
++      { configEnabled: true, licenseEnabled: false },
++    ]) {
++      // Fresh application registry for each independent disablement mode.
++      jest.resetModules();
++      const runtime = createHttpRuntime(
++        mode,
++        { requireAdminSurface: false }
++      );
++      expect(runtime).toBeDefined();
++      if (!runtime) return;
++  
++      const paths = [
++        '/upload/actions/generate-ai-metadata/latest',
++        '/i18n/ai-localization-jobs/collection-types/api%3A%3Aarticle.article/document-1',
++        '/i18n/ai-localization-jobs/single-types/api%3A%3Aarticle.article',
++      ];
++      const statuses = [];
++      for (const path of paths) {
++        const response = await request(runtime.app.callback())
++          .get(path)
++          .set('Authorization', 'Bearer admin');
++        statuses.push(response.status);
++        // A disabled endpoint serves no AI job data (the fixture job is 'processing').
++        expect(response.text).not.toMatch(/processing|2030-01-01|document-1/);
++      }
++      expect(statuses).toEqual([404, 404, 404]);
++      console.log('PRVERIFY_DISABLED_MODE', "test_C3_disabled_plugin_ai_http_endpoints_404_PRVerify", JSON.stringify(mode));
++    }
++  });
++
++  test('test_C4_disabled_upload_background_does_not_register_cron_PRVerify', async () => {
++    for (const mode of [
++      { configEnabled: false, licenseEnabled: true },
++      { configEnabled: true, licenseEnabled: false },
++    ]) {
++      // Fresh application registry for each independent disablement mode.
++      jest.resetModules();
++      const runtime = createBackgroundRuntime(mode);
++      expect(runtime).toBeDefined();
++      if (!runtime) return;
++  
++      await runtime.runUploadBootstrap();
++      // Whatever background jobs bootstrap registered, running them while AI is
++      // disabled must not touch the AI metadata job records.
++      runtime.dbQuery.mockClear();
++      for (const [jobs] of runtime.cronAdd.mock.calls) {
++        const entries = typeof jobs === 'function' ? [jobs] : Object.values(jobs ?? {});
++        for (const job of entries as any[]) {
++          const task = typeof job === 'function' ? job : job?.task;
++          if (typeof task === 'function') {
++            await task({ strapi: global.strapi });
++          }
++        }
++      }
++      expect(runtime.dbQuery).not.toHaveBeenCalled();
++      console.log('PRVERIFY_DISABLED_MODE', "test_C4_disabled_upload_background_does_not_register_cron_PRVerify", JSON.stringify(mode));
++    }
++  });
++
++  test('test_C4_disabled_i18n_background_does_not_install_middleware_PRVerify', async () => {
++    for (const mode of [
++      { configEnabled: false, licenseEnabled: true },
++      { configEnabled: true, licenseEnabled: false },
++    ]) {
++      // Fresh application registry for each independent disablement mode.
++      jest.resetModules();
++      const runtime = createBackgroundRuntime(mode);
++      expect(runtime).toBeDefined();
++      if (!runtime) return;
++  
++      await runtime.runI18nBootstrap();
++      // Creating or updating a document must not start AI localization while AI is disabled.
++      for (const [middleware] of runtime.documentUse.mock.calls) {
++        for (const action of ['create', 'update']) {
++          try {
++            await middleware(
++              {
++                action,
++                contentType: { uid: 'api::article.article' },
++                params: { documentId: 'document-1' },
++              },
++              async () => ({ documentId: 'document-1', locale: 'en' })
++            );
++          } catch (error) {
++            // unrelated middleware may need a fuller context than this fixture
++          }
++        }
++      }
++      expect(runtime.generateDocumentLocalizations).not.toHaveBeenCalled();
++      console.log('PRVERIFY_DISABLED_MODE', "test_C4_disabled_i18n_background_does_not_install_middleware_PRVerify", JSON.stringify(mode));
++    }
++  });
++
++  test('test_C5_admin_ai_service_refuses_ai_calls_while_disabled_PRVerify', async () => {
++    for (const disable of [
++      (mode: RuntimeMode) => {
++        mode.licenseEnabled = false;
++      },
++      (mode: RuntimeMode) => {
++        mode.configEnabled = false;
++      },
++    ]) {
++      jest.resetModules();
++      const mode = { configEnabled: true, licenseEnabled: true };
++      const runtime = createHttpRuntime(mode);
++      expect(runtime).toBeDefined();
++      if (!runtime) return;
++
++      const admin = runtime.strapi.ai.admin;
++      expect(admin.isEnabled()).toBe(true);
++
++      // A token is obtained (and may be kept) while AI is enabled.
++      const token = await request(runtime.app.callback())
++        .get('/admin/ai-token')
++        .set('Authorization', 'Bearer admin')
++        .expect(200);
++      expect(token.body.data.token).toBe('runtime-token');
++
++      disable(mode);
++      runtime.fetchTransport.mockClear();
++
++      expect(runtime.strapi.ai.admin.isEnabled()).toBe(false);
++      await expect(runtime.strapi.ai.admin.getAiToken()).rejects.toBeDefined();
++      await expect(runtime.strapi.ai.admin.getAiUsage()).rejects.toBeDefined();
++      expect(runtime.fetchTransport).not.toHaveBeenCalled();
++
++      const current = runtime.strapi.ai.admin;
++      const readFeatureConfig = current.getAiFeatureConfig ?? current.getAIFeatureConfig;
++      const featureConfig = await readFeatureConfig.call(current);
++      expect(lowerKeys(featureConfig)).toEqual({
++        isaii18nconfigured: false,
++        isaimedialibraryconfigured: false,
++      });
++    }
++  });
++
++  test('test_C6_ai_endpoints_follow_runtime_license_and_config_changes_PRVerify', async () => {
++    const mode = { configEnabled: true, licenseEnabled: true };
++    const runtime = createHttpRuntime(mode);
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const get = (path: string) =>
++      request(runtime.app.callback()).get(path).set('Authorization', 'Bearer admin');
++
++    expect((await get('/admin/ai-feature-config')).status).toBe(200);
++    expect((await get('/upload/actions/generate-ai-metadata/latest')).status).toBe(200);
++
++    // The license loses the AI feature while the server is running.
++    mode.licenseEnabled = false;
++    runtime.fetchTransport.mockClear();
++    const disabledStatuses = [];
++    for (const path of [
++      '/admin/ai-token',
++      '/admin/ai-usage',
++      '/admin/ai-feature-config',
++      '/upload/actions/generate-ai-metadata/latest',
++      '/i18n/ai-localization-jobs/single-types/api%3A%3Aarticle.article',
++    ]) {
++      disabledStatuses.push((await get(path)).status);
++    }
++    expect(disabledStatuses).toEqual([404, 404, 404, 404, 404]);
++    expect(runtime.fetchTransport).not.toHaveBeenCalled();
++
++    // The feature comes back: no restart needed.
++    mode.licenseEnabled = true;
++    const usage = await get('/admin/ai-usage');
++    expect(usage.status).toBe(200);
++    expect(usage.body.cmsAiCreditsUsed).toBe(42);
++    const latest = await get('/upload/actions/generate-ai-metadata/latest');
++    expect(latest.status).toBe(200);
++    expect(latest.body.id).toBe(7);
++
++    // Turning AI off by configuration is also picked up per request.
++    mode.configEnabled = false;
++    expect((await get('/admin/ai-token')).status).toBe(404);
++  });
++
++  test('test_C7_plugin_ai_job_endpoints_404_when_plugin_ai_setting_off_PRVerify', async () => {
++    const runtime = createHttpRuntime(
++      { configEnabled: true, licenseEnabled: true },
++      { requireAdminSurface: false }
++    );
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const get = (path: string) =>
++      request(runtime.app.callback()).get(path).set('Authorization', 'Bearer admin');
++    const uploadSettings = runtime.pluginServices.upload.upload.getSettings;
++    const i18nSettings = runtime.pluginServices.i18n.settings.getSettings;
++    const uploadLatest = '/upload/actions/generate-ai-metadata/latest';
++    const i18nPaths = [
++      '/i18n/ai-localization-jobs/collection-types/api%3A%3Aarticle.article/document-1',
++      '/i18n/ai-localization-jobs/single-types/api%3A%3Aarticle.article',
++    ];
++
++    // Media Library AI metadata turned off: no job data is served.
++    uploadSettings.mockResolvedValue({ aiMetadata: false });
++    const uploadOff = await get(uploadLatest);
++    expect(uploadOff.status).toBe(404);
++    expect(uploadOff.text).not.toMatch(/processing|2030-01-01/);
++
++    // An unset Media Library setting counts as on.
++    uploadSettings.mockResolvedValue({});
++    const uploadUnset = await get(uploadLatest);
++    expect(uploadUnset.status).toBe(200);
++    expect(uploadUnset.body.id).toBe(7);
++
++    // i18n AI localizations turned off, or never turned on.
++    for (const settings of [{ aiLocalizations: false }, {}]) {
++      i18nSettings.mockResolvedValue(settings);
++      for (const path of i18nPaths) {
++        const response = await get(path);
++        expect(response.status).toBe(404);
++        expect(response.text).not.toMatch(/processing|document-1/);
++      }
++    }
++  });
++
++  test('test_C8_ai_feature_config_matches_plugin_ai_settings_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const uploadSettings = runtime.pluginServices.upload.upload.getSettings;
++    const i18nSettings = runtime.pluginServices.i18n.settings.getSettings;
++    const readFlags = async () => {
++      const response = await request(runtime.app.callback())
++        .get('/admin/ai-feature-config')
++        .set('Authorization', 'Bearer admin')
++        .expect(200);
++      return lowerKeys(response.body.data);
++    };
++
++    uploadSettings.mockResolvedValue({});
++    i18nSettings.mockResolvedValue({ aiLocalizations: true });
++    expect(await readFlags()).toEqual({ isaii18nconfigured: true, isaimedialibraryconfigured: true });
++
++    uploadSettings.mockResolvedValue({ aiMetadata: false });
++    i18nSettings.mockResolvedValue({});
++    expect(await readFlags()).toEqual({ isaii18nconfigured: false, isaimedialibraryconfigured: false });
++
++    uploadSettings.mockResolvedValue({ aiMetadata: true });
++    i18nSettings.mockResolvedValue({ aiLocalizations: false });
++    expect(await readFlags()).toEqual({ isaii18nconfigured: false, isaimedialibraryconfigured: true });
++  });
++
++  test('test_C9_upload_ai_job_cleanup_follows_runtime_ai_state_PRVerify', async () => {
++    // AI disabled at startup, enabled later: the cleanup runs on later runs.
++    jest.resetModules();
++    const lateMode = { configEnabled: true, licenseEnabled: false };
++    const late = createBackgroundRuntime(lateMode);
++    expect(late).toBeDefined();
++    if (!late) return;
++    await late.runUploadBootstrap();
++    late.dbQuery.mockClear();
++    await runRegisteredCronTasks(late.cronAdd);
++    expect(late.dbQuery).not.toHaveBeenCalled();
++    lateMode.licenseEnabled = true;
++    await runRegisteredCronTasks(late.cronAdd);
++    expect(late.dbQuery).toHaveBeenCalled();
++
++    // AI enabled at startup, disabled later: later runs do nothing.
++    for (const disable of [
++      (mode: RuntimeMode) => {
++        mode.licenseEnabled = false;
++      },
++      (mode: RuntimeMode) => {
++        mode.configEnabled = false;
++      },
++    ]) {
++      jest.resetModules();
++      const mode = { configEnabled: true, licenseEnabled: true };
++      const runtime = createBackgroundRuntime(mode);
++      expect(runtime).toBeDefined();
++      if (!runtime) return;
++      await runtime.runUploadBootstrap();
++      expect(runtime.cronAdd).toHaveBeenCalled();
++      disable(mode);
++      runtime.dbQuery.mockClear();
++      await runRegisteredCronTasks(runtime.cronAdd);
++      expect(runtime.dbQuery).not.toHaveBeenCalled();
++    }
++  });
++
++  test('test_P3_i18n_ai_localization_follows_runtime_ai_state_PRVerify', async () => {
++    // AI disabled at startup, enabled later: new documents get localized.
++    jest.resetModules();
++    const lateMode = { configEnabled: true, licenseEnabled: false };
++    const late = createBackgroundRuntime(lateMode);
++    expect(late).toBeDefined();
++    if (!late) return;
++    await late.runI18nBootstrap();
++    await runDocumentMiddlewares(late.documentUse, 'create');
++    expect(late.generateDocumentLocalizations).not.toHaveBeenCalled();
++    lateMode.licenseEnabled = true;
++    await runDocumentMiddlewares(late.documentUse, 'create');
++    expect(late.generateDocumentLocalizations).toHaveBeenCalledTimes(1);
++
++    // AI enabled at startup, disabled later: updates are not localized.
++    jest.resetModules();
++    const mode = { configEnabled: true, licenseEnabled: true };
++    const runtime = createBackgroundRuntime(mode);
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    await runtime.runI18nBootstrap();
++    mode.licenseEnabled = false;
++    await runDocumentMiddlewares(runtime.documentUse, 'update');
++    expect(runtime.generateDocumentLocalizations).not.toHaveBeenCalled();
++  });
++
++  test('test_C10_ai_token_reuse_is_per_admin_shared_in_flight_and_skips_failures_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++
++    let issued = 0;
++    let nextFailure = false;
++    let nextExpiresAt = '2030-01-01T00:00:00Z';
++    let release: () => void = () => {};
++    let gate: Promise<void> | undefined = new Promise<void>((resolve) => {
++      release = resolve;
++    });
++    const tokenServer = jest.fn(async (url: string) => {
++      if (!url.endsWith('/auth/getAiJWT')) {
++        throw new Error(`Unexpected external AI request: ${url}`);
++      }
++      if (gate) {
++        await gate;
++      }
++      if (nextFailure) {
++        nextFailure = false;
++        return {
++          ok: false,
++          status: 503,
++          statusText: 'Service Unavailable',
++          text: async () => JSON.stringify({ error: 'busy' }),
++          json: async () => ({ error: 'busy' }),
++        };
++      }
++      issued += 1;
++      const jwt = `token-${issued}`;
++      const expiresAt = nextExpiresAt;
++      return { ok: true, status: 200, json: async () => ({ jwt, expiresAt }) };
++    });
++    global.fetch = tokenServer as any;
++    const admin = runtime.strapi.ai.admin;
++    const asUser = (user: typeof adminUser) =>
++      requestCtx.run({ state: { user } } as any, () => admin.getAiToken() as any) as any;
++    const httpToken = (bearer: string) =>
++      request(runtime.app.callback()).get('/admin/ai-token').set('Authorization', bearer);
++
++    // Two concurrent requests for the same admin share one AI server request.
++    const pending = Promise.all([asUser(adminUser), asUser(adminUser)]);
++    setTimeout(() => release(), 50);
++    const [first, second] = await pending;
++    gate = undefined;
++    expect(tokenServer).toHaveBeenCalledTimes(1);
++    expect(first.token).toBe('token-1');
++    expect(second.token).toBe('token-1');
++
++    // Still valid for the same admin: reused, no new AI server request.
++    const reused = await httpToken('Bearer admin').expect(200);
++    expect(reused.body.data.token).toBe('token-1');
++    expect(tokenServer).toHaveBeenCalledTimes(1);
++
++    // Another admin never gets the first admin's token. This one expires in one minute.
++    nextExpiresAt = new Date(Date.now() + 60 * 1000).toISOString();
++    const other = await httpToken('Bearer admin2').expect(200);
++    expect(other.body.data.token).toBe('token-2');
++    expect(tokenServer).toHaveBeenCalledTimes(2);
++
++    // A token that expires within two minutes is replaced.
++    nextExpiresAt = '2030-01-01T00:00:00Z';
++    const refreshed = await httpToken('Bearer admin2').expect(200);
++    expect(refreshed.body.data.token).toBe('token-3');
++    expect(tokenServer).toHaveBeenCalledTimes(3);
++
++    // A failed AI server request is reported and not remembered.
++    nextFailure = true;
++    await httpToken('Bearer admin3').expect(500);
++    expect(tokenServer).toHaveBeenCalledTimes(4);
++    const retried = await httpToken('Bearer admin3').expect(200);
++    expect(retried.body.data.token).toBe('token-4');
++    expect(tokenServer).toHaveBeenCalledTimes(5);
++  });
++
++  test('test_R5_1a_token_reply_arriving_after_ai_turned_off_is_discarded_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const get = (path: string) =>
++      request(runtime.app.callback()).get(path).set('Authorization', 'Bearer admin');
++    const admin = runtime.strapi.ai.admin;
++
++    // HTTP request begun while AI was on; the license loses the AI feature before the reply arrives.
++    const httpGate = aiServer.hold('token');
++    const pendingHttp = startRequest(get('/admin/ai-token'));
++    await aiServer.started('token');
++    runtime.mode.licenseEnabled = false;
++    httpGate.release();
++    const httpReply = await pendingHttp;
++    expect(httpReply.status).toBe(404);
++    expect(httpReply.body.data ?? null).toBeNull();
++    expect(aiServer.calls('token')).toBe(1);
++
++    // Service call; AI is turned off by configuration while the token is being requested.
++    runtime.mode.licenseEnabled = true;
++    const serviceGate = aiServer.hold('token');
++    const serviceOutcome = requestCtx
++      .run({ state: { user: adminUser } } as any, () => admin.getAiToken())
++      .then(
++        () => 'resolved',
++        () => 'rejected'
++      );
++    await aiServer.started('token');
++    runtime.mode.configEnabled = false;
++    serviceGate.release();
++    expect(await serviceOutcome).toBe('rejected');
++    expect(aiServer.calls('token')).toBe(2);
++
++    // AI is on again: none of the two replies is used, the AI server is asked again.
++    runtime.mode.configEnabled = true;
++    const fresh = await get('/admin/ai-token');
++    expect(fresh.status).toBe(200);
++    expect(fresh.body.data.token).toBe('token-3');
++    expect(aiServer.calls('token')).toBe(3);
++  });
++
++  test('test_R5_1b_usage_reply_arriving_after_ai_turned_off_is_not_served_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const get = (path: string) =>
++      request(runtime.app.callback()).get(path).set('Authorization', 'Bearer admin');
++    const admin = runtime.strapi.ai.admin;
++
++    const httpGate = aiServer.hold('usage');
++    const pendingHttp = startRequest(get('/admin/ai-usage'));
++    await aiServer.started('usage');
++    runtime.mode.licenseEnabled = false;
++    httpGate.release();
++    const httpReply = await pendingHttp;
++    expect(httpReply.status).toBe(404);
++    expect(httpReply.body.cmsAiCreditsUsed).toBeUndefined();
++    expect(httpReply.body.subscription).toBeUndefined();
++    expect(aiServer.calls('usage')).toBe(1);
++
++    runtime.mode.licenseEnabled = true;
++    const serviceGate = aiServer.hold('usage');
++    const serviceOutcome = admin.getAiUsage().then(
++      () => 'resolved',
++      () => 'rejected'
++    );
++    await aiServer.started('usage');
++    runtime.mode.configEnabled = false;
++    serviceGate.release();
++    expect(await serviceOutcome).toBe('rejected');
++    expect(aiServer.calls('usage')).toBe(2);
++
++    // AI is on again: usage data is served again.
++    runtime.mode.configEnabled = true;
++    const usage = await get('/admin/ai-usage');
++    expect(usage.status).toBe(200);
++    expect(usage.body.cmsAiCreditsUsed).toBe(42);
++  });
++
++  test('test_R5_1c_feature_config_finishing_after_ai_turned_off_reports_off_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const i18nSettings = runtime.pluginServices.i18n.settings.getSettings;
++    const get = (path: string) =>
++      request(runtime.app.callback()).get(path).set('Authorization', 'Bearer admin');
++    const admin = runtime.strapi.ai.admin;
++    const OFF = { isaii18nconfigured: false, isaimedialibraryconfigured: false };
++    const ON = { isaii18nconfigured: true, isaimedialibraryconfigured: true };
++
++    // HTTP request: the license loses the AI feature while the plugin settings are being read.
++    let started = createGate();
++    let settingsGate = createGate();
++    i18nSettings.mockImplementationOnce(async () => {
++      started.release();
++      await settingsGate.promise;
++      return { aiLocalizations: true };
++    });
++    const pendingHttp = startRequest(get('/admin/ai-feature-config'));
++    await started.promise;
++    runtime.mode.licenseEnabled = false;
++    settingsGate.release();
++    const httpReply = await pendingHttp;
++    expect(httpReply.status).toBe(404);
++    expect(httpReply.body.data ?? null).toBeNull();
++
++    // Service call: AI is turned off by configuration during the read.
++    runtime.mode.licenseEnabled = true;
++    started = createGate();
++    settingsGate = createGate();
++    i18nSettings.mockImplementationOnce(async () => {
++      started.release();
++      await settingsGate.promise;
++      return { aiLocalizations: true };
++    });
++    const featureConfig = admin.getAiFeatureConfig();
++    await started.promise;
++    runtime.mode.configEnabled = false;
++    settingsGate.release();
++    expect(lowerKeys(await featureConfig)).toEqual(OFF);
++
++    // AI is on again: the flags follow the plugin settings again.
++    runtime.mode.configEnabled = true;
++    const onAgain = await get('/admin/ai-feature-config');
++    expect(onAgain.status).toBe(200);
++    expect(lowerKeys(onAgain.body.data)).toEqual(ON);
++  });
++
++  test('test_R5_1d_media_metadata_job_running_when_ai_turned_off_fails_without_writing_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true }, { files: IMAGE_FILES });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const get = (path: string) =>
++      request(runtime.app.callback()).get(path).set('Authorization', 'Bearer admin');
++    const latest = '/upload/actions/generate-ai-metadata/latest';
++
++    const metadataGate = aiServer.hold('metadata');
++    const started = await request(runtime.app.callback())
++      .post('/upload/actions/generate-ai-metadata')
++      .set('Authorization', 'Bearer admin');
++    expect(started.status).toBe(200);
++    // The job is running and waiting for the AI server.
++    await aiServer.started('metadata');
++    expect(runtime.uploadJobStore.get(7)?.status).toBe('processing');
++
++    // AI is turned off while the job runs; the reply arrives afterwards.
++    runtime.mode.licenseEnabled = false;
++    metadataGate.release();
++    await waitFor(() => runtime.uploadJobStore.get(7)?.status !== 'processing');
++
++    // Back on, so that the job endpoint serves the job record again.
++    runtime.mode.licenseEnabled = true;
++    const job = await get(latest);
++    expect(job.status).toBe(200);
++    expect(job.body.status).toBe('failed');
++    expect(runtime.updateFileInfo).not.toHaveBeenCalled();
++    expect(aiServer.calls('metadata')).toBe(1);
++  });
++
++  test('test_R5_1e_document_localization_running_when_ai_turned_off_fails_without_writing_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const get = (path: string) =>
++      request(runtime.app.callback()).get(path).set('Authorization', 'Bearer admin');
++    const aiLocalizations = runtime.pluginServices.i18n['ai-localizations'];
++    const jobPath = '/i18n/ai-localization-jobs/collection-types/api%3A%3Aarticle.article/document-1';
++
++    // Localizations run in the background after a document is created or updated.
++    aiLocalizations.setupMiddleware();
++    const generate = aiLocalizations.generateDocumentLocalizations.bind(aiLocalizations);
++    const backgroundWork: Promise<unknown>[] = [];
++    aiLocalizations.generateDocumentLocalizations = jest.fn((args: unknown) => {
++      const work = generate(args);
++      backgroundWork.push(work);
++      return work;
++    });
++    const document = { documentId: 'document-1', locale: 'en', title: 'Hello', isFeatured: true };
++
++    const localizationsGate = aiServer.hold('localizations');
++    await runDocumentAction(runtime.documentUse, 'create', document);
++    await aiServer.started('localizations');
++    expect(runtime.i18nJobStore.get(8)?.status).toBe('processing');
++
++    // AI is turned off while the AI server is answering; the reply arrives afterwards.
++    runtime.mode.licenseEnabled = false;
++    localizationsGate.release();
++    await Promise.all(backgroundWork.map((work) => work.catch(() => undefined)));
++
++    // Back on, so that the job endpoint serves the job record again.
++    runtime.mode.licenseEnabled = true;
++    const job = await get(jobPath);
++    expect(job.status).toBe(200);
++    expect(job.body.data.status).toBe('failed');
++    expect(runtime.documentUpdate).not.toHaveBeenCalled();
++    expect(aiServer.calls('localizations')).toBe(1);
++  });
++
++  test('test_R5_2a_tokens_obtained_before_ai_was_off_are_not_reused_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const tokenFor = (bearer: string) =>
++      request(runtime.app.callback()).get('/admin/ai-token').set('Authorization', bearer);
++
++    // Two admins each obtain a token while AI is on.
++    const first = await tokenFor('Bearer admin');
++    expect(first.body.data.token).toBe('token-1');
++    const second = await tokenFor('Bearer admin2');
++    expect(second.body.data.token).toBe('token-2');
++
++    // AI is turned off; one request observes it.
++    runtime.mode.licenseEnabled = false;
++    const off = await tokenFor('Bearer admin');
++    expect(off.status).toBe(404);
++
++    // AI is on again: neither admin gets the token from before, for both the AI server is asked again.
++    runtime.mode.licenseEnabled = true;
++    const again = await tokenFor('Bearer admin');
++    expect(again.status).toBe(200);
++    expect(again.body.data.token).toBe('token-3');
++    const other = await tokenFor('Bearer admin2');
++    expect(other.status).toBe(200);
++    expect(other.body.data.token).toBe('token-4');
++    expect(aiServer.calls('token')).toBe(4);
++
++    // From then on tokens are reused again.
++    const reused = await tokenFor('Bearer admin');
++    expect(reused.body.data.token).toBe('token-3');
++    expect(aiServer.calls('token')).toBe(4);
++  });
++
++  test('test_R5_2b_ai_off_seen_by_a_plugin_endpoint_or_service_call_discards_tokens_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const tokenFor = (bearer: string) =>
++      request(runtime.app.callback()).get('/admin/ai-token').set('Authorization', bearer);
++    const admin = runtime.strapi.ai.admin;
++    const first = await tokenFor('Bearer admin');
++    expect(first.body.data.token).toBe('token-1');
++
++    // AI is turned off by configuration; only a plugin job endpoint observes it.
++    runtime.mode.configEnabled = false;
++    const latest = await request(runtime.app.callback())
++      .get('/upload/actions/generate-ai-metadata/latest')
++      .set('Authorization', 'Bearer admin');
++    expect(latest.status).toBe(404);
++    runtime.mode.configEnabled = true;
++    const afterPlugin = await tokenFor('Bearer admin');
++    expect(afterPlugin.body.data.token).toBe('token-2');
++
++    // AI is turned off again; only a service call observes it.
++    runtime.mode.licenseEnabled = false;
++    await expect(admin.getAiUsage()).rejects.toBeDefined();
++    runtime.mode.licenseEnabled = true;
++    const afterService = await tokenFor('Bearer admin');
++    expect(afterService.body.data.token).toBe('token-3');
++    expect(aiServer.calls('token')).toBe(3);
++  });
++
++  test('test_R5_2c_token_requested_just_before_ai_went_off_is_not_reused_afterwards_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const tokenFor = (bearer: string) =>
++      request(runtime.app.callback()).get('/admin/ai-token').set('Authorization', bearer);
++
++    // One admin already holds a token.
++    const held = await tokenFor('Bearer admin2');
++    expect(held.body.data.token).toBe('token-1');
++
++    // Another admin's token request is still in progress when AI is turned off.
++    const gate = aiServer.hold('token');
++    const pending = startRequest(tokenFor('Bearer admin3'));
++    await aiServer.started('token');
++    runtime.mode.licenseEnabled = false;
++    gate.release();
++    const pendingReply = await pending;
++    expect(pendingReply.status).toBe(404);
++
++    // AI is on again: both admins' next requests go to the AI server; the held reply is not used.
++    runtime.mode.licenseEnabled = true;
++    const third = await tokenFor('Bearer admin3');
++    expect(third.status).toBe(200);
++    expect(third.body.data.token).toBe('token-3');
++    const second = await tokenFor('Bearer admin2');
++    expect(second.status).toBe(200);
++    expect(second.body.data.token).toBe('token-4');
++
++    // Sharing in-flight requests works again too: one AI server request for two concurrent requests.
++    const shared = await Promise.all([tokenFor('Bearer admin'), tokenFor('Bearer admin')]);
++    expect(shared.map((response) => response.status)).toEqual([200, 200]);
++    expect(shared.map((response) => response.body.data.token)).toEqual(['token-5', 'token-5']);
++    expect(aiServer.calls('token')).toBe(5);
++  });
++
++  test('test_R5_3a_ai_server_failure_for_usage_is_an_internal_error_without_data_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const getUsage = () =>
++      request(runtime.app.callback()).get('/admin/ai-usage').set('Authorization', 'Bearer admin');
++    const INTERNAL_ERROR = { status: 500, name: 'InternalServerError' };
++
++    // The AI server rejects the request.
++    aiServer.fail('usage');
++    const rejected = await getUsage();
++    expect(rejected.status).toBe(500);
++    expect(rejected.body.error).toEqual(expect.objectContaining(INTERNAL_ERROR));
++    expect(rejected.body.cmsAiCreditsUsed).toBeUndefined();
++    expect(rejected.body.subscription).toBeUndefined();
++
++    // The AI server cannot be reached.
++    const unreachable = jest.fn(async () => {
++      throw new TypeError('fetch failed');
++    });
++    global.fetch = unreachable as any;
++    const networkFailure = await getUsage();
++    expect(networkFailure.status).toBe(500);
++    expect(networkFailure.body.error).toEqual(expect.objectContaining(INTERNAL_ERROR));
++    expect(unreachable).toHaveBeenCalledTimes(1);
++
++    // Nothing was kept from the failed attempts: once the AI server answers, its data is served.
++    global.fetch = aiServer.transport as any;
++    aiServer.fail('usage', false);
++    const recovered = await getUsage();
++    expect(recovered.status).toBe(200);
++    expect(recovered.body.cmsAiCreditsUsed).toBe(42);
++  });
++
++  test('test_R5_3b_shared_token_request_failure_reaches_every_sharer_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const admin = runtime.strapi.ai.admin;
++    const httpToken = () =>
++      request(runtime.app.callback()).get('/admin/ai-token').set('Authorization', 'Bearer admin');
++    const asUser = (user: typeof adminUser) =>
++      requestCtx
++        .run({ state: { user } } as any, () => admin.getAiToken())
++        .then(
++          () => 'resolved',
++          () => 'rejected'
++        ) as Promise<string>;
++
++    // Two HTTP requests sharing one failing AI server request: the second one
++    // arrives while the first is still waiting for the AI server.
++    aiServer.fail('token');
++    const gate = aiServer.hold('token');
++    const firstRequest = startRequest(httpToken());
++    await aiServer.started('token');
++    const secondRequest = startRequest(httpToken());
++    await new Promise((resolve) => setTimeout(resolve, 200));
++    gate.release();
++    const httpReplies = await Promise.all([firstRequest, secondRequest]);
++    expect(httpReplies.map((response) => response.status)).toEqual([500, 500]);
++    expect(httpReplies.every((response) => (response.body.data ?? null) === null)).toBe(true);
++    expect(aiServer.calls('token')).toBe(1);
++
++    // Two service calls sharing one failing AI server request.
++    const outcomes = await Promise.all([asUser(secondAdminUser), asUser(secondAdminUser)]);
++    expect(outcomes).toEqual(['rejected', 'rejected']);
++    expect(aiServer.calls('token')).toBe(2);
++
++    // Nothing was kept from the failed attempts.
++    aiServer.fail('token', false);
++    const recovered = await httpToken();
++    expect(recovered.status).toBe(200);
++    expect(recovered.body.data.token).toBe('token-3');
++  });
++
++  test('test_R5_3c_media_metadata_job_fails_cleanly_when_ai_server_fails_PRVerify', async () => {
++    const runtime = createHttpRuntime(
++      { configEnabled: true, licenseEnabled: true },
++      { files: IMAGE_FILES }
++    );
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const startJob = () =>
++      request(runtime.app.callback())
++        .post('/upload/actions/generate-ai-metadata')
++        .set('Authorization', 'Bearer admin');
++    const latestJob = async () => {
++      const response = await request(runtime.app.callback())
++        .get('/upload/actions/generate-ai-metadata/latest')
++        .set('Authorization', 'Bearer admin');
++      expect(response.status).toBe(200);
++      return response.body;
++    };
++
++    // The AI server rejects the metadata request.
++    aiServer.fail('metadata');
++    expect((await startJob()).status).toBe(200);
++    await waitFor(() => runtime.uploadJobStore.get(7)?.status !== 'processing');
++    const failed = await latestJob();
++    expect(failed.status).toBe('failed');
++    expect(runtime.updateFileInfo).not.toHaveBeenCalled();
++
++    // The next job, with the AI server answering, completes and writes the metadata.
++    aiServer.fail('metadata', false);
++    expect((await startJob()).status).toBe(200);
++    await waitFor(() => runtime.uploadJobStore.get(7)?.status !== 'processing');
++    const completed = await latestJob();
++    expect(completed.status).toBe('completed');
++    expect(runtime.updateFileInfo).toHaveBeenCalledTimes(2);
++    expect(runtime.updateFileInfo).toHaveBeenCalledWith(
++      11,
++      expect.objectContaining({ alternativeText: 'first image', caption: 'first caption' }),
++      expect.anything()
++    );
++  });
++
++  test('test_R5_3d_document_localization_fails_cleanly_when_ai_server_fails_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const aiServer = createAiServer();
++    global.fetch = aiServer.transport as any;
++    const aiLocalizations = runtime.pluginServices.i18n['ai-localizations'];
++    const jobStatus = async () => {
++      const response = await request(runtime.app.callback())
++        .get('/i18n/ai-localization-jobs/collection-types/api%3A%3Aarticle.article/document-1')
++        .set('Authorization', 'Bearer admin');
++      expect(response.status).toBe(200);
++      return response.body.data.status;
++    };
++    aiLocalizations.setupMiddleware();
++    const generate = aiLocalizations.generateDocumentLocalizations.bind(aiLocalizations);
++    const backgroundWork: Promise<unknown>[] = [];
++    aiLocalizations.generateDocumentLocalizations = jest.fn((args: unknown) => {
++      const work = generate(args);
++      backgroundWork.push(work);
++      return work;
++    });
++    const document = { documentId: 'document-1', locale: 'en', title: 'Hello', isFeatured: true };
++    const settle = async () => {
++      await waitFor(() => backgroundWork.length > 0);
++      await Promise.all(backgroundWork.splice(0).map((work) => work.catch(() => undefined)));
++    };
++
++    // The AI server rejects the localization request.
++    aiServer.fail('localizations');
++    await runDocumentAction(runtime.documentUse, 'create', document);
++    await settle();
++    expect(await jobStatus()).toBe('failed');
++    expect(runtime.documentUpdate).not.toHaveBeenCalled();
++
++    // The next document update, with the AI server answering, completes and writes the localization.
++    aiServer.fail('localizations', false);
++    await runDocumentAction(runtime.documentUse, 'update', document);
++    await settle();
++    expect(await jobStatus()).toBe('completed');
++    expect(runtime.documentUpdate).toHaveBeenCalledTimes(1);
++    expect(runtime.documentUpdate).toHaveBeenCalledWith(
++      expect.objectContaining({ documentId: 'document-1', locale: 'fr', data: expect.objectContaining({ title: 'Bonjour' }) })
++    );
++  });
++
++  test('test_R5_4a_project_type_reports_live_ai_state_on_every_request_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const projectType = () => request(runtime.app.callback()).get('/admin/project-type');
++    const hasCmsAi = (features: unknown) =>
++      Array.isArray(features) && features.some((feature: any) => feature?.name === 'cms-ai');
++
++    const on = await projectType();
++    expect(on.status).toBe(200);
++    expect(on.body.data.ai).toEqual({ enabled: true });
++    expect(on.body.data.isEE).toBe(true);
++    expect(typeof on.body.data.isTrial).toBe('boolean');
++    expect(hasCmsAi(on.body.data.features)).toBe(true);
++    expect(on.body.data.flags).toBeDefined();
++    expect(on.body.data.type).toBeDefined();
++
++    // The license loses the AI feature while the server runs.
++    runtime.mode.licenseEnabled = false;
++    const licenseOff = await projectType();
++    expect(licenseOff.body.data.ai).toEqual({ enabled: false });
++    expect(hasCmsAi(licenseOff.body.data.features)).toBe(false);
++
++    // AI turned off by configuration.
++    runtime.mode.licenseEnabled = true;
++    runtime.mode.configEnabled = false;
++    const configOff = await projectType();
++    expect(configOff.body.data.ai).toEqual({ enabled: false });
++
++    // And on again.
++    runtime.mode.configEnabled = true;
++    const backOn = await projectType();
++    expect(backOn.body.data.ai).toEqual({ enabled: true });
++  });
++
++  test('test_R5_4b_panel_ai_availability_follows_the_server_when_ai_is_turned_off_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const hook = loadAvailabilityHook();
++    expect(typeof hook).toBe('function');
++    if (typeof hook !== 'function') return;
++
++    const served = await serveApp(runtime);
++    const aiServer = createAiServer();
++    // The panel loaded while the server reported AI as available.
++    const panel = installPanelDom(served.url, { isEE: true, features: ['cms-ai'], aiEnabled: true }, aiServer.transport);
++    try {
++      expect(await openAiView(hook)).toBe(true);
++
++      // The license loses the AI feature; a view opened afterwards shows AI as unavailable.
++      runtime.mode.licenseEnabled = false;
++      expect(await openAiView(hook)).toBe(false);
++
++      // AI turned off by configuration.
++      runtime.mode.licenseEnabled = true;
++      runtime.mode.configEnabled = false;
++      expect(await openAiView(hook)).toBe(false);
++
++      // And on again.
++      runtime.mode.configEnabled = true;
++      expect(await openAiView(hook)).toBe(true);
++    } finally {
++      panel.restore();
++      served.server.close();
++    }
++  });
++
++  test('test_R5_4c_panel_ai_availability_follows_the_server_when_ai_is_turned_on_PRVerify', async () => {
++    const runtime = createHttpRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++    const hook = loadAvailabilityHook();
++    expect(typeof hook).toBe('function');
++    if (typeof hook !== 'function') return;
++
++    runtime.mode.licenseEnabled = false;
++    const served = await serveApp(runtime);
++    const aiServer = createAiServer();
++    // The panel loaded while the server reported AI as unavailable.
++    const panel = installPanelDom(served.url, { isEE: true, features: [], aiEnabled: false }, aiServer.transport);
++    try {
++      expect(await openAiView(hook)).toBe(false);
++
++      // The license gets the AI feature; a view opened afterwards shows AI as available.
++      runtime.mode.licenseEnabled = true;
++      expect(await openAiView(hook)).toBe(true);
++
++      // Turned off by configuration and on again.
++      runtime.mode.configEnabled = false;
++      expect(await openAiView(hook)).toBe(false);
++      runtime.mode.configEnabled = true;
++      expect(await openAiView(hook)).toBe(true);
++    } finally {
++      panel.restore();
++      served.server.close();
++    }
++  });
++
++  test('test_P1_enabled_plugin_ai_http_endpoints_use_service_path_PRVerify', async () => {
++    const runtime = createHttpRuntime(
++      { configEnabled: true, licenseEnabled: true },
++      { requireAdminSurface: false }
++    );
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++
++    const upload = await request(runtime.app.callback())
++      .get('/upload/actions/generate-ai-metadata/latest')
++      .set('Authorization', 'Bearer admin')
++      .expect(200);
++    expect(upload.body.id).toBe(7);
++
++    const i18n = await request(runtime.app.callback())
++      .get('/i18n/ai-localization-jobs/collection-types/api%3A%3Aarticle.article/document-1')
++      .set('Authorization', 'Bearer admin')
++      .expect(200);
++    expect(i18n.body.data.documentId).toBe('document-1');
++    const single = await request(runtime.app.callback())
++      .get('/i18n/ai-localization-jobs/single-types/api%3A%3Aarticle.article')
++      .set('Authorization', 'Bearer admin')
++      .expect(200);
++    expect(single.body.data.id).toBe(8);
++    expect(runtime.pluginServices.i18n['ai-localization-jobs'].getJobByContentType).toHaveBeenCalledTimes(1);
++    expect(runtime.pluginServices.upload.aiMetadataJobs.getLatestActiveJob).toHaveBeenCalledTimes(1);
++    expect(
++      runtime.pluginServices.i18n['ai-localization-jobs'].getJobByDocument
++    ).toHaveBeenCalledTimes(1);
++  });
++
++  test('test_P1_enabled_background_registers_once_PRVerify', async () => {
++    const runtime = createBackgroundRuntime({ configEnabled: true, licenseEnabled: true });
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++
++    await runtime.runUploadBootstrap();
++    await runtime.runI18nBootstrap();
++    expect(runtime.cronAdd).toHaveBeenCalledTimes(1);
++    expect(runtime.setupMiddleware).toHaveBeenCalledTimes(1);
++  });
++
++  test('test_P2_upload_bootstrap_sets_default_config_PRVerify', async () => {
++    const runtime = createBackgroundRuntime(
++      { configEnabled: false, licenseEnabled: true },
++      { emptyStore: true }
++    );
++    expect(runtime).toBeDefined();
++    if (!runtime) return;
++
++    await runtime.runUploadBootstrap();
++    expect(runtime.storeSet).toHaveBeenCalledWith({
++      value: expect.objectContaining({
++        aiMetadata: true,
++        autoOrientation: false,
++        responsiveDimensions: true,
++        sizeOptimization: true,
++      }),
++    });
++  });
++});
++
++// Regression: AI localization merge of unsupported fields, copied verbatim.
++describe('ai-localizations service', () => {
++  describe('mergeUnsupportedFields', () => {
++    const mockGetModel = (uid: UID.Schema): Schema.Schema | undefined => {
++      const models: Record<string, unknown> = {
++        'components.media-section': {
++          modelType: 'component',
++          uid: 'components.media-section',
++          modelName: 'media-section',
++          globalId: 'ComponentsMediaSection',
++          category: 'blog',
++          info: { displayName: 'Media Section' },
++          attributes: {
++            sectionTitle: { type: 'string' },
++            sectionDescription: { type: 'text' },
++            sectionImage: { type: 'media', multiple: false },
++            sectionBackground: { type: 'enumeration', enum: ['white', 'gray', 'blue'] },
++            isFullWidth: { type: 'boolean' },
++          },
++        },
++        'components.seo': {
++          modelType: 'component',
++          uid: 'components.seo',
++          modelName: 'seo',
++          globalId: 'ComponentsSeo',
++          category: 'blog',
++          info: { displayName: 'SEO' },
++          attributes: {
++            metaTitle: { type: 'string' },
++            ogImage: { type: 'media', multiple: false },
++          },
++        },
++      };
++      return models[uid] as Schema.Schema | undefined;
++    };
++
++    // Helper to create a mock schema from attributes
++    const createMockSchema = (
++      attributes: Record<string, Schema.Attribute.AnyAttribute>
++    ): Schema.Schema => {
++      return {
++        modelType: 'contentType',
++        uid: 'api::test.test',
++        modelName: 'test',
++        globalId: 'Test',
++        info: { displayName: 'Test', singularName: 'test', pluralName: 'tests' },
++        attributes,
++      } as Schema.Schema;
++    };
++
++    describe('root-level unsupported fields', () => {
++      const schemaAttributes = {
++        title: { type: 'string' },
++        content: { type: 'richtext' },
++        featuredImage: { type: 'media', multiple: false },
++        backgroundColor: { type: 'enumeration', enum: ['white', 'gray', 'blue'] },
++        isFeatured: { type: 'boolean' },
++        author: { type: 'relation', relation: 'oneToOne' },
++      } as unknown as Record<string, Schema.Attribute.AnyAttribute>;
++
++      const schema = createMockSchema(schemaAttributes);
++
++      // P2P from packages/plugins/i18n/server/src/services/__tests__/ai-localizations.test.ts:66
++      it('should preserve media fields from source document_PRVerify', async () => {
++        const targetData = {
++          title: 'Translated Title',
++          content: 'Translated content',
++        };
++        const sourceDoc = {
++          title: 'Original Title',
++          content: 'Original content',
++          featuredImage: { id: 1, url: '/image.jpg' },
++        };
++
++        const result = await mergeUnsupportedFields(targetData, sourceDoc, schema, mockGetModel);
++
++        expect(result.title).toBe('Translated Title');
++        expect(result.content).toBe('Translated content');
++        expect(result.featuredImage).toEqual({ id: 1, url: '/image.jpg' });
++      });
++
++      // P2P from packages/plugins/i18n/server/src/services/__tests__/ai-localizations.test.ts:84
++      it('should preserve boolean fields from source document_PRVerify', async () => {
++        const targetData = {
++          title: 'Translated Title',
++        };
++        const sourceDoc = {
++          title: 'Original Title',
++          isFeatured: true,
++        };
++
++        const result = await mergeUnsupportedFields(targetData, sourceDoc, schema, mockGetModel);
++
++        expect(result.title).toBe('Translated Title');
++        expect(result.isFeatured).toBe(true);
++      });
++    });
++
++    describe('round 5 regression copies', () => {
++      const rootSchemaAttributes = {
++        title: { type: 'string' },
++        content: { type: 'richtext' },
++        featuredImage: { type: 'media', multiple: false },
++        backgroundColor: { type: 'enumeration', enum: ['white', 'gray', 'blue'] },
++        isFeatured: { type: 'boolean' },
++        author: { type: 'relation', relation: 'oneToOne' },
++      } as unknown as Record<string, Schema.Attribute.AnyAttribute>;
++      const rootSchema = createMockSchema(rootSchemaAttributes);
++
++      // P2P from packages/plugins/i18n/server/src/services/__tests__/ai-localizations.test.ts:129
++      it('should preserve multiple unsupported fields at once_PRVerify', async () => {
++        const targetData = {
++          title: 'Translated Title',
++          content: 'Translated content',
++        };
++        const sourceDoc = {
++          title: 'Original Title',
++          content: 'Original content',
++          featuredImage: { id: 1, url: '/image.jpg' },
++          backgroundColor: 'blue',
++          isFeatured: true,
++          author: { id: 5 },
++        };
++
++        const result = await mergeUnsupportedFields(targetData, sourceDoc, rootSchema, mockGetModel);
++
++        expect(result.title).toBe('Translated Title');
++        expect(result.content).toBe('Translated content');
++        expect(result.featuredImage).toEqual({ id: 1, url: '/image.jpg' });
++        expect(result.backgroundColor).toBe('blue');
++        expect(result.isFeatured).toBe(true);
++        expect(result.author).toEqual({ id: 5 });
++      });
++
++      const schemaWithComponent = {
++        title: { type: 'string' },
++        seo: {
++          type: 'component',
++          component: 'components.seo',
++          repeatable: false,
++        },
++      } as unknown as Record<string, Schema.Attribute.AnyAttribute>;
++      const componentSchema = createMockSchema(schemaWithComponent);
++
++      // P2P from packages/plugins/i18n/server/src/services/__tests__/ai-localizations.test.ts:225
++      it('should preserve unsupported fields in single component_PRVerify', async () => {
++        const targetData = {
++          title: 'Translated Title',
++          seo: {
++            metaTitle: 'Translated Meta',
++          },
++        };
++        const sourceDoc = {
++          title: 'Original Title',
++          seo: {
++            metaTitle: 'Original Meta',
++            ogImage: { id: 1, url: '/og.jpg' },
++          },
++        };
++
++        const result = await mergeUnsupportedFields(
++          targetData,
++          sourceDoc,
++          componentSchema,
++          mockGetModel
++        );
++
++        expect(result.title).toBe('Translated Title');
++        expect(result.seo.metaTitle).toBe('Translated Meta');
++        expect(result.seo.ogImage).toEqual({ id: 1, url: '/og.jpg' });
++      });
++    });
++  });
++});

@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_global_toggle_refreshes_single_and_full_reads_PRVerify",
+    "test_C3_team_assignment_and_removal_invalidate_cached_team_reads_PRVerify",
+    "test_C4_feature_flag_router_list_and_map_reflect_global_toggle_PRVerify",
+    "test_C5_admin_flags_ui_reflects_backend_toggle_and_reverts_on_failure_PRVerify",
+    "test_C6_admin_flags_ui_search_status_filter_and_clear_empty_state_PRVerify"
+  ],
+  "instance_id": "t-4a1c343719451a29bfdd",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should return cached features on cache hit_PRVerify",
+    "test_C2_team_assignment_and_removal_refresh_enabled_features_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/features/ee/teams/repositories/TeamRepository.test.ts",
+    "packages/features/flags/repositories/__tests__/FeatureRepository.test.ts",
+    "packages/features/flags/repositories/__tests__/TeamFeatureRepository.test.ts",
+    "packages/features/flags/repositories/__tests__/UserFeatureRepository.test.ts",
+    "packages/features/di/containers/FeatureRepositories.cache.spec.ts"
+  ]
+}

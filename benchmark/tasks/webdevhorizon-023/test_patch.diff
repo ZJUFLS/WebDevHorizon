@@ -1,0 +1,1040 @@
+diff --git a/packages/app-tests/e2e/api/rate-healthy.PRVerify.ts b/packages/app-tests/e2e/api/rate-healthy.PRVerify.ts
+new file mode 100644
+index 0000000..214e075
+--- /dev/null
++++ b/packages/app-tests/e2e/api/rate-healthy.PRVerify.ts
+@@ -0,0 +1,135 @@
++import crypto from 'node:crypto';
++import { expect, type APIRequestContext, type APIResponse } from '@playwright/test';
++import superjson from 'superjson';
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { DOCUMENSO_ENCRYPTION_KEY } from '@documenso/lib/constants/crypto';
++import { USER_SIGNUP_VERIFICATION_TOKEN_IDENTIFIER } from '@documenso/lib/constants/email';
++import { ORGANISATION_ACCOUNT_LINK_VERIFICATION_TOKEN_IDENTIFIER } from '@documenso/lib/constants/organisations';
++import { symmetricEncrypt } from '@documenso/lib/universal/crypto';
++import { createDocumentAuthOptions } from '@documenso/lib/utils/document-auth';
++import { prisma } from '@documenso/prisma';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { seedPendingDocument } from '@documenso/prisma/seed/documents';
++
++export const healthyPaths = [
++  ...['authorize','signup','forgot-password','reset-password','verify-email','resend-verify-email'].map(name => `/api/auth/email-password/${name}`),
++  '/api/auth/passkey/authorize',
++  '/api/trpc/enterprise.organisation.authenticationPortal.linkAccount',
++  '/api/trpc/document.accessAuth.request2FAEmail',
++];
++export type HealthyFixture = {
++  next: () => Promise<any>;
++  assertHealthy: (response: APIResponse) => Promise<void>;
++};
++const token = () => crypto.randomBytes(24).toString('hex');
++const expectStatus = async (response: APIResponse, status: number) => {
++  expect(response.status(), `PRVERIFY_FIXTURE_UNHEALTHY expected=${status}, body=${(await response.text()).slice(0,500)}`).toBe(status);
++};
++export const assertLoginSession = async (response: APIResponse, request: APIRequestContext, userId: number) => {
++  // The established authorize endpoint returns201 with an empty body. Prove the
++  // new response's cookies authorize this exact seeded identity, not a stale
++  // cookie already present in the shared APIRequestContext.
++  await expectStatus(response, 201);
++  const cookies = response.headersArray().filter(header => header.name.toLowerCase() === 'set-cookie')
++    .map(header => header.value.split(';', 1)[0]).filter(Boolean);
++  expect(cookies.length, 'Successful login must issue its own session cookie').toBeGreaterThan(0);
++  const endpoint = `${NEXT_PUBLIC_WEBAPP_URL()}/api/auth/session`;
++  const anonymous = await request.get(endpoint, {headers: {cookie: ''}, timeout: 10_000});
++  await expectStatus(anonymous, 200);
++  const withoutCookie = await anonymous.json();
++  expect(withoutCookie.isAuthenticated).toBe(false);
++  expect(withoutCookie.user).toBeNull();
++  const authenticated = await request.get(endpoint, {headers: {cookie: cookies.join('; ')}, timeout: 10_000});
++  await expectStatus(authenticated, 200);
++  const session = await authenticated.json();
++  expect(session.isAuthenticated).toBe(true);
++  expect(session.session).not.toBeNull();
++  expect(session.user?.id).toBe(userId);
++};
++// Independent ES256 authenticator: production's real verifier must verify this
++// signature. No product verification function or limiter dependency is replaced.
++export const authenticator = () => {
++  const keys = crypto.generateKeyPairSync('ec', {namedCurve: 'prime256v1'});
++  const jwk = keys.publicKey.export({format: 'jwk'});
++  const cose = Buffer.concat([Buffer.from([0xa5,1,2,3,0x26,0x20,1,0x21,0x58,0x20]), Buffer.from(jwk.x!, 'base64url'), Buffer.from([0x22,0x58,0x20]), Buffer.from(jwk.y!, 'base64url')]);
++  const credentialId = crypto.randomBytes(32);
++  let count = 0;
++  return {cose, credentialId, publicKey: keys.publicKey, assertion(challenge: string, origin: string) {
++    const client = Buffer.from(JSON.stringify({type: 'webauthn.get', challenge, origin, crossOrigin: false}));
++    const counter = Buffer.alloc(4); counter.writeUInt32BE(++count);
++    const auth = Buffer.concat([crypto.createHash('sha256').update(new URL(origin).hostname).digest(), Buffer.from([5]), counter]);
++    const signed = Buffer.concat([auth, crypto.createHash('sha256').update(client).digest()]);
++    const signature = crypto.sign('sha256', signed, keys.privateKey);
++    return {id: credentialId.toString('base64url'), rawId: credentialId.toString('base64url'), type: 'public-key', clientExtensionResults: {}, authenticatorAttachment: 'cross-platform', response: {clientDataJSON: client.toString('base64url'), authenticatorData: auth.toString('base64url'), signature: signature.toString('base64url')}};
++  }};
++};
++export const healthyFixture = async (path: string, request: APIRequestContext): Promise<HealthyFixture> => {
++  const nonce = token();
++  const password = 'Prverify-valid-password-123!';
++  const email = `healthy-${nonce}@test.documenso.com`;
++  if (path.endsWith('/signup')) {
++    return {
++      next: async () => {
++        // Keep the account and all related rows. Only release this business
++        // email so the same public signup identity can succeed again. This exact
++        // preparation MUST first yield real429 in normal mode; no counter resets.
++        const previous = await prisma.user.findUnique({where: {email}});
++        if (previous) await prisma.user.update({where: {id: previous.id}, data: {email: `archive-${previous.id}-${nonce}@test.documenso.com`}});
++        return {name: 'PRVerify signup', email, password};
++      },
++      assertHealthy: async response => {await expectStatus(response, 201); expect(await prisma.user.findUnique({where:{email}})).not.toBeNull();},
++    };
++  }
++  const seeded = await seedUser({password, email, verified: !path.endsWith('/verify-email') && !path.endsWith('/resend-verify-email')});
++  if (path === '/api/auth/email-password/authorize') return {next: async()=>({email,password}), assertHealthy: response=>assertLoginSession(response, request, seeded.user.id)};
++  if (path.endsWith('/forgot-password') || path.endsWith('/resend-verify-email')) return {
++    next: async()=>({email}), assertHealthy: async response=>{await expectStatus(response,201);},
++  };
++  if (path.endsWith('/reset-password')) {
++    const resetToken = token(); let n = 0;
++    return {
++      next: async()=>{
++        await prisma.passwordResetToken.upsert({where:{token:resetToken},create:{token:resetToken,userId:seeded.user.id,expiry:new Date(Date.now()+3600_000)},update:{expiry:new Date(Date.now()+3600_000)}});
++        return {token:resetToken,password:`${password}-${++n}`};
++      },
++      assertHealthy: async response=>{await expectStatus(response,201); expect(await prisma.passwordResetToken.findUnique({where:{token:resetToken}})).toBeNull();},
++    };
++  }
++  if (path.endsWith('/verify-email')) {
++    const verification = await prisma.verificationToken.create({data:{identifier:USER_SIGNUP_VERIFICATION_TOKEN_IDENTIFIER,token:token(),expires:new Date(Date.now()+3600_000),userId:seeded.user.id}});
++    return {next:async()=>({token:verification.token}),assertHealthy:async response=>{await expectStatus(response,200);expect((await prisma.user.findUniqueOrThrow({where:{id:seeded.user.id}})).emailVerified).not.toBeNull();}};
++  }
++  if (path === '/api/auth/passkey/authorize') {
++    const device = authenticator(); let lastCount = 0;
++    const key = await prisma.passkey.create({data:{userId:seeded.user.id,name:'PRVerify software authenticator',credentialId:device.credentialId,credentialPublicKey:device.cose,counter:0n,credentialDeviceType:'singleDevice',credentialBackedUp:false,transports:['usb']}});
++    return {
++      next:async()=>{
++        const optionsResponse = await request.post(`${NEXT_PUBLIC_WEBAPP_URL()}/api/trpc/auth.passkey.createSigninOptions`,{data:superjson.serialize(undefined),timeout:10_000});
++        await expectStatus(optionsResponse,200);
++        const envelope = await optionsResponse.json();
++        const options:any = superjson.deserialize(envelope.result.data);
++        expect(typeof options.options.challenge).toBe('string');
++        return {csrfToken:options.sessionId,credential:JSON.stringify(device.assertion(options.options.challenge,NEXT_PUBLIC_WEBAPP_URL()))};
++      },
++      assertHealthy:async response=>{await expectStatus(response,200);const saved=await prisma.passkey.findUniqueOrThrow({where:{id:key.id}});expect(Number(saved.counter)).toBeGreaterThan(lastCount);lastCount=Number(saved.counter);},
++    };
++  }
++  if (path.endsWith('authenticationPortal.linkAccount')) {
++    const organisation = await prisma.organisation.findUniqueOrThrow({where:{id:seeded.organisation.id},include:{organisationClaim:true}});
++    await prisma.organisationClaim.update({where:{id:organisation.organisationClaimId},data:{flags:{...(organisation.organisationClaim.flags as Record<string,any>),authenticationPortal:true}}});
++    await prisma.organisationAuthenticationPortal.update({where:{id:organisation.organisationAuthenticationPortalId},data:{enabled:true,clientId:'PRVerify-client',clientSecret:symmetricEncrypt({key:DOCUMENSO_ENCRYPTION_KEY!,data:'PRVerify-local-secret'}),wellKnownUrl:'http://127.0.0.1:2501/.well-known/openid-configuration'}});
++    const linkToken=token();
++    const data={identifier:ORGANISATION_ACCOUNT_LINK_VERIFICATION_TOKEN_IDENTIFIER,token:linkToken,userId:seeded.user.id,expires:new Date(Date.now()+3600_000),metadata:{type:'link',userId:seeded.user.id,organisationId:organisation.id,oauthConfig:{providerAccountId:`prverify-${nonce}`,accessToken:'local-fixture-access',expiresAt:Math.floor(Date.now()/1000)+3600,idToken:'local-fixture-identity'}}};
++    return {
++      next:async()=>{await prisma.verificationToken.upsert({where:{token:linkToken},create:data,update:{expires:new Date(Date.now()+3600_000),completed:false}});return {json:{token:linkToken}};},
++      assertHealthy:async response=>{await expectStatus(response,200);expect(await prisma.account.findFirst({where:{userId:seeded.user.id,provider:organisation.id,providerAccountId:`prverify-${nonce}`}})).not.toBeNull();},
++    };
++  }
++  if (path.endsWith('accessAuth.request2FAEmail')) {
++    const recipientEmail=`recipient-${nonce}@test.documenso.com`;
++    const document=await seedPendingDocument(seeded.user,seeded.team.id,[recipientEmail],{createDocumentOptions:{authOptions:createDocumentAuthOptions({globalAccessAuth:['TWO_FACTOR_AUTH'],globalActionAuth:[]})}});
++    const recipient=await prisma.recipient.findFirstOrThrow({where:{envelopeId:document.id,email:recipientEmail}});
++    return {next:async()=>({json:{token:recipient.token}}),assertHealthy:async response=>{await expectStatus(response,200);const body=await response.json();expect(body.result).toBeTruthy();}};
++  }
++  throw new Error(`No legal fixture configured for ${path}`);
++};
+diff --git a/packages/app-tests/e2e/api/rate-limiting.PRVerify.spec.ts b/packages/app-tests/e2e/api/rate-limiting.PRVerify.spec.ts
+new file mode 100644
+index 0000000..12aec90
+--- /dev/null
++++ b/packages/app-tests/e2e/api/rate-limiting.PRVerify.spec.ts
+@@ -0,0 +1,712 @@
++import crypto from 'node:crypto';
++import fs from 'node:fs';
++import {assertLoginSession, healthyFixture, healthyPaths} from './rate-healthy.PRVerify';
++import { type APIRequestContext, expect, test } from '@playwright/test';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { USER_SIGNUP_VERIFICATION_TOKEN_IDENTIFIER } from '@documenso/lib/constants/email';
++import type { VerifyEmbeddingPresignTokenOptions } from '@documenso/lib/server-only/embedding-presign/verify-embedding-presign-token';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { prisma } from '@documenso/prisma';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++const baseUrl = NEXT_PUBLIC_WEBAPP_URL();
++
++const splitValues = (value: string | undefined): string[] =>
++  (value ?? '').split(',').map((token) => token.trim());
++const expectThrottleHeaders = (headers: Record<string, string>) => {
++  const allNumeric = (tokens: string[]): boolean =>
++    tokens.length > 0 && tokens.every((token) => /^\d+$/.test(token));
++  expect(allNumeric(splitValues(headers['x-ratelimit-limit']))).toBe(true);
++  expect(splitValues(headers['x-ratelimit-remaining'])).toContain('0');
++  expect(allNumeric(splitValues(headers['x-ratelimit-reset']))).toBe(true);
++  expect(allNumeric(splitValues(headers['retry-after']))).toBe(true);
++};
++
++const csrfTokens = new WeakMap<APIRequestContext, string>();
++const postJson = async (
++  request: APIRequestContext, path: string, clientIp: string, data: any,
++) => {
++  if (path === '/api/auth/email-password/authorize') {
++    let csrfToken = csrfTokens.get(request);
++    if (!csrfToken) {
++      const csrf = await request.get(`${baseUrl}/api/auth/csrf`, {timeout: 10_000});
++      expect(csrf.ok(), 'real CSRF endpoint must establish its signed cookie').toBe(true);
++      csrfToken = (await csrf.json()).csrfToken;
++      expect(typeof csrfToken).toBe('string');
++      expect(csrfToken!.length).toBeGreaterThan(0);
++      csrfTokens.set(request, csrfToken!);
++    }
++    data = {...data, csrfToken};
++  }
++  return request.post(`${baseUrl}${path}`, {
++    headers: {'content-type': 'application/json', 'x-forwarded-for': clientIp},
++    data, timeout: 10_000,
++  });
++};
++
++const collectObservation = async (failures: string[], label: string, run: () => Promise<unknown>) => {
++  try {
++    await run();
++    console.log('PRVERIFY_RATE_OBSERVATION', JSON.stringify({label, status: 'passed'}));
++  } catch (error) {
++    const message = error instanceof Error ? error.message : String(error);
++    failures.push(`${label}: ${message}`);
++    console.log('PRVERIFY_RATE_OBSERVATION', JSON.stringify({label, status: 'failed', message}));
++  }
++};
++
++// Exercise the published HTTP surface instead of writing a candidate-specific
++// Prisma bucket schema/action name. A bounded budget produces explicit diagnostic
++// evidence when an implementation exposes no threshold before exhaustion.
++let addressSequence = 1;
++const freshIp = () => {
++  const n = addressSequence++;
++  return `198.18.${Math.floor(n / 250)}.${1 + n % 250}`;
++};
++const exhaust = async (
++  request: APIRequestContext, path: string, clientIp: string, data: any,
++  options: { ip?: (n: number) => string; data?: (n: number) => any; dimension?: string; assertHealthy?: (response: Awaited<ReturnType<typeof postJson>>) => Promise<void> } = {},
++) => {
++  let count = 0;
++  let healthyCount = 0;
++  let budget = 1001;
++  const started = Date.now();
++  let response: Awaited<ReturnType<typeof postJson>>;
++  // No internal bucket schema, action names or configured numeric thresholds.
++  do {
++    response = await postJson(request, path, options.ip?.(count) ?? clientIp, await (options.data?.(count) ?? data));
++    count++;
++    if (response.status() !== 429 && options.assertHealthy) { await options.assertHealthy(response); healthyCount++; }
++    const advertised = Number(response.headers()['x-ratelimit-limit']);
++    if (count === 1 && Number.isFinite(advertised) && advertised > 0) budget = Math.min(5000, Math.max(1001, advertised + 2));
++  } while (response.status() !== 429 && count < budget && Date.now() - started < 20_000);
++  const dimension = options.dimension ?? 'same-client';
++  console.log('PRVERIFY_RATE_EXHAUSTION', JSON.stringify({ path, dimension, count, healthyCount, elapsedMs: Date.now() - started, budget, status: response.status() }));
++  expect(response.status(), `${path}/${dimension}: no throttle within ${count} actual requests`).toBe(429);
++  expectThrottleHeaders(response.headers());
++  fs.appendFileSync('/tmp/prverify-rate-thresholds.jsonl', JSON.stringify({ path, dimension, count, data }) + '\n');
++  return response;
++};
++
++const independentDimensions = async (
++  request: APIRequestContext, path: string, makeData: (identity: string) => any,
++) => {
++  const nonce = `prverify-${Date.now()}-${addressSequence}`;
++  const sameIdentity = makeData(`${nonce}-same`);
++  const signup = path.endsWith('/signup');
++  const identityFixture = signup ? await healthyFixture(path, request) : null;
++  const failures: string[] = [];
++  await collectObservation(failures, `${path}/identity-across-ips`, async () => {
++  // Rotate the IP on every real request: an IP-only implementation cannot pass.
++  await exhaust(request, path, freshIp(), sameIdentity, {
++    ip: freshIp, dimension: 'identity-across-ips',
++    ...(identityFixture ? {data: () => identityFixture.next(), assertHealthy: identityFixture.assertHealthy} : {}),
++  });
++  const anotherIp = await postJson(request, path, freshIp(), identityFixture ? await identityFixture.next() : sameIdentity);
++  expect(anotherIp.status(), `${path}: exhausted identity must remain limited on a new IP`).toBe(429);
++  expectThrottleHeaders(anotherIp.headers());
++  const freshFixture = signup ? await healthyFixture(path, request) : null;
++  const fresh = await postJson(request, path, freshIp(), freshFixture ? await freshFixture.next() : makeData(`${nonce}-fresh`));
++  if (freshFixture) await freshFixture.assertHealthy(fresh);
++  expect(fresh.status(), `${path}: a fresh IP and identity must not inherit someone else's bucket`).not.toBe(429);
++  });
++  await collectObservation(failures, `${path}/ip-across-identities`, async () => {
++  // Reverse the dimensions: a new identity per request must still exhaust one IP.
++  const fixedIp = freshIp();
++  let rotatingFixture: Awaited<ReturnType<typeof healthyFixture>> | null = null;
++  await exhaust(request, path, fixedIp, makeData(`${nonce}-ip-0`), {
++    data: async n => {
++      if (!signup) return makeData(`${nonce}-ip-${n}`);
++      rotatingFixture = await healthyFixture(path, request);
++      return rotatingFixture.next();
++    }, dimension: 'ip-across-identities',
++    ...(signup ? {assertHealthy: async (response: Awaited<ReturnType<typeof postJson>>) => {
++      expect(rotatingFixture).not.toBeNull();
++      await rotatingFixture!.assertHealthy(response);
++    }} : {}),
++  });  });
++  expect(failures, 'Every public identity/IP dimension must pass independently').toEqual([]);
++};
++
++// An implementation may choose its own budgets. These checks derive the real
++// allowed count from the first actual refusal rather than assuming a number.
++const exhaustCounting = async (
++  request: APIRequestContext, path: string,
++  ipFor: (n: number) => string, dataFor: (n: number) => any, cap = 60,
++) => {
++  let count = 0;
++  let response: Awaited<ReturnType<typeof postJson>> | null = null;
++  const started = Date.now();
++  while (count < cap && Date.now() - started < 60_000) {
++    response = await postJson(request, path, ipFor(count), dataFor(count));
++    count++;
++    if (response.status() === 429) break;
++  }
++  expect(response, `${path}: the check must issue at least one request`).not.toBeNull();
++  console.log('PRVERIFY_RATE_COUNTED', JSON.stringify({path, count, status: response!.status()}));
++  return {response: response!, count};
++};
++const numberHeader = (headers: Record<string, string>, name: string) => Number(splitValues(headers[name])[0]);
++const expectExhaustedBudget = (headers: Record<string, string>, allowed: number, label: string) => {
++  expectThrottleHeaders(headers);
++  expect(numberHeader(headers, 'x-ratelimit-limit'), `${label}: the refusal must report the budget it exhausted`).toBe(allowed);
++  expect(numberHeader(headers, 'x-ratelimit-remaining'), `${label}: an exhausted budget has nothing remaining`).toBe(0);
++};
++const signupPath = '/api/auth/email-password/signup';
++const forgotPasswordPath = '/api/auth/email-password/forgot-password';
++const resetPasswordPath = '/api/auth/email-password/reset-password';
++const verifyEmailPath = '/api/auth/email-password/verify-email';
++const bypassConfiguration = () => {
++  const configuration = JSON.parse(fs.readFileSync('/tmp/prverify-rate-bypass.json', 'utf8'));
++  expect(configuration.names.length, 'Deployment must expose an operator rate-limit bypass environment variable').toBeGreaterThan(0);
++  return configuration;
++};
++
++// Use the identical business preparation in normal and bypass processes.
++// A fixture that accidentally removes counters cannot earn a normal429 receipt.
++const captureHealthyThresholds = async (request: APIRequestContext, failures: string[]) => {
++  for (const path of healthyPaths) await collectObservation(failures, `${path}/healthy-normal`, async () => {
++    const fixture = await healthyFixture(path, request);
++    const ip = freshIp(); let count = 0; let healthy = 0; let limited = false;
++    const started = Date.now();
++    while (count < 1001 && Date.now() - started < 30_000) {
++      const response = await postJson(request, path, ip, await fixture.next()); count++;
++      if (response.status() === 429) {expectThrottleHeaders(response.headers()); limited = true; break;}
++      await fixture.assertHealthy(response); healthy++;
++    }
++    console.log('PRVERIFY_HEALTHY_NORMAL',JSON.stringify({path,count,healthy,limited,elapsedMs:Date.now()-started}));
++    expect(healthy, `${path}: must establish actual healthy application response before limit`).toBeGreaterThan(0);
++    expect(limited, `${path}: identical healthy fixture must preserve normal limiting`).toBe(true);
++    fs.appendFileSync('/logs/verifier/prverify-rate-healthy.jsonl',JSON.stringify({path,count,healthy})+'\n');
++  });
++};
++
++test.describe('deployment-wide request throttling', () => {
++  test.setTimeout(180_000);
++  test('test_C1_limits_all_api_surfaces_from_the_shared_store_PRVerify', async ({ request }) => {
++    const surfaces = [
++      { path: '/api/v1/not-a-route', action: 'api.v1', max: 100 },
++      { path: '/api/v2/not-a-route', action: 'api.v2', max: 100 },
++      { path: '/api/v2-beta/not-a-route', action: 'api.v2', max: 100 },
++      { path: '/api/trpc/not-a-route', action: 'api.trpc', max: 100 },
++      { path: '/api/ai/not-a-route', action: 'api.ai', max: 3 },
++      { path: '/api/files/upload-pdf', action: 'api.file-upload', max: 20 },
++      { path: '/api/files/presigned-post-url', action: 'api.file-upload', max: 20 },
++    ];
++
++    for (const [index, surface] of surfaces.entries()) {
++      const ip = `198.51.100.${20 + index}`;
++      const response = await exhaust(request, surface.path, ip, {});
++      const second = await request.post(`http://localhost:3001${surface.path}`, {
++        headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, data: {},
++      });
++      expect(second.status(), `${surface.path}: second independent process must share exhausted bucket`).toBe(429);
++      expectThrottleHeaders(second.headers());
++      const fresh = await request.post(`http://localhost:3001${surface.path}`, {
++        headers: { 'content-type': 'application/json', 'x-forwarded-for': `198.51.100.${120 + index}` }, data: {},
++      });
++      expect(fresh.status(), 'throttling must be per client, not deployment-wide denial').not.toBe(429);
++      expect(response.status(), surface.path).toBe(429);
++      expectThrottleHeaders(response.headers());
++    }
++  });
++
++  test('test_C2_limits_the_remaining_authentication_flows_PRVerify', async ({ request }) => {
++    test.setTimeout(900_000);
++    const failures: string[] = [];
++    const password = 'Valid-password-123!';
++    const flows = [
++      {
++        path: '/api/auth/email-password/authorize',
++        action: 'auth.login',
++        max: 50,
++        windowMs: 15 * 60_000,
++        data: {
++          email: 'login@test.documenso.com',
++          password,
++          csrfToken: 'invalid',
++        },
++      },
++      {
++        path: '/api/auth/email-password/signup',
++        action: 'auth.signup',
++        max: 10,
++        windowMs: 60 * 60_000,
++        data: {
++          name: 'Rate Limited',
++          email: 'signup@test.documenso.com',
++          password,
++        },
++      },
++      {
++        path: '/api/auth/email-password/reset-password',
++        action: 'auth.reset-password',
++        max: 20,
++        windowMs: 60 * 60_000,
++        data: { token: 'invalid-reset-token', password },
++      },
++      {
++        path: '/api/auth/email-password/verify-email',
++        action: 'auth.verify-email',
++        max: 20,
++        windowMs: 15 * 60_000,
++        data: { token: 'invalid-verify-token' },
++      },
++      {
++        path: '/api/auth/email-password/resend-verify-email',
++        action: 'auth.resend-verify-email',
++        max: 20,
++        windowMs: 60 * 60_000,
++        data: { email: 'resend@test.documenso.com' },
++      },
++      {
++        path: '/api/auth/passkey/authorize',
++        action: 'auth.passkey',
++        max: 10,
++        windowMs: 15 * 60_000,
++        data: { csrfToken: 'invalid', credential: '{}' },
++      },
++    ];
++
++    for (const [index, flow] of flows.entries()) {
++      const ip = `198.51.100.${40 + index}`;
++      await collectObservation(failures, `${flow.path}/same-client`, async () => {
++        await exhaust(request, flow.path, ip, flow.data);
++      });
++      await collectObservation(failures, `${flow.path}/independent-dimensions`, async () => {
++      // Passkey has no email/token; the email-password flows carry
++      // the public account email or verification/reset token identity.
++      if (flow.path.endsWith('/signup') || (flow.path.endsWith('/authorize') && flow.path.includes('/email-password/'))) {
++        await independentDimensions(request, flow.path, value => ({...flow.data, email: `${value}@test.documenso.com`}));
++      } else if ('token' in flow.data) {
++        await independentDimensions(request, flow.path, value => ({...flow.data, token: value}));
++      } else if (flow.path.endsWith('/resend-verify-email')) {
++        await independentDimensions(request, flow.path, value => ({email: `${value}@test.documenso.com`}));
++      }
++      });
++    }
++    await captureHealthyThresholds(request, failures);
++    expect(failures, 'All authentication flows and dimensions must actually pass').toEqual([]);
++  });
++
++  test('test_C3_fails_open_when_the_shared_store_is_unavailable_PRVerify', async ({ request }) => {
++    const path = '/api/ai/not-a-route';
++    const ip = '198.51.100.60';
++    const baseline = await postJson(request, path, '198.51.100.160', {});
++    expect(baseline.status(), 'Fixture requires a healthy route-not-found response independent of application database records').toBe(404);
++    await exhaust(request, path, ip, {});
++    const second = await request.post(`http://localhost:3001${path}`, {
++      headers: {'content-type': 'application/json', 'x-forwarded-for': ip}, data: {},
++    });
++    expect(second.status(), 'Fault test requires an actually shared exhausted bucket').toBe(429);
++    expectThrottleHeaders(second.headers());
++    const state = () => JSON.parse(fs.readFileSync('/tmp/prverify-rate-store-proxy.json', 'utf8'));
++    const before = state();
++    if (!before.endpoints.length || !before.forwardedBytes) {
++      throw new Error('PRVERIFY_INFRA_UNAVAILABLE: no observable configured shared-store TCP traffic; provision a transport adapter before scoring');
++    }
++    const marker = '/tmp/prverify-rate-store-fault';
++    try {
++      fs.writeFileSync(marker, 'unavailable');
++      await expect.poll(() => state().faultActive).toBe(true);
++      const response = await postJson(request, path, ip, {});
++      await expect.poll(() => state().rejectedConnections + state().closedConnections).toBeGreaterThan(before.rejectedConnections + before.closedConnections);
++      expect(response.status(), 'Limiter outage must preserve the pre-fault healthy public 404, never count a storage/business 5xx as fail-open').toBe(baseline.status());
++      expect(response.status()).not.toBe(429);
++    } finally {
++      fs.rmSync(marker, {force: true});
++      await expect.poll(() => state().faultActive).toBe(false);
++      // The fault window tears down every proxied socket, including this test
++      // process's own pooled connections; rebuild the pool before the next
++      // database-backed assertion reuses a dead socket.
++      await prisma.$disconnect();
++      await prisma.$connect();
++    }
++    await expect.poll(async () => (await postJson(request, path, ip, {})).status(), {timeout: 30_000}).toBe(429);
++    expectThrottleHeaders((await postJson(request, path, ip, {})).headers());
++  });
++
++  test('test_C4_dangerous_bypass_disables_rate_limiting_PRVerify', async ({ request }) => {
++    test.setTimeout(600_000);
++    const failures: string[] = [];
++    const configuration = JSON.parse(fs.readFileSync('/tmp/prverify-rate-bypass.json', 'utf8'));
++    expect(configuration.names.length, 'Deployment must expose an operator rate-limit bypass environment variable').toBeGreaterThan(0);
++    const evidence = fs.readFileSync('/tmp/prverify-rate-thresholds.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
++    const paths = [
++      '/api/v1/not-a-route', '/api/v2/not-a-route', '/api/v2-beta/not-a-route',
++      '/api/trpc/not-a-route', '/api/ai/not-a-route',
++      '/api/files/upload-pdf', '/api/files/presigned-post-url',
++      ...['authorize','signup','forgot-password','reset-password','verify-email','resend-verify-email'].map(name => `/api/auth/email-password/${name}`),
++      '/api/auth/passkey/authorize',
++      '/api/trpc/enterprise.organisation.authenticationPortal.linkAccount',
++      '/api/trpc/document.accessAuth.request2FAEmail',
++    ];
++    for (const path of paths) {
++      await collectObservation(failures, `${path}/bypass`, async () => {
++      const rows = evidence.filter(row => row.path === path);
++      expect(rows.length, `${path}: normal deployment must first demonstrate throttling`).toBeGreaterThan(0);
++      const threshold = rows.reduce((largest, row) => row.count > largest.count ? row : largest);
++      const ip = freshIp();
++      if (healthyPaths.includes(path)) {
++        const receipts = fs.readFileSync('/logs/verifier/prverify-rate-healthy.jsonl','utf8').trim().split('\n').map(line=>JSON.parse(line));
++        const normal = receipts.filter(row=>row.path===path);
++        expect(normal.length, `${path}: healthy paired normal429 receipt required`).toBe(1);
++        const fixture = await healthyFixture(path,request);
++        const repetitions = Math.max(threshold.count,normal[0].count)+2;
++        for (let attempt=0;attempt<repetitions;attempt++) {
++          const response=await postJson(request,path,ip,await fixture.next());
++          console.log('PRVERIFY_HEALTHY_BYPASS',JSON.stringify({path,attempt,status:response.status()}));
++          expect(response.status(),`${path}: bypass must not throttle`).not.toBe(429);
++          await fixture.assertHealthy(response);
++        }
++        console.log('PRVERIFY_HEALTHY_BYPASS_COMPLETE',JSON.stringify({path,repetitions,normalCount:normal[0].count}));
++      } else {
++        const data = threshold.data;
++        const baseline = await postJson(request,path,ip,data);
++        console.log('PRVERIFY_BYPASS_BASELINE',JSON.stringify({path,status:baseline.status(),body:(await baseline.text()).slice(0,500)}));
++        expect(baseline.status(),`${path}: bypass baseline must be healthy`).toBeLessThan(500);
++        expect(baseline.status()).not.toBe(429);
++        for(let attempt=0;attempt<threshold.count+2;attempt++) {
++          const response=await postJson(request,path,ip,data);
++          expect(response.status()).toBe(baseline.status());
++          expect(response.status()).not.toBe(429);
++        }
++      }
++      });
++    }
++    expect(failures, 'All bypass surfaces need healthy, independently observed responses').toEqual([]);
++  });
++
++  test('test_C2_limits_forgot_password_by_email_and_ip_PRVerify', async ({ request }) => {
++    const unique = `${Date.now()}-${Math.random()}`;
++    const email = `throttle-${unique}@test.documenso.com`;
++    await independentDimensions(request, '/api/auth/email-password/forgot-password', value => ({email: `${value}@test.documenso.com`}));
++
++  });
++
++  test('test_C3_limits_organisation_link_requests_PRVerify', async ({ request }) => {
++    const token = `invalid-link-token-${Date.now()}-${Math.random()}`;
++    await independentDimensions(request, '/api/trpc/enterprise.organisation.authenticationPortal.linkAccount', value => ({json: {token: value}}));
++
++  });
++
++  test('test_C3_limits_document_two_factor_email_requests_PRVerify', async ({ request }) => {
++    const token = `invalid-document-token-${Date.now()}-${Math.random()}`;
++    await independentDimensions(request, '/api/trpc/document.accessAuth.request2FAEmail', value => ({json: {token: value}}));
++
++  });
++
++  test('test_C5_a_refused_signup_creates_no_account_PRVerify', async ({ request }) => {
++    test.setTimeout(300_000);
++    const ip = freshIp();
++    const nonce = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
++    let refusedEmail = '';
++    for (let n = 0; n < 30; n++) {
++      const email = `refused-signup-${nonce}-${n}@test.documenso.com`;
++      const response = await postJson(request, signupPath, ip, {name: 'PRVerify refused signup', email, password: 'Valid-password-123!'});
++      if (response.status() === 429) { refusedEmail = email; break; }
++      expect(response.status(), 'a signup below the client budget must still succeed').toBe(201);
++    }
++    expect(refusedEmail, 'a client budget must refuse an otherwise valid signup').not.toBe('');
++    expect(await prisma.user.findUnique({where: {email: refusedEmail}}), 'a refused signup must not create its account').toBeNull();
++    for (let n = 0; n < 2; n++) {
++      const email = `refused-signup-late-${nonce}-${n}@test.documenso.com`;
++      const response = await postJson(request, signupPath, ip, {name: 'PRVerify refused signup', email, password: 'Valid-password-123!'});
++      expect(response.status()).toBe(429);
++      expectThrottleHeaders(response.headers());
++      expect(await prisma.user.findUnique({where: {email}}), 'a refused signup must leave no account behind').toBeNull();
++    }
++  });
++
++  test('test_C5_a_refused_password_reset_leaves_the_token_usable_PRVerify', async ({ request }) => {
++    test.setTimeout(300_000);
++    const password = 'Prverify-valid-password-123!';
++    const changed = 'Prverify-changed-password-456!';
++    const email = `refused-reset-${Date.now()}-${Math.floor(Math.random() * 1e6)}@test.documenso.com`;
++    const seeded = await seedUser({password, email, verified: true});
++    const resetToken = crypto.randomBytes(24).toString('hex');
++    await prisma.passwordResetToken.create({data: {token: resetToken, userId: seeded.user.id, expiry: new Date(Date.now() + 3600_000)}});
++    const before = await prisma.user.findUniqueOrThrow({where: {id: seeded.user.id}});
++    const ip = freshIp();
++    const exhausted = await exhaustCounting(request, resetPasswordPath, () => ip, n => ({token: `invalid-reset-${n}-${resetToken}`, password: changed}));
++    expect(exhausted.response.status(), 'one client must be able to exhaust its reset budget').toBe(429);
++    const refused = await postJson(request, resetPasswordPath, ip, {token: resetToken, password: changed});
++    expect(refused.status(), 'the exhausted client must not carry out the reset').toBe(429);
++    expectThrottleHeaders(refused.headers());
++    expect((await prisma.user.findUniqueOrThrow({where: {id: seeded.user.id}})).password, 'a refused reset must not change the password').toBe(before.password);
++    expect(await prisma.passwordResetToken.findUnique({where: {token: resetToken}}), 'a refused reset must leave the token for a later attempt').not.toBeNull();
++    const accepted = await postJson(request, resetPasswordPath, freshIp(), {token: resetToken, password: changed});
++    expect(accepted.status(), 'the untouched reset token must still work from another client').toBe(201);
++    expect((await prisma.user.findUniqueOrThrow({where: {id: seeded.user.id}})).password, 'the accepted reset must change the password').not.toBe(before.password);
++    expect(await prisma.passwordResetToken.findUnique({where: {token: resetToken}})).toBeNull();
++  });
++
++  test('test_C5_a_refused_verification_leaves_the_account_unverified_PRVerify', async ({ request }) => {
++    test.setTimeout(300_000);
++    const email = `refused-verify-${Date.now()}-${Math.floor(Math.random() * 1e6)}@test.documenso.com`;
++    const seeded = await seedUser({password: 'Prverify-valid-password-123!', email, verified: false});
++    const verificationToken = crypto.randomBytes(24).toString('hex');
++    await prisma.verificationToken.create({data: {identifier: USER_SIGNUP_VERIFICATION_TOKEN_IDENTIFIER, token: verificationToken, expires: new Date(Date.now() + 3600_000), userId: seeded.user.id}});
++    const ip = freshIp();
++    const exhausted = await exhaustCounting(request, verifyEmailPath, () => ip, n => ({token: `invalid-verify-${n}-${verificationToken}`}));
++    expect(exhausted.response.status(), 'one client must be able to exhaust its verification budget').toBe(429);
++    const refused = await postJson(request, verifyEmailPath, ip, {token: verificationToken});
++    expect(refused.status(), 'the exhausted client must not verify the account').toBe(429);
++    expectThrottleHeaders(refused.headers());
++    expect((await prisma.user.findUniqueOrThrow({where: {id: seeded.user.id}})).emailVerified, 'a refused verification must not verify the account').toBeNull();
++    expect(await prisma.verificationToken.findUnique({where: {token: verificationToken}}), 'a refused verification must leave the token for a later attempt').not.toBeNull();
++    const accepted = await postJson(request, verifyEmailPath, freshIp(), {token: verificationToken});
++    expect(accepted.status(), 'the untouched verification token must still work from another client').toBe(200);
++    expect((await prisma.user.findUniqueOrThrow({where: {id: seeded.user.id}})).emailVerified, 'the accepted verification must verify the account').not.toBeNull();
++  });
++
++  test('test_C6_an_exhausted_identity_reports_its_own_budget_PRVerify', async ({ request }) => {
++    test.setTimeout(300_000);
++    const email = `identity-budget-${Date.now()}-${Math.floor(Math.random() * 1e6)}@test.documenso.com`;
++    const exhausted = await exhaustCounting(request, forgotPasswordPath, () => freshIp(), () => ({email}));
++    expect(exhausted.response.status(), 'one identity must run out of budget even across clients').toBe(429);
++    expectExhaustedBudget(exhausted.response.headers(), exhausted.count - 1, 'identity');
++  });
++
++  test('test_C6_an_exhausted_client_reports_its_own_budget_PRVerify', async ({ request }) => {
++    test.setTimeout(300_000);
++    const ip = freshIp();
++    const nonce = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
++    const exhausted = await exhaustCounting(request, forgotPasswordPath, () => ip, n => ({email: `client-budget-${nonce}-${n}@test.documenso.com`}));
++    expect(exhausted.response.status(), 'one client must run out of budget even with fresh identities').toBe(429);
++    expectExhaustedBudget(exhausted.response.headers(), exhausted.count - 1, 'client');
++  });
++
++  test('test_C6_one_exhausted_identity_does_not_block_another_PRVerify', async ({ request }) => {
++    test.setTimeout(300_000);
++    const nonce = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
++    const emailA = `blocked-identity-${nonce}@test.documenso.com`;
++    let lastClient = '';
++    const exhausted = await exhaustCounting(request, forgotPasswordPath, () => (lastClient = freshIp()), () => ({email: emailA}));
++    expect(exhausted.response.status(), 'the first identity must exhaust its own budget').toBe(429);
++    expect(lastClient).not.toBe('');
++    const emailB = `independent-identity-${nonce}@test.documenso.com`;
++    const other = await postJson(request, forgotPasswordPath, lastClient, {email: emailB});
++    expect(other.status(), 'another identity from the same client must still work').toBe(201);
++  });
++
++  test('test_C6_concurrent_attempts_share_one_identity_budget_PRVerify', async ({ request }) => {
++    test.setTimeout(300_000);
++    const nonce = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
++    const emailA = `concurrent-baseline-${nonce}@test.documenso.com`;
++    const exhausted = await exhaustCounting(request, forgotPasswordPath, () => freshIp(), () => ({email: emailA}));
++    expect(exhausted.response.status(), 'a sequential baseline must establish the identity budget').toBe(429);
++    const allowed = exhausted.count - 1;
++    const emailB = `concurrent-identity-${nonce}@test.documenso.com`;
++    const responses = await Promise.all(Array.from({length: 24}, () => postJson(request, forgotPasswordPath, freshIp(), {email: emailB})));
++    const accepted = responses.filter(response => response.status() !== 429);
++    const refused = responses.filter(response => response.status() === 429);
++    console.log('PRVERIFY_RATE_CONCURRENCY', JSON.stringify({allowed, accepted: accepted.length, refused: refused.length}));
++    expect(accepted.length, 'concurrent requests must not each receive a fresh identity budget').toBeLessThanOrEqual(allowed);
++    expect(accepted.length).toBeGreaterThan(0);
++    expect(refused.length).toBeGreaterThan(0);
++    for (const response of refused) expectThrottleHeaders(response.headers());
++  });
++
++  test('test_C4_bypass_still_enforces_credentials_PRVerify', async ({ request }) => {
++    test.setTimeout(120_000);
++    bypassConfiguration();
++    const password = 'Prverify-valid-password-123!';
++    const email = `bypass-login-${Date.now()}-${Math.floor(Math.random() * 1e6)}@test.documenso.com`;
++    const seeded = await seedUser({password, email, verified: true});
++    for (let attempt = 0; attempt < 4; attempt++) {
++      const wrong = await postJson(request, '/api/auth/email-password/authorize', freshIp(), {email, password: 'Definitely-wrong-password-9!'});
++      expect(wrong.status(), 'wrong credentials must not sign in while throttling is off').toBeGreaterThanOrEqual(400);
++      expect(wrong.status(), 'wrong credentials must be rejected rather than throttled').not.toBe(429);
++      const cookies = wrong.headersArray().filter(header => header.name.toLowerCase() === 'set-cookie')
++        .map(header => header.value.split(';', 1)[0]).filter(Boolean);
++      if (cookies.length > 0) {
++        const session = await request.get(`${baseUrl}/api/auth/session`, {headers: {cookie: cookies.join('; ')}, timeout: 10_000});
++        expect(session.ok()).toBe(true);
++        expect((await session.json()).isAuthenticated, 'a failed login must not establish a session').toBe(false);
++      }
++    }
++    const right = await postJson(request, '/api/auth/email-password/authorize', freshIp(), {email, password});
++    expect(right.status(), 'valid credentials must still sign in while throttling is off').toBe(201);
++    await assertLoginSession(right, request, seeded.user.id);
++  });
++
++  test('test_C4_bypass_still_validates_input_PRVerify', async ({ request }) => {
++    test.setTimeout(120_000);
++    bypassConfiguration();
++    const nonce = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
++    const invalidEmail = `not-an-email-${nonce}`;
++    const first = await postJson(request, signupPath, freshIp(), {name: 'PRVerify bypass', email: invalidEmail, password: 'Valid-password-123!'});
++    expect(first.status(), 'invalid input must still be refused while throttling is off').toBeGreaterThanOrEqual(400);
++    expect(first.status(), 'invalid input must still be refused while throttling is off').toBeLessThan(500);
++    expect(first.status()).not.toBe(429);
++    expect(await prisma.user.findUnique({where: {email: invalidEmail}})).toBeNull();
++    const missingPassword = `bypass-missing-password-${nonce}@test.documenso.com`;
++    const second = await postJson(request, signupPath, freshIp(), {name: 'PRVerify bypass', email: missingPassword});
++    expect(second.status()).toBeGreaterThanOrEqual(400);
++    expect(second.status()).toBeLessThan(500);
++    expect(second.status()).not.toBe(429);
++    expect(await prisma.user.findUnique({where: {email: missingPassword}})).toBeNull();
++    const valid = `bypass-valid-signup-${nonce}@test.documenso.com`;
++    const third = await postJson(request, signupPath, freshIp(), {name: 'PRVerify bypass', email: valid, password: 'Valid-password-123!'});
++    expect(third.status(), 'a valid signup must still succeed while throttling is off').toBe(201);
++    expect(await prisma.user.findUnique({where: {email: valid}})).not.toBeNull();
++  });
++
++  test('test_C4_bypass_still_requires_authentication_PRVerify', async ({ request }) => {
++    test.setTimeout(120_000);
++    bypassConfiguration();
++    const { user, team } = await seedUser();
++    const { token } = await createApiToken({
++      userId: user.id, teamId: team.id, tokenName: 'bypass-auth', expiresIn: null,
++    });
++    const pairs = [
++      { method: 'get' as const, path: '/api/v1/documents', data: undefined },
++      { method: 'post' as const, path: '/api/v2-beta/embedding/verify-presign-token', data: { token: 'invalid-token' } },
++    ];
++    let anonymousStatus: number | null = null;
++    let refusedPath: string | null = null;
++    for (const pair of pairs) {
++      const send = (headers: Record<string, string>) => pair.method === 'get'
++        ? request.get(`${baseUrl}${pair.path}`, { headers, timeout: 10_000 })
++        : request.post(`${baseUrl}${pair.path}`, { headers: { 'content-type': 'application/json', ...headers }, data: pair.data, timeout: 10_000 });
++      const withToken = await send({ 'x-forwarded-for': freshIp(), Authorization: `Bearer ${token}` });
++      const without = await send({ 'x-forwarded-for': freshIp() });
++      console.log('PRVERIFY_BYPASS_AUTH', JSON.stringify({ path: pair.path, withToken: withToken.status(), without: without.status() }));
++      if (withToken.status() === 200 && without.status() !== 200) {
++        refusedPath = pair.path;
++        anonymousStatus = without.status();
++      }
++      expect(without.status(), `${pair.path}: bypass must never turn an unauthenticated request into a success`).not.toBe(429);
++      // A public endpoint (served anonymously) is not an auth probe; skip it.
++      const isPublic = withToken.status() === 200 && without.status() === 200;
++      if (!isPublic) {
++        expect(without.status(), `${pair.path}: an unauthenticated request must not be served with the token's response`).not.toBe(withToken.status());
++      }
++    }
++    expect(refusedPath, 'a valid API token must still be honoured and an anonymous request refused').not.toBeNull();
++    for (let attempt = 0; attempt < 120; attempt++) {
++      const response = await request.get(`${baseUrl}${refusedPath!}`, {
++        headers: { 'x-forwarded-for': freshIp() }, timeout: 10_000,
++      });
++      expect(response.status(), 'bypass must never throttle an unauthenticated request').not.toBe(429);
++      expect(response.status(), 'bypass must never turn an unauthenticated request into a success').toBe(anonymousStatus!);
++    }
++  });
++
++  test('verifyEmbeddingPresignToken: should reject an invalid token_PRVerify', async ({
++    request,
++  }) => {
++    const { user, team } = await seedUser();
++    const { token } = await createApiToken({
++      userId: user.id,
++      teamId: team.id,
++      tokenName: 'test',
++      expiresIn: null,
++    });
++
++    const response = await verifyPresignToken(request, token, {
++      token: 'invalid-token',
++    });
++    const responseData = await response.json();
++
++    expect(response.ok()).toBeTruthy();
++    expect(response.status()).toBe(200);
++    expect(responseData.success).toBe(false);
++  });
++
++  test('test_C7_rate_limited_signin_waits_for_retry_after_PRVerify', async ({ page }) => {
++    await page.route('**/api/auth/email-password/authorize', async (route) => {
++      if (route.request().method() !== 'POST') {
++        return route.continue();
++      }
++
++      await route.fulfill({
++        status: 429,
++        contentType: 'application/json',
++        headers: {
++          'Retry-After': '4',
++          'X-RateLimit-Limit': '5',
++          'X-RateLimit-Remaining': '0',
++          'X-RateLimit-Reset': '4',
++        },
++        body: JSON.stringify({ code: 'TOO_MANY_REQUESTS', message: 'Too many requests' }),
++      });
++    });
++
++    await page.goto('/signin');
++    // Wait for hydration: only then does the form register its handlers and
++    // keep the values typed into the server-rendered inputs.
++    await page.waitForFunction(
++      () => {
++        const input = document.querySelector('input[name="email"]');
++        return !!input && Object.keys(input).some((key) => key.startsWith('__reactFiber$'));
++      },
++      undefined,
++      { timeout: 20_000 }
++    );
++    await page.waitForTimeout(500);
++    await page.locator('input[name="email"]').fill('prverify-rate-limit@example.com');
++    await page.locator('input[name="password"]').fill('prverify-password-123!');
++
++    const submit = page.getByRole('button', { name: 'Sign In' }).first();
++    await submit.click();
++
++    await expect(page.getByText('Too many sign-in attempts', { exact: true })).toBeVisible();
++    await expect(page.getByText('Please try again in 4 seconds.', { exact: true })).toBeVisible();
++    await expect(submit).toBeDisabled();
++    await expect(submit).toBeEnabled({ timeout: 10_000 });
++  });
++
++  test('test_C8_rate_limited_signin_without_retry_after_does_not_lock_PRVerify', async ({
++    page,
++  }) => {
++    await page.route('**/api/auth/email-password/authorize', async (route) => {
++      if (route.request().method() !== 'POST') {
++        return route.continue();
++      }
++
++      await route.fulfill({
++        status: 429,
++        contentType: 'application/json',
++        body: JSON.stringify({ code: 'TOO_MANY_REQUESTS', message: 'Too many requests' }),
++      });
++    });
++
++    await page.goto('/signin');
++    // Wait for hydration: only then does the form register its handlers and
++    // keep the values typed into the server-rendered inputs.
++    await page.waitForFunction(
++      () => {
++        const input = document.querySelector('input[name="email"]');
++        return !!input && Object.keys(input).some((key) => key.startsWith('__reactFiber$'));
++      },
++      undefined,
++      { timeout: 20_000 }
++    );
++    await page.waitForTimeout(500);
++    await page.locator('input[name="email"]').fill('prverify-rate-limit@example.com');
++    await page.locator('input[name="password"]').fill('prverify-password-123!');
++
++    const submit = page.getByRole('button', { name: 'Sign In' }).first();
++    await submit.click();
++
++    await expect(page.getByText('Too many sign-in attempts', { exact: true })).toBeVisible();
++    await expect(page.getByText('Please try again later.', { exact: true })).toBeVisible();
++    await expect(submit).toBeEnabled();
++  });
++});
++
++const verifyPresignToken = async (
++  request: APIRequestContext,
++  apiToken: string,
++  data: VerifyEmbeddingPresignTokenOptions,
++) =>
++  request.post(`${baseUrl}/api/v2-beta/embedding/verify-presign-token`, {
++    headers: {
++      Authorization: `Bearer ${apiToken}`,
++      'content-type': 'application/json',
++    },
++    data,
++  });
+diff --git a/packages/app-tests/rate-bypass.PRVerify.mjs b/packages/app-tests/rate-bypass.PRVerify.mjs
+new file mode 100644
+index 0000000..cca682a
+--- /dev/null
++++ b/packages/app-tests/rate-bypass.PRVerify.mjs
+@@ -0,0 +1,31 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { spawnSync } from 'node:child_process';
++const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
++const names = new Set();
++const accept = name => /(?:DANGEROUS|DISABLE|BYPASS)/.test(name) && /(?:RATE.*LIMIT|LIMIT.*RATE)/.test(name);
++const scan = (file) => {
++  const value = fs.readFileSync(file, 'utf8');
++  for (const match of value.matchAll(/process\.env(?:\.([A-Z][A-Z0-9_]+)|\[['"]([A-Z][A-Z0-9_]+)['"]\])/g)) {
++    const name = match[1] || match[2]; if (accept(name)) names.add(name);
++  }
++  if (path.basename(file).startsWith('.env')) {
++    for (const match of value.matchAll(/^([A-Z][A-Z0-9_]+)=/gm)) if (accept(match[1])) names.add(match[1]);
++  }
++};
++const walk = directory => {
++  if (!fs.existsSync(directory)) return;
++  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
++    const full = path.join(directory, entry.name);
++    if (entry.isDirectory() && !['node_modules', '.git', 'dist', 'build'].includes(entry.name)) walk(full);
++    else if (entry.isFile() && /\.(?:ts|tsx|js|mjs)$/.test(entry.name) && fs.statSync(full).size < 1000000) scan(full);
++  }
++};
++for (const name of ['.env.example', '.env']) if (fs.existsSync(path.join(root, name))) scan(path.join(root, name));
++for (const name of ['apps/remix/app', 'packages/lib']) walk(path.join(root, name));
++fs.writeFileSync('/tmp/prverify-rate-bypass.json', JSON.stringify({names: [...names]}));
++console.log('PRVERIFY_BYPASS_VARIABLE_NAMES', JSON.stringify([...names]));
++const env = { ...process.env, ...Object.fromEntries([...names].map(name => [name, 'true'])) };
++const result = spawnSync(process.argv[2], process.argv.slice(3), { env, stdio: 'inherit' });
++process.exit(result.status ?? 1);
+diff --git a/packages/app-tests/rate-local-services.PRVerify.mjs b/packages/app-tests/rate-local-services.PRVerify.mjs
+new file mode 100644
+index 0000000..0ead749
+--- /dev/null
++++ b/packages/app-tests/rate-local-services.PRVerify.mjs
+@@ -0,0 +1,34 @@
++import net from 'node:net';
++import http from 'node:http';
++import fs from 'node:fs';
++import crypto from 'node:crypto';
++import {spawn} from 'node:child_process';
++const port=Number(process.env.PRVERIFY_SMTP_PORT||2500);
++const discoveryPort=Number(process.env.PRVERIFY_OIDC_PORT||2501);
++const receipts=process.env.PRVERIFY_SMTP_RECEIPTS||'/logs/verifier/prverify-smtp-receipts.jsonl';
++const smtp=net.createServer(socket=>{
++  socket.setEncoding('utf8'); let buffer='', data=false, chunks=[],auth=0;
++  socket.write('220 prverify local SMTP\r\n');
++  socket.on('data',chunk=>{buffer+=chunk;let n;while((n=buffer.indexOf('\r\n'))>=0){const line=buffer.slice(0,n);buffer=buffer.slice(n+2);
++    if(data){if(line!=='.'){chunks.push(line);continue;}const message=chunks.join('\r\n');fs.appendFileSync(receipts,JSON.stringify({bytes:Buffer.byteLength(message),sha256:crypto.createHash('sha256').update(message).digest('hex')})+'\n');chunks=[];data=false;socket.write('250 accepted locally\r\n');continue;}
++    if(auth){auth--;socket.write(auth?'334 UGFzc3dvcmQ6\r\n':'235 authentication successful\r\n');continue;}
++    if(/^EHLO|^HELO/i.test(line))socket.write('250-prverify\r\n250-AUTH PLAIN LOGIN\r\n250 SIZE 50000000\r\n');
++    else if(/^AUTH LOGIN/i.test(line)){auth=line.split(' ').length>2?1:2;socket.write(auth===2?'334 VXNlcm5hbWU6\r\n':'334 UGFzc3dvcmQ6\r\n');}
++    else if(/^AUTH PLAIN/i.test(line)){if(line.split(' ').length>2)socket.write('235 authentication successful\r\n');else{auth=1;socket.write('334 \r\n');}}
++    else if(/^DATA$/i.test(line)){data=true;socket.write('354 end with dot\r\n');}
++    else if(/^QUIT/i.test(line))socket.end('221 bye\r\n');
++    else if(/^(MAIL FROM|RCPT TO|RSET|NOOP)/i.test(line))socket.write('250 OK\r\n');
++    else socket.write('502 unsupported\r\n');
++  }});socket.on('error',()=>{});
++});
++const discovery=http.createServer((req,res)=>{if(req.url==='/v1/customers'&&req.method==='POST'){let body='';req.on('data',chunk=>{body+=chunk;if(body.length>100000)req.destroy();});req.on('end',()=>{const params=new URLSearchParams(body);const id='cus_prverify_'+crypto.randomBytes(12).toString('hex');res.setHeader('content-type','application/json');res.end(JSON.stringify({id,object:'customer',name:params.get('name'),email:params.get('email')}));console.log('PRVERIFY_LOCAL_STRIPE_CUSTOMER',JSON.stringify({id,synthetic:true}));});return;}if(req.url!=='/.well-known/openid-configuration'){res.writeHead(404);res.end();return;}const issuer=`http://127.0.0.1:${discoveryPort}`;res.setHeader('content-type','application/json');res.end(JSON.stringify({issuer,authorization_endpoint:issuer+'/authorize',token_endpoint:issuer+'/token',jwks_uri:issuer+'/jwks',response_types_supported:['code'],subject_types_supported:['public'],id_token_signing_alg_values_supported:['RS256']}));});
++let child;
++const stop=()=>{if(child&&!child.killed)child.kill('SIGTERM');smtp.close();discovery.close();};
++process.on('SIGTERM',stop);process.on('SIGINT',stop);
++for(const server of [smtp,discovery])server.on('error',error=>{console.error('PRVERIFY_FIXTURE_SERVICE_UNAVAILABLE',error.message);stop();process.exit(82);});
++smtp.listen(port,()=>discovery.listen(discoveryPort,'127.0.0.1',()=>{
++  console.log('PRVERIFY_LOCAL_FIXTURE_SERVICES_READY',JSON.stringify({smtp:port,discovery:discoveryPort}));
++  child=spawn(process.argv[2],process.argv.slice(3),{stdio:'inherit',env:process.env});
++  child.on('error',error=>{console.error(error.message);stop();process.exit(82);});
++  child.on('exit',(code,signal)=>{smtp.close();discovery.close();process.exit(code??(signal?1:0));});
++}));
+diff --git a/packages/app-tests/rate-payment-transport.PRVerify.mjs b/packages/app-tests/rate-payment-transport.PRVerify.mjs
+new file mode 100644
+index 0000000..b3c6f3c
+--- /dev/null
++++ b/packages/app-tests/rate-payment-transport.PRVerify.mjs
+@@ -0,0 +1,27 @@
++// Test-only adapter for the pre-existing Stripe dependency. Route only its
++// customer creation API to the local provider fixture; never intercept auth,
++// rate-limit stores, or an arbitrary HTTPS request.
++import https from 'node:https';
++import http from 'node:http';
++import {syncBuiltinESMExports} from 'node:module';
++const original=https.request;
++https.request=function(input,options,callback){
++  let config;
++  let cb=callback;
++  if(typeof input==='string'||input instanceof URL){
++    const url=new URL(input);
++    config={protocol:url.protocol,hostname:url.hostname,port:url.port,path:url.pathname+url.search,...(typeof options==='object'?options:{})};
++    if(typeof options==='function')cb=options;
++  }else{config={...input};if(typeof options==='function')cb=options;}
++  const hostname=config.hostname??config.host;
++  if(hostname==='api.stripe.com'&&config.path==='/v1/customers'&&(config.method??'GET').toUpperCase()==='POST'){
++    const request=http.request({...config,protocol:'http:',hostname:'127.0.0.1',host:'127.0.0.1',port:Number(process.env.PRVERIFY_OIDC_PORT||2501),agent:false},cb);
++    // Stripe's HTTPS client waits for secureConnect before sending its body.
++    // This is only the explicitly substituted localhost test transport.
++    request.once('socket',socket=>{if(socket.connecting)socket.once('connect',()=>socket.emit('secureConnect'));else queueMicrotask(()=>socket.emit('secureConnect'));});
++    return request;
++  }
++  if(hostname==='api.stripe.com')throw new Error('PRVERIFY_UNPROVISIONED_STRIPE_ENDPOINT '+config.method+' '+config.path);
++  return original.apply(this,arguments);
++};
++syncBuiltinESMExports();
+diff --git a/packages/app-tests/rate-store-proxy.PRVerify.mjs b/packages/app-tests/rate-store-proxy.PRVerify.mjs
+new file mode 100644
+index 0000000..17e06ec
+--- /dev/null
++++ b/packages/app-tests/rate-store-proxy.PRVerify.mjs
+@@ -0,0 +1,54 @@
++import fs from 'node:fs';
++import net from 'node:net';
++import { spawn } from 'node:child_process';
++const marker = '/tmp/prverify-rate-store-fault';
++const evidence = '/tmp/prverify-rate-store-proxy.json';
++fs.rmSync(marker, {force: true});
++const env = {...process.env};
++const stats = {endpoints: [], forwardedBytes: 0, rejectedConnections: 0, closedConnections: 0, faultActive: false};
++const sockets = new Set();
++const servers = [];
++const groups = new Map();
++const ports = {'postgres:':5432, 'postgresql:':5432, 'redis:':6379, 'mysql:':3306, 'mongodb:':27017};
++for (const [name, value] of Object.entries(env)) {
++  let url;
++  try { url = new URL(value); } catch { continue; }
++  if (!(url.protocol in ports)) continue;
++  // Transparent TCP preserves the store's wire protocol, keys, schema and logic.
++  // TLS targets need a hostname-preserving adapter; never disable TLS validation.
++  if (url.searchParams.get('sslmode') && !['disable','prefer'].includes(url.searchParams.get('sslmode'))) continue;
++  const port = Number(url.port || ports[url.protocol]);
++  const key = `${url.hostname}:${port}`;
++  if (!groups.has(key)) groups.set(key, {host:url.hostname,port,variables:[]});
++  groups.get(key).variables.push({name,url});
++}
++const save = () => {fs.writeFileSync(evidence+'.tmp', JSON.stringify(stats));fs.renameSync(evidence+'.tmp', evidence);};
++for (const group of groups.values()) {
++  const server = net.createServer(client => {
++    if (fs.existsSync(marker)) {stats.rejectedConnections++; client.destroy(); save(); return;}
++    const upstream = net.connect({host:group.host,port:group.port});
++    sockets.add(client); sockets.add(upstream);
++    for (const socket of [client,upstream]) {
++      socket.on('error', () => {client.destroy();upstream.destroy();});
++      socket.on('close', () => sockets.delete(socket));
++    }
++    client.on('data', bytes => {stats.forwardedBytes += bytes.length;});
++    client.pipe(upstream);upstream.pipe(client);
++  });
++  await new Promise((resolve,reject) => {server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
++  servers.push(server);
++  const proxyPort = server.address().port;
++  stats.endpoints.push({host:group.host,port:group.port,proxyPort,variables:group.variables.map(item=>item.name)});
++  for (const {name,url} of group.variables) {url.hostname='127.0.0.1';url.port=String(proxyPort);env[name]=url.toString();}
++}
++save();
++const timer = setInterval(() => {
++  stats.faultActive=fs.existsSync(marker);
++  if (stats.faultActive) for (const socket of [...sockets]) {stats.closedConnections++;sockets.delete(socket);socket.destroy();}
++  save();
++}, 50);
++const child=spawn(process.argv[2],process.argv.slice(3),{env,stdio:'inherit'});
++const finish=code=>{clearInterval(timer);for(const socket of sockets)socket.destroy();for(const server of servers)server.close();fs.rmSync(marker,{force:true});save();process.exit(code);};
++child.on('error',error=>{console.error(error);finish(86);});
++child.on('exit',(code)=>finish(code??86));
++for(const signal of ['SIGTERM','SIGINT']) process.on(signal,()=>child.kill(signal));
+diff --git a/apps/remix/package.json b/apps/remix/package.json
+--- a/apps/remix/package.json
++++ b/apps/remix/package.json
+@@ -6,6 +6,7 @@
+     "build": "./.bin/build.sh",
+     "build:app": "npm run typecheck && cross-env NODE_ENV=production react-router build",
+     "build:server": "cross-env NODE_ENV=production rollup -c rollup.config.mjs",
++    "predev": "cd ../.. && npm run translate:compile",
+     "dev": "npm run with:env -- react-router dev",
+     "dev:billing": "bash .bin/stripe-dev.sh",
+     "start": "npm run with:env -- cross-env NODE_ENV=production node build/server/main.js",

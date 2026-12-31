@@ -1,0 +1,1331 @@
+diff --git a/packages/app-tests/e2e/envelope-editor-v2/envelope-editor-cache.spec.ts b/packages/app-tests/e2e/envelope-editor-v2/envelope-editor-cache.spec.ts
+new file mode 100644
+index 0000000..a035433
+--- /dev/null
++++ b/packages/app-tests/e2e/envelope-editor-v2/envelope-editor-cache.spec.ts
+@@ -0,0 +1,1325 @@
++import { type Response, expect, test } from '@playwright/test';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { DOCUMENT_AUDIT_LOG_TYPE } from '@documenso/lib/types/document-audit-logs';
++import { prisma } from '@documenso/prisma';
++import { seedBlankDocument } from '@documenso/prisma/seed/documents';
++import { seedBlankTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin } from '../fixtures/authentication';
++import {
++  clickAddMyselfButton,
++  getRecipientEmailInputs,
++  openDocumentEnvelopeEditor,
++  openTemplateEnvelopeEditor,
++  setRecipientEmail,
++  setRecipientName,
++} from '../fixtures/envelope-editor';
++import { expectToastTextToBeVisible } from '../fixtures/generic';
++
++const ENVELOPE_UPDATE_REQUEST = /\/api\/trpc\/[^?]*envelope\.update/;
++const ENVELOPE_RECIPIENT_SET_REQUEST = /\/api\/trpc\/[^?]*envelope\.recipient\.set/;
++const ENVELOPE_EDITOR_GET_REQUEST = /\/api\/trpc\/[^?]*envelope\.editor\.get/;
++const ENVELOPE_SAVE_REQUEST = /\/api\/trpc\/[^?]*envelope\.(update|recipient\.set|item\.updateMany)/;
++
++const escapePath = (path: string) => path.replaceAll('/', '\\/');
++
++const getStoredTitle = async (envelopeId: string) => {
++  const envelope = await prisma.envelope.findUniqueOrThrow({ where: { id: envelopeId } });
++
++  return envelope.title;
++};
++
++const extractTrpcProcedureResult = async (response: Response, procedureName: string) => {
++  const url = new URL(response.url());
++  const procedures = url.pathname.replace(/^\/api\/trpc\/?/, '').split(',');
++  const idx = procedures.indexOf(procedureName);
++  const body: unknown = await response.json();
++
++  if (Array.isArray(body)) {
++    const entry = body[idx >= 0 ? idx : 0] as {
++      result?: { data?: { json?: unknown } | unknown };
++    };
++    const data = entry?.result?.data;
++
++    if (typeof data === 'object' && data !== null && 'json' in data) {
++      return (data as { json: unknown }).json;
++    }
++
++    return data;
++  }
++
++  const single = body as { result?: { data?: { json?: unknown } | unknown } };
++  const data = single?.result?.data;
++
++  if (typeof data === 'object' && data !== null && 'json' in data) {
++    return (data as { json: unknown }).json;
++  }
++
++  return data;
++};
++
++test('test_C1_returning_via_browser_back_shows_current_envelope_data_PRVerify', async ({
++  page,
++}) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const oldTitle = `Original envelope ${document.id}`;
++  const currentTitle = `Current envelope ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: oldTitle },
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++  const documentsPath = `/t/${team.url}/documents`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toBeVisible();
++  await expect(titleInput).toHaveValue(oldTitle);
++
++  const documentsLink = page.locator(`a[href="${documentsPath}"]`).first();
++  await expect(documentsLink).toBeVisible();
++  await documentsLink.click();
++  await expect(page).toHaveURL(new RegExp(`${documentsPath.replaceAll('/', '\\/')}/?$`));
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: currentTitle },
++  });
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${editorPath.replaceAll('/', '\\/')}/?$`));
++
++  await expect(titleInput).toHaveValue(currentTitle);
++  await expect(titleInput).not.toHaveValue(oldTitle);
++});
++
++test('test_C2_edit_made_right_before_leaving_is_saved_and_shown_on_return_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const oldTitle = `Before edit ${document.id}`;
++  const editedTitle = `Edited before leaving ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: oldTitle },
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++  const documentsPath = `/t/${team.url}/documents`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(oldTitle, { timeout: 15_000 });
++
++  await titleInput.fill(editedTitle);
++
++  // Leave right away, before the autosave delay has passed, then come straight back.
++  const documentsLink = page.locator(`a[href="${documentsPath}"]`).first();
++  await documentsLink.click();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(documentsPath)}/?$`));
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++  await expect(titleInput).toBeVisible({ timeout: 15_000 });
++  expect(await titleInput.inputValue()).toBe(editedTitle);
++  await expect(titleInput).toHaveValue(editedTitle, { timeout: 15_000 });
++
++  await expect.poll(async () => getStoredTitle(document.id), { timeout: 10_000 }).toBe(editedTitle);
++
++  // Also verify leaving immediately via browser history navigation and coming straight back
++  // never opens with the pre-edit value before the autosave delay has elapsed.
++  const editedTitleQuick = `Edited before quick leave ${document.id}`;
++  await titleInput.fill(editedTitleQuick);
++  await page.goForward();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(documentsPath)}/?$`));
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++  await expect(titleInput).toBeVisible({ timeout: 15_000 });
++  expect(await titleInput.inputValue()).toBe(editedTitleQuick);
++  await expect.poll(async () => getStoredTitle(document.id), { timeout: 10_000 }).toBe(editedTitleQuick);
++});
++
++test('test_C3_return_while_save_is_still_running_waits_and_shows_saved_edit_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const oldTitle = `Slow save before ${document.id}`;
++  const editedTitle = `Slow save after ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: oldTitle },
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++  const documentsPath = `/t/${team.url}/documents`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(oldTitle, { timeout: 15_000 });
++
++  // Simulate a slow connection: the save is held until the test releases it.
++  let releaseSave: () => void = () => undefined;
++  const saveReleased = new Promise<void>((resolve) => {
++    releaseSave = resolve;
++  });
++  let markSaveStarted: () => void = () => undefined;
++  const saveStarted = new Promise<void>((resolve) => {
++    markSaveStarted = resolve;
++  });
++
++  await page.route(ENVELOPE_UPDATE_REQUEST, async (route) => {
++    markSaveStarted();
++    await saveReleased;
++    await route.continue().catch(() => undefined);
++  });
++
++  await titleInput.fill(editedTitle);
++
++  const documentsLink = page.locator(`a[href="${documentsPath}"]`).first();
++  await documentsLink.click();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(documentsPath)}/?$`));
++
++  await saveStarted;
++
++  try {
++    await page.goBack();
++    await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++    // The save is still running: the editor stays in its loading state and never
++    // opens with the pre-edit title.
++    for (let i = 0; i < 6; i++) {
++      await page.waitForTimeout(500);
++
++      const shownTitles = await titleInput.evaluateAll((inputs) =>
++        inputs.map((input) => (input as HTMLInputElement).value),
++      );
++
++      expect(shownTitles).not.toContain(oldTitle);
++      expect(shownTitles).toEqual([]);
++    }
++
++    expect(await getStoredTitle(document.id)).toBe(oldTitle);
++  } finally {
++    releaseSave();
++  }
++
++  await expect(titleInput).toHaveValue(editedTitle, { timeout: 20_000 });
++
++  await expect.poll(async () => getStoredTitle(document.id), { timeout: 15_000 }).toBe(editedTitle);
++
++  await page.unroute(ENVELOPE_UPDATE_REQUEST);
++});
++
++test('test_C4_failed_save_after_leaving_is_reported_and_return_shows_server_data_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const oldTitle = `Failed save before ${document.id}`;
++  const unsavedTitle = `Failed save attempt ${document.id}`;
++  const serverTitle = `Changed elsewhere ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: oldTitle },
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++  const documentsPath = `/t/${team.url}/documents`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(oldTitle, { timeout: 15_000 });
++
++  // Saving envelope changes fails (e.g. the connection drops).
++  await page.route(ENVELOPE_UPDATE_REQUEST, async (route) => {
++    await route.abort().catch(() => undefined);
++  });
++
++  await titleInput.fill(unsavedTitle);
++
++  const documentsLink = page.locator(`a[href="${documentsPath}"]`).first();
++  await documentsLink.click();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(documentsPath)}/?$`));
++
++  await expect(
++    page.getByRole('region', { name: /Notifications/ }).getByText('Save failed', { exact: true }),
++  ).toBeVisible({ timeout: 10_000 });
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: serverTitle },
++  });
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++  await expect(titleInput).toHaveValue(serverTitle, { timeout: 15_000 });
++  expect(await getStoredTitle(document.id)).toBe(serverTitle);
++
++  await page.unroute(ENVELOPE_UPDATE_REQUEST);
++});
++
++test('test_C5_returning_to_template_editor_via_back_shows_current_template_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { internalVersion: 2 },
++  });
++
++  const oldTitle = `Original template ${template.id}`;
++  const currentTitle = `Current template ${template.id}`;
++
++  await prisma.envelope.update({
++    where: { id: template.id },
++    data: { title: oldTitle },
++  });
++
++  const editorPath = `/t/${team.url}/templates/${template.id}/edit`;
++  const templatesPath = `/t/${team.url}/templates`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(oldTitle, { timeout: 15_000 });
++
++  const templatesLink = page.locator(`a[href="${templatesPath}"]`).first();
++  await expect(templatesLink).toBeVisible();
++  await templatesLink.click();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(templatesPath)}/?$`));
++
++  await prisma.envelope.update({
++    where: { id: template.id },
++    data: { title: currentTitle },
++  });
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++  await expect(titleInput).toHaveValue(currentTitle, { timeout: 15_000 });
++});
++
++test('test_R5_A1_editor_page_routes_return_no_store_headers_for_documents_and_templates_PRVerify', async ({
++  page,
++}) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { internalVersion: 2 },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const docRes = await page.request.get(
++    `${NEXT_PUBLIC_WEBAPP_URL()}/t/${team.url}/documents/${document.id}/edit`,
++  );
++  expect(docRes.status()).toBe(200);
++  expect(docRes.headers()['cache-control'] ?? '').toContain('no-store');
++
++  const tmplRes = await page.request.get(
++    `${NEXT_PUBLIC_WEBAPP_URL()}/t/${team.url}/templates/${template.id}/edit`,
++  );
++  expect(tmplRes.status()).toBe(200);
++  expect(tmplRes.headers()['cache-control'] ?? '').toContain('no-store');
++});
++
++test('test_R5_A2_trpc_editor_get_returns_no_store_and_updated_at_on_load_and_back_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const initialTitle = `Header initial ${document.id}`;
++  const updatedTitle = `Header updated ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: initialTitle },
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++  const documentsPath = `/t/${team.url}/documents`;
++
++  const firstGetPromise = page.waitForResponse(
++    (res) => ENVELOPE_EDITOR_GET_REQUEST.test(res.url()) && res.status() === 200,
++  );
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const firstGetRes = await firstGetPromise;
++  expect(firstGetRes.headers()['cache-control'] ?? '').toContain('no-store');
++
++  const firstPayload = (await extractTrpcProcedureResult(firstGetRes, 'envelope.editor.get')) as {
++    updatedAt?: string;
++    title?: string;
++  };
++  expect(firstPayload?.updatedAt).toBeTruthy();
++  const firstUpdatedAtMs = new Date(String(firstPayload.updatedAt)).getTime();
++  expect(Number.isNaN(firstUpdatedAtMs)).toBe(false);
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(initialTitle, { timeout: 15_000 });
++
++  await page.locator(`a[href="${documentsPath}"]`).first().click();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(documentsPath)}/?$`));
++
++  const newerDate = new Date(Math.max(Date.now(), firstUpdatedAtMs + 2_000));
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: updatedTitle, updatedAt: newerDate },
++  });
++
++  const secondGetPromise = page.waitForResponse(
++    (res) => ENVELOPE_EDITOR_GET_REQUEST.test(res.url()) && res.status() === 200,
++  );
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++  const secondGetRes = await secondGetPromise;
++  expect(secondGetRes.headers()['cache-control'] ?? '').toContain('no-store');
++
++  const secondPayload = (await extractTrpcProcedureResult(secondGetRes, 'envelope.editor.get')) as {
++    updatedAt?: string;
++    title?: string;
++  };
++  expect(secondPayload?.updatedAt).toBeTruthy();
++  expect(new Date(String(secondPayload.updatedAt)).getTime()).toBeGreaterThan(firstUpdatedAtMs);
++  await expect(titleInput).toHaveValue(updatedTitle, { timeout: 15_000 });
++});
++
++test('test_R5_A3_api_v2_envelope_get_returns_no_store_for_document_and_template_PRVerify', async ({
++  request,
++}) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { internalVersion: 2 },
++  });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: `r5-a3-${document.id}`,
++    expiresIn: null,
++  });
++
++  const headers = {
++    Authorization: `Bearer ${token}`,
++  };
++
++  const docRes1 = await request.get(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/${document.id}`, {
++    headers,
++  });
++  expect(docRes1.status()).toBe(200);
++  expect(docRes1.headers()['cache-control'] ?? '').toContain('no-store');
++
++  const tmplRes1 = await request.get(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/${template.id}`, {
++    headers,
++  });
++  expect(tmplRes1.status()).toBe(200);
++  expect(tmplRes1.headers()['cache-control'] ?? '').toContain('no-store');
++
++  const updatedDocTitle = `API Fresh Doc ${document.id}`;
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: updatedDocTitle },
++  });
++
++  const docRes2 = await request.get(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/${document.id}`, {
++    headers,
++  });
++  expect(docRes2.status()).toBe(200);
++  expect(docRes2.headers()['cache-control'] ?? '').toContain('no-store');
++  const docBody2 = (await docRes2.json()) as { title?: string };
++  expect(docBody2.title).toBe(updatedDocTitle);
++});
++
++test('test_R5_B1_api_v2_rejects_stale_and_concurrent_envelope_updates_atomically_PRVerify', async ({
++  request,
++}) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const envelopeWithItems = await prisma.envelope.findUniqueOrThrow({
++    where: { id: document.id },
++    include: { envelopeItems: true },
++  });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: `r5-b1-${document.id}`,
++    expiresIn: null,
++  });
++
++  const headers = {
++    Authorization: `Bearer ${token}`,
++    'Content-Type': 'application/json',
++  };
++
++  const initialTitle = envelopeWithItems.title;
++  const staleTimestamp = new Date(envelopeWithItems.updatedAt.getTime() - 60_000).toISOString();
++
++  // 1. Stale expectedUpdatedAt is rejected with 409 CONFLICT, leaving DB and audit logs unchanged.
++  const staleRes = await request.post(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/update`, {
++    headers,
++    data: {
++      envelopeId: document.id,
++      expectedUpdatedAt: staleTimestamp,
++      data: {
++        title: `Should not apply ${document.id}`,
++      },
++    },
++  });
++
++  expect(staleRes.status()).toBe(409);
++  const staleBody = await staleRes.text();
++  expect(staleBody).toContain('CONFLICT');
++  expect(await getStoredTitle(document.id)).toBe(initialTitle);
++
++  const titleAuditLogsAfterStale = await prisma.documentAuditLog.count({
++    where: {
++      envelopeId: document.id,
++      type: DOCUMENT_AUDIT_LOG_TYPE.DOCUMENT_TITLE_UPDATED,
++    },
++  });
++  expect(titleAuditLogsAfterStale).toBe(0);
++
++  // 2. Concurrent updates with the SAME current expectedUpdatedAt: exactly one wins, one gets 409 CONFLICT.
++  const currentUpdatedAt = envelopeWithItems.updatedAt.toISOString();
++  const winnerCandidateA = `Concurrent Winner A ${document.id}`;
++  const winnerCandidateB = `Concurrent Winner B ${document.id}`;
++
++  const [resA, resB] = await Promise.all([
++    request.post(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/update`, {
++      headers,
++      data: {
++        envelopeId: document.id,
++        expectedUpdatedAt: currentUpdatedAt,
++        data: { title: winnerCandidateA },
++      },
++    }),
++    request.post(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/update`, {
++      headers,
++      data: {
++        envelopeId: document.id,
++        expectedUpdatedAt: currentUpdatedAt,
++        data: { title: winnerCandidateB },
++      },
++    }),
++  ]);
++
++  const statuses = [resA.status(), resB.status()].sort((a, b) => a - b);
++  expect(statuses).toEqual([200, 409]);
++
++  const loserRes = resA.status() === 409 ? resA : resB;
++  expect(await loserRes.text()).toContain('CONFLICT');
++
++  const expectedWinnerTitle = resA.status() === 200 ? winnerCandidateA : winnerCandidateB;
++  const afterConcurrent = await prisma.envelope.findUniqueOrThrow({ where: { id: document.id } });
++  expect(afterConcurrent.title).toBe(expectedWinnerTitle);
++  expect(afterConcurrent.updatedAt.getTime()).toBeGreaterThan(
++    envelopeWithItems.updatedAt.getTime(),
++  );
++
++  const titleAuditLogsAfterConcurrent = await prisma.documentAuditLog.count({
++    where: {
++      envelopeId: document.id,
++      type: DOCUMENT_AUDIT_LOG_TYPE.DOCUMENT_TITLE_UPDATED,
++    },
++  });
++  expect(titleAuditLogsAfterConcurrent).toBe(1);
++
++  // 3. envelope.item.updateMany also enforces expectedUpdatedAt and advances envelope.updatedAt.
++  const firstItem = envelopeWithItems.envelopeItems[0];
++  expect(firstItem).toBeTruthy();
++
++  const staleItemRes = await request.post(
++    `${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/item/update-many`,
++    {
++      headers,
++      data: {
++        envelopeId: document.id,
++        expectedUpdatedAt: currentUpdatedAt, // Now stale!
++        data: [
++          {
++            envelopeItemId: firstItem.id,
++            title: 'Stale Item Title.pdf',
++          },
++        ],
++      },
++    },
++  );
++  expect(staleItemRes.status()).toBe(409);
++  expect(await staleItemRes.text()).toContain('CONFLICT');
++
++  const itemUnchanged = await prisma.envelopeItem.findUniqueOrThrow({
++    where: { id: firstItem.id },
++  });
++  expect(itemUnchanged.title).toBe(firstItem.title);
++
++  const freshItemRes = await request.post(
++    `${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/item/update-many`,
++    {
++      headers,
++      data: {
++        envelopeId: document.id,
++        expectedUpdatedAt: afterConcurrent.updatedAt.toISOString(),
++        data: [
++          {
++            envelopeItemId: firstItem.id,
++            title: 'Fresh Item Title.pdf',
++          },
++        ],
++      },
++    },
++  );
++  expect(freshItemRes.status()).toBe(200);
++
++  const afterItemUpdate = await prisma.envelope.findUniqueOrThrow({
++    where: { id: document.id },
++    include: { envelopeItems: true },
++  });
++  expect(afterItemUpdate.envelopeItems.find((i) => i.id === firstItem.id)?.title).toBe(
++    'Fresh Item Title.pdf',
++  );
++  expect(afterItemUpdate.updatedAt.getTime()).toBeGreaterThan(afterConcurrent.updatedAt.getTime());
++});
++
++test('test_R5_B2_in_editor_external_edit_triggers_conflict_reconciles_ui_and_recovers_PRVerify', async ({
++  page,
++  request,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const initialTitle = `Conflict V1 ${document.id}`;
++  const externalTitle = `Conflict V2 External ${document.id}`;
++  const staleEditTitle = `Conflict Stale Local ${document.id}`;
++  const recoveredTitle = `Conflict V3 Recovered ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: initialTitle },
++  });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: `r5-b2-${document.id}`,
++    expiresIn: null,
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(initialTitle, { timeout: 15_000 });
++
++  // External update via API advances updatedAt and changes title.
++  const extRes = await request.post(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/update`, {
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json',
++    },
++    data: {
++      envelopeId: document.id,
++      data: { title: externalTitle },
++    },
++  });
++  expect(extRes.status()).toBe(200);
++
++  // User types a stale edit in the open editor; autosave must get 409 CONFLICT.
++  const conflictResponsePromise = page.waitForResponse(
++    (res) => ENVELOPE_UPDATE_REQUEST.test(res.url()) && res.status() === 409,
++  );
++
++  await titleInput.fill(staleEditTitle);
++
++  const conflictRes = await conflictResponsePromise;
++  expect(conflictRes.status()).toBe(409);
++
++  await expect(
++    page.getByRole('region', { name: /Notifications/ }).getByText('Save failed', { exact: true }),
++  ).toBeVisible({ timeout: 10_000 });
++
++  // Newer server state must NOT be overwritten, and the editor reconciles to it.
++  expect(await getStoredTitle(document.id)).toBe(externalTitle);
++  await expect(titleInput).toHaveValue(externalTitle, { timeout: 15_000 });
++
++  // Subsequent edit in the same editor session now uses the reconciled updatedAt and succeeds.
++  const recoveryResponsePromise = page.waitForResponse(
++    (res) => ENVELOPE_UPDATE_REQUEST.test(res.url()) && res.status() === 200,
++  );
++
++  await titleInput.fill(recoveredTitle);
++  await recoveryResponsePromise;
++
++  await expect
++    .poll(async () => getStoredTitle(document.id), { timeout: 15_000 })
++    .toBe(recoveredTitle);
++
++  await page.reload();
++  await expect(titleInput).toHaveValue(recoveredTitle, { timeout: 15_000 });
++});
++
++test('test_R5_B3_leave_after_edit_on_stale_template_rejects_overwrite_and_reconciles_on_back_PRVerify', async ({
++  page,
++  request,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { internalVersion: 2 },
++  });
++
++  const initialTitle = `Template V1 ${template.id}`;
++  const externalTitle = `Template V2 External ${template.id}`;
++  const staleEditTitle = `Template Stale Leave ${template.id}`;
++
++  await prisma.envelope.update({
++    where: { id: template.id },
++    data: { title: initialTitle },
++  });
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: `r5-b3-${template.id}`,
++    expiresIn: null,
++  });
++
++  const editorPath = `/t/${team.url}/templates/${template.id}/edit`;
++  const templatesPath = `/t/${team.url}/templates`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(initialTitle, { timeout: 15_000 });
++
++  const extRes = await request.post(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/envelope/update`, {
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json',
++    },
++    data: {
++      envelopeId: template.id,
++      data: { title: externalTitle },
++    },
++  });
++  expect(extRes.status()).toBe(200);
++
++  const conflictResponsePromise = page.waitForResponse(
++    (res) => ENVELOPE_UPDATE_REQUEST.test(res.url()) && res.status() === 409,
++  );
++
++  await titleInput.fill(staleEditTitle);
++  await page.locator(`a[href="${templatesPath}"]`).first().click();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(templatesPath)}/?$`));
++
++  await conflictResponsePromise;
++
++  await expect(
++    page.getByRole('region', { name: /Notifications/ }).getByText('Save failed', { exact: true }),
++  ).toBeVisible({ timeout: 10_000 });
++
++  expect(await getStoredTitle(template.id)).toBe(externalTitle);
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++  await expect(titleInput).toHaveValue(externalTitle, { timeout: 15_000 });
++  expect(await getStoredTitle(template.id)).toBe(externalTitle);
++});
++
++test('test_R5_B4_external_recipient_change_advances_version_and_blocks_stale_editor_write_PRVerify', async ({
++  page,
++  context,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const initialTitle = `Cross Tab V1 ${document.id}`;
++  const staleTitleAttempt = `Cross Tab Stale ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: initialTitle },
++  });
++
++  const beforeEnvelope = await prisma.envelope.findUniqueOrThrow({ where: { id: document.id } });
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const tab1TitleInput = page.getByTestId('envelope-title-input');
++  await expect(tab1TitleInput).toHaveValue(initialTitle, { timeout: 15_000 });
++
++  // Open the same document in a second tab and add a recipient.
++  const tab2 = await context.newPage();
++  await tab2.goto(`${NEXT_PUBLIC_WEBAPP_URL()}${editorPath}`);
++  await expect(tab2.getByTestId('envelope-title-input')).toHaveValue(initialTitle, {
++    timeout: 15_000,
++  });
++
++  const recipientSavePromise = tab2.waitForResponse(
++    (res) => ENVELOPE_RECIPIENT_SET_REQUEST.test(res.url()) && res.status() === 200,
++  );
++  await clickAddMyselfButton(tab2);
++  await recipientSavePromise;
++
++  const afterTab2Envelope = await prisma.envelope.findUniqueOrThrow({
++    where: { id: document.id },
++    include: { recipients: true },
++  });
++  expect(afterTab2Envelope.updatedAt.getTime()).toBeGreaterThan(beforeEnvelope.updatedAt.getTime());
++  expect(afterTab2Envelope.recipients.some((r) => r.email === user.email)).toBe(true);
++
++  // Tab 1 still has the older updatedAt; editing the title must fail with 409 CONFLICT and reconcile.
++  const conflictPromise = page.waitForResponse(
++    (res) => ENVELOPE_UPDATE_REQUEST.test(res.url()) && res.status() === 409,
++  );
++
++  await tab1TitleInput.fill(staleTitleAttempt);
++  await conflictPromise;
++
++  await expect(
++    page.getByRole('region', { name: /Notifications/ }).getByText('Save failed', { exact: true }),
++  ).toBeVisible({ timeout: 10_000 });
++
++  expect(await getStoredTitle(document.id)).toBe(initialTitle);
++  await expect(tab1TitleInput).toHaveValue(initialTitle, { timeout: 15_000 });
++  await expect(getRecipientEmailInputs(page).first()).toHaveValue(user.email, { timeout: 15_000 });
++
++  await tab2.close();
++});
++
++test('test_R5_C1_edit_during_in_flight_save_then_leave_preserves_latest_edit_on_return_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const originalTitle = `Overlap Original ${document.id}`;
++  const firstTitle = `Overlap First ${document.id}`;
++  const latestTitle = `Overlap Latest ${document.id}`;
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: originalTitle },
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++  const documentsPath = `/t/${team.url}/documents`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(originalTitle, { timeout: 15_000 });
++
++  let updateRequests = 0;
++  let releaseFirstSave: () => void = () => undefined;
++  const firstSaveReleased = new Promise<void>((resolve) => {
++    releaseFirstSave = resolve;
++  });
++  let markFirstSaveStarted: () => void = () => undefined;
++  const firstSaveStarted = new Promise<void>((resolve) => {
++    markFirstSaveStarted = resolve;
++  });
++
++  await page.route(ENVELOPE_UPDATE_REQUEST, async (route) => {
++    updateRequests += 1;
++
++    if (updateRequests === 1) {
++      markFirstSaveStarted();
++      await firstSaveReleased;
++    }
++
++    await route.continue().catch(() => undefined);
++  });
++
++  // Trigger first edit and wait until its save request is in flight.
++  await titleInput.fill(firstTitle);
++  await firstSaveStarted;
++
++  try {
++    // While the first save is still in flight, type a newer edit and leave immediately.
++    await titleInput.fill(latestTitle);
++
++    await page.locator(`a[href="${documentsPath}"]`).first().click();
++    await expect(page).toHaveURL(new RegExp(`${escapePath(documentsPath)}/?$`));
++
++    await page.goBack();
++    await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++    // Editor must stay in loading state while the in-flight + queued saves have not finished.
++    for (let i = 0; i < 3; i++) {
++      await page.waitForTimeout(400);
++      const shownTitles = await titleInput.evaluateAll((inputs) =>
++        inputs.map((input) => (input as HTMLInputElement).value),
++      );
++      expect(shownTitles).toEqual([]);
++    }
++  } finally {
++    releaseFirstSave();
++  }
++
++  await expect(titleInput).toHaveValue(latestTitle, { timeout: 20_000 });
++  await expect.poll(async () => getStoredTitle(document.id), { timeout: 15_000 }).toBe(latestTitle);
++
++  await page.unroute(ENVELOPE_UPDATE_REQUEST);
++});
++
++test('test_R5_C2_rapid_multi_section_edits_before_leaving_serialize_without_self_conflict_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const initialTitle = `Multi Section Before ${document.id}`;
++  const editedTitle = `Multi Section After ${document.id}`;
++  const recipientEmail = `combined-${document.id.toLowerCase()}@example.com`;
++  const recipientName = 'Combined Signer';
++
++  await prisma.envelope.update({
++    where: { id: document.id },
++    data: { title: initialTitle },
++  });
++
++  const editorPath = `/t/${team.url}/documents/${document.id}/edit`;
++  const documentsPath = `/t/${team.url}/documents`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(initialTitle, { timeout: 15_000 });
++
++  const conflictResponses: string[] = [];
++  const onResponse = (res: Response) => {
++    if (
++      res.status() === 409 &&
++      (ENVELOPE_UPDATE_REQUEST.test(res.url()) || ENVELOPE_RECIPIENT_SET_REQUEST.test(res.url()))
++    ) {
++      conflictResponses.push(res.url());
++    }
++  };
++  page.on('response', onResponse);
++
++  // Hold every save request so neither channel can reach the server until the test releases them.
++  let releaseSaves: () => void = () => undefined;
++  const savesReleased = new Promise<void>((resolve) => {
++    releaseSaves = resolve;
++  });
++
++  await page.route(ENVELOPE_SAVE_REQUEST, async (route) => {
++    await savesReleased;
++    await route.continue().catch(() => undefined);
++  });
++
++  // Edit BOTH title and recipient right before leaving so both channels must flush together.
++  await titleInput.fill(editedTitle);
++  await setRecipientEmail(page, 0, recipientEmail);
++  await setRecipientName(page, 0, recipientName);
++
++  await page.locator(`a[href="${documentsPath}"]`).first().click();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(documentsPath)}/?$`));
++
++  // The editor itself is gone (not merely behind a changed URL) while its saves are still held.
++  await expect(titleInput).toHaveCount(0);
++
++  await page.goBack();
++  await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++  try {
++    // The saves are still running: the editor stays in its loading state and never opens with
++    // the pre-edit data, and nothing has been written yet.
++    for (let i = 0; i < 3; i++) {
++      await page.waitForTimeout(400);
++      const shownTitles = await titleInput.evaluateAll((inputs) =>
++        inputs.map((input) => (input as HTMLInputElement).value),
++      );
++      expect(shownTitles).toEqual([]);
++    }
++
++    const beforeRelease = await prisma.envelope.findUniqueOrThrow({
++      where: { id: document.id },
++      include: { recipients: true },
++    });
++    expect(beforeRelease.title).toBe(initialTitle);
++    expect(beforeRelease.recipients.some((r) => r.email === recipientEmail)).toBe(false);
++  } finally {
++    releaseSaves();
++  }
++
++  await expect(titleInput).toHaveValue(editedTitle, { timeout: 20_000 });
++  await expect(getRecipientEmailInputs(page).first()).toHaveValue(recipientEmail, {
++    timeout: 20_000,
++  });
++
++  await expect
++    .poll(
++      async () => {
++        const stored = await prisma.envelope.findUniqueOrThrow({
++          where: { id: document.id },
++          include: { recipients: true },
++        });
++
++        return {
++          title: stored.title,
++          hasRecipient: stored.recipients.some(
++            (r) => r.email === recipientEmail && r.name === recipientName,
++          ),
++        };
++      },
++      { timeout: 15_000 },
++    )
++    .toEqual({
++      title: editedTitle,
++      hasRecipient: true,
++    });
++
++  expect(conflictResponses).toEqual([]);
++  page.off('response', onResponse);
++
++  await page.unroute(ENVELOPE_SAVE_REQUEST);
++});
++
++test('test_R5_C3_template_overlapping_edits_and_leave_preserve_latest_edit_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90_000);
++
++  const { user, team } = await seedUser();
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { internalVersion: 2 },
++  });
++
++  const initialTitle = `Tmpl Overlap V0 ${template.id}`;
++  const firstTitle = `Tmpl Overlap V1 ${template.id}`;
++  const secondTitle = `Tmpl Overlap V2 ${template.id}`;
++  const thirdTitle = `Tmpl Overlap V3 ${template.id}`;
++  const fourthTitle = `Tmpl Overlap V4 ${template.id}`;
++
++  await prisma.envelope.update({
++    where: { id: template.id },
++    data: { title: initialTitle },
++  });
++
++  const editorPath = `/t/${team.url}/templates/${template.id}/edit`;
++  const templatesPath = `/t/${team.url}/templates`;
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: editorPath,
++  });
++
++  const titleInput = page.getByTestId('envelope-title-input');
++  await expect(titleInput).toHaveValue(initialTitle, { timeout: 15_000 });
++
++  // Part 1: Overlapping edit during in-flight save + immediate leave + browser back on template editor.
++  let saveCount = 0;
++  let releaseSave1: () => void = () => undefined;
++  const save1Released = new Promise<void>((resolve) => {
++    releaseSave1 = resolve;
++  });
++  let markSave1Started: () => void = () => undefined;
++  const save1Started = new Promise<void>((resolve) => {
++    markSave1Started = resolve;
++  });
++
++  let releaseSave3: () => void = () => undefined;
++  const save3Released = new Promise<void>((resolve) => {
++    releaseSave3 = resolve;
++  });
++  let markSave3Started: () => void = () => undefined;
++  const save3Started = new Promise<void>((resolve) => {
++    markSave3Started = resolve;
++  });
++
++  await page.route(ENVELOPE_UPDATE_REQUEST, async (route) => {
++    saveCount += 1;
++    const currentSave = saveCount;
++
++    if (currentSave === 1) {
++      markSave1Started();
++      await save1Released;
++    } else if (currentSave === 3) {
++      markSave3Started();
++      await save3Released;
++    }
++
++    await route.continue().catch(() => undefined);
++  });
++
++  await titleInput.fill(firstTitle);
++  await save1Started;
++
++  try {
++    await titleInput.fill(secondTitle);
++
++    await page.locator(`a[href="${templatesPath}"]`).first().click();
++    await expect(page).toHaveURL(new RegExp(`${escapePath(templatesPath)}/?$`));
++
++    await page.goBack();
++    await expect(page).toHaveURL(new RegExp(`${escapePath(editorPath)}/?$`));
++
++    for (let i = 0; i < 3; i++) {
++      await page.waitForTimeout(400);
++      const shownTitles = await titleInput.evaluateAll((inputs) =>
++        inputs.map((input) => (input as HTMLInputElement).value),
++      );
++      expect(shownTitles).toEqual([]);
++    }
++  } finally {
++    releaseSave1();
++  }
++
++  await expect(titleInput).toHaveValue(secondTitle, { timeout: 20_000 });
++  await expect.poll(async () => getStoredTitle(template.id), { timeout: 15_000 }).toBe(secondTitle);
++
++  // Part 2: Overlapping edits while staying in the template editor must serialize cleanly without 409.
++  const conflicts: number[] = [];
++  const trackConflict = (res: Response) => {
++    if (ENVELOPE_UPDATE_REQUEST.test(res.url()) && res.status() === 409) {
++      conflicts.push(res.status());
++    }
++  };
++  page.on('response', trackConflict);
++
++  await titleInput.fill(thirdTitle);
++  await save3Started;
++
++  try {
++    await titleInput.fill(fourthTitle);
++    // Wait past the 1s debounce while save 3 is still held in flight.
++    await page.waitForTimeout(1_300);
++  } finally {
++    releaseSave3();
++  }
++
++  await expect.poll(async () => getStoredTitle(template.id), { timeout: 15_000 }).toBe(fourthTitle);
++  await expect(titleInput).toHaveValue(fourthTitle, { timeout: 15_000 });
++  expect(conflicts).toEqual([]);
++
++  page.off('response', trackConflict);
++  await page.unroute(ENVELOPE_UPDATE_REQUEST);
++});
++
++// P2P from packages/app-tests/e2e/admin/organisations/update-organisation-member-role.spec.ts:335
++test('[ADMIN]: error handling for invalid organisation_PRVerify', async ({ page }) => {
++  // Create an admin user
++  const { user: adminUser } = await seedUser({
++    isAdmin: true,
++  });
++
++  // Sign in as admin and try to access non-existent organisation
++  await apiSignin({
++    page,
++    email: adminUser.email,
++    redirectPath: `/admin/organisations/non-existent-org-id`,
++  });
++
++  // Should show 404 error
++  await expect(page.getByRole('heading', { name: 'Organisation not found' })).toBeVisible({
++    timeout: 10_000,
++  });
++});
++
++// P2P from packages/app-tests/e2e/documents/test-unauthorized-document-access.spec.ts:34
++test('should block unauthorized access to the draft document edit page_PRVerify', async ({
++  page,
++}) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id);
++
++  const { user: unauthorizedUser } = await seedUser();
++
++  await apiSignin({
++    page,
++    email: unauthorizedUser.email,
++    redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++  });
++
++  await page.goto(`${NEXT_PUBLIC_WEBAPP_URL()}/t/${team.url}/documents/${document.id}/edit`);
++  await expect(page.getByRole('heading', { name: 'Team not found' })).toBeVisible();
++});
++
++// P2P from packages/app-tests/e2e/templates/test-unauthorized-template-access.spec.ts:30
++test('should block unauthorized access to the template edit page_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const template = await seedBlankTemplate(user, team.id);
++
++  const { user: unauthorizedUser } = await seedUser();
++
++  await apiSignin({
++    page,
++    email: unauthorizedUser.email,
++    redirectPath: `/t/${team.url}/templates/${template.id}/edit`,
++  });
++
++  await page.goto(`${NEXT_PUBLIC_WEBAPP_URL()}/t/${team.url}/templates/${template.id}/edit`);
++  await expect(page.getByRole('heading', { name: 'Team not found' })).toBeVisible();
++});
++
++// P2P from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:317
++test('download PDF dialog shows envelope items_PRVerify', async ({ page }) => {
++  await openDocumentEnvelopeEditor(page);
++
++  // Click the "Download PDF" sidebar action.
++  await page.locator('button[title="Download PDF"]').click();
++
++  // The download dialog should appear.
++  await expect(page.getByRole('heading', { name: 'Download Files' })).toBeVisible();
++  await expect(page.getByText('Select the files you would like to download.')).toBeVisible();
++
++  // At least one envelope item with an "Original" download button should be listed.
++  await expect(page.getByRole('button', { name: 'Original' }).first()).toBeVisible();
++});
++
++// P2P from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:412
++test('duplicate template_PRVerify', async ({ page }) => {
++  const surface = await openTemplateEnvelopeEditor(page);
++
++  // Click the "Duplicate Template" sidebar action.
++  await page.locator('button[title="Duplicate Envelope"]').click();
++
++  // The duplicate dialog should appear.
++  await expect(page.getByRole('heading', { name: 'Duplicate Template' })).toBeVisible();
++
++  // Click "Duplicate".
++  await page.getByRole('button', { name: 'Duplicate' }).click();
++
++  // Assert toast appears.
++  await expectToastTextToBeVisible(page, 'Envelope Duplicated');
++
++  // The page should have navigated to the new template's edit page.
++  await expect(page).toHaveURL(/\/templates\/.*\/edit/);
++
++  // Verify a new envelope was created in the database.
++  const envelopes = await prisma.envelope.findMany({
++    where: {
++      userId: surface.userId,
++      teamId: surface.teamId,
++      type: 'TEMPLATE',
++    },
++  });
++
++  // Should have original + duplicate.
++  expect(envelopes.length).toBeGreaterThanOrEqual(2);
++});

@@ -1,0 +1,868 @@
+diff --git a/backend/tests/prverify_provider_mask_helpers.py b/backend/tests/prverify_provider_mask_helpers.py
+new file mode 100644
+index 0000000..96edbb6
+--- /dev/null
++++ b/backend/tests/prverify_provider_mask_helpers.py
+@@ -0,0 +1,42 @@
++"""Provider entrypoint probes; no reference-only helper or field names."""
++from unittest.mock import AsyncMock, patch
++import httpx
++
++from app.providers.pluggy import PluggyProvider
++from app.providers.simplefin import SimpleFinProvider
++from tests.test_account_mask_http_prverify import _map_enable_account
++
++
++def mask_field(account, expected):
++    fields = [key for key, value in vars(account).items() if value == expected]
++    assert len(fields) == 1, f"Expected one provider-owned tail {expected!r}, got {vars(account)!r}"
++    return fields[0]
++
++
++async def enable(raw):
++    return await _map_enable_account({"uid": "stable-provider-id", "currency": "EUR", "display_name": "Checking", "cash_account_type": "CACC", **raw})
++
++
++async def expect_enable(raw, tail):
++    account = await enable(raw)
++    field = mask_field(account, tail)
++    return field
++
++
++async def pluggy(raw):
++    provider = PluggyProvider()
++    client_type = httpx.AsyncClient
++    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"results": [raw]}))
++    with patch.object(provider, "_headers", AsyncMock(return_value={})), patch("app.providers.pluggy.httpx.AsyncClient", side_effect=lambda **kw: client_type(transport=transport, **kw)):
++        accounts = await provider.get_accounts({"item_id": "provider-item"})
++    assert len(accounts) == 1
++    return accounts[0]
++
++
++async def simplefin_without_identifier():
++    provider = SimpleFinProvider()
++    payload = {"accounts": [{"id": "simplefin-stable-id", "name": "No Identifier Account", "currency": "USD", "balance": "100"}]}
++    with patch.object(provider, "_fetch_accounts", AsyncMock(return_value=payload)):
++        accounts = await provider.get_accounts({"access_url": "https://example.test"})
++    assert len(accounts) == 1
++    return accounts[0]
+diff --git a/backend/tests/test_account_mask_browser_bridge_prverify.py b/backend/tests/test_account_mask_browser_bridge_prverify.py
+new file mode 100644
+index 0000000..ca92708
+--- /dev/null
++++ b/backend/tests/test_account_mask_browser_bridge_prverify.py
+@@ -0,0 +1,77 @@
++"""Run the production browser against the same real API/database used by pytest."""
++import asyncio
++import json
++import os
++from pathlib import Path
++
++import pytest
++import uvicorn
++
++from app.main import app
++from tests.test_account_mask_http_prverify import _map_enable_account, _SyncProvider
++
++
++@pytest.mark.asyncio
++async def test_browser_account_masks_with_live_api_PRVerify(
++    client, auth_headers, auth_token, session, test_user, test_workspace,
++    test_connection, monkeypatch,
++):
++    import app.services.connection_service as connection_service
++
++    test_user.preferences = {**(test_user.preferences or {}), "language": "en", "currency_display": "USD", "onboarding_completed": True}
++    test_workspace.default_currency = "USD"
++    test_workspace.locale = "en-US"
++    test_connection.provider = "enable_banking"
++    await session.commit()
++    payloads = [
++        {"uid": "provider-one", "currency": "USD", "display_name": "Shared Bank Account", "cash_account_type": "CACC", "account_id": {"iban": "NL91ABNA0417161234"}},
++        {"uid": "provider-two", "currency": "EUR", "display_name": "Shared Bank Account", "cash_account_type": "CACC", "account_id": {"other": {"identification": "BRANCH-ACCOUNT-00005678"}}},
++        {"uid": "provider-none", "currency": "GBP", "display_name": "No Identifier Account", "cash_account_type": "SVGS"},
++    ]
++    mapped = [await _map_enable_account(raw) for raw in payloads]
++
++    class BrowserProvider(_SyncProvider):
++        async def get_accounts(self, *args, **kwargs):
++            return mapped
++
++    monkeypatch.setattr(connection_service, "get_provider", lambda *_a, **_kw: BrowserProvider(mapped[0]))
++    synced = await client.post(f"/api/connections/{test_connection.id}/sync", headers=auth_headers)
++    assert synced.status_code in (200, 202), synced.text
++    response = await client.get("/api/accounts", headers=auth_headers)
++    assert response.status_code == 200, response.text
++    rows = response.json()
++    ids = {row["external_id"]: row["id"] for row in rows}
++    assert set(ids) == {raw["uid"] for raw in payloads}
++    # The browser receives all fields directly from production serialization.
++    # Only authentication and database-generated identifiers are test inputs.
++    env = dict(os.environ)
++    env["PRVERIFY_AUTH_TOKEN"] = auth_token
++    env["PRVERIFY_WORKSPACE_ID"] = str(test_workspace.id)
++    env["PRVERIFY_ACCOUNT_IDS"] = json.dumps(ids)
++    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=18766, lifespan="off", log_level="warning", access_log=False))
++    serving = asyncio.create_task(server.serve())
++    process = None
++    try:
++        for _ in range(100):
++            if server.started:
++                break
++            if serving.done():
++                await serving
++                raise AssertionError("Live API server stopped before ready")
++            await asyncio.sleep(0.05)
++        assert server.started, "Live API did not start"
++        frontend = Path(__file__).resolve().parents[2] / "frontend"
++        process = await asyncio.create_subprocess_exec(
++            "node", "node_modules/@playwright/test/cli.js", "test", "--config=tests/browser/playwright.config.cjs",
++            cwd=frontend, env=env,
++            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
++        )
++        output, _ = await asyncio.wait_for(process.communicate(), timeout=750)
++        print("\n" + output.decode(errors="replace"), flush=True)
++        assert process.returncode == 0, "Production browser feature checks failed; see explicit Playwright leaves"
++    finally:
++        if process is not None and process.returncode is None:
++            process.terminate()
++            await process.wait()
++        server.should_exit = True
++        await asyncio.wait_for(serving, timeout=15)
+diff --git a/backend/tests/test_account_mask_http_prverify.py b/backend/tests/test_account_mask_http_prverify.py
+new file mode 100644
+index 0000000..b8227e7
+--- /dev/null
++++ b/backend/tests/test_account_mask_http_prverify.py
+@@ -0,0 +1,357 @@
++"""Public account-mask contract through provider HTTP, sync, and account APIs.
++
++The checks intentionally discover the provider-owned public field from its
++values.  They do not import a masking helper or assume a model/schema field
++name, so an implementation may choose any consistent public representation.
++"""
++
++from collections.abc import Mapping, Sequence
++from typing import Any
++from unittest.mock import patch
++
++import httpx
++import pytest
++from httpx import AsyncClient
++
++from app.models.account import Account
++from app.providers.enable_banking import EnableBankingProvider
++
++
++async def _map_enable_account(account_payload: dict[str, Any]):
++    """Map one Enable Banking account through the provider's HTTP boundary."""
++    provider = EnableBankingProvider()
++    external_id = account_payload["uid"]
++    currency = account_payload.get("currency") or "EUR"
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        if request.url.path == "/sessions":
++            return httpx.Response(
++                200,
++                json={
++                    "session_id": "session-for-account-contract-test",
++                    "accounts": [account_payload],
++                    "aspsp": {"name": "Account Contract Bank", "country": "NL"},
++                    "access": {"valid_until": "2099-12-01T00:00:00Z"},
++                },
++            )
++        if request.url.path == f"/accounts/{external_id}/balances":
++            return httpx.Response(
++                200,
++                json={
++                    "balances": [
++                        {
++                            "balance_type": "CLBD",
++                            "balance_amount": {
++                                "amount": "100.00",
++                                "currency": currency,
++                            },
++                        }
++                    ]
++                },
++            )
++        return httpx.Response(404)
++
++    transport = httpx.MockTransport(handler)
++
++    def fake_client():
++        return httpx.AsyncClient(
++            base_url="https://api.enablebanking.com",
++            transport=transport,
++            headers={"Authorization": "Bearer test-jwt"},
++        )
++
++    with patch.object(provider, "_client", side_effect=fake_client):
++        connection = await provider.handle_oauth_callback("account-contract-code")
++
++    assert len(connection.accounts) == 1
++    return connection.accounts[0]
++
++
++class _SyncProvider:
++    """Small external-provider stand-in; sync/database/API code remains real."""
++
++    def __init__(self, account_data):
++        self.account_data = account_data
++
++    def set_account_data(self, account_data) -> None:
++        self.account_data = account_data
++
++    async def refresh_credentials(self, credentials, *args, **kwargs):
++        return credentials
++
++    async def trigger_refresh(self, *args, **kwargs):
++        return "skipped"
++
++    async def get_institution_logo(self, *args, **kwargs):
++        return None
++
++    async def get_accounts(self, *args, **kwargs):
++        if isinstance(self.account_data, Sequence) and not isinstance(
++            self.account_data, (str, bytes, bytearray)
++        ):
++            return list(self.account_data)
++        return [self.account_data]
++
++    async def get_transactions(self, *args, **kwargs):
++        return []
++
++    async def get_holdings(self, *args, **kwargs):
++        return []
++
++    async def get_credit_card_bills(self, *args, **kwargs):
++        return []
++
++    async def get_bills(self, *args, **kwargs):
++        return []
++
++
++def _json_scalars(value: Any, path: tuple[str | int, ...] = ()) -> dict[tuple, Any]:
++    """Return scalar JSON values keyed by their stable structural path."""
++    if isinstance(value, Mapping):
++        found: dict[tuple, Any] = {}
++        for key, child in value.items():
++            found.update(_json_scalars(child, (*path, str(key))))
++        return found
++    if isinstance(value, list):
++        found = {}
++        for index, child in enumerate(value):
++            found.update(_json_scalars(child, (*path, index)))
++        return found
++    return {path: value}
++
++
++def _value_at_path(value: Any, path: tuple[str | int, ...]) -> Any:
++    current = value
++    for part in path:
++        current = current[part]
++    return current
++
++
++def _payload_at_path(path: tuple[str | int, ...], value: Any) -> dict[str, Any]:
++    """Build a PATCH payload for a discovered object path."""
++    assert path and isinstance(path[0], str), f"Mask path is not an object field: {path!r}"
++    root: dict[str, Any] = {}
++    current: Any = root
++    for index, part in enumerate(path):
++        is_last = index == len(path) - 1
++        if is_last:
++            if isinstance(current, dict):
++                current[part] = value
++            else:
++                while len(current) <= part:
++                    current.append(None)
++                current[part] = value
++            break
++        following = path[index + 1]
++        child: Any = [] if isinstance(following, int) else {}
++        if isinstance(current, dict):
++            current[part] = child
++        else:
++            while len(current) <= part:
++                current.append(None)
++            current[part] = child
++        current = child
++    return root
++
++
++def _account_row(rows: list[dict[str, Any]], account_id) -> dict[str, Any]:
++    matches = [row for row in rows if row.get("id") == str(account_id)]
++    assert len(matches) == 1, f"Expected exactly one public row for {account_id}, got {matches!r}"
++    return matches[0]
++
++
++async def _get_public_account(
++    client: AsyncClient,
++    auth_headers: dict[str, str],
++    account_id,
++) -> tuple[httpx.Response, dict[str, Any]]:
++    response = await client.get("/api/accounts", headers=auth_headers)
++    assert response.status_code == 200, response.text
++    return response, _account_row(response.json(), account_id)
++
++
++async def _sync_and_get_account(
++    client: AsyncClient,
++    auth_headers: dict[str, str],
++    connection_id,
++    account_id,
++) -> tuple[httpx.Response, dict[str, Any]]:
++    """Run the public sync endpoint, then return its public list representation."""
++    sync_response = await client.post(
++        f"/api/connections/{connection_id}/sync", headers=auth_headers
++    )
++    assert sync_response.status_code in (200, 202), sync_response.text
++    return await _get_public_account(client, auth_headers, account_id)
++
++
++def _discover_tail_path(
++    first: dict[str, Any], second: dict[str, Any]
++) -> tuple[str | int, ...]:
++    first_values = _json_scalars(first)
++    second_values = _json_scalars(second)
++    matches = [
++        path
++        for path in first_values.keys() & second_values.keys()
++        if first_values[path] == "4300" and second_values[path] == "5678"
++    ]
++    assert len(matches) == 1, (
++        "Expected one stable public response path to change from provider tail "
++        f"4300 to 5678; found {matches!r}. First={first!r}; second={second!r}"
++    )
++    return matches[0]
++
++
++def _enable_payload(external_id: str, identifier: dict[str, Any] | None) -> dict[str, Any]:
++    payload: dict[str, Any] = {
++        "uid": external_id,
++        "currency": "BRL",
++        "display_name": "Provider Account Name",
++        "cash_account_type": "CACC",
++    }
++    if identifier is not None:
++        payload["account_id"] = identifier
++    return payload
++
++
++@pytest.mark.asyncio
++async def test_C2_account_api_exposes_only_last_four_or_no_mask_PRVerify(
++    client: AsyncClient,
++    auth_headers,
++    session,
++    test_account: Account,
++    test_connection,
++    monkeypatch,
++):
++    """Public API exposes provider tails, never full identifiers or invented tails."""
++    import app.services.connection_service as connection_service
++
++    full_first = "NL91ABNA0417164300"
++    full_second = "BRANCH-ACCOUNT-00005678"
++    first_account = await _map_enable_account(
++        _enable_payload(test_account.external_id, {"iban": full_first})
++    )
++    second_account = await _map_enable_account(
++        _enable_payload(
++            test_account.external_id,
++            {"other": {"identification": full_second, "scheme_name": "BBAN"}},
++        )
++    )
++    absent_account = await _map_enable_account(
++        _enable_payload("new-account-without-provider-identifier", None)
++    )
++
++    test_connection.provider = "enable_banking"
++    await session.commit()
++    provider = _SyncProvider(first_account)
++    monkeypatch.setattr(connection_service, "get_provider", lambda *_a, **_kw: provider)
++
++    first_response, first = await _sync_and_get_account(
++        client, auth_headers, test_connection.id, test_account.id
++    )
++    provider.set_account_data(second_account)
++    second_response, second = await _sync_and_get_account(
++        client, auth_headers, test_connection.id, test_account.id
++    )
++    tail_path = _discover_tail_path(first, second)
++
++    assert full_first not in first_response.text
++    assert full_second not in second_response.text
++    assert len(_value_at_path(first, tail_path)) == 4
++    assert len(_value_at_path(second, tail_path)) == 4
++
++    provider.set_account_data(absent_account)
++    absent_sync = await client.post(f"/api/connections/{test_connection.id}/sync", headers=auth_headers)
++    assert absent_sync.status_code in (200, 202), absent_sync.text
++    absent_response = await client.get("/api/accounts", headers=auth_headers)
++    assert absent_response.status_code == 200, absent_response.text
++    absent_rows = [row for row in absent_response.json() if row.get("external_id") == "new-account-without-provider-identifier"]
++    assert len(absent_rows) == 1
++    absent = absent_rows[0]
++    absent_scalars = _json_scalars(absent)
++    assert tail_path not in absent_scalars or absent_scalars[tail_path] in (None, "")
++    assert "4300" not in absent_scalars.values()
++    assert "5678" not in absent_scalars.values()
++    assert full_first not in absent_response.text
++    assert full_second not in absent_response.text
++
++
++@pytest.mark.asyncio
++async def test_C3_sync_backfills_mask_and_user_cannot_edit_or_overwrite_rename_PRVerify(
++    client: AsyncClient,
++    auth_headers,
++    session,
++    test_account: Account,
++    test_connection,
++    monkeypatch,
++):
++    """Sync owns the discovered tail while a user's separate rename survives."""
++    import app.services.connection_service as connection_service
++
++    full_first = "NL91ABNA0417164300"
++    full_second = "BRANCH-ACCOUNT-00005678"
++    first_account = await _map_enable_account(
++        _enable_payload(test_account.external_id, {"iban": full_first})
++    )
++    second_account = await _map_enable_account(
++        _enable_payload(
++            test_account.external_id,
++            {"other": {"identification": full_second, "scheme_name": "BBAN"}},
++        )
++    )
++
++    test_connection.provider = "enable_banking"
++    await session.commit()
++    provider = _SyncProvider(first_account)
++    monkeypatch.setattr(connection_service, "get_provider", lambda *_a, **_kw: provider)
++
++    first_response, first = await _sync_and_get_account(
++        client, auth_headers, test_connection.id, test_account.id
++    )
++    provider.set_account_data(second_account)
++    second_response, second = await _sync_and_get_account(
++        client, auth_headers, test_connection.id, test_account.id
++    )
++    tail_path = _discover_tail_path(first, second)
++    assert full_first not in first_response.text
++    assert full_second not in second_response.text
++
++    attempted = await client.patch(
++        f"/api/accounts/{test_account.id}",
++        headers=auth_headers,
++        json=_payload_at_path(tail_path, "9999"),
++    )
++    assert 200 <= attempted.status_code < 300 or 400 <= attempted.status_code < 500, attempted.text
++    _, after_attempt = await _get_public_account(client, auth_headers, test_account.id)
++    assert _value_at_path(after_attempt, tail_path) == "5678"
++
++    renamed = await client.patch(
++        f"/api/accounts/{test_account.id}",
++        headers=auth_headers,
++        json={"display_name": "My household account"},
++    )
++    assert renamed.status_code == 200, renamed.text
++    assert renamed.json()["display_name"] == "My household account"
++
++    provider.set_account_data(first_account)
++    final_response, final = await _sync_and_get_account(
++        client, auth_headers, test_connection.id, test_account.id
++    )
++    assert _value_at_path(final, tail_path) == "4300"
++    assert final["display_name"] == "My household account"
++    assert "9999" not in _json_scalars(final).values()
++    assert full_first not in final_response.text
++    assert full_second not in final_response.text
++
++
++# P2P retained from backend/tests/test_accounts_api.py.
++@pytest.mark.asyncio
++async def test_list_accounts_PRVerify(
++    client: AsyncClient, auth_headers, test_account: Account
++):
++    response = await client.get("/api/accounts", headers=auth_headers)
++    assert response.status_code == 200
++    data = response.json()
++    assert len(data) == 1
++    assert data[0]["name"] == "Conta Corrente"
++    assert data[0]["type"] == "checking"
++    assert data[0]["currency"] == "BRL"
+diff --git a/backend/tests/test_providers_enable_banking.py b/backend/tests/test_providers_enable_banking.py
+index 9710be7..394b754 100644
+--- a/backend/tests/test_providers_enable_banking.py
++++ b/backend/tests/test_providers_enable_banking.py
+@@ -394,3 +394,57 @@ async def test_refresh_credentials_valid_passes(eb_keys):
+     creds = {"valid_until": future, "session_id_enc": "enc"}
+     out = await provider.refresh_credentials(creds)
+     assert out is creds
++
++
++# Feature probes use the stable provider entrypoint rather than private helpers.
++from tests.prverify_provider_mask_helpers import enable, expect_enable
++
++
++@pytest.mark.asyncio
++async def test_account_identifier_prefers_iban():
++    await expect_enable({"account_id": {"iban": "NL91ABNA0417164300"}}, "4300")
++
++
++@pytest.mark.asyncio
++async def test_account_identifier_falls_back_to_all_account_ids():
++    await expect_enable({"all_account_ids": [{"identification": "87654321", "scheme_name": "BBAN"}]}, "4321")
++
++
++@pytest.mark.asyncio
++async def test_account_identifier_falls_back_to_other_scheme():
++    await expect_enable({"account_id": {"other": {"identification": "12345678", "scheme_name": "BBAN"}}}, "5678")
++
++
++@pytest.mark.asyncio
++async def test_account_identifier_returns_none_when_absent():
++    field = await expect_enable({"account_id": {"iban": "NL91ABNA0417164300"}}, "4300")
++    for raw in [{}, {"account_id": {}, "all_account_ids": []}]:
++        assert getattr(await enable(raw), field, None) in (None, "")
++
++
++@pytest.mark.asyncio
++async def test_mask_last4_keeps_only_the_tail():
++    full = "NL91ABNA0417164300"
++    result = await enable({"account_id": {"iban": full}})
++    from tests.prverify_provider_mask_helpers import mask_field
++    mask_field(result, "4300")
++
++
++@pytest.mark.asyncio
++async def test_mask_last4_ignores_separators():
++    await expect_enable({"account_id": {"iban": "NL91 ABNA 0417 1643 00"}}, "4300")
++    await expect_enable({"account_id": {"other": {"identification": "1234-5678"}}}, "5678")
++
++
++@pytest.mark.asyncio
++async def test_mask_last4_returns_none_when_unusable():
++    field = await expect_enable({"account_id": {"iban": "NL91ABNA0417164300"}}, "4300")
++    # "12" and "- -" have no four characters to show; showing them would display the
++    # full identifier, which the request forbids, so no mask is the only fit.
++    for value in [None, "", "12", "- -"]:
++        assert getattr(await enable({"account_id": {"iban": value}}), field, None) in (None, "")
++
++
++@pytest.mark.asyncio
++async def test_mask_last4_handles_exactly_four():
++    await expect_enable({"account_id": {"other": {"identification": "1234"}}}, "1234")
+diff --git a/backend/tests/test_providers_pluggy.py b/backend/tests/test_providers_pluggy.py
+index ec5ca96..bef4441 100644
+--- a/backend/tests/test_providers_pluggy.py
++++ b/backend/tests/test_providers_pluggy.py
+@@ -345,3 +345,22 @@ async def test_get_transactions_follows_cursor_until_next_is_null():
+     assert first.kwargs["params"]["createdAtFrom"] == "2026-01-01"
+     assert "after" not in first.kwargs["params"]
+     assert client.get.await_args_list[1].kwargs["params"]["after"] == "CUR2"
++
++
++from tests.prverify_provider_mask_helpers import pluggy, mask_field, simplefin_without_identifier
++
++
++@pytest.mark.asyncio
++async def test_build_account_data_masks_account_number():
++    for kind in ["BANK", "CREDIT"]:
++        raw = {"id": "provider-account", "name": "Conta", "type": kind, "number": "1234-56789", "balance": 100, "currencyCode": "BRL"}
++        account = await pluggy(raw)
++        mask_field(account, "6789")
++
++
++@pytest.mark.asyncio
++async def test_build_account_data_without_number_leaves_mask_none():
++    raw = {"id": "provider-account", "name": "Conta", "type": "BANK", "balance": 100}
++    field = mask_field(await pluggy({**raw, "number": "1234-56789"}), "6789")
++    assert getattr(await pluggy(raw), field, None) in (None, "")
++    assert getattr(await simplefin_without_identifier(), field, None) in (None, "")
+diff --git a/frontend/prverify.html b/frontend/prverify.html
+new file mode 100644
+index 0000000..18f448b
+--- /dev/null
++++ b/frontend/prverify.html
+@@ -0,0 +1,12 @@
++<!doctype html>
++<html lang="en">
++  <head>
++    <meta charset="UTF-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
++    <title>Securo account-mask UI verification</title>
++  </head>
++  <body>
++    <div id="root"></div>
++    <script type="module" src="/src/prverify/account-mask-ui.tsx"></script>
++  </body>
++</html>
+diff --git a/frontend/src/prverify/account-mask-ui.tsx b/frontend/src/prverify/account-mask-ui.tsx
+new file mode 100644
+index 0000000..20115cf
+--- /dev/null
++++ b/frontend/src/prverify/account-mask-ui.tsx
+@@ -0,0 +1,80 @@
++import { StrictMode, useState } from 'react'
++import { createRoot } from 'react-dom/client'
++import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
++import { BrowserRouter } from 'react-router-dom'
++
++import '@/index.css'
++import '@/lib/i18n'
++import { Button } from '@/components/ui/button'
++import { ThemeProvider } from '@/components/theme-provider'
++import { TransactionDialog } from '@/components/transaction-dialog'
++import { TransferDialog } from '@/components/transfer-dialog'
++import { AuthProvider } from '@/contexts/auth-context'
++import { WorkspaceProvider } from '@/contexts/workspace-context'
++import { accounts as accountsApi } from '@/lib/api'
++import AccountsPage from '@/pages/accounts'
++
++const queryClient = new QueryClient({
++  defaultOptions: {
++    queries: {
++      retry: false,
++      staleTime: Infinity,
++    },
++  },
++})
++
++function AccountMaskHarness() {
++  const [transactionOpen, setTransactionOpen] = useState(false)
++  const [transferOpen, setTransferOpen] = useState(false)
++  const { data: accountList = [] } = useQuery({
++    queryKey: ['accounts'],
++    queryFn: () => accountsApi.list(),
++  })
++
++  return (
++    <main className="mx-auto max-w-7xl space-y-6 p-6">
++      <div data-testid="prverify-dialog-launchers" className="flex gap-2">
++        <Button onClick={() => setTransactionOpen(true)}>Open transaction dialog</Button>
++        <Button onClick={() => setTransferOpen(true)}>Open transfer dialog</Button>
++      </div>
++
++      <AccountsPage />
++
++      <TransactionDialog
++        open={transactionOpen}
++        onClose={() => setTransactionOpen(false)}
++        transaction={null}
++        categories={[]}
++        categoryGroups={[]}
++        accounts={accountList}
++        onSave={() => undefined}
++        loading={false}
++        error={null}
++      />
++
++      <TransferDialog
++        open={transferOpen}
++        onClose={() => setTransferOpen(false)}
++        accounts={accountList}
++        onSave={() => undefined}
++        loading={false}
++      />
++    </main>
++  )
++}
++
++createRoot(document.getElementById('root')!).render(
++  <StrictMode>
++    <ThemeProvider>
++      <QueryClientProvider client={queryClient}>
++        <BrowserRouter>
++          <AuthProvider>
++            <WorkspaceProvider>
++              <AccountMaskHarness />
++            </WorkspaceProvider>
++          </AuthProvider>
++        </BrowserRouter>
++      </QueryClientProvider>
++    </ThemeProvider>
++  </StrictMode>,
++)
+diff --git a/frontend/tests/browser/account-mask-ui.e2e.spec.cjs b/frontend/tests/browser/account-mask-ui.e2e.spec.cjs
+new file mode 100644
+index 0000000..a344d6c
+--- /dev/null
++++ b/frontend/tests/browser/account-mask-ui.e2e.spec.cjs
+@@ -0,0 +1,112 @@
++const { expect, test } = require('@playwright/test')
++
++const ids = JSON.parse(process.env.PRVERIFY_ACCOUNT_IDS || '{}')
++const one = ids['provider-one']
++const two = ids['provider-two']
++const none = ids['provider-none']
++const FULL_IDENTIFIERS = ['NL91ABNA0417161234', 'BRANCH-ACCOUNT-00005678']
++
++async function openHarness(page) {
++  const failures = []
++  page.on('response', response => {
++    if (new URL(response.url()).pathname.startsWith('/api/') && response.status() >= 400) {
++      failures.push(`${response.status()} ${new URL(response.url()).pathname}`)
++    }
++  })
++  // Only the unrelated external font is isolated; every API request is real.
++  await page.route('https://fonts.googleapis.com/**', route => route.fulfill({ status: 200, contentType: 'text/css', body: '' }))
++  await page.addInitScript(({ token, workspace }) => {
++    localStorage.setItem('token', token)
++    localStorage.setItem('workspace_id', workspace)
++    localStorage.setItem('i18nextLng', 'en')
++  }, { token: process.env.PRVERIFY_AUTH_TOKEN, workspace: process.env.PRVERIFY_WORKSPACE_ID })
++  await page.goto('/prverify.html', { waitUntil: 'domcontentloaded' })
++  await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeVisible()
++  for (const id of [one, two, none]) await expect(page.locator(`a[href="/accounts/${id}"]`)).toBeVisible()
++  return failures
++}
++
++const accountRow = (page, id) => page.locator(`a[href="/accounts/${id}"]`).locator('..')
++const accountSelect = dialog => dialog.locator(`select:has(option[value="${one}"])`).first()
++
++async function noFullIdentifiers(locator) {
++  for (const identifier of FULL_IDENTIFIERS) await expect(locator).not.toContainText(identifier)
++}
++
++async function expectMaskedOption(select, id, tail, currency) {
++  const option = select.locator(`option[value="${id}"]`)
++  await expect(option).toContainText('Shared Bank Account')
++  // Formatting characters are not part of the requested feature contract.
++  await expect(option).toHaveText(new RegExp(`Shared Bank Account\\D*${tail}${currency ? `\\D*${currency}\\D*` : '\\D*'}$`))
++}
++
++test('test_C1_accounts_page_distinguishes_same_name_accounts_with_real_mask_DOM_PRVerify', async ({ page }) => {
++  const failures = await openHarness(page)
++  for (const [id, tail] of [[one, '1234'], [two, '5678']]) {
++    const row = accountRow(page, id)
++    await expect(row).toContainText('Shared Bank Account')
++    await expect(row).toContainText(new RegExp(`Checking\\D*${tail}`))
++  }
++  const noMask = accountRow(page, none)
++  await expect(noMask).toContainText('No Identifier Account')
++  await expect(noMask).toContainText('Savings')
++  await expect(noMask).not.toContainText(/undefined|null|[•*]{2,}|0000/)
++  await noFullIdentifiers(page.locator('body'))
++  expect(failures).toEqual([])
++})
++
++test('test_C2_transaction_dialog_picker_distinguishes_same_name_accounts_PRVerify', async ({ page }) => {
++  const failures = await openHarness(page)
++  await page.getByRole('button', { name: 'Open transaction dialog' }).click()
++  const dialog = page.getByRole('dialog', { name: 'Add Transaction' })
++  await expect(dialog).toBeVisible()
++  const select = accountSelect(dialog)
++  await select.click()
++  await expectMaskedOption(select, one, '1234')
++  await expectMaskedOption(select, two, '5678')
++  await expect(select.locator(`option[value="${none}"]`)).toHaveText('No Identifier Account')
++  await select.selectOption(two)
++  await expect(select).toHaveValue(two)
++  await noFullIdentifiers(dialog)
++  expect(failures).toEqual([])
++})
++
++test('test_C3_transfer_dialog_from_and_to_pickers_keep_masks_and_currency_PRVerify', async ({ page }) => {
++  const failures = await openHarness(page)
++  await page.getByRole('button', { name: 'Open transfer dialog' }).click()
++  const dialog = page.getByRole('dialog', { name: 'Transfer Between Accounts' })
++  await expect(dialog).toBeVisible()
++  const from = dialog.locator('select').nth(0)
++  const to = dialog.locator('select').nth(1)
++  await from.click()
++  await expectMaskedOption(from, one, '1234', 'USD')
++  await expectMaskedOption(from, two, '5678', 'EUR')
++  await from.selectOption(none)
++  await to.click()
++  await expectMaskedOption(to, one, '1234', 'USD')
++  await expectMaskedOption(to, two, '5678', 'EUR')
++  await expect(to.locator(`option[value="${none}"]`)).toHaveCount(0)
++  await to.selectOption(two)
++  await expect(from).toHaveValue(none)
++  await expect(to).toHaveValue(two)
++  await noFullIdentifiers(dialog)
++  expect(failures).toEqual([])
++})
++
++test('test_P1_no_mask_account_remains_visible_and_selectable_without_pseudo_mask_PRVerify', async ({ page }) => {
++  const failures = await openHarness(page)
++  await expect(accountRow(page, none)).not.toContainText(/undefined|null|[•*]{2,}|0000/)
++  await page.getByRole('button', { name: 'Open transaction dialog' }).click()
++  const transaction = page.getByRole('dialog', { name: 'Add Transaction' })
++  const select = accountSelect(transaction)
++  await expect(select.locator(`option[value="${none}"]`)).toHaveText('No Identifier Account')
++  await select.selectOption(none)
++  await expect(select).toHaveValue(none)
++  await page.keyboard.press('Escape')
++  await page.getByRole('button', { name: 'Open transfer dialog' }).click()
++  const from = page.getByRole('dialog', { name: 'Transfer Between Accounts' }).locator('select').nth(0)
++  await expect(from.locator(`option[value="${none}"]`)).toHaveText(/No Identifier Account\s*\(GBP\)/)
++  await from.selectOption(none)
++  await expect(from).toHaveValue(none)
++  expect(failures).toEqual([])
++})
+diff --git a/frontend/tests/browser/playwright.config.cjs b/frontend/tests/browser/playwright.config.cjs
+new file mode 100644
+index 0000000..55b3f9a
+--- /dev/null
++++ b/frontend/tests/browser/playwright.config.cjs
+@@ -0,0 +1,26 @@
++const { defineConfig, devices } = require('@playwright/test')
++
++module.exports = defineConfig({
++  testDir: '.',
++  testMatch: 'account-mask-ui.e2e.spec.cjs',
++  timeout: 90_000,
++  fullyParallel: false,
++  workers: 1,
++  retries: 0,
++  reporter: [['list'], ['json', { outputFile: 'test-results/results.json' }]],
++  use: {
++    baseURL: 'http://127.0.0.1:4173',
++    trace: 'retain-on-failure',
++    screenshot: 'only-on-failure',
++    video: 'off',
++    locale: 'en-US',
++    ...devices['Desktop Chrome'],
++  },
++  webServer: {
++    command: 'node node_modules/vite/bin/vite.js build --config vite.prverify.config.ts && node node_modules/vite/bin/vite.js preview --config vite.prverify.config.ts --host 127.0.0.1 --port 4173',
++    cwd: require('node:path').resolve(__dirname, '../..'),
++    url: 'http://127.0.0.1:4173/prverify.html',
++    reuseExistingServer: false,
++    timeout: 180_000,
++  },
++})
+diff --git a/frontend/vite.prverify.config.ts b/frontend/vite.prverify.config.ts
+new file mode 100644
+index 0000000..60eb9c1
+--- /dev/null
++++ b/frontend/vite.prverify.config.ts
+@@ -0,0 +1,25 @@
++import tailwindcss from '@tailwindcss/vite'
++import react from '@vitejs/plugin-react'
++import path from 'node:path'
++import { defineConfig } from 'vite'
++
++export default defineConfig({
++  define: {
++    __APP_VERSION__: JSON.stringify('prverify'),
++  },
++  build: {
++    assetsDir: 'static',
++    outDir: 'dist-prverify',
++    emptyOutDir: true,
++    rollupOptions: {
++      input: path.resolve(__dirname, 'prverify.html'),
++    },
++  },
++  preview: { proxy: { '/api': { target: 'http://127.0.0.1:18766', changeOrigin: true } } },
++  plugins: [react(), tailwindcss()],
++  resolve: {
++    alias: {
++      '@': path.resolve(__dirname, './src'),
++    },
++  },
++})

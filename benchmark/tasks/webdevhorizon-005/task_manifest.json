@@ -1,0 +1,37 @@
+{
+  "task_id": "webdevhorizon-005",
+  "ordinal": 5,
+  "instance_id": "autobrr_qui_v1.23.0_t0",
+  "source_task_key": "t-90037f31fb39df83762d",
+  "repository": "autobrr/qui",
+  "upstream_url": "https://github.com/autobrr/qui",
+  "upstream_license": "GPL-2.0",
+  "base_commit": "c485c359fd1934ae9dee32b8fbfd0247283322d6",
+  "release_tag": "v1.23.0",
+  "release_date": "2026-07-13",
+  "release_url": "https://github.com/autobrr/qui/releases/tag/v1.23.0",
+  "pr_urls": [
+    "https://github.com/autobrr/qui/pull/2067"
+  ],
+  "domain": "Media services",
+  "primary_intent": "Data & content",
+  "behavior_categories": "CELSU",
+  "architectural_layers": [
+    "backend",
+    "db",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 513,
+  "reference_patch_files_nontest": 20,
+  "reference_patch_lines_nontest": 339,
+  "target_check_count": 8,
+  "regression_check_count": 3,
+  "log_parser": "gotest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

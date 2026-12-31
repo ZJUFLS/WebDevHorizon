@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "Project API lazy loading public behavior PR verification test_C1_defaults_to_full_project_and_allows_lazy_setting_toggle_PRVerify",
+    "Project API lazy loading public behavior PR verification test_C2_returns_lightweight_startup_metadata_and_full_view_on_demand_PRVerify",
+    "Project API lazy loading public behavior PR verification test_C3_returns_complete_view_or_not_found_by_identifier_PRVerify",
+    "Project API lazy loading public behavior PR verification test_C4_keeps_editor_style_project_request_complete_when_setting_enabled_PRVerify",
+    "lazy view client behavior PRVerify test_C5_fetches_once_and_reuses_full_view_for_navigation_dialog_and_card_PRVerify",
+    "Real project projection PRVerify test_C7_real_project_projects_metadata_and_preserves_full_views_PRVerify",
+    "Application lazy loading setting PRVerify test_C8_administrator_toggles_lazy_loading_setting_PRVerify",
+    "Lazy view loading server rules PRVerify test_C9_server_decides_lightweight_project_per_request_and_setting_PRVerify",
+    "Lazy view loading server rules PRVerify test_C10_lightweight_metadata_keeps_id_name_type_and_profile_PRVerify",
+    "Lazy view loading server rules PRVerify test_C11_single_view_matches_permission_filtered_project_view_PRVerify",
+    "lazy view client behavior PRVerify test_C12_simultaneous_openings_share_one_view_request_PRVerify",
+    "lazy view client behavior PRVerify test_C13_failed_view_load_shows_nothing_and_is_retried_on_next_open_PRVerify"
+  ],
+  "instance_id": "t-e8220a685581c5851549",
+  "log_parser": "tap",
+  "pass_to_pass": [
+    "Security - API path normalization P2P rejects direct unauthenticated users access_PRVerify",
+    "Real project projection PRVerify test_C6_default_configuration_keeps_full_project_PRVerify",
+    "Security - API path normalization P2P does not route dot-segment variants to users endpoint_PRVerify",
+    "Security - API path normalization P2P does not route dot-segment variants to roles endpoint_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/test/api/projectLazyLoading.prverify.test.js",
+    "client/src/app/_services/lazy-view-client.prverify.spec.ts",
+    "server/test/runtime/projectLazyLoading.prverify.test.js",
+    "client/src/app/editor/app-settings/app-settings-lazy.prverify.spec.ts",
+    "client/src/app/editor/editor-project-load.prverify.spec.ts"
+  ]
+}

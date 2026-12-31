@@ -1,0 +1,728 @@
+diff --git a/server/src/services/auth.service.spec.ts b/server/src/services/auth.service.spec.ts
+index 61a5bfbd1..ab9325f3e 100644
+--- a/server/src/services/auth.service.spec.ts
++++ b/server/src/services/auth.service.spec.ts
+@@ -164,6 +164,19 @@ describe(AuthService.name, () => {
+       });
+     });
+ 
++    it('should return the auto-discovered end session endpoint if custom endpoint is not provided', async () => {
++      const auth = AuthFactory.create();
++
++      mocks.systemMetadata.get.mockResolvedValue({
++        oauth: { enabled: true, endSessionEndpoint: '' },
++      });
++
++      await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++        successful: true,
++        redirectUri: 'http://end-session-endpoint',
++      });
++    });
++
+     it('should return the default redirect', async () => {
+       const auth = AuthFactory.create();
+ 
+diff --git a/server/src/services/oauth-end-session.prverify.spec.ts b/server/src/services/oauth-end-session.prverify.spec.ts
+new file mode 100644
+index 000000000..8d49dc515
+--- /dev/null
++++ b/server/src/services/oauth-end-session.prverify.spec.ts
+@@ -0,0 +1,527 @@
++import { BadRequestException } from '@nestjs/common';
++import { createServer, Server } from 'node:http';
++import { AddressInfo } from 'node:net';
++import { defaults } from 'src/config';
++import { AuthType } from 'src/enum';
++import { LoggingRepository } from 'src/repositories/logging.repository';
++import { OAuthRepository } from 'src/repositories/oauth.repository';
++import { AuthService } from 'src/services/auth.service';
++import { SystemConfigService } from 'src/services/system-config.service';
++import { AuthFactory } from 'test/factories/auth.factory';
++import { SessionFactory } from 'test/factories/session.factory';
++import { UserFactory } from 'test/factories/user.factory';
++import { systemConfigStub } from 'test/fixtures/system-config.stub';
++import { mockEnvData } from 'test/repositories/config.repository.mock';
++import { newTestService, ServiceMocks } from 'test/utils';
++
++const email = 'test@immich.com';
++const loginDetails = {
++  isSecure: true,
++  clientIp: '127.0.0.1',
++  deviceOS: '',
++  deviceType: '',
++  appVersion: null,
++};
++const dto = { email, password: 'password' };
++
++describe('OAuth end session endpoint', () => {
++  let sut: AuthService;
++  let mocks: ServiceMocks;
++
++  beforeEach(() => {
++    ({ sut, mocks } = newTestService(AuthService));
++
++    mocks.oauth.authorize.mockResolvedValue({ url: 'http://test', state: 'state', codeVerifier: 'codeVerifier' });
++    mocks.oauth.getLogoutEndpoint.mockResolvedValue('http://end-session-endpoint');
++  });
++
++  const discoveredEndpoint = 'https://provider.example.com/discovered-logout';
++  let provider: Server;
++  let issuerUrl: string;
++
++  beforeAll(async () => {
++    provider = createServer((request, response) => {
++      if (request.url?.endsWith('/.well-known/openid-configuration')) {
++        const base = issuerUrl.replace(/\/$/, '');
++        response.setHeader('content-type', 'application/json');
++        response.end(
++          JSON.stringify({
++            issuer: new URL(issuerUrl).href,
++            authorization_endpoint: `${base}/authorize`,
++            token_endpoint: `${base}/token`,
++            jwks_uri: `${base}/jwks`,
++            response_types_supported: ['code'],
++            subject_types_supported: ['public'],
++            id_token_signing_alg_values_supported: ['RS256'],
++            end_session_endpoint: discoveredEndpoint,
++          }),
++        );
++        return;
++      }
++
++      response.statusCode = 404;
++      response.end();
++    });
++    await new Promise<void>((resolve) => provider.listen(0, '127.0.0.1', resolve));
++    issuerUrl = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
++  });
++
++  afterAll(async () => {
++    await new Promise<void>((resolve) => provider.close(() => resolve()));
++  });
++
++  it('test_C1_redirects_to_configured_or_discovered_logout_endpoint_PRVerify', async () => {
++    const auth = AuthFactory.create();
++    const oauth = new OAuthRepository(mocks.logger as unknown as LoggingRepository);
++    const { sut: realSut, mocks: realMocks } = newTestService(AuthService, { oauth });
++    const oauthConfig = { enabled: true, issuerUrl, clientId: 'immich', allowInsecureRequests: true };
++
++    realMocks.systemMetadata.get.mockResolvedValue({
++      oauth: { ...oauthConfig, endSessionEndpoint: '' },
++    } as any);
++
++    await expect(realSut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: discoveredEndpoint,
++    });
++
++    realMocks.systemMetadata.get.mockResolvedValue({
++      oauth: { ...oauthConfig, endSessionEndpoint: 'https://auth.example.com/logout' },
++    } as any);
++
++    await expect(realSut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: 'https://auth.example.com/logout',
++    });
++  });
++
++  it('test_C1_accepts_empty_or_valid_url_and_rejects_invalid_url_PRVerify', async () => {
++    const loadConfig = async (value: string) => {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
++      configMocks.systemMetadata.readFile.mockResolvedValue(
++        JSON.stringify({ oauth: { endSessionEndpoint: value } }),
++      );
++
++      return configSut.getSystemConfig();
++    };
++
++    const validConfig = await loadConfig('https://auth.example.com/logout');
++    expect((validConfig.oauth as unknown as Record<string, unknown>)['endSessionEndpoint']).toBe(
++      'https://auth.example.com/logout',
++    );
++
++    const emptyConfig = await loadConfig('');
++    expect((emptyConfig.oauth as unknown as Record<string, unknown>)['endSessionEndpoint']).toBe('');
++
++    await expect(loadConfig('not a valid URL')).rejects.toBeDefined();
++  });
++
++  it('test_H1_normalizes_whitespace_and_enforces_protocol_policy_PRVerify', async () => {
++    const loadOAuthConfig = async (oauth: Record<string, unknown>) => {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.config.getEnv.mockReturnValue(mockEnvData({ configFile: 'immich-config.json' }));
++      configMocks.systemMetadata.readFile.mockResolvedValue(JSON.stringify({ oauth }));
++
++      return configSut.getSystemConfig();
++    };
++
++    // Leading/trailing whitespace is trimmed
++    const trimmed = await loadOAuthConfig({ endSessionEndpoint: '  https://auth.example.com/logout  ' });
++    expect((trimmed.oauth as unknown as Record<string, unknown>)['endSessionEndpoint']).toBe(
++      'https://auth.example.com/logout',
++    );
++
++    // Whitespace-only is normalized to empty string
++    const whitespaceOnly = await loadOAuthConfig({ endSessionEndpoint: '   \t  ' });
++    expect((whitespaceOnly.oauth as unknown as Record<string, unknown>)['endSessionEndpoint']).toBe('');
++
++    // Non-HTTP(S) schemes are rejected even if URL-parseable
++    await expect(loadOAuthConfig({ endSessionEndpoint: 'javascript:alert(1)' })).rejects.toBeDefined();
++    await expect(loadOAuthConfig({ endSessionEndpoint: 'ftp://auth.example.com/logout' })).rejects.toBeDefined();
++    await expect(loadOAuthConfig({ endSessionEndpoint: 'data:text/html,hi' })).rejects.toBeDefined();
++
++    // http:// is rejected when allowInsecureRequests is false (default)
++    await expect(
++      loadOAuthConfig({ endSessionEndpoint: 'http://auth.example.com/logout', allowInsecureRequests: false }),
++    ).rejects.toBeDefined();
++
++    // http:// is allowed when allowInsecureRequests is true (and trimmed)
++    const insecureAllowed = await loadOAuthConfig({
++      endSessionEndpoint: '  http://auth.example.com/logout  ',
++      allowInsecureRequests: true,
++    });
++    expect((insecureAllowed.oauth as unknown as Record<string, unknown>)['endSessionEndpoint']).toBe(
++      'http://auth.example.com/logout',
++    );
++  });
++
++  it('test_H2_update_system_config_enforces_end_session_endpoint_validation_PRVerify', async () => {
++    const makeDto = (oauthOverrides: Record<string, unknown>) =>
++      structuredClone({
++        ...defaults,
++        oauth: {
++          ...defaults.oauth,
++          ...oauthOverrides,
++        },
++      }) as any;
++
++    // Reject invalid URL via updateSystemConfig without persisting
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.systemMetadata.get.mockResolvedValue({});
++      await expect(
++        configSut.updateSystemConfig(makeDto({ endSessionEndpoint: 'not-a-valid-url' })),
++      ).rejects.toBeInstanceOf(BadRequestException);
++      expect(configMocks.systemMetadata.set).not.toHaveBeenCalled();
++    }
++
++    // Reject non-http(s) scheme via updateSystemConfig
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.systemMetadata.get.mockResolvedValue({});
++      await expect(
++        configSut.updateSystemConfig(makeDto({ endSessionEndpoint: 'javascript:alert(1)' })),
++      ).rejects.toBeInstanceOf(BadRequestException);
++      expect(configMocks.systemMetadata.set).not.toHaveBeenCalled();
++    }
++
++    // Reject http:// when allowInsecureRequests is false
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.systemMetadata.get.mockResolvedValue({});
++      await expect(
++        configSut.updateSystemConfig(
++          makeDto({ endSessionEndpoint: 'http://auth.example.com/logout', allowInsecureRequests: false }),
++        ),
++      ).rejects.toBeInstanceOf(BadRequestException);
++      expect(configMocks.systemMetadata.set).not.toHaveBeenCalled();
++    }
++
++    // Trim and persist valid https:// URL
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      let stored: Record<string, unknown> = {};
++      configMocks.systemMetadata.get.mockImplementation(async () => structuredClone(stored));
++      configMocks.systemMetadata.set.mockImplementation(async (_key, value) => {
++        stored = structuredClone(value as Record<string, unknown>);
++      });
++
++      const saved = await configSut.updateSystemConfig(
++        makeDto({ endSessionEndpoint: '  https://auth.example.com/logout  ' }),
++      );
++      expect((saved.oauth as unknown as Record<string, unknown>)['endSessionEndpoint']).toBe(
++        'https://auth.example.com/logout',
++      );
++      expect((stored.oauth as Record<string, unknown>)['endSessionEndpoint']).toBe('https://auth.example.com/logout');
++    }
++
++    // Allow http:// when allowInsecureRequests is true
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      let stored: Record<string, unknown> = {};
++      configMocks.systemMetadata.get.mockImplementation(async () => structuredClone(stored));
++      configMocks.systemMetadata.set.mockImplementation(async (_key, value) => {
++        stored = structuredClone(value as Record<string, unknown>);
++      });
++
++      const saved = await configSut.updateSystemConfig(
++        makeDto({ endSessionEndpoint: '  http://auth.example.com/logout  ', allowInsecureRequests: true }),
++      );
++      expect((saved.oauth as unknown as Record<string, unknown>)['endSessionEndpoint']).toBe(
++        'http://auth.example.com/logout',
++      );
++    }
++  });
++
++  it('test_H3_logout_handles_whitespace_custom_endpoint_and_discovery_fallback_PRVerify', async () => {
++    const auth = AuthFactory.create();
++
++    // 1. Trimmed custom endpoint takes precedence and does NOT invoke OIDC discovery
++    mocks.oauth.getLogoutEndpoint.mockClear();
++    mocks.systemMetadata.get.mockResolvedValue({
++      oauth: { enabled: true, endSessionEndpoint: '  https://auth.example.com/logout  ' },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: 'https://auth.example.com/logout',
++    });
++    expect(mocks.oauth.getLogoutEndpoint).not.toHaveBeenCalled();
++
++    // 2. Whitespace-only custom endpoint falls back to OIDC discovery
++    mocks.oauth.getLogoutEndpoint.mockClear();
++    mocks.oauth.getLogoutEndpoint.mockResolvedValue('https://provider.example.com/oidc-logout');
++    mocks.systemMetadata.get.mockResolvedValue({
++      oauth: { enabled: true, endSessionEndpoint: '   ' },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: 'https://provider.example.com/oidc-logout',
++    });
++    expect(mocks.oauth.getLogoutEndpoint).toHaveBeenCalledTimes(1);
++
++    // 3. Discovery failure gracefully falls back to LOGIN_URL instead of throwing
++    mocks.oauth.getLogoutEndpoint.mockClear();
++    mocks.oauth.getLogoutEndpoint.mockRejectedValue(new Error('OIDC discovery failed'));
++    mocks.systemMetadata.get.mockResolvedValue({
++      oauth: { enabled: true, endSessionEndpoint: '' },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: '/auth/login?autoLaunch=0',
++    });
++  });
++
++  it('test_H4_logout_blocks_unsafe_or_insecure_endpoint_and_falls_back_PRVerify', async () => {
++    const auth = AuthFactory.create();
++
++    // 1. Configured javascript: endpoint falls back to LOGIN_URL without invoking discovery
++    mocks.oauth.getLogoutEndpoint.mockClear();
++    mocks.systemMetadata.get.mockResolvedValue({
++      oauth: { enabled: true, endSessionEndpoint: 'javascript:alert(1)', allowInsecureRequests: true },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: '/auth/login?autoLaunch=0',
++    });
++    expect(mocks.oauth.getLogoutEndpoint).not.toHaveBeenCalled();
++
++    // 2. Configured http:// endpoint when allowInsecureRequests is false falls back to LOGIN_URL without discovery
++    mocks.oauth.getLogoutEndpoint.mockClear();
++    mocks.systemMetadata.get.mockResolvedValue({
++      oauth: { enabled: true, endSessionEndpoint: 'http://auth.example.com/logout', allowInsecureRequests: false },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: '/auth/login?autoLaunch=0',
++    });
++    expect(mocks.oauth.getLogoutEndpoint).not.toHaveBeenCalled();
++
++    // 3. Configured http:// endpoint when allowInsecureRequests is true succeeds
++    mocks.oauth.getLogoutEndpoint.mockClear();
++    mocks.systemMetadata.get.mockResolvedValue({
++      oauth: { enabled: true, endSessionEndpoint: 'http://auth.example.com/logout', allowInsecureRequests: true },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: 'http://auth.example.com/logout',
++    });
++    expect(mocks.oauth.getLogoutEndpoint).not.toHaveBeenCalled();
++
++    // 4. Auto-discovered non-HTTP(S) endpoint falls back to LOGIN_URL
++    mocks.oauth.getLogoutEndpoint.mockClear();
++    mocks.oauth.getLogoutEndpoint.mockResolvedValue('javascript:alert(1)');
++    mocks.systemMetadata.get.mockResolvedValue({
++      oauth: { enabled: true, endSessionEndpoint: '', allowInsecureRequests: false },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: '/auth/login?autoLaunch=0',
++    });
++  });
++
++  it('test_H5_logout_appends_rp_initiated_params_and_preserves_existing_PRVerify', async () => {
++    const auth = AuthFactory.create();
++
++    // 1. Custom endpoint + externalDomain + clientId appends post_logout_redirect_uri and client_id
++    mocks.systemMetadata.get.mockResolvedValue({
++      server: { externalDomain: 'https://photos.example.com/' },
++      oauth: {
++        enabled: true,
++        clientId: 'immich-web',
++        endSessionEndpoint: 'https://auth.example.com/logout?tenant=acme',
++      },
++    } as any);
++    const customResult = await sut.logout(auth, AuthType.OAuth);
++    expect(customResult.successful).toBe(true);
++    const customUrl = new URL(customResult.redirectUri);
++    expect(`${customUrl.origin}${customUrl.pathname}`).toBe('https://auth.example.com/logout');
++    expect(customUrl.searchParams.get('tenant')).toBe('acme');
++    expect(customUrl.searchParams.get('post_logout_redirect_uri')).toBe(
++      'https://photos.example.com/auth/login?autoLaunch=0',
++    );
++    expect(customUrl.searchParams.get('client_id')).toBe('immich-web');
++
++    // 2. Preserves pre-existing post_logout_redirect_uri and client_id without overwriting
++    mocks.systemMetadata.get.mockResolvedValue({
++      server: { externalDomain: 'https://photos.example.com' },
++      oauth: {
++        enabled: true,
++        clientId: 'immich-web',
++        endSessionEndpoint:
++          'https://auth.example.com/logout?post_logout_redirect_uri=https%3A%2F%2Fcustom.example.com%2Fbye&client_id=explicit-client',
++      },
++    } as any);
++    const preservedResult = await sut.logout(auth, AuthType.OAuth);
++    expect(preservedResult.successful).toBe(true);
++    const preservedUrl = new URL(preservedResult.redirectUri);
++    expect(preservedUrl.searchParams.get('post_logout_redirect_uri')).toBe('https://custom.example.com/bye');
++    expect(preservedUrl.searchParams.get('client_id')).toBe('explicit-client');
++
++    // 3. Auto-discovered endpoint also receives post_logout_redirect_uri and client_id when externalDomain is set
++    mocks.oauth.getLogoutEndpoint.mockResolvedValue('https://provider.example.com/oidc/logout');
++    mocks.systemMetadata.get.mockResolvedValue({
++      server: { externalDomain: 'https://photos.example.com' },
++      oauth: {
++        enabled: true,
++        clientId: 'immich-oidc',
++        endSessionEndpoint: '',
++      },
++    } as any);
++    const discoveredResult = await sut.logout(auth, AuthType.OAuth);
++    expect(discoveredResult.successful).toBe(true);
++    const discoveredUrl = new URL(discoveredResult.redirectUri);
++    expect(`${discoveredUrl.origin}${discoveredUrl.pathname}`).toBe('https://provider.example.com/oidc/logout');
++    expect(discoveredUrl.searchParams.get('post_logout_redirect_uri')).toBe(
++      'https://photos.example.com/auth/login?autoLaunch=0',
++    );
++    expect(discoveredUrl.searchParams.get('client_id')).toBe('immich-oidc');
++
++    // 4. Without externalDomain and without pre-existing post_logout_redirect_uri, returns URL unchanged
++    mocks.systemMetadata.get.mockResolvedValue({
++      server: { externalDomain: '' },
++      oauth: {
++        enabled: true,
++        clientId: 'immich-web',
++        endSessionEndpoint: 'https://auth.example.com/logout',
++      },
++    } as any);
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: 'https://auth.example.com/logout',
++    });
++  });
++
++  it('test_H7_update_system_config_validates_the_whole_payload_atomically_PRVerify', async () => {
++    const makeDto = (overrides: { oauth?: Record<string, unknown>; passwordLogin?: Record<string, unknown> } = {}) =>
++      structuredClone({
++        ...defaults,
++        oauth: { ...defaults.oauth, ...overrides.oauth },
++        passwordLogin: { ...defaults.passwordLogin, ...overrides.passwordLogin },
++      }) as any;
++
++    // 1. A malformed issuer URL is refused even when the logout endpoint itself is valid.
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.systemMetadata.get.mockResolvedValue({});
++      await expect(
++        configSut.updateSystemConfig(
++          makeDto({
++            oauth: { issuerUrl: 'not a url', endSessionEndpoint: 'https://auth.example.com/logout' },
++          }),
++        ),
++      ).rejects.toBeInstanceOf(BadRequestException);
++      expect(configMocks.systemMetadata.set).not.toHaveBeenCalled();
++      expect(configMocks.event.emit).not.toHaveBeenCalledWith('ConfigUpdate', expect.anything());
++    }
++
++    // 2. A malformed mobile redirect URI while the override is on is refused as well.
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.systemMetadata.get.mockResolvedValue({});
++      await expect(
++        configSut.updateSystemConfig(
++          makeDto({
++            oauth: {
++              endSessionEndpoint: 'https://auth.example.com/logout',
++              mobileOverrideEnabled: true,
++              mobileRedirectUri: 'still not a url',
++            },
++          }),
++        ),
++      ).rejects.toBeInstanceOf(BadRequestException);
++      expect(configMocks.systemMetadata.set).not.toHaveBeenCalled();
++      expect(configMocks.event.emit).not.toHaveBeenCalledWith('ConfigUpdate', expect.anything());
++    }
++
++    // 3. An invalid endpoint rejects the whole save: the sibling password-login change is not persisted.
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      configMocks.systemMetadata.get.mockResolvedValue({});
++      await expect(
++        configSut.updateSystemConfig(
++          makeDto({
++            oauth: { endSessionEndpoint: 'javascript:alert(1)' },
++            passwordLogin: { enabled: !defaults.passwordLogin.enabled },
++          }),
++        ),
++      ).rejects.toBeInstanceOf(BadRequestException);
++      expect(configMocks.systemMetadata.set).not.toHaveBeenCalled();
++      expect(configMocks.event.emit).not.toHaveBeenCalledWith('ConfigUpdate', expect.anything());
++    }
++
++    // 4. A fully valid save stores every change together, with the endpoint trimmed.
++    {
++      const { sut: configSut, mocks: configMocks } = newTestService(SystemConfigService);
++      let stored: Record<string, any> = {};
++      configMocks.systemMetadata.get.mockImplementation(async () => structuredClone(stored));
++      configMocks.systemMetadata.set.mockImplementation(async (_key, value) => {
++        stored = structuredClone(value as Record<string, any>);
++      });
++
++      const saved = await configSut.updateSystemConfig(
++        makeDto({
++          oauth: { endSessionEndpoint: '  https://auth.example.com/logout  ' },
++          passwordLogin: { enabled: !defaults.passwordLogin.enabled },
++        }),
++      );
++      expect(saved.oauth.endSessionEndpoint).toBe('https://auth.example.com/logout');
++      expect(saved.passwordLogin.enabled).toBe(!defaults.passwordLogin.enabled);
++      expect(stored.oauth.endSessionEndpoint).toBe('https://auth.example.com/logout');
++      expect(stored.passwordLogin.enabled).toBe(!defaults.passwordLogin.enabled);
++    }
++  });
++
++  // P2P from server/src/services/auth.service.spec.ts:154
++  it('should return the end session endpoint_PRVerify', async () => {
++    const auth = AuthFactory.create();
++
++    mocks.systemMetadata.get.mockResolvedValue(systemConfigStub.enabled);
++
++    await expect(sut.logout(auth, AuthType.OAuth)).resolves.toEqual({
++      successful: true,
++      redirectUri: 'http://end-session-endpoint',
++    });
++  });
++
++  // P2P from server/src/services/auth.service.spec.ts:72
++  it('should successfully log the user in_PRVerify', async () => {
++    const user = UserFactory.create({ password: 'immich_password' });
++    const session = SessionFactory.create();
++    mocks.user.getByEmail.mockResolvedValue(user);
++    mocks.session.create.mockResolvedValue(session);
++
++    await expect(sut.login(dto, loginDetails)).resolves.toEqual({
++      accessToken: 'cmFuZG9tLWJ5dGVz',
++      userId: user.id,
++      userEmail: user.email,
++      name: user.name,
++      profileImagePath: user.profileImagePath,
++      isAdmin: user.isAdmin,
++      isOnboarded: false,
++      shouldChangePassword: user.shouldChangePassword,
++    });
++
++    expect(mocks.user.getByEmail).toHaveBeenCalledTimes(1);
++  });
++
++  // P2P from server/src/services/auth.service.spec.ts:94
++  it('should change the password_PRVerify', async () => {
++    const user = UserFactory.create();
++    const auth = AuthFactory.create(user);
++    const change = { password: 'old-password', newPassword: 'new-password' };
++
++    mocks.user.getForChangePassword.mockResolvedValue({ id: user.id, password: 'hash-password' });
++    mocks.user.update.mockResolvedValue(user);
++
++    await sut.changePassword(auth, change);
++
++    expect(mocks.user.getForChangePassword).toHaveBeenCalledWith(user.id);
++    expect(mocks.crypto.compareBcrypt).toHaveBeenCalledWith('old-password', 'hash-password');
++    expect(mocks.event.emit).toHaveBeenCalledWith('AuthChangePassword', {
++      userId: user.id,
++      currentSessionId: auth.session?.id,
++      shouldLogoutSessions: undefined,
++    });
++  });
++});
+diff --git a/server/src/services/system-config.service.spec.ts b/server/src/services/system-config.service.spec.ts
+index b527ba41c..fb07eb143 100644
+--- a/server/src/services/system-config.service.spec.ts
++++ b/server/src/services/system-config.service.spec.ts
+@@ -138,6 +138,7 @@ const updatedConfig = Object.freeze<SystemConfig>({
+     defaultStorageQuota: null,
+     enabled: false,
+     issuerUrl: '',
++    endSessionEndpoint: '',
+     mobileOverrideEnabled: false,
+     mobileRedirectUri: '',
+     prompt: '',
+diff --git a/web/src/routes/admin/system-settings/AuthSettings.prverify.spec.ts b/web/src/routes/admin/system-settings/AuthSettings.prverify.spec.ts
+new file mode 100644
+index 000000000..c1a90faf1
+--- /dev/null
++++ b/web/src/routes/admin/system-settings/AuthSettings.prverify.spec.ts
+@@ -0,0 +1,127 @@
++import { readFileSync } from 'node:fs';
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
++import { addMessages, init, locale } from 'svelte-i18n';
++import { afterEach, expect, it, vi } from 'vitest';
++import AuthSettings from './AuthSettings.prverify.svelte';
++import { systemConfigManager } from '$lib/managers/system-config-manager.svelte';
++import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
++
++const transport = vi.hoisted(() => ({ current: undefined as any, defaults: undefined as any, writes: [] as any[] }));
++vi.mock('@immich/sdk', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@immich/sdk')>()),
++  getConfig: vi.fn(async () => structuredClone(transport.current)),
++  getConfigDefaults: vi.fn(async () => structuredClone(transport.defaults)),
++  getServerFeatures: vi.fn(async () => ({ configFile: false })),
++  updateConfig: vi.fn(async ({ systemConfigDto }) => {
++    // JSON models the transport boundary and unwraps Svelte reactive proxies.
++    transport.current = JSON.parse(JSON.stringify(systemConfigDto));
++    transport.writes.push(structuredClone(transport.current));
++    return structuredClone(transport.current);
++  }),
++}));
++vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/admin/system-settings'), data: {}, params: {}, route: { id: null }, state: {} } }));
++vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
++afterEach(cleanup);
++
++const initAuthSettings = async () => {
++  transport.defaults = {
++    passwordLogin: { enabled: true },
++    oauth: {
++      autoLaunch: false, autoRegister: true, buttonText: 'Login with OAuth',
++      clientId: 'settings-test', clientSecret: '', defaultStorageQuota: null,
++      enabled: true, issuerUrl: 'https://auth.example.com', endSessionEndpoint: '',
++      mobileOverrideEnabled: false, mobileRedirectUri: '', prompt: '',
++      scope: 'openid email profile', signingAlgorithm: 'RS256', profileSigningAlgorithm: 'none',
++      storageLabelClaim: 'preferred_username', storageQuotaClaim: 'immich_quota', roleClaim: 'immich_role',
++      tokenEndpointAuthMethod: 'client_secret_post', timeout: 30000, allowInsecureRequests: false,
++    },
++  };
++  transport.current = structuredClone(transport.defaults);
++  transport.writes.length = 0;
++  addMessages('en', JSON.parse(readFileSync('../i18n/en.json', 'utf8')));
++  await init({ fallbackLocale: 'en', initialLocale: 'en' });
++  await locale.set('en');
++  await featureFlagsManager.init();
++  await systemConfigManager.init();
++  render(AuthSettings);
++  const oauthSection = screen.getByRole('button', { name: /^OAuth\b/i });
++  if (oauthSection.getAttribute('aria-expanded') !== 'true') await fireEvent.click(oauthSection);
++  await waitFor(() => expect(oauthSection).toHaveAttribute('aria-expanded', 'true'));
++  const input = await screen.findByRole('textbox', { name: /end[_ ]session[_ ](?:endpoint|url)/i });
++  return { input };
++};
++
++it('test_C1_admin_auth_settings_saves_url_and_empty_endpoint_PRVerify', async () => {
++  const { input } = await initAuthSettings();
++  expect(input).toBeEnabled();
++  expect(input).toHaveValue('');
++  for (const [index, value] of ['https://auth.example.com/logout', ''].entries()) {
++    await fireEvent.input(input, { target: { value } });
++    await fireEvent.change(input, { target: { value } });
++    await fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
++    await waitFor(() => expect(transport.writes).toHaveLength(index + 1));
++    expect(transport.writes[index].oauth.endSessionEndpoint).toBe(value);
++    await waitFor(() => expect(systemConfigManager.value.oauth.endSessionEndpoint).toBe(value));
++  }
++});
++
++it('test_H6_admin_auth_settings_validates_end_session_endpoint_and_trims_PRVerify', async () => {
++  const { input } = await initAuthSettings();
++  const saveButton = screen.getByRole('button', { name: /^save$/i });
++
++  // 1. Invalid URL shows role="alert" and blocks save
++  await fireEvent.input(input, { target: { value: 'not-a-valid-url' } });
++  await fireEvent.change(input, { target: { value: 'not-a-valid-url' } });
++  await fireEvent.click(saveButton);
++  await waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
++  expect(transport.writes).toHaveLength(0);
++
++  // 2. javascript: URL shows role="alert" and blocks save
++  await fireEvent.input(input, { target: { value: 'javascript:alert(1)' } });
++  await fireEvent.change(input, { target: { value: 'javascript:alert(1)' } });
++  await fireEvent.click(saveButton);
++  await waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
++  expect(transport.writes).toHaveLength(0);
++
++  // 3. http:// URL while allowInsecureRequests is false shows role="alert" and blocks save
++  await fireEvent.input(input, { target: { value: 'http://auth.example.com/logout' } });
++  await fireEvent.change(input, { target: { value: 'http://auth.example.com/logout' } });
++  await fireEvent.click(saveButton);
++  await waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
++  expect(transport.writes).toHaveLength(0);
++
++  // 4. Fixing to padded https:// clears alert and saves trimmed URL
++  await fireEvent.input(input, { target: { value: '  https://auth.example.com/logout  ' } });
++  await fireEvent.change(input, { target: { value: '  https://auth.example.com/logout  ' } });
++  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
++  await fireEvent.click(saveButton);
++  await waitFor(() => expect(transport.writes).toHaveLength(1));
++  expect(transport.writes[0].oauth.endSessionEndpoint).toBe('https://auth.example.com/logout');
++
++  // 5. Enabling allowInsecureRequests allows saving a padded http:// URL (trimmed)
++  await fireEvent.input(input, { target: { value: '  http://auth.example.com/logout  ' } });
++  await fireEvent.change(input, { target: { value: '  http://auth.example.com/logout  ' } });
++  await fireEvent.click(saveButton);
++  await waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
++  expect(transport.writes).toHaveLength(1);
++
++  const allowInsecureLabel = screen.queryByText(/^allow insecure requests$/i, { selector: 'label' });
++  const allowInsecureFor = allowInsecureLabel?.getAttribute('for');
++  const allowInsecureControl =
++    (allowInsecureFor ? document.getElementById(allowInsecureFor) : null) ??
++    screen.getByRole('switch', { name: /allow insecure requests/i });
++  expect(allowInsecureControl).not.toBeNull();
++  await fireEvent.click(allowInsecureControl!);
++  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
++  await fireEvent.click(saveButton);
++  await waitFor(() => expect(transport.writes).toHaveLength(2));
++  expect(transport.writes[1].oauth.allowInsecureRequests).toBe(true);
++  expect(transport.writes[1].oauth.endSessionEndpoint).toBe('http://auth.example.com/logout');
++
++  // 6. Whitespace-only input trims to empty string and clears the saved endpoint
++  await fireEvent.input(input, { target: { value: '   ' } });
++  await fireEvent.change(input, { target: { value: '   ' } });
++  await fireEvent.click(saveButton);
++  await waitFor(() => expect(transport.writes).toHaveLength(3));
++  expect(transport.writes[2].oauth.endSessionEndpoint).toBe('');
++});
+diff --git a/web/src/routes/admin/system-settings/AuthSettings.prverify.svelte b/web/src/routes/admin/system-settings/AuthSettings.prverify.svelte
+new file mode 100644
+index 000000000..6e55566c6
+--- /dev/null
++++ b/web/src/routes/admin/system-settings/AuthSettings.prverify.svelte
+@@ -0,0 +1,7 @@
++<script lang="ts">
++  import AccordionState from '$lib/components/shared-components/settings/setting-accordion-state.svelte';
++  import AuthSettings from './AuthSettings.svelte';
++</script>
++<AccordionState queryParam="open">
++  <AuthSettings />
++</AccordionState>
+diff --git a/web/vitest.prverify.config.ts b/web/vitest.prverify.config.ts
+new file mode 100644
+index 000000000..0b2719dc4
+--- /dev/null
++++ b/web/vitest.prverify.config.ts
+@@ -0,0 +1,7 @@
++import base from './vite.config';
++import { fileURLToPath } from 'node:url';
++import { mergeConfig } from 'vite';
++// Use the actual SDK source; its workspace export otherwise requires a build.
++export default mergeConfig(base, {
++  resolve: { alias: [{ find: /^@immich\/sdk$/, replacement: fileURLToPath(new URL('../open-api/typescript-sdk/src/index.ts', import.meta.url)) }] },
++});

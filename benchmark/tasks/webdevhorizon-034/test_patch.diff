@@ -1,0 +1,735 @@
+diff --git a/app/apps/currencies/tests/__init__.py b/app/apps/currencies/tests/__init__.py
+new file mode 100644
+index 0000000..e75d442
+--- /dev/null
++++ b/app/apps/currencies/tests/__init__.py
+@@ -0,0 +1,64 @@
++from unittest.mock import patch
++
++from django.db import models
++
++from apps.currencies.exchange_rates.fetcher import ExchangeRateFetcher
++from apps.currencies.exchange_rates.providers import FrankfurterProvider
++
++
++class ConsecutiveFailureContractMixin:
++    """Discover the failure counter by its behavior, rather than its name.
++
++    Fetches run through the public ``ExchangeRateFetcher.fetch_due_rates(force=True)``
++    entry point. Provider outcomes are simulated on the provider's public
++    ``get_rates`` contract.
++    """
++
++    def _integer_state(self, service):
++        service.refresh_from_db()
++        return {
++            field.attname: getattr(service, field.attname)
++            for field in service._meta.concrete_fields
++            if isinstance(field, models.IntegerField)
++            and not isinstance(field, models.BooleanField)
++            and not field.primary_key
++        }
++
++    def _fetch_services(self):
++        ExchangeRateFetcher.fetch_due_rates(force=True)
++
++    def _provider_failure(self):
++        return patch.object(
++            FrankfurterProvider, "get_rates", side_effect=Exception("API Error")
++        )
++
++    def _provider_success(self, rates):
++        return patch.object(FrankfurterProvider, "get_rates", return_value=rates)
++
++    def _invoke_failed_fetch(self, service):
++        with self._provider_failure():
++            self._fetch_services()
++
++    def _invoke_successful_fetch(self, service, rates):
++        with self._provider_success(rates):
++            self._fetch_services()
++
++    def _failure_states(self, service, attempts):
++        states = [self._integer_state(service)]
++        for _ in range(attempts):
++            self._invoke_failed_fetch(service)
++            states.append(self._integer_state(service))
++        return states
++
++    def _counter_fields_following(self, states, expected_values):
++        self.assertEqual(len(states), len(expected_values))
++        matching = [
++            name
++            for name in states[0]
++            if [state[name] for state in states] == list(expected_values)
++        ]
++        self.assertTrue(
++            matching,
++            "A persisted integer field must follow the consecutive-failure lifecycle.",
++        )
++        return matching
+diff --git a/app/apps/currencies/tests/test_automatic_exchange_rates.py b/app/apps/currencies/tests/test_automatic_exchange_rates.py
+new file mode 100644
+index 0000000..4ef051a
+--- /dev/null
++++ b/app/apps/currencies/tests/test_automatic_exchange_rates.py
+@@ -0,0 +1,66 @@
++from decimal import Decimal
++
++from django.test import TestCase
++
++from apps.currencies.models import Currency, ExchangeRateService
++from apps.currencies.tests import ConsecutiveFailureContractMixin
++
++
++class ExchangeRateServiceFailureTrackingTests(
++    ConsecutiveFailureContractMixin, TestCase
++):
++    """Regression coverage for the public failure-tracking behavior."""
++
++    def setUp(self):
++        self.usd = Currency.objects.create(
++            code="USD", name="US Dollar", decimal_places=2, prefix="$ "
++        )
++        self.eur = Currency.objects.create(
++            code="EUR", name="Euro", decimal_places=2, prefix="€ "
++        )
++        self.eur.exchange_currency = self.usd
++        self.eur.save()
++
++        self.service = ExchangeRateService.objects.create(
++            name="Test Service",
++            service_type=ExchangeRateService.ServiceType.FRANKFURTER,
++            is_active=True,
++        )
++        self.service.target_currencies.add(self.eur)
++
++    def _successful_rates(self):
++        return [(self.usd, self.eur, Decimal("0.85"))]
++
++    def test_failure_count_increments_on_provider_error(self):
++        states = self._failure_states(self.service, 1)
++        self._counter_fields_following(states, (0, 1))
++
++    def test_failure_count_resets_on_success(self):
++        states = self._failure_states(self.service, 2)
++
++        self._invoke_successful_fetch(self.service, self._successful_rates())
++
++        states.append(self._integer_state(self.service))
++        self._counter_fields_following(states, (0, 1, 2, 0))
++
++    def test_failure_count_accumulates_across_fetches(self):
++        states = self._failure_states(self.service, 3)
++        self._counter_fields_following(states, (0, 1, 2, 3))
++
++    def test_last_fetch_not_updated_on_failure(self):
++        original_last_fetch = self.service.last_fetch
++        states = self._failure_states(self.service, 1)
++        self.service.refresh_from_db()
++        self._counter_fields_following(states, (0, 1))
++        self.assertEqual(self.service.last_fetch, original_last_fetch)
++
++    def test_last_fetch_updated_on_success(self):
++        self.assertIsNone(self.service.last_fetch)
++        states = self._failure_states(self.service, 1)
++
++        self._invoke_successful_fetch(self.service, self._successful_rates())
++
++        states.append(self._integer_state(self.service))
++        self.service.refresh_from_db()
++        self.assertIsNotNone(self.service.last_fetch)
++        self._counter_fields_following(states, (0, 1, 0))
+diff --git a/app/apps/currencies/tests/test_exchange_rate_failures_prverify.py b/app/apps/currencies/tests/test_exchange_rate_failures_prverify.py
+new file mode 100644
+index 0000000..da71961
+--- /dev/null
++++ b/app/apps/currencies/tests/test_exchange_rate_failures_prverify.py
+@@ -0,0 +1,586 @@
++from datetime import timedelta
++from decimal import Decimal
++from html.parser import HTMLParser
++import re
++from unittest.mock import patch
++
++from django.contrib.auth import get_user_model
++from django.core.exceptions import ValidationError
++from django.test import TestCase, override_settings
++from django.urls import NoReverseMatch, reverse
++from django.utils import timezone
++from rest_framework import status
++from rest_framework.test import APIClient
++
++from apps.currencies.exchange_rates.fetcher import ExchangeRateFetcher
++from apps.currencies.exchange_rates.providers import FrankfurterProvider
++from apps.currencies.forms import ExchangeRateServiceForm
++from apps.currencies.models import Currency, ExchangeRateService
++from apps.currencies.tests import ConsecutiveFailureContractMixin
++
++
++class _HtmlNode:
++    def __init__(self, tag="", attrs=()):
++        self.tag = tag
++        self.attrs = dict(attrs)
++        self.children = []
++
++    def text(self):
++        return "".join(
++            child.text() if isinstance(child, _HtmlNode) else child
++            for child in self.children
++        )
++
++    def descendants(self, tag=None):
++        for child in self.children:
++            if not isinstance(child, _HtmlNode):
++                continue
++            if tag is None or child.tag == tag:
++                yield child
++            yield from child.descendants(tag)
++
++
++class _HtmlTreeParser(HTMLParser):
++    _VOID_TAGS = {
++        "area", "base", "br", "col", "embed", "hr", "img", "input",
++        "link", "meta", "param", "source", "track", "wbr",
++    }
++
++    def __init__(self):
++        super().__init__(convert_charrefs=True)
++        self.root = _HtmlNode()
++        self.stack = [self.root]
++
++    def handle_starttag(self, tag, attrs):
++        node = _HtmlNode(tag, attrs)
++        self.stack[-1].children.append(node)
++        if tag not in self._VOID_TAGS:
++            self.stack.append(node)
++
++    def handle_startendtag(self, tag, attrs):
++        self.stack[-1].children.append(_HtmlNode(tag, attrs))
++
++    def handle_endtag(self, tag):
++        for index in range(len(self.stack) - 1, 0, -1):
++            if self.stack[index].tag == tag:
++                del self.stack[index:]
++                return
++
++    def handle_data(self, data):
++        self.stack[-1].children.append(data)
++
++
++class ExchangeRateFailureClaimsTests(ConsecutiveFailureContractMixin, TestCase):
++    def setUp(self):
++        self.viewer = get_user_model().objects.create_user(
++            email="viewer@test.com", password="testpass123"
++        )
++        self.client.force_login(self.viewer)
++        self.usd = Currency.objects.create(
++            code="USD", name="US Dollar", decimal_places=2, prefix="$ "
++        )
++        self.eur = Currency.objects.create(
++            code="EUR", name="Euro", decimal_places=2, prefix="€ "
++        )
++        self.eur.exchange_currency = self.usd
++        self.eur.save()
++
++        self.original_last_fetch = timezone.now() - timedelta(days=1)
++        self.service = ExchangeRateService.objects.create(
++            name="Failure Tracking Service",
++            service_type=ExchangeRateService.ServiceType.FRANKFURTER,
++            is_active=True,
++            last_fetch=self.original_last_fetch,
++        )
++        self.service.target_currencies.add(self.eur)
++
++    def _successful_rates(self):
++        return [(self.usd, self.eur, Decimal("0.85"))]
++
++    def _require_model_fields(self, *field_names):
++        concrete = {field.name for field in ExchangeRateService._meta.concrete_fields}
++        missing = [name for name in field_names if name not in concrete]
++        if missing:
++            self.fail(
++                f"ExchangeRateService is missing required field(s): {', '.join(missing)}"
++            )
++
++    def _require_url(self, name, **kwargs):
++        try:
++            return reverse(name, kwargs=kwargs or None)
++        except NoReverseMatch:
++            self.fail(f"URL pattern {name!r} is not configured")
++
++    def _render_service(self, query=""):
++        self.service.refresh_from_db()
++        url = reverse("automatic_exchange_rates_list")
++        if query:
++            url = f"{url}?{query}"
++        response = self.client.get(url, HTTP_HX_REQUEST="true")
++        self.assertEqual(response.status_code, 200)
++        return response.content.decode()
++
++    def _rows_by_service_name(self, html, service_name):
++        parser = _HtmlTreeParser()
++        parser.feed(html)
++        return [
++            row
++            for row in parser.root.descendants("tr")
++            if service_name in " ".join(row.text().split())
++        ]
++
++    def _failure_badges_for_service(self, html, count=None, service_name=None):
++        target_name = service_name or self.service.name
++        parser = _HtmlTreeParser()
++        parser.feed(html)
++        service_cells = [
++            cell
++            for cell in parser.root.descendants("td")
++            if target_name in " ".join(cell.text().split())
++        ]
++        self.assertEqual(
++            len(service_cells),
++            1,
++            "The rendered service name must identify exactly one table cell.",
++        )
++
++        matching = []
++        for node in service_cells[0].descendants():
++            classes = node.attrs.get("class", "").split()
++            if "badge" not in classes:
++                continue
++            descriptor = " ".join(
++                [
++                    *classes,
++                    node.attrs.get("title", ""),
++                    node.attrs.get("aria-label", ""),
++                    node.attrs.get("data-tippy-content", ""),
++                    " ".join(node.text().split()),
++                ]
++            )
++            if not re.search(r"warning|error|fail|consecutive", descriptor, re.I):
++                continue
++            if count is not None and not re.search(
++                rf"(?<!\d){count}(?!\d)", node.text()
++            ):
++                continue
++            matching.append(node)
++        return matching
++
++    def _edit_payload(self, service, **overrides):
++        data = {
++            "name": service.name,
++            "service_type": service.service_type,
++            "interval_type": service.interval_type,
++            "fetch_interval": service.fetch_interval,
++            "target_currencies": [c.pk for c in service.target_currencies.all()],
++        }
++        if service.api_key:
++            data["api_key"] = service.api_key
++        if service.is_active:
++            data["is_active"] = "on"
++        if service.singleton:
++            data["singleton"] = "on"
++        if getattr(service, "max_consecutive_failures", None) is not None:
++            data["max_consecutive_failures"] = service.max_consecutive_failures
++        for key, value in overrides.items():
++            if value is None:
++                data.pop(key, None)
++            else:
++                data[key] = value
++        return data
++
++    def test_C1_tracks_failures_preserves_timestamp_and_resets_PRVerify(self):
++        states = self._failure_states(self.service, 2)
++        self._counter_fields_following(states, (0, 1, 2))
++        self.service.refresh_from_db()
++        self.assertEqual(self.service.last_fetch, self.original_last_fetch)
++
++        self._invoke_successful_fetch(self.service, self._successful_rates())
++
++        states.append(self._integer_state(self.service))
++        self.service.refresh_from_db()
++        self._counter_fields_following(states, (0, 1, 2, 0))
++        self.assertGreater(self.service.last_fetch, self.original_last_fetch)
++
++    def test_C2_renders_warning_badge_with_consecutive_failure_number_PRVerify(self):
++        html = self._render_service()
++        self.assertIn(self.service.name, html)
++        self.assertEqual(self._failure_badges_for_service(html), [])
++
++        self._invoke_failed_fetch(self.service)
++        self.assertEqual(len(self._failure_badges_for_service(self._render_service(), 1)), 1)
++
++        for expected_count in (2, 3):
++            self._invoke_failed_fetch(self.service)
++            self.assertEqual(
++                len(
++                    self._failure_badges_for_service(
++                        self._render_service(), expected_count
++                    )
++                ),
++                1,
++            )
++
++        self._invoke_successful_fetch(self.service, self._successful_rates())
++        self.assertEqual(self._failure_badges_for_service(self._render_service()), [])
++
++    def test_C3_records_failure_diagnostics_and_clears_on_success_PRVerify(self):
++        self._require_model_fields("last_failure_at", "last_error")
++        self.assertIsNone(self.service.last_failure_at)
++        self.assertEqual(self.service.last_error, "")
++
++        before_first = timezone.now()
++        with patch.object(
++            FrankfurterProvider, "get_rates", side_effect=RuntimeError("Upstream 503 timeout")
++        ):
++            ExchangeRateFetcher.fetch_due_rates(force=True)
++        after_first = timezone.now()
++
++        self.service.refresh_from_db()
++        self.assertIsNotNone(self.service.last_failure_at)
++        self.assertGreaterEqual(self.service.last_failure_at, before_first)
++        self.assertLessEqual(self.service.last_failure_at, after_first)
++        self.assertIn("Upstream 503 timeout", self.service.last_error)
++        self.assertEqual(self.service.last_fetch, self.original_last_fetch)
++
++        # Empty rate list for configured currency pairs counts as a failure with diagnostics.
++        first_failure_at = self.service.last_failure_at
++        with patch.object(FrankfurterProvider, "get_rates", return_value=[]):
++            ExchangeRateFetcher.fetch_due_rates(force=True)
++
++        self.service.refresh_from_db()
++        self.assertGreaterEqual(self.service.last_failure_at, first_failure_at)
++        self.assertTrue(self.service.last_error.strip())
++        self.assertEqual(self.service.last_fetch, self.original_last_fetch)
++
++        # Success clears failure diagnostics and updates last_fetch.
++        self._invoke_successful_fetch(self.service, self._successful_rates())
++        self.service.refresh_from_db()
++        self.assertIsNone(self.service.last_failure_at)
++        self.assertEqual(self.service.last_error, "")
++        self.assertGreater(self.service.last_fetch, self.original_last_fetch)
++
++    def test_C4_missing_api_key_no_pairs_and_service_isolation_PRVerify(self):
++        self._require_model_fields("last_failure_at", "last_error")
++        # Service requiring an API key without one must fail and record diagnostics.
++        keyed_service = ExchangeRateService.objects.create(
++            name="CoinGecko Missing Key",
++            service_type=ExchangeRateService.ServiceType.COINGECKO_FREE,
++            is_active=True,
++            api_key="",
++            last_fetch=self.original_last_fetch,
++        )
++        keyed_service.target_currencies.add(self.eur)
++
++        # Service with no configured currency pairs should be skipped cleanly.
++        empty_pairs_service = ExchangeRateService.objects.create(
++            name="No Pairs Service",
++            service_type=ExchangeRateService.ServiceType.FRANKFURTER,
++            is_active=True,
++            last_fetch=self.original_last_fetch,
++        )
++
++        keyed_before = self._integer_state(keyed_service)
++        empty_before = self._integer_state(empty_pairs_service)
++
++        # Main service succeeds even while keyed_service fails in the same run.
++        with self._provider_success(self._successful_rates()):
++            ExchangeRateFetcher.fetch_due_rates(force=True)
++
++        keyed_service.refresh_from_db()
++        empty_pairs_service.refresh_from_db()
++        self.service.refresh_from_db()
++
++        self._counter_fields_following(
++            [keyed_before, self._integer_state(keyed_service)], (0, 1)
++        )
++        self.assertIsNotNone(keyed_service.last_failure_at)
++        self.assertTrue(keyed_service.last_error.strip())
++        self.assertEqual(keyed_service.last_fetch, self.original_last_fetch)
++
++        self.assertEqual(self._integer_state(empty_pairs_service), empty_before)
++        self.assertIsNone(empty_pairs_service.last_failure_at)
++        self.assertEqual(empty_pairs_service.last_error, "")
++        self.assertEqual(empty_pairs_service.last_fetch, self.original_last_fetch)
++
++        # The healthy service succeeded despite the other service failing.
++        self.assertGreater(self.service.last_fetch, self.original_last_fetch)
++
++    def test_C5_auto_deactivates_at_threshold_and_validates_max_failures_PRVerify(self):
++        self._require_model_fields("max_consecutive_failures")
++        # Threshold < 1 must fail model and form validation.
++        invalid_service = ExchangeRateService(
++            name="Invalid Threshold Service",
++            service_type=ExchangeRateService.ServiceType.FRANKFURTER,
++            max_consecutive_failures=0,
++        )
++        with self.assertRaises(ValidationError):
++            invalid_service.full_clean()
++
++        invalid_form = ExchangeRateServiceForm(
++            data=self._edit_payload(self.service, max_consecutive_failures=0)
++        )
++        self.assertFalse(invalid_form.is_valid())
++        self.assertIn("max_consecutive_failures", invalid_form.errors)
++
++        valid_form = ExchangeRateServiceForm(
++            data=self._edit_payload(self.service, max_consecutive_failures=2),
++            instance=self.service,
++        )
++        self.assertTrue(valid_form.is_valid(), valid_form.errors)
++        valid_form.save()
++        self.service.refresh_from_db()
++        self.assertEqual(self.service.max_consecutive_failures, 2)
++
++        # First failure: below threshold -> remains active.
++        states = [self._integer_state(self.service)]
++        self._invoke_failed_fetch(self.service)
++        states.append(self._integer_state(self.service))
++        self.service.refresh_from_db()
++        self.assertTrue(self.service.is_active)
++
++        # Second failure: reaches threshold -> automatically deactivated.
++        self._invoke_failed_fetch(self.service)
++        states.append(self._integer_state(self.service))
++        self.service.refresh_from_db()
++        self.assertFalse(self.service.is_active)
++        self._counter_fields_following(states, (0, 1, 2))
++
++        # Subsequent forced fetch must skip the deactivated service.
++        with patch.object(
++            FrankfurterProvider, "get_rates", side_effect=RuntimeError("Should not run")
++        ) as mock_get_rates:
++            ExchangeRateFetcher.fetch_due_rates(force=True)
++        mock_get_rates.assert_not_called()
++
++        # Service without a threshold must never auto-deactivate.
++        unlimited = ExchangeRateService.objects.create(
++            name="Unlimited Service",
++            service_type=ExchangeRateService.ServiceType.FRANKFURTER,
++            is_active=True,
++            max_consecutive_failures=None,
++        )
++        unlimited.target_currencies.add(self.eur)
++        unlimited_states = self._failure_states(unlimited, 4)
++        self._counter_fields_following(unlimited_states, (0, 1, 2, 3, 4))
++        unlimited.refresh_from_db()
++        self.assertTrue(unlimited.is_active)
++
++    def test_C6_manual_reset_endpoint_and_reactivation_clears_failures_PRVerify(self):
++        self._require_model_fields(
++            "last_failure_at", "last_error", "max_consecutive_failures"
++        )
++        reset_url = self._require_url(
++            "automatic_exchange_rate_reset_failures", pk=self.service.pk
++        )
++
++        self.service.max_consecutive_failures = 2
++        self.service.save(update_fields=["max_consecutive_failures"])
++
++        states = self._failure_states(self.service, 2)
++        self._counter_fields_following(states, (0, 1, 2))
++        self.service.refresh_from_db()
++        self.assertFalse(self.service.is_active)
++        self.assertIsNotNone(self.service.last_failure_at)
++        self.assertTrue(self.service.last_error.strip())
++
++        # Guard checks: non-HTMX -> 403, non-POST -> 405, unknown pk -> 404.
++        self.assertEqual(self.client.post(reset_url).status_code, 403)
++        self.assertEqual(
++            self.client.get(reset_url, HTTP_HX_REQUEST="true").status_code, 405
++        )
++        unknown_url = self._require_url(
++            "automatic_exchange_rate_reset_failures", pk=999999
++        )
++        self.assertEqual(
++            self.client.post(unknown_url, HTTP_HX_REQUEST="true").status_code, 404
++        )
++
++        # Demo mode blocks non-superusers with 403.
++        with override_settings(DEMO=True):
++            self.assertEqual(
++                self.client.post(reset_url, HTTP_HX_REQUEST="true").status_code, 403
++            )
++
++        # Unauthenticated users are redirected (not 204).
++        self.client.logout()
++        anon_resp = self.client.post(reset_url, HTTP_HX_REQUEST="true")
++        self.assertEqual(anon_resp.status_code, 302)
++        self.client.force_login(self.viewer)
++
++        # Valid HTMX POST resets failures, preserves last_fetch and is_active.
++        response = self.client.post(reset_url, HTTP_HX_REQUEST="true")
++        self.assertEqual(response.status_code, 204)
++        self.assertIn("updated", response.headers.get("HX-Trigger", ""))
++
++        states.append(self._integer_state(self.service))
++        self._counter_fields_following(states, (0, 1, 2, 0))
++        self.service.refresh_from_db()
++        self.assertIsNone(self.service.last_failure_at)
++        self.assertEqual(self.service.last_error, "")
++        self.assertEqual(self.service.last_fetch, self.original_last_fetch)
++        self.assertFalse(self.service.is_active)
++
++        # Re-enable, record 1 failure while staying active, then edit while active -> preserves failure state.
++        self.service.is_active = True
++        self.service.max_consecutive_failures = 3
++        self.service.save(update_fields=["is_active", "max_consecutive_failures"])
++
++        active_states = self._failure_states(self.service, 1)
++        self.service.refresh_from_db()
++        saved_failure_at = self.service.last_failure_at
++        saved_error = self.service.last_error
++
++        edit_url = reverse(
++            "automatic_exchange_rate_edit", kwargs={"pk": self.service.pk}
++        )
++        edit_resp = self.client.post(
++            edit_url,
++            data=self._edit_payload(self.service, name="Renamed Active Service"),
++            HTTP_HX_REQUEST="true",
++        )
++        self.assertEqual(edit_resp.status_code, 204)
++        active_states.append(self._integer_state(self.service))
++        self._counter_fields_following(active_states, (0, 1, 1))
++        self.service.refresh_from_db()
++        self.assertEqual(self.service.last_failure_at, saved_failure_at)
++        self.assertEqual(self.service.last_error, saved_error)
++
++        # Deactivate via threshold (2 more failures -> count 3 -> inactive), then reactivate via edit view.
++        self._invoke_failed_fetch(self.service)
++        self._invoke_failed_fetch(self.service)
++        self.service.refresh_from_db()
++        self.assertFalse(self.service.is_active)
++        pre_reactivate_state = self._integer_state(self.service)
++
++        reactivate_resp = self.client.post(
++            edit_url,
++            data=self._edit_payload(self.service, is_active="on"),
++            HTTP_HX_REQUEST="true",
++        )
++        self.assertEqual(reactivate_resp.status_code, 204)
++        self.service.refresh_from_db()
++        self.assertTrue(self.service.is_active)
++        self.assertIsNone(self.service.last_failure_at)
++        self.assertEqual(self.service.last_error, "")
++        self.assertEqual(self.service.last_fetch, self.original_last_fetch)
++        self._counter_fields_following(
++            [active_states[0], pre_reactivate_state, self._integer_state(self.service)],
++            (0, 3, 0),
++        )
++
++    def test_C7_list_shows_error_tooltip_reset_action_and_failing_filter_PRVerify(self):
++        self._require_model_fields("last_error")
++        healthy_service = ExchangeRateService.objects.create(
++            name="Healthy Rate Service",
++            service_type=ExchangeRateService.ServiceType.FRANKFURTER,
++            is_active=True,
++        )
++        healthy_service.target_currencies.add(self.eur)
++
++        reset_url = self._require_url(
++            "automatic_exchange_rate_reset_failures", pk=self.service.pk
++        )
++        healthy_reset_url = self._require_url(
++            "automatic_exchange_rate_reset_failures", pk=healthy_service.pk
++        )
++
++        # Before any failure: neither service has a reset action.
++        initial_html = self._render_service()
++        self.assertNotIn(reset_url, initial_html)
++        self.assertNotIn(healthy_reset_url, initial_html)
++
++        # Trigger a failure with a distinct error message on self.service only.
++        with patch.object(
++            FrankfurterProvider, "get_rates", side_effect=RuntimeError("Quota exceeded 429")
++        ):
++            self.service.is_active = True
++            healthy_service.is_active = False
++            healthy_service.save(update_fields=["is_active"])
++            ExchangeRateFetcher.fetch_due_rates(force=True)
++            healthy_service.is_active = True
++            healthy_service.save(update_fields=["is_active"])
++
++        html = self._render_service()
++        badges = self._failure_badges_for_service(html, count=1)
++        self.assertEqual(len(badges), 1)
++        tooltip_text = " ".join(
++            [
++                badges[0].attrs.get("data-tippy-content", ""),
++                badges[0].attrs.get("title", ""),
++                badges[0].attrs.get("aria-label", ""),
++            ]
++        )
++        self.assertIn("Quota exceeded 429", tooltip_text)
++
++        # Failing service row has an hx-post reset action; healthy service row does not.
++        failing_rows = self._rows_by_service_name(html, self.service.name)
++        self.assertEqual(len(failing_rows), 1)
++        reset_controls = [
++            node
++            for node in failing_rows[0].descendants()
++            if node.attrs.get("hx-post") == reset_url
++        ]
++        self.assertTrue(reset_controls, "Failing service row must expose an hx-post reset control.")
++
++        healthy_rows = self._rows_by_service_name(html, healthy_service.name)
++        self.assertEqual(len(healthy_rows), 1)
++        healthy_reset_controls = [
++            node
++            for node in healthy_rows[0].descendants()
++            if node.attrs.get("hx-post") == healthy_reset_url
++        ]
++        self.assertEqual(healthy_reset_controls, [])
++
++        # Failing query filter renders only failing services when truthy, all when falsy.
++        for truthy_query in ("failing=1", "failing=true", "failing=yes"):
++            filtered_html = self._render_service(query=truthy_query)
++            self.assertIn(self.service.name, filtered_html)
++            self.assertNotIn(healthy_service.name, filtered_html)
++
++        for falsy_query in ("failing=0", "failing=false"):
++            unfiltered_html = self._render_service(query=falsy_query)
++            self.assertIn(self.service.name, unfiltered_html)
++            self.assertIn(healthy_service.name, unfiltered_html)
++
++
++class ExistingAccountEndpointP2PTests(TestCase):
++    def setUp(self):
++        User = get_user_model()
++        self.user = User.objects.create_user(
++            email="testuser@test.com", password="testpass123"
++        )
++        self.client = APIClient()
++        self.client.force_authenticate(user=self.user)
++
++    # P2P from app/apps/api/tests/test_accounts.py:86
++    def test_get_balance_nonexistent_account_PRVerify(self):
++        """Test balance for non-existent account returns 404"""
++        response = self.client.get("/api/accounts/99999/balance/")
++
++        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
++
++
++class ExistingCurrencyValidationP2PTests(TestCase):
++    # P2P from app/apps/currencies/tests.py:23
++    def test_currency_decimal_places_validation_PRVerify(self):
++        """Test decimal places validation for maximum value"""
++        currency = Currency(
++            code="TEST",
++            name="Test Currency",
++            decimal_places=31,  # Should fail as max is 30
++        )
++        with self.assertRaises(ValidationError):
++            currency.full_clean()
++
++    # P2P from app/apps/currencies/tests.py:33
++    def test_currency_decimal_places_negative_PRVerify(self):
++        """Test decimal places validation for negative value"""
++        currency = Currency(
++            code="TEST",
++            name="Test Currency",
++            decimal_places=-1,  # Should fail as min is 0
++        )
++        with self.assertRaises(ValidationError):
++            currency.full_clean()
+

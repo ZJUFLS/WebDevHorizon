@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-017",
+  "ordinal": 17,
+  "instance_id": "django-cms_django-cms_5.0.7_t1",
+  "source_task_key": "t-63a1f8a046f4d59874fd",
+  "repository": "django-cms/django-cms",
+  "upstream_url": "https://github.com/django-cms/django-cms",
+  "upstream_license": "BSD-3-Clause",
+  "base_commit": "1f178dfee8bd8d8abdf25edad87a7591b32d708a",
+  "release_tag": "5.0.7",
+  "release_date": "2026-05-08",
+  "release_url": "https://github.com/django-cms/django-cms/releases/tag/5.0.7",
+  "pr_urls": [
+    "https://github.com/django-cms/django-cms/pull/8497"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Search & navigation",
+  "behavior_categories": "ESU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 70,
+  "reference_patch_files_nontest": 3,
+  "reference_patch_lines_nontest": 16,
+  "target_check_count": 1,
+  "regression_check_count": 3,
+  "log_parser": "unittest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

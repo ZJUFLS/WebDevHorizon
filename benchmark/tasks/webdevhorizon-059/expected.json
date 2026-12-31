@@ -1,0 +1,20 @@
+{
+  "fail_to_pass": [
+    "Test_C1_ResetAPIKeyFlow_PRVerify/test_C1_resets_api_key_and_returns_to_profile_PRVerify",
+    "Test_C1_ResetAPIKeyFlow_PRVerify/test_C2_new_key_authenticates_and_old_key_is_rejected_PRVerify",
+    "Test_C1_ResetAPIKeyFlow_PRVerify/test_C3_second_reset_invalidates_the_previous_new_key_PRVerify",
+    "Test_C1_ResetAPIKeyFlow_PRVerify/test_C4_anonymous_reset_creates_nothing_PRVerify",
+    "Test_C1_ResetAPIKeyFlow_PRVerify/test_C5_disabled_api_access_does_not_rotate_PRVerify",
+    "Test_C1_ResetAPIKeyFlow_PRVerify/test_C6_profile_update_keeps_the_current_key_PRVerify"
+  ],
+  "instance_id": "t-e81bc7452aa394fca6e5",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "TestRoute_UserRender_PRVerify",
+    "TestApp_NewApp_PRVerify",
+    "TestApp_NewLogger_PRVerify"
+  ],
+  "scoped_test_files": [
+    "pkg/app/self_handlers_test.go"
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-107",
+  "ordinal": 107,
+  "instance_id": "strapi_strapi_v5.50.2_t0",
+  "source_task_key": "t-a8b64d0cbd310e332e83",
+  "repository": "strapi/strapi",
+  "upstream_url": "https://github.com/strapi/strapi",
+  "upstream_license": "MIT / Strapi EE (source-available paths)",
+  "base_commit": "434ca05133c6059fe318cc02ad40ec77b462a696",
+  "release_tag": "v5.50.2",
+  "release_date": "2026-07-15",
+  "release_url": "https://github.com/strapi/strapi/releases/tag/v5.50.2",
+  "pr_urls": [
+    "https://github.com/strapi/strapi/pull/26931"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELS",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": true,
+  "request_words": 623,
+  "reference_patch_files_nontest": 12,
+  "reference_patch_lines_nontest": 714,
+  "target_check_count": 11,
+  "regression_check_count": 3,
+  "log_parser": "jest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

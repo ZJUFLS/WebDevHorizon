@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "TestC1SwedishTranslations_PRVerify/test_C1_selects_swedish_translations_PRVerify",
+    "TestC1SwedishTranslations_PRVerify/test_C1_renders_swedish_flag_emoji_PRVerify",
+    "TestC1SwedishTranslations_PRVerify/test_C1_api_centers_respects_user_locale_PRVerify",
+    "TestC1SwedishLanguageSelection_PRVerify/test_C1_offers_swedish_as_interface_language_PRVerify",
+    "TestC1SwedishLanguageSelection_PRVerify/test_C1_persists_query_language_in_session_and_resets_with_browser_PRVerify",
+    "TestC1SwedishLanguageSelection_PRVerify/test_C1_profile_language_validation_and_immediate_notice_refresh_PRVerify",
+    "TestC1SwedishTranslations_PRVerify/test_C1_content_language_header_matches_resolved_language_PRVerify",
+    "TestC1SwedishLanguageSelection_PRVerify/test_C1_accept_language_quality_values_PRVerify",
+    "TestC1SwedishLanguageSelection_PRVerify/test_C1_header_selector_offers_browser_choice_and_marks_session_selection_PRVerify",
+    "TestC1SwedishLanguageSelection_PRVerify/test_C1_session_language_survives_sign_in_and_sign_out_PRVerify"
+  ],
+  "pass_to_pass": [
+    "TestEmbedded_PRVerify",
+    "TestApp_NewApp_PRVerify",
+    "TestApp_NewLogger_PRVerify",
+    "TestC1SwedishTranslations_PRVerify/TestRoute_NoUserAccessLoginLang_PRVerify",
+    "TestC1SwedishTranslations_PRVerify/TestRoute_UserRenderLang_PRVerify"
+  ],
+  "log_parser": "gotest",
+  "scoped_test_files": [
+    "pkg/app/swedish_prverify_test.go"
+  ]
+}

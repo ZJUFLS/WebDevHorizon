@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "Tests\\Feature\\RadioStationPermissionsPRVerifyTest::test_C1_listing_exposes_role_appropriate_station_permissions_PRVerify",
+    "Tests\\Feature\\RadioStationPermissionsPRVerifyTest::test_H1_demo_mode_restricts_station_permissions_and_acl_to_same_org_admins_PRVerify",
+    "Tests\\Feature\\RadioStationPermissionsPRVerifyTest::test_H2_show_endpoint_returns_user_context_and_role_permissions_PRVerify",
+    "Tests\\Feature\\RadioStationPermissionsPRVerifyTest::test_H3_access_policy_forbids_private_and_cross_org_stations_PRVerify",
+    "Tests\\Feature\\RadioStationPermissionsPRVerifyTest::test_H4_store_update_and_search_responses_include_accurate_permissions_PRVerify",
+    "test_C2_immediately_shows_only_edit_from_response_PRVerify",
+    "test_C2_immediately_shows_only_delete_from_response_PRVerify",
+    "test_H5_omits_trailing_separator_when_neither_edit_nor_delete_permitted_PRVerify",
+    "test_H6_handles_missing_permissions_safely_without_trailing_separator_PRVerify",
+    "test_H7_demo_mode_enforces_admin_only_management_in_policies_and_menu_PRVerify",
+    "test_H8_reacts_to_station_permission_prop_updates_including_separator_PRVerify"
+  ],
+  "instance_id": "t-40ce82e67499b8b27f32",
+  "log_parser": "vitest_phpunit",
+  "pass_to_pass": [
+    "Tests\\Feature\\RadioStationPermissionsPRVerifyTest::listAll_PRVerify",
+    "plays_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/Feature/RadioStationPermissionsPRVerifyTest.php",
+    "resources/assets/js/components/radio/RadioStationContextMenu.PRVerify.spec.ts"
+  ]
+}

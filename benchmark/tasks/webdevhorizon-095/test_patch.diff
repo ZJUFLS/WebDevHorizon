@@ -1,0 +1,939 @@
+diff --git a/backend/tests/test_money_map_frontend_consumer_prverify.py b/backend/tests/test_money_map_frontend_consumer_prverify.py
+new file mode 100644
+index 0000000..d9fbf61
+--- /dev/null
++++ b/backend/tests/test_money_map_frontend_consumer_prverify.py
+@@ -0,0 +1,19 @@
++"""Run the frozen frontend consumer contract as a named pytest F2P case."""
++
++from pathlib import Path
++import subprocess
++
++
++def test_C3_money_map_30d_frontend_consumer_PRVerify():
++    frontend = Path(__file__).resolve().parents[2] / "frontend"
++    vitest = frontend / "node_modules" / ".bin" / "vitest"
++    assert vitest.is_file(), "frozen frontend vitest dependency is missing"
++    result = subprocess.run(
++        [str(vitest), "run", "src/pages/reports.money-map.pr-verify.test.tsx"],
++        cwd=str(frontend),
++        stdout=subprocess.PIPE,
++        stderr=subprocess.STDOUT,
++        universal_newlines=True,
++        timeout=120,
++    )
++    assert result.returncode == 0, result.stdout[-12000:]
+diff --git a/backend/tests/test_money_map_rolling_window_prverify.py b/backend/tests/test_money_map_rolling_window_prverify.py
+new file mode 100644
+index 0000000..0e9521a
+--- /dev/null
++++ b/backend/tests/test_money_map_rolling_window_prverify.py
+@@ -0,0 +1,748 @@
++import uuid
++from datetime import date, datetime, timedelta, timezone
++from decimal import Decimal
++
++import pytest
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.models.account import Account
++from app.models.category import Category
++from app.models.recurring_transaction import RecurringTransaction
++from app.models.transaction import Transaction
++
++
++def _sqlite_to_char(value, pattern):
++    if value is None:
++        return None
++    parsed = date.fromisoformat(str(value)[:10])
++    if pattern == "YYYY-MM-DD":
++        return parsed.isoformat()
++    if pattern == "IYYY-IW":
++        iso_year, iso_week, _ = parsed.isocalendar()
++        return f"{iso_year:04d}-{iso_week:02d}"
++    if pattern == "YYYY-MM":
++        return f"{parsed.year:04d}-{parsed.month:02d}"
++    if pattern == "YYYY":
++        return f"{parsed.year:04d}"
++    return parsed.isoformat()
++
++
++@pytest.mark.asyncio
++async def test_C1_money_map_30d_uses_rolling_figures_PRVerify(
++    client,
++    auth_headers,
++    session: AsyncSession,
++    test_user,
++):
++    """The 30D report excludes transactions and projections before its exact start."""
++
++    # Seed relative to the real current date; no internal clock is patched.
++    today = date.today()
++
++    connection = await session.connection()
++    await connection.run_sync(
++        lambda sync_connection: sync_connection.connection.create_function(
++            "to_char", 2, _sqlite_to_char
++        )
++    )
++
++    account = Account(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        name="Money Map rolling-window account",
++        type="checking",
++        balance=Decimal("0"),
++        currency="BRL",
++        is_closed=False,
++    )
++    session.add(account)
++    await session.flush()
++
++    rolling_start = today - timedelta(days=29)
++    before_window = rolling_start - timedelta(days=1)
++    seeded_transactions = [
++        ("Income inside rolling window", "300", "credit", today),
++        ("Expense inside rolling window", "70", "debit", today),
++        ("Income before rolling window", "1000", "credit", before_window),
++        ("Expense before rolling window", "400", "debit", before_window),
++    ]
++    for description, amount, transaction_type, transaction_date in seeded_transactions:
++        session.add(
++            Transaction(
++                id=uuid.uuid4(),
++                user_id=test_user.id,
++                account_id=account.id,
++                description=description,
++                amount=Decimal(amount),
++                date=transaction_date,
++                type=transaction_type,
++                source="manual",
++                currency="BRL",
++                created_at=datetime.now(timezone.utc),
++            )
++        )
++
++    session.add(
++        RecurringTransaction(
++            id=uuid.uuid4(),
++            user_id=test_user.id,
++            account_id=account.id,
++            description="Projection before rolling window",
++            amount=Decimal("50"),
++            currency="BRL",
++            type="debit",
++            frequency="monthly",
++            day_of_month=before_window.day,
++            start_date=before_window,
++            end_date=before_window,
++            is_active=True,
++            next_occurrence=before_window,
++        )
++    )
++    future_occurrence = today + timedelta(days=1)
++    session.add(
++        RecurringTransaction(
++            id=uuid.uuid4(),
++            user_id=test_user.id,
++            account_id=account.id,
++            description="Projection after today",
++            amount=Decimal("90"),
++            currency="BRL",
++            type="debit",
++            frequency="monthly",
++            day_of_month=future_occurrence.day,
++            start_date=future_occurrence,
++            end_date=future_occurrence,
++            is_active=True,
++            next_occurrence=future_occurrence,
++        )
++    )
++    await session.commit()
++
++    month_response = await client.get(
++        "/api/reports/income-expenses",
++        params={"months": 1, "interval": "monthly"},
++        headers=auth_headers,
++    )
++    rolling_response = await client.get(
++        "/api/reports/income-expenses",
++        params={"months": 1, "interval": "monthly", "days": 30},
++        headers=auth_headers,
++    )
++    transactions_response = await client.get(
++        "/api/transactions",
++        params={
++            "from": rolling_start.isoformat(),
++            "to": today.isoformat(),
++        },
++        headers=auth_headers,
++    )
++
++    assert month_response.status_code == 200, month_response.text
++    assert rolling_response.status_code == 200, rolling_response.text
++    assert transactions_response.status_code == 200, transactions_response.text
++
++    month_payload = month_response.json()
++    rolling_payload = rolling_response.json()
++    month_items = month_payload.get("summary", {}).get("breakdowns", [])
++    rolling_items = rolling_payload.get("summary", {}).get("breakdowns", [])
++    month_breakdowns = {
++        item.get("key"): item.get("value")
++        for item in month_items
++        if isinstance(item, dict)
++    }
++    rolling_breakdowns = {
++        item.get("key"): item.get("value")
++        for item in rolling_items
++        if isinstance(item, dict)
++    }
++
++    # Control: the month-aligned window still reaches back past the rolling start,
++    # so the seeded pre-window rows are visible to it (and only to it). Its
++    # projections run to the end of the current month, so tomorrow's recurring
++    # expense (90) counts only when tomorrow is still in the current month.
++    assert month_breakdowns.get("income") == 1300.0
++    month_expenses = 610.0 if future_occurrence.month == today.month else 520.0
++    assert month_breakdowns.get("expenses") == month_expenses
++    assert rolling_breakdowns.get("income") == 300.0
++    assert rolling_breakdowns.get("expenses") == 70.0
++
++    # Money Map consumes composition, independently of summary breakdowns.
++    # A prior-month recurring expense must not leak into its rolling donut.
++    composition_totals = {"income": 0.0, "expenses": 0.0}
++    for item in rolling_payload.get("composition", []):
++        if item.get("group") in composition_totals:
++            composition_totals[item["group"]] += float(item["value"])
++    assert composition_totals == {"income": 300.0, "expenses": 70.0}
++
++    # The category trend is a separate report output; it must use the same
++    # rolling projection window as the summary and Money Map composition.
++    category_totals = {"income": 0.0, "expenses": 0.0}
++    for item in rolling_payload.get("category_trend", []):
++        if item.get("group") in category_totals:
++            category_totals[item["group"]] += float(item["total"])
++    assert category_totals == {"income": 300.0, "expenses": 70.0}
++
++    # The Transactions page's "Last 30 days" preset sends this same inclusive
++    # from/to window. Its totals and Money Map must agree for the same ledger.
++    transactions_summary = transactions_response.json().get("summary", {})
++    assert transactions_summary.get("income") == rolling_breakdowns.get("income")
++    assert transactions_summary.get("expense") == rolling_breakdowns.get("expenses")
++
++
++async def _seed_ledger(session, test_user, name, rows):
++    connection = await session.connection()
++    await connection.run_sync(
++        lambda sync_connection: sync_connection.connection.create_function(
++            "to_char", 2, _sqlite_to_char
++        )
++    )
++    account = Account(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        name=name,
++        type="checking",
++        balance=Decimal("0"),
++        currency="BRL",
++        is_closed=False,
++    )
++    session.add(account)
++    await session.flush()
++    for description, amount, transaction_type, transaction_date in rows:
++        session.add(
++            Transaction(
++                id=uuid.uuid4(),
++                user_id=test_user.id,
++                account_id=account.id,
++                description=description,
++                amount=Decimal(amount),
++                date=transaction_date,
++                type=transaction_type,
++                source="manual",
++                currency="BRL",
++                created_at=datetime.now(timezone.utc),
++            )
++        )
++    await session.commit()
++
++
++async def _report_breakdowns(client, auth_headers, params):
++    response = await client.get(
++        "/api/reports/income-expenses", params=params, headers=auth_headers
++    )
++    assert response.status_code == 200, response.text
++    items = response.json().get("summary", {}).get("breakdowns", [])
++    return {
++        item.get("key"): item.get("value")
++        for item in items
++        if isinstance(item, dict)
++    }
++
++
++@pytest.mark.asyncio
++async def test_report_start_date_days_window_is_exact_and_inclusive(
++    client, auth_headers, session: AsyncSession, test_user
++):
++    """days=N covers exactly the N days ending today, both ends included."""
++    today = date.today()
++    await _seed_ledger(
++        session,
++        test_user,
++        "Rolling window boundary account",
++        [
++            ("Income on first window day", "300", "credit", today - timedelta(days=29)),
++            ("Expense on last window day", "70", "debit", today),
++            ("Income one day before window", "1000", "credit", today - timedelta(days=30)),
++            ("Expense one day before window", "400", "debit", today - timedelta(days=30)),
++        ],
++    )
++
++    window = await _report_breakdowns(
++        client, auth_headers, {"months": 1, "interval": "monthly", "days": 30}
++    )
++    assert window.get("income") == 300.0
++    assert window.get("expenses") == 70.0
++
++    # A one-day window is just today.
++    one_day = await _report_breakdowns(
++        client, auth_headers, {"months": 1, "interval": "monthly", "days": 1}
++    )
++    assert one_day.get("income") == 0.0
++    assert one_day.get("expenses") == 70.0
++
++
++@pytest.mark.asyncio
++async def test_report_start_date_days_overrides_months_and_period(
++    client, auth_headers, session: AsyncSession, test_user
++):
++    """days wins over both months and period=ytd."""
++    today = date.today()
++    await _seed_ledger(
++        session,
++        test_user,
++        "Rolling window override account",
++        [
++            ("Income inside seven days", "200", "credit", today - timedelta(days=6)),
++            ("Expense just before window", "40", "debit", today - timedelta(days=7)),
++            ("Income just before window", "500", "credit", today - timedelta(days=7)),
++        ],
++    )
++
++    breakdowns = await _report_breakdowns(
++        client,
++        auth_headers,
++        {"months": 24, "interval": "monthly", "period": "ytd", "days": 7},
++    )
++    assert breakdowns.get("income") == 200.0
++    assert breakdowns.get("expenses") == 0.0
++
++
++@pytest.mark.asyncio
++async def test_P1_money_map_other_range_stays_month_aligned_PRVerify(
++    client,
++    auth_headers,
++    session: AsyncSession,
++    test_user,
++):
++    """A non-30D Money Map range still begins on a calendar-month boundary."""
++
++    # Existing month-aligned rule for months=3 (unchanged by this feature):
++    # the first day of the month that holds "first of this month - 90 days".
++    today = date.today()
++    boundary = (date(today.year, today.month, 1) - timedelta(days=90)).replace(day=1)
++    assert boundary.day == 1
++
++    connection = await session.connection()
++    await connection.run_sync(
++        lambda sync_connection: sync_connection.connection.create_function(
++            "to_char", 2, _sqlite_to_char
++        )
++    )
++
++    account = Account(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        name="Money Map month-aligned account",
++        type="checking",
++        balance=Decimal("0"),
++        currency="BRL",
++        is_closed=False,
++    )
++    session.add(account)
++    await session.flush()
++
++    for description, amount, transaction_type, transaction_date in [
++        ("Income on month-aligned boundary", "200", "credit", boundary),
++        ("Income before month-aligned boundary", "900", "credit", boundary - timedelta(days=1)),
++        ("Expense at range end", "40", "debit", today),
++    ]:
++        session.add(
++            Transaction(
++                id=uuid.uuid4(),
++                user_id=test_user.id,
++                account_id=account.id,
++                description=description,
++                amount=Decimal(amount),
++                date=transaction_date,
++                type=transaction_type,
++                source="manual",
++                currency="BRL",
++                created_at=datetime.now(timezone.utc),
++            )
++        )
++    await session.commit()
++
++    response = await client.get(
++        "/api/reports/income-expenses",
++        params={"months": 3, "interval": "monthly"},
++        headers=auth_headers,
++    )
++    assert response.status_code == 200, response.text
++
++    items = response.json().get("summary", {}).get("breakdowns", [])
++    breakdowns = {
++        item.get("key"): item.get("value")
++        for item in items
++        if isinstance(item, dict)
++    }
++    assert breakdowns.get("income") == 200.0
++    assert breakdowns.get("expenses") == 40.0
++
++
++@pytest.mark.asyncio
++async def test_C2_income_expenses_rejects_day_count_below_one_PRVerify(
++    client, auth_headers, session: AsyncSession
++):
++    """The public endpoint rejects a day count below 1, using the real service."""
++
++    # Register the SQLite stand-in for Postgres to_char so that an endpoint that
++    # wrongly accepted the value would answer 200 instead of crashing.
++    connection = await session.connection()
++    await connection.run_sync(
++        lambda sync_connection: sync_connection.connection.create_function(
++            "to_char", 2, _sqlite_to_char
++        )
++    )
++
++    for bad_days in (0, -1):
++        response = await client.get(
++            "/api/reports/income-expenses",
++            params={"days": bad_days},
++            headers=auth_headers,
++        )
++        # A client-error rejection (FastAPI validation gives 422; 400 is equally
++        # a rejection). It must not be served as a successful report.
++        assert response.status_code in (400, 422), (bad_days, response.status_code)
++
++
++# P2P from backend/tests/test_report_service.py:574
++@pytest.mark.asyncio
++async def test_income_expenses_api_requires_auth_PRVerify(client):
++    """GET /reports/income-expenses requires authentication."""
++    resp = await client.get("/api/reports/income-expenses")
++    assert resp.status_code == 401
++
++
++# ---------------------------------------------------------------------------
++# Hardened day-count window behavior
++# ---------------------------------------------------------------------------
++
++
++async def _register_to_char(session):
++    connection = await session.connection()
++    await connection.run_sync(
++        lambda sync_connection: sync_connection.connection.create_function(
++            "to_char", 2, _sqlite_to_char
++        )
++    )
++
++
++async def _new_account(session, test_user, name):
++    account = Account(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        name=name,
++        type="checking",
++        balance=Decimal("0"),
++        currency="BRL",
++        is_closed=False,
++    )
++    session.add(account)
++    await session.flush()
++    return account
++
++
++def _add_transaction(session, test_user, account, description, amount, kind, when, category=None):
++    session.add(
++        Transaction(
++            id=uuid.uuid4(),
++            user_id=test_user.id,
++            account_id=account.id,
++            category_id=category.id if category is not None else None,
++            description=description,
++            amount=Decimal(amount),
++            date=when,
++            type=kind,
++            source="manual",
++            currency="BRL",
++            created_at=datetime.now(timezone.utc),
++        )
++    )
++
++
++def _add_single_projection(session, test_user, account, description, amount, kind, when, category=None):
++    """A recurring rule whose only remaining occurrence is on `when`."""
++    session.add(
++        RecurringTransaction(
++            id=uuid.uuid4(),
++            user_id=test_user.id,
++            account_id=account.id,
++            category_id=category.id if category is not None else None,
++            description=description,
++            amount=Decimal(amount),
++            currency="BRL",
++            type=kind,
++            frequency="monthly",
++            day_of_month=when.day,
++            start_date=when,
++            end_date=when,
++            is_active=True,
++            next_occurrence=when,
++        )
++    )
++
++
++async def _get_report(client, auth_headers, params):
++    response = await client.get(
++        "/api/reports/income-expenses", params=params, headers=auth_headers
++    )
++    assert response.status_code == 200, (params, response.status_code, response.text)
++    return response.json()
++
++
++def _summary_values(payload):
++    return {
++        item.get("key"): item.get("value")
++        for item in payload.get("summary", {}).get("breakdowns", [])
++        if isinstance(item, dict)
++    }
++
++
++@pytest.mark.asyncio
++async def test_C4_income_expenses_day_count_bounds_PRVerify(
++    client, auth_headers, session: AsyncSession, test_user
++):
++    """days accepts whole numbers 1..730; anything else is a 422 with no report."""
++    await _register_to_char(session)
++
++    for good_days in (1, 730):
++        payload = await _get_report(
++            client, auth_headers, {"months": 1, "interval": "monthly", "days": good_days}
++        )
++        assert "summary" in payload
++
++    for bad_days in ("0", "-5", "731", "1000", "7.5", "abc"):
++        response = await client.get(
++            "/api/reports/income-expenses",
++            params={"months": 1, "interval": "monthly", "days": bad_days},
++            headers=auth_headers,
++        )
++        assert response.status_code == 422, (bad_days, response.status_code, response.text)
++        assert "summary" not in response.json(), bad_days
++
++
++@pytest.mark.asyncio
++async def test_C5_rolling_projections_land_in_their_own_period_PRVerify(
++    client, auth_headers, session: AsyncSession, test_user
++):
++    """With days, a projection counts in the period of its occurrence date, everywhere."""
++    today = date.today()
++    start = today - timedelta(days=9)
++    middle = today - timedelta(days=4)
++    await _register_to_char(session)
++
++    account = await _new_account(session, test_user, "Projection placement account")
++    rent = Category(id=uuid.uuid4(), user_id=test_user.id, name="Rolling Rent", color="#AA0000")
++    gig = Category(id=uuid.uuid4(), user_id=test_user.id, name="Rolling Gig", color="#00AA00")
++    session.add_all([rent, gig])
++    await session.flush()
++
++    _add_single_projection(session, test_user, account, "Due on first window day", "11", "debit", start, rent)
++    _add_single_projection(session, test_user, account, "Due mid window", "25", "debit", middle, rent)
++    _add_single_projection(session, test_user, account, "Due today", "40", "credit", today, gig)
++    _add_single_projection(
++        session, test_user, account, "Due the day before the window", "1000", "debit",
++        start - timedelta(days=1), rent,
++    )
++    _add_single_projection(
++        session, test_user, account, "Due tomorrow", "500", "credit", today + timedelta(days=1), gig,
++    )
++    _add_transaction(session, test_user, account, "Real rent mid window", "5", "debit", middle, rent)
++    await session.commit()
++
++    payload = await _get_report(
++        client, auth_headers, {"months": 1, "interval": "daily", "days": 10}
++    )
++
++    summary = _summary_values(payload)
++    assert summary.get("income") == 40.0
++    assert summary.get("expenses") == 41.0
++    assert summary.get("netIncome") == -1.0
++
++    # One daily point per window day; each projection sits on its own date.
++    trend = payload.get("trend", [])
++    expected_dates = [(start + timedelta(days=offset)).isoformat() for offset in range(10)]
++    assert [point.get("date") for point in trend] == expected_dates
++    by_date = {point["date"]: point for point in trend}
++    expected_points = {
++        start.isoformat(): (0.0, 11.0),
++        middle.isoformat(): (0.0, 30.0),
++        today.isoformat(): (40.0, 0.0),
++    }
++    for label, point in by_date.items():
++        income, expenses = expected_points.get(label, (0.0, 0.0))
++        assert point["breakdowns"].get("income") == income, (label, point)
++        assert point["breakdowns"].get("expenses") == expenses, (label, point)
++
++    # The selected period's donut (trend point composition) matches.
++    middle_composition = {
++        (item["label"], item["group"]): item["value"]
++        for item in by_date[middle.isoformat()].get("composition", [])
++    }
++    assert middle_composition == {("Rolling Rent", "expenses"): 30.0}
++    start_composition = {
++        (item["label"], item["group"]): item["value"]
++        for item in by_date[start.isoformat()].get("composition", [])
++    }
++    assert start_composition == {("Rolling Rent", "expenses"): 11.0}
++
++    # Whole-window composition (Money Map) counts only in-window occurrences.
++    composition = {
++        (item["label"], item["group"]): item["value"]
++        for item in payload.get("composition", [])
++    }
++    assert composition == {
++        ("Rolling Rent", "expenses"): 41.0,
++        ("Rolling Gig", "income"): 40.0,
++    }
++
++    # Category sparklines put each occurrence in its own period too.
++    series_by_label = {
++        item["label"]: (item["total"], {p["date"]: p["value"] for p in item["series"]})
++        for item in payload.get("category_trend", [])
++    }
++    rent_total, rent_series = series_by_label["Rolling Rent"]
++    assert rent_total == 41.0
++    assert rent_series.get(start.isoformat()) == 11.0
++    assert rent_series.get(middle.isoformat()) == 30.0
++    assert sum(rent_series.values()) == 41.0
++    gig_total, gig_series = series_by_label["Rolling Gig"]
++    assert gig_total == 40.0
++    assert gig_series.get(today.isoformat()) == 40.0
++    assert sum(gig_series.values()) == 40.0
++
++
++@pytest.mark.asyncio
++async def test_C6_income_expenses_meta_reports_window_PRVerify(
++    client, auth_headers, session: AsyncSession, test_user
++):
++    """meta.start_date/end_date give the first and last day the report counts."""
++    today = date.today()
++    await _register_to_char(session)
++
++    cases = [
++        ({"months": 1, "interval": "monthly", "days": 30}, today - timedelta(days=29)),
++        ({"months": 1, "interval": "daily", "days": 1}, today),
++        (
++            {"months": 24, "interval": "monthly", "period": "ytd", "days": 7},
++            today - timedelta(days=6),
++        ),
++        # Month-aligned ranges report their existing month-aligned start.
++        (
++            {"months": 3, "interval": "monthly"},
++            (date(today.year, today.month, 1) - timedelta(days=90)).replace(day=1),
++        ),
++        ({"months": 12, "interval": "monthly", "period": "ytd"}, date(today.year, 1, 1)),
++    ]
++    for params, expected_start in cases:
++        meta = (await _get_report(client, auth_headers, params)).get("meta", {})
++        assert meta.get("start_date") == expected_start.isoformat(), (params, meta)
++        assert meta.get("end_date") == today.isoformat(), (params, meta)
++
++
++@pytest.mark.asyncio
++async def test_C7_rolling_window_compares_with_previous_window_PRVerify(
++    client, auth_headers, session: AsyncSession, test_user
++):
++    """With days=N, change figures compare against the N days right before the window."""
++    today = date.today()
++    await _register_to_char(session)
++
++    main = await _new_account(session, test_user, "Comparison main account")
++    other = await _new_account(session, test_user, "Comparison other account")
++    # Current 10-day window: today-9 .. today. Previous: today-19 .. today-10.
++    _add_transaction(session, test_user, main, "Pay today", "300", "credit", today)
++    _add_transaction(session, test_user, main, "Spend on first day", "100", "debit", today - timedelta(days=9))
++    _add_transaction(session, test_user, main, "Earlier income on its last day", "150", "credit", today - timedelta(days=10))
++    _add_transaction(session, test_user, main, "Earlier spend on its first day", "100", "debit", today - timedelta(days=19))
++    _add_transaction(session, test_user, main, "Before both windows", "999", "credit", today - timedelta(days=20))
++    _add_single_projection(
++        session, test_user, main, "Earlier window projection", "30", "debit", today - timedelta(days=15)
++    )
++    _add_transaction(session, test_user, other, "Other account earlier income", "1000", "credit", today - timedelta(days=12))
++    _add_transaction(session, test_user, other, "Other account recent spend", "70", "debit", today - timedelta(days=3))
++    await session.commit()
++
++    # All accounts: current net 300-100-70 = 130; previous 150-100-30+1000 = 1020.
++    everything = await _get_report(client, auth_headers, {"months": 1, "interval": "monthly", "days": 10})
++    assert everything["summary"]["primary_value"] == 130.0
++    assert everything["summary"]["change_amount"] == -890.0
++    assert everything["summary"]["change_percent"] == -87.25
++
++    # Account filter applies to both windows: current 200, previous 150-100-30 = 20.
++    main_only = await _get_report(
++        client,
++        auth_headers,
++        {"months": 1, "interval": "monthly", "days": 10, "account_ids": [str(main.id)]},
++    )
++    assert main_only["summary"]["primary_value"] == 200.0
++    assert main_only["summary"]["change_amount"] == 180.0
++    assert main_only["summary"]["change_percent"] == 900.0
++
++    # 3-day window, all accounts: current 300, previous (today-5..today-3) is -70.
++    short = await _get_report(client, auth_headers, {"months": 1, "interval": "daily", "days": 3})
++    assert short["summary"]["primary_value"] == 300.0
++    assert short["summary"]["change_amount"] == 370.0
++    assert short["summary"]["change_percent"] == 528.57
++
++    # Previous window net of zero: change is the full current net, percent is null.
++    short_main = await _get_report(
++        client,
++        auth_headers,
++        {"months": 1, "interval": "daily", "days": 3, "account_ids": [str(main.id)]},
++    )
++    assert short_main["summary"]["change_amount"] == 300.0
++    assert short_main["summary"]["change_percent"] is None
++
++    # Month-aligned ranges keep comparing the last trend point with the first.
++    month = await _get_report(client, auth_headers, {"months": 1, "interval": "monthly"})
++    month_trend = month["trend"]
++    assert len(month_trend) > 1
++    assert month["summary"]["change_amount"] == round(
++        month_trend[-1]["value"] - month_trend[0]["value"], 2
++    )
++
++
++# P2P from backend/tests/test_report_service.py:509
++@pytest.mark.asyncio
++async def test_income_expenses_api_validation_PRVerify(client, auth_headers):
++    """GET /reports/income-expenses validates query params."""
++    resp = await client.get(
++        "/api/reports/income-expenses",
++        params={"interval": "invalid"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 422
++
++    resp = await client.get(
++        "/api/reports/income-expenses",
++        params={"months": 25},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 422
++
++    resp = await client.get(
++        "/api/reports/income-expenses",
++        params={"period": "rolling"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 422
++
++
++# P2P from backend/tests/test_report_service.py:395
++@pytest.mark.asyncio
++async def test_net_worth_api_validation_PRVerify(client, auth_headers):
++    """GET /reports/net-worth validates query params."""
++    # Invalid interval
++    resp = await client.get(
++        "/api/reports/net-worth",
++        params={"interval": "invalid"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 422
++
++    # Invalid period
++    resp = await client.get(
++        "/api/reports/net-worth",
++        params={"period": "rolling"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 422
++
++    # Months out of range
++    resp = await client.get(
++        "/api/reports/net-worth",
++        params={"months": 0},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 422
+diff --git a/backend/tests/test_report_service.py b/backend/tests/test_report_service.py
+index ac7e110..7a1f3ae 100644
+--- a/backend/tests/test_report_service.py
++++ b/backend/tests/test_report_service.py
+@@ -534,10 +534,11 @@ async def test_income_expenses_api_validation(client, auth_headers):
+ async def test_income_expenses_api_accepts_ytd_period(client, auth_headers, monkeypatch):
+     """GET /reports/income-expenses passes period=ytd to service."""
+ 
+-    async def fake_report(session, workspace_id, user_id, months, interval, currency, account_ids=None, period=None):
++    async def fake_report(session, workspace_id, user_id, months, interval, currency, account_ids=None, period=None, **extra):
+         assert months == 12
+         assert interval == "monthly"
+         assert period == "ytd"
++        assert extra.get("days") is None
+         return ReportResponse(
+             summary=ReportSummary(
+                 primary_value=0,
+diff --git a/frontend/src/pages/reports.money-map.pr-verify.test.tsx b/frontend/src/pages/reports.money-map.pr-verify.test.tsx
+new file mode 100644
+index 0000000..f2c044a
+--- /dev/null
++++ b/frontend/src/pages/reports.money-map.pr-verify.test.tsx
+@@ -0,0 +1,137 @@
++import { beforeEach, expect, it, vi } from 'vitest'
++import { isValidElement, type ReactElement } from 'react'
++import ReportsPage from './reports'
++import api from '@/lib/api'
++import { CashflowSankey } from '@/components/reports/CashflowSankey'
++
++// Exercise the real ReportsPage query closure and the real reports API helper.
++// Only React's state dispatcher and the external query transport are replaced:
++// this avoids a DOM/browser dependency in the frozen frontend package.
++const harness = vi.hoisted(() => ({
++  state: [] as unknown[],
++  cursor: 0,
++  query: null as null | { queryFn: () => Promise<unknown> },
++  queryData: undefined as unknown,
++}))
++
++vi.mock('react', async (importOriginal) => {
++  const actual = await importOriginal<typeof import('react')>()
++  return {
++    ...actual,
++    useState(initial: unknown) {
++      const index = harness.cursor++
++      if (!(index in harness.state)) {
++        harness.state[index] = typeof initial === 'function'
++          ? (initial as () => unknown)()
++          : initial
++      }
++      return [harness.state[index], (next: unknown) => {
++        harness.state[index] = typeof next === 'function'
++          ? (next as (previous: unknown) => unknown)(harness.state[index])
++          : next
++      }]
++    },
++    // Other React hooks the page may legitimately use run outside a render here.
++    useMemo: (factory: () => unknown) => factory(),
++    useCallback: (callback: unknown) => callback,
++    useRef: (initial: unknown) => ({ current: initial }),
++    useEffect: () => undefined,
++    useLayoutEffect: () => undefined,
++  }
++})
++
++vi.mock('react-i18next', () => ({
++  useTranslation: () => ({ t: (key: string) => key }),
++}))
++vi.mock('@tanstack/react-query', () => ({
++  useQuery: (query: { queryFn: () => Promise<unknown> }) => {
++    harness.query = query
++    return { data: harness.queryData, isLoading: false }
++  },
++}))
++vi.mock('@/hooks/use-display-locale', () => ({ useDisplayLocale: () => 'en-US' }))
++vi.mock('@/hooks/use-privacy-mode', () => ({
++  usePrivacyMode: () => ({ mask: (value: string) => value, privacyMode: false, MASK: '***' }),
++}))
++vi.mock('@/contexts/auth-context', () => ({
++  useAuth: () => ({ user: { preferences: { currency_display: 'USD' } } }),
++}))
++vi.mock('@/contexts/collection-filter-context', () => ({
++  useCollectionFilter: () => ({ activeAccountIds: null, activeWalletIds: null }),
++}))
++
++type Element = ReactElement<{
++  children?: unknown
++  action?: unknown
++  onClick?: () => void
++  composition?: unknown
++}>
++
++function elements(node: unknown): Element[] {
++  if (Array.isArray(node)) return node.flatMap(elements)
++  if (!isValidElement(node)) return []
++  const element = node as Element
++  return [element, ...elements(element.props.children), ...elements(element.props.action)]
++}
++
++function textOf(node: unknown): string {
++  if (Array.isArray(node)) return node.map(textOf).join('')
++  if (typeof node === 'string' || typeof node === 'number') return String(node)
++  if (!isValidElement(node)) return ''
++  return textOf((node as Element).props.children)
++}
++
++function renderPage(): Element[] {
++  harness.cursor = 0
++  return elements(ReportsPage())
++}
++
++function clickButton(tree: Element[], text: string): void {
++  const button = tree.find((item) => item.type === 'button' && textOf(item.props.children) === text)
++  expect(button, `button ${text}`).toBeDefined()
++  expect(button?.props.onClick).toBeTypeOf('function')
++  button?.props.onClick?.()
++}
++
++beforeEach(() => {
++  harness.state = []
++  harness.cursor = 0
++  harness.query = null
++  harness.queryData = undefined
++  vi.restoreAllMocks()
++})
++
++it('Money Map 30D sends days=30 and shows the returned rolling composition', async () => {
++  const composition = [
++    { key: 'salary', label: 'Salary', group: 'income', value: 130, color: '#10B981' },
++    { key: 'food', label: 'Food', group: 'expenses', value: 70, color: '#F43F5E' },
++  ]
++  const response = { composition, trend: [] }
++  const get = vi.spyOn(api, 'get').mockResolvedValue({ data: response } as never)
++
++  clickButton(renderPage(), 'reports.moneyMap')
++  let tree = renderPage()
++  expect(tree.some((item) => item.type === CashflowSankey)).toBe(true)
++
++  // Preserve the other Money Map range's existing month-aligned behavior.
++  clickButton(tree, 'reports.range3m')
++  tree = renderPage()
++  await harness.query?.queryFn()
++  const threeMonthCall = get.mock.calls[get.mock.calls.length - 1]
++  expect(threeMonthCall?.[0]).toBe('/reports/income-expenses')
++  expect(threeMonthCall?.[1]?.params?.months).toBe(3)
++  expect(threeMonthCall?.[1]?.params?.days ?? undefined).toBeUndefined()
++
++  clickButton(tree, 'reports.range30d')
++  tree = renderPage()
++  expect(harness.query).not.toBeNull()
++  const received = await harness.query?.queryFn()
++  expect(get).toHaveBeenLastCalledWith('/reports/income-expenses',
++    expect.objectContaining({ params: expect.objectContaining({ months: 1, days: 30 }) }))
++
++  harness.queryData = received
++  tree = renderPage()
++  const sankey = tree.find((item) => item.type === CashflowSankey)
++  expect(sankey).toBeDefined()
++  expect(sankey?.props.composition).toEqual(composition)
++})

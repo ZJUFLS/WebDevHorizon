@@ -1,0 +1,962 @@
+diff --git a/apps/web/src/routes/auth/sign-in.guest-access.test.tsx b/apps/web/src/routes/auth/sign-in.guest-access.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/routes/auth/sign-in.guest-access.test.tsx
+@@ -0,0 +1,540 @@
++// @vitest-environment node
++
++import { renderToStaticMarkup } from "react-dom/server";
++import type { ComponentType, ReactNode } from "react";
++import {
++  afterAll,
++  afterEach,
++  beforeAll,
++  beforeEach,
++  describe,
++  expect,
++  it,
++  vi,
++} from "vitest";
++
++type RecordedButton = {
++  ariaDisabled?: boolean | "true" | "false";
++  disabled?: boolean;
++  label: string;
++  onClick?: () => unknown;
++};
++
++const mocks = vi.hoisted(() => ({
++  anonymous: vi.fn(),
++  buttons: [] as RecordedButton[],
++  config: {} as Record<string, unknown>,
++  navigate: vi.fn(),
++  refs: [] as Array<{ current: unknown }>,
++  refCursor: 0,
++  search: {} as Record<string, string | undefined>,
++  state: [] as unknown[],
++  stateCursor: 0,
++  toastError: vi.fn(),
++  toastSuccess: vi.fn(),
++  turnstile: {} as {
++    onError?: () => void;
++    onExpire?: () => void;
++    onVerify?: (token: string) => void;
++  },
++}));
++
++// Server rendering has no state, effects or event loop. These stand-ins keep
++// state and refs across renders in call order so that a re-render observes
++// what the page's handlers (and the captcha callbacks) changed.
++vi.mock("react", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("react")>();
++  const persist = (initialValue: unknown) => {
++    const index = mocks.stateCursor++;
++    if (index >= mocks.state.length) {
++      mocks.state[index] =
++        typeof initialValue === "function"
++          ? (initialValue as () => unknown)()
++          : initialValue;
++    }
++    return index;
++  };
++  return {
++    ...actual,
++    useCallback: (callback: unknown) => callback,
++    useEffect: () => undefined,
++    useLayoutEffect: () => undefined,
++    useReducer: (
++      reducer: (state: unknown, action: unknown) => unknown,
++      initialArg: unknown,
++      init?: (arg: unknown) => unknown,
++    ) => {
++      const index = persist(init ? () => init(initialArg) : initialArg);
++      return [
++        mocks.state[index],
++        (action: unknown) => {
++          mocks.state[index] = reducer(mocks.state[index], action);
++        },
++      ];
++    },
++    useRef: (initialValue: unknown) => {
++      const index = mocks.refCursor++;
++      if (index >= mocks.refs.length) {
++        mocks.refs[index] = { current: initialValue };
++      }
++      return mocks.refs[index];
++    },
++    useState: (initialValue: unknown) => {
++      const index = persist(initialValue);
++      return [
++        mocks.state[index],
++        (value: unknown) => {
++          mocks.state[index] =
++            typeof value === "function"
++              ? (value as (current: unknown) => unknown)(mocks.state[index])
++              : value;
++        },
++      ];
++    },
++  };
++});
++
++vi.mock("@tanstack/react-router", () => ({
++  createFileRoute: () => (options: Record<string, unknown>) => options,
++  Link: ({ children, to }: { children?: ReactNode; to?: string }) => (
++    <a href={to}>{children}</a>
++  ),
++  useNavigate: () => mocks.navigate,
++  useSearch: () => mocks.search,
++}));
++
++vi.mock("react-i18next", async () => {
++  // Resolve keys from the production locale so that any key a solution adds
++  // to i18n/en-US.json is rendered the way a user would see it.
++  const { default: locale } = await import("../../../../../i18n/en-US.json");
++  return {
++    useTranslation: () => ({
++      t: (key: string, options?: { defaultValue?: string }) => {
++        let value: unknown = locale;
++        for (const part of key.split(/[:.]/)) {
++          value =
++            typeof value === "object" && value !== null
++              ? (value as Record<string, unknown>)[part]
++              : undefined;
++        }
++        return typeof value === "string"
++          ? value
++          : (options?.defaultValue ?? key);
++      },
++    }),
++  };
++});
++
++function textOf(node: ReactNode): string {
++  if (typeof node === "string" || typeof node === "number") return String(node);
++  if (Array.isArray(node)) return node.map(textOf).join("");
++  if (node && typeof node === "object" && "props" in node) {
++    return textOf((node as { props: { children?: ReactNode } }).props.children);
++  }
++  return "";
++}
++
++vi.mock("@/components/page-title", () => ({
++  default: () => null,
++}));
++
++vi.mock("@/components/ui/alert", () => ({
++  Alert: ({ children }: { children: ReactNode }) => <div>{children}</div>,
++  AlertDescription: ({ children }: { children: ReactNode }) => (
++    <div>{children}</div>
++  ),
++}));
++
++vi.mock("@/components/ui/button", () => ({
++  Button: ({
++    "aria-disabled": ariaDisabled,
++    children,
++    disabled,
++    onClick,
++  }: {
++    "aria-disabled"?: boolean | "true" | "false";
++    children: ReactNode;
++    disabled?: boolean;
++    onClick?: () => unknown;
++  }) => {
++    mocks.buttons.push({
++      ariaDisabled,
++      disabled,
++      label: textOf(children),
++      onClick,
++    });
++    return (
++      <button aria-disabled={ariaDisabled} disabled={disabled}>
++        {children}
++      </button>
++    );
++  },
++}));
++
++vi.mock("../../components/auth/layout", () => ({
++  AuthLayout: ({ children }: { children: ReactNode }) => <main>{children}</main>,
++}));
++
++vi.mock("../../components/auth/otp-sign-in-form", () => ({
++  OtpSignInForm: () => <form aria-label="otp sign in" />,
++}));
++
++vi.mock("../../components/auth/sign-in-form", () => ({
++  SignInForm: () => <form aria-label="password sign in" />,
++}));
++
++vi.mock("../../components/auth/sign-in-form-skeleton", () => ({
++  SignInFormSkeleton: () => <div>Loading sign in</div>,
++}));
++
++vi.mock("../../components/auth/toggle", () => ({
++  AuthToggle: () => null,
++}));
++
++// Existing captcha component; its props (siteKey, onVerify, onExpire, onError)
++// are the contract already used by the sign-up page.
++vi.mock("../../components/auth/turnstile", () => ({
++  Turnstile: (props: typeof mocks.turnstile) => {
++    mocks.turnstile = props;
++    return <div />;
++  },
++}));
++
++vi.mock("@/hooks/queries/config/use-get-config", () => ({
++  default: () => ({
++    data: mocks.config,
++    error: null,
++    isError: false,
++    isLoading: false,
++  }),
++}));
++
++vi.mock("@/hooks/queries/instance/use-instance-status", () => ({
++  default: () => ({
++    data: { hasUsers: true },
++    error: null,
++    isError: false,
++    isLoading: false,
++  }),
++}));
++
++vi.mock("@/lib/auth-client", () => ({
++  authClient: {
++    getLastUsedLoginMethod: vi.fn(() => null),
++    getSession: vi.fn(async () => ({ data: null, error: null })),
++    signIn: {
++      anonymous: mocks.anonymous,
++      email: vi.fn(),
++      oauth2: vi.fn(),
++      social: vi.fn(),
++    },
++    useSession: vi.fn(() => ({ data: null, isPending: false })),
++  },
++}));
++
++vi.mock("@/lib/toast", () => ({
++  toast: {
++    error: mocks.toastError,
++    info: vi.fn(),
++    success: mocks.toastSuccess,
++    warning: vi.fn(),
++  },
++}));
++
++let Route: (typeof import("./sign-in"))["Route"];
++
++const baseConfig = {
++  disableDiscordSignIn: true,
++  disableEmailOtpSignIn: true,
++  disableGithubSignIn: true,
++  disableGoogleSignIn: true,
++  disableLoginForm: true,
++  disablePasswordRegistration: true,
++  disableRegistration: true,
++  hasCustomOAuth: false,
++  hasDiscordSignIn: false,
++  hasGithubSignIn: false,
++  hasGoogleSignIn: false,
++  hasGuestAccess: false,
++  hasSmtp: false,
++};
++
++function renderSignIn({
++  config = {},
++  search = {},
++}: {
++  config?: Record<string, unknown>;
++  search?: Record<string, string | undefined>;
++} = {}) {
++  mocks.config = { ...baseConfig, ...config };
++  mocks.search = search;
++  mocks.state = [];
++  mocks.refs = [];
++
++  return rerenderSignIn();
++}
++
++function rerenderSignIn() {
++  mocks.buttons.length = 0;
++  mocks.stateCursor = 0;
++  mocks.refCursor = 0;
++  const Component = Route.component as ComponentType;
++  return renderToStaticMarkup(<Component />);
++}
++
++// The guest option is the rendered button whose visible label mentions "guest".
++function getGuestButton() {
++  const matches = mocks.buttons.filter((button) => /guest/i.test(button.label));
++  expect(matches).toHaveLength(1);
++  return matches[0];
++}
++
++function isDisabled(button: RecordedButton) {
++  return Boolean(button.disabled) || String(button.ariaDisabled) === "true";
++}
++
++function readHeaderCaseInsensitive(
++  headers: unknown,
++  name: string,
++): string | undefined {
++  if (!headers) return undefined;
++  const target = name.toLowerCase();
++  if (headers instanceof Headers) {
++    return headers.get(target) ?? undefined;
++  }
++  if (Array.isArray(headers)) {
++    const entry = headers.find(
++      (item) =>
++        Array.isArray(item) &&
++        typeof item[0] === "string" &&
++        item[0].toLowerCase() === target,
++    );
++    return typeof entry?.[1] === "string" ? entry[1] : undefined;
++  }
++  if (typeof headers === "object") {
++    for (const [key, value] of Object.entries(
++      headers as Record<string, unknown>,
++    )) {
++      if (key.toLowerCase() === target && typeof value === "string") {
++        return value;
++      }
++    }
++  }
++  return undefined;
++}
++
++function extractTurnstileTokenFromCall(args: unknown[]): string | undefined {
++  const arg0 = args[0] as Record<string, unknown> | undefined;
++  const arg1 = args[1] as Record<string, unknown> | undefined;
++
++  if (typeof arg0?.turnstileToken === "string") {
++    return arg0.turnstileToken;
++  }
++
++  const fetchOptions = arg0?.fetchOptions as
++    | Record<string, unknown>
++    | undefined;
++  const fromFetchOptions = readHeaderCaseInsensitive(
++    fetchOptions?.headers,
++    "x-turnstile-token",
++  );
++  if (fromFetchOptions) return fromFetchOptions;
++
++  const fromDirectHeaders = readHeaderCaseInsensitive(
++    arg0?.headers,
++    "x-turnstile-token",
++  );
++  if (fromDirectHeaders) return fromDirectHeaders;
++
++  const fromSecondArgHeaders = readHeaderCaseInsensitive(
++    arg1?.headers,
++    "x-turnstile-token",
++  );
++  if (fromSecondArgHeaders) return fromSecondArgHeaders;
++
++  const secondArgBody = arg1?.body as Record<string, unknown> | undefined;
++  if (typeof secondArgBody?.turnstileToken === "string") {
++    return secondArgBody.turnstileToken;
++  }
++
++  return undefined;
++}
++
++describe("sign-in guest access", () => {
++  beforeAll(async () => {
++    vi.stubEnv("VITE_TURNSTILE_SITE_KEY", "test-site-key");
++    ({ Route } = await import("./sign-in"));
++  });
++
++  beforeEach(() => {
++    mocks.buttons.length = 0;
++    mocks.turnstile = {};
++    mocks.anonymous.mockResolvedValue({ data: { user: { id: "guest-1" } } });
++    mocks.navigate.mockClear();
++    mocks.toastError.mockClear();
++    mocks.toastSuccess.mockClear();
++  });
++
++  afterEach(() => {
++    vi.clearAllMocks();
++  });
++
++  afterAll(() => {
++    vi.unstubAllEnvs();
++  });
++
++  it("test_C3_sign_in_page_starts_anonymous_session_when_guest_access_enabled_PRVerify", async () => {
++    const html = renderSignIn({
++      config: { hasGuestAccess: true },
++      search: {},
++    });
++
++    expect(html).toMatch(/guest/i);
++    expect(isDisabled(getGuestButton())).toBe(true);
++    expect(getGuestButton().onClick).toEqual(expect.any(Function));
++
++    mocks.turnstile.onVerify?.("guest-token");
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(false);
++    await getGuestButton().onClick?.();
++
++    expect(mocks.anonymous).toHaveBeenCalledTimes(1);
++    expect(mocks.navigate).toHaveBeenCalledWith({ to: "/dashboard" });
++    expect(mocks.toastError).not.toHaveBeenCalled();
++  });
++
++  it("guest_entry_is_hidden_when_disabled_or_processing_invitation_PRVerify", () => {
++    const disabledHtml = renderSignIn({
++      config: { hasGuestAccess: false },
++      search: {},
++    });
++
++    expect(disabledHtml).not.toMatch(/guest/i);
++    expect(disabledHtml).not.toContain("<button");
++    expect(mocks.buttons).toHaveLength(0);
++
++    const invitationHtml = renderSignIn({
++      config: { hasGuestAccess: true },
++      search: { invitationId: "invite-123" },
++    });
++
++    expect(invitationHtml).not.toMatch(/guest/i);
++    expect(invitationHtml).not.toContain("<button");
++    expect(mocks.buttons).toHaveLength(0);
++    expect(mocks.anonymous).not.toHaveBeenCalled();
++  });
++
++  it("test_C4_turnstile_controls_guest_button_solve_expire_and_error_PRVerify", () => {
++    renderSignIn({
++      config: { hasGuestAccess: true },
++      search: {},
++    });
++
++    expect(mocks.turnstile.onVerify).toEqual(expect.any(Function));
++    expect(mocks.turnstile.onExpire).toEqual(expect.any(Function));
++    expect(mocks.turnstile.onError).toEqual(expect.any(Function));
++    expect(isDisabled(getGuestButton())).toBe(true);
++
++    mocks.turnstile.onVerify?.("guest-token");
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(false);
++
++    mocks.turnstile.onExpire?.();
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(true);
++
++    mocks.turnstile.onVerify?.("renewed-guest-token");
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(false);
++
++    mocks.turnstile.onError?.();
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(true);
++    expect(mocks.anonymous).not.toHaveBeenCalled();
++  });
++
++  it("test_C5_frontend_sends_turnstile_token_and_resets_on_failure_PRVerify", async () => {
++    renderSignIn({
++      config: { hasGuestAccess: true },
++      search: {},
++    });
++
++    mocks.turnstile.onVerify?.("guest-token-1");
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(false);
++
++    let resolveAttempt!: (value: unknown) => void;
++    mocks.anonymous.mockImplementationOnce(
++      () =>
++        new Promise((resolve) => {
++          resolveAttempt = resolve;
++        }),
++    );
++
++    const pendingClick = getGuestButton().onClick?.();
++    rerenderSignIn();
++    expect(mocks.buttons).toHaveLength(1);
++    expect(isDisabled(mocks.buttons[0])).toBe(true);
++
++    resolveAttempt({
++      data: null,
++      error: { message: "Captcha verification failed" },
++    });
++    await pendingClick;
++
++    expect(mocks.anonymous).toHaveBeenCalledTimes(1);
++    expect(
++      extractTurnstileTokenFromCall(mocks.anonymous.mock.calls[0] ?? []),
++    ).toBe("guest-token-1");
++    expect(mocks.toastError).toHaveBeenCalled();
++    expect(mocks.navigate).not.toHaveBeenCalled();
++
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(true);
++
++    mocks.anonymous.mockResolvedValueOnce({
++      data: { user: { id: "guest-2" } },
++    });
++    mocks.turnstile.onVerify?.("guest-token-2");
++    rerenderSignIn();
++    expect(isDisabled(getGuestButton())).toBe(false);
++
++    await getGuestButton().onClick?.();
++    expect(mocks.anonymous).toHaveBeenCalledTimes(2);
++    expect(
++      extractTurnstileTokenFromCall(mocks.anonymous.mock.calls[1] ?? []),
++    ).toBe("guest-token-2");
++    expect(mocks.navigate).toHaveBeenCalledWith({ to: "/dashboard" });
++  });
++
++  it("test_C6_frontend_safe_redirect_and_blocks_open_redirect_PRVerify", async () => {
++    renderSignIn({
++      config: { hasGuestAccess: true },
++      search: { redirect: "/dashboard/workspace/1" },
++    });
++    mocks.turnstile.onVerify?.("guest-redirect-token");
++    rerenderSignIn();
++    await getGuestButton().onClick?.();
++
++    expect(mocks.navigate).toHaveBeenCalledWith({
++      to: "/dashboard/workspace/1",
++    });
++
++    for (const unsafeRedirect of [
++      "https://evil.example/phish",
++      "//evil.example/phish",
++      "/\\evil.example/phish",
++    ]) {
++      mocks.navigate.mockClear();
++      renderSignIn({
++        config: { hasGuestAccess: true },
++        search: { redirect: unsafeRedirect },
++      });
++      mocks.turnstile.onVerify?.("guest-unsafe-token");
++      rerenderSignIn();
++      await getGuestButton().onClick?.();
++
++      expect(mocks.navigate).toHaveBeenCalledWith({ to: "/dashboard" });
++    }
++  });
++});
+diff --git a/tests/api/utils/guest-signin-prverify.test.ts b/tests/api/utils/guest-signin-prverify.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/api/utils/guest-signin-prverify.test.ts
+@@ -0,0 +1,412 @@
++import { PgDialect } from "drizzle-orm/pg-core";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const pgDialect = new PgDialect();
++
++function conditionFiltersAnonymous(condition: unknown): boolean {
++  if (!condition || typeof condition !== "object") {
++    return false;
++  }
++  try {
++    const query = pgDialect.sqlToQuery(condition as never);
++    const sqlText = query.sql.toLowerCase();
++    return sqlText.includes("is_anonymous");
++  } catch {
++    return false;
++  }
++}
++
++const databaseMocks = vi.hoisted(() => ({
++  select: vi.fn(),
++  insert: vi.fn(),
++  update: vi.fn(),
++  transaction: vi.fn(),
++  execute: vi.fn(),
++}));
++
++function queryResult(
++  rows: unknown[],
++  options?: {
++    onWhere?: (condition: unknown) => unknown[] | undefined;
++  },
++) {
++  let currentRows = rows;
++  const query: Record<string, unknown> = {};
++  const returnQuery = () => query;
++
++  query.from = vi.fn(returnQuery);
++  query.where = vi.fn((condition: unknown) => {
++    const override = options?.onWhere?.(condition);
++    if (override !== undefined) {
++      currentRows = override;
++    }
++    return query;
++  });
++  query.limit = vi.fn(returnQuery);
++  query.innerJoin = vi.fn(returnQuery);
++  query.orderBy = vi.fn(returnQuery);
++  query.then = (
++    resolve: (value: unknown[]) => unknown,
++    reject: (reason: unknown) => unknown,
++  ) => Promise.resolve(currentRows).then(resolve, reject);
++
++  return query;
++}
++
++vi.mock("../../../apps/api/src/database", async () => {
++  // schema.ts has no named `schema` export — the real schema object lives in
++  // database/index.ts. Pull it via importActual so auth.ts's
++  // `drizzleAdapter(db, { schema: { ...schema, user: schema.userTable } })`
++  // receives the real table definitions while `db` itself is mocked.
++  const actual = await vi.importActual<
++    typeof import("../../../apps/api/src/database")
++  >("../../../apps/api/src/database");
++  return {
++    default: {
++      select: (...args: unknown[]) => databaseMocks.select(...args),
++      insert: (...args: unknown[]) => databaseMocks.insert(...args),
++      update: (...args: unknown[]) => databaseMocks.update(...args),
++      transaction: (...args: unknown[]) => databaseMocks.transaction(...args),
++      execute: (...args: unknown[]) => databaseMocks.execute(...args),
++    },
++    schema: actual.schema,
++  };
++});
++
++vi.mock("@kaneo/email", () => ({
++  sendMagicLinkEmail: vi.fn(),
++  sendOtpEmail: vi.fn(),
++  sendWorkspaceInvitationEmail: vi.fn(),
++}));
++
++vi.mock("@kaneo/permissions", () => ({
++  ac: {},
++  DEFAULT_ROLE_NAMES: [],
++  defaultRolePayloads: {},
++  owner: {},
++}));
++
++const originalDisableRegistration = process.env.DISABLE_REGISTRATION;
++const originalDisableGuestAccess = process.env.DISABLE_GUEST_ACCESS;
++const originalTurnstileSecretKey = process.env.TURNSTILE_SECRET_KEY;
++const originalFetch = globalThis.fetch;
++
++describe("anonymous guest sign-in security", () => {
++  beforeEach(() => {
++    vi.resetModules();
++    vi.clearAllMocks();
++    process.env.DISABLE_GUEST_ACCESS = "false";
++    process.env.DISABLE_REGISTRATION = "true";
++    process.env.AUTH_SECRET = "x".repeat(64);
++    delete process.env.TURNSTILE_SECRET_KEY;
++
++    // One existing user exists, so the registration-disabled gate applies
++    // (the bootstrap path only allows the very first signup through).
++    databaseMocks.select.mockImplementation(() => queryResult([{ value: 1 }]));
++
++    // db.insert(userTable).values(row).returning() — returns the created row
++    // with an id so the anonymous session can be created against it. values()
++    // must be SYNCHRONOUS: the drizzle adapter calls
++    //   withReturning(model, db.insert(schema).values(values), values)
++    // which does `(await builder.returning())[0]` — a Promise from values()
++    // has no .returning() and the POST leg fails with
++    // "builder.returning is not a function".
++    databaseMocks.insert.mockImplementation(() => ({
++      values: vi.fn((row: Record<string, unknown>) => ({
++        returning: vi.fn(async () => [{ ...row, id: "gen-" + Math.random() }]),
++      })),
++    }));
++
++    databaseMocks.update.mockImplementation(() => ({
++      set: vi.fn(() => ({
++        where: vi.fn(() => ({
++          returning: vi.fn(async () => [{}]),
++        })),
++      })),
++    }));
++
++    // The user.create.after hook runs inside a db.transaction guarded by a
++    // Postgres advisory lock. Return a count of 2 so the freshly-created
++    // anonymous user is not the only row and no admin promotion is attempted.
++    databaseMocks.transaction.mockImplementation(
++      async (cb: (tx: unknown) => Promise<unknown>) => {
++        return cb({
++          ...databaseMocks,
++          select: vi.fn(() => queryResult([{ value: 2 }])),
++          update: vi.fn(() => ({
++            set: vi.fn(() => ({
++              where: vi.fn(() => ({
++                returning: vi.fn(async () => [{}]),
++              })),
++            })),
++          })),
++        });
++      },
++    );
++
++    databaseMocks.execute.mockResolvedValue(undefined);
++  });
++
++  afterEach(() => {
++    globalThis.fetch = originalFetch;
++    if (originalDisableRegistration === undefined) {
++      delete process.env.DISABLE_REGISTRATION;
++    } else {
++      process.env.DISABLE_REGISTRATION = originalDisableRegistration;
++    }
++    if (originalDisableGuestAccess === undefined) {
++      delete process.env.DISABLE_GUEST_ACCESS;
++    } else {
++      process.env.DISABLE_GUEST_ACCESS = originalDisableGuestAccess;
++    }
++    if (originalTurnstileSecretKey === undefined) {
++      delete process.env.TURNSTILE_SECRET_KEY;
++    } else {
++      process.env.TURNSTILE_SECRET_KEY = originalTurnstileSecretKey;
++    }
++    delete process.env.AUTH_SECRET;
++  });
++
++  it("test_C1_allows_anonymous_guest_session_when_registration_is_disabled_PRVerify", async () => {
++    const authModule = await import("../../../apps/api/src/auth");
++    const result = await authModule.auth.api.signInAnonymous({
++      headers: new Headers({ "content-type": "application/json" }),
++      body: {},
++    });
++
++    expect(result).toBeTruthy();
++    expect(result.token).toBeTruthy();
++    expect(result.user).toBeTruthy();
++  }, 30_000);
++
++  it("test_C2_guest_session_user_is_flagged_anonymous_with_guest_domain_PRVerify", async () => {
++    const authModule = await import("../../../apps/api/src/auth");
++    const result = await authModule.auth.api.signInAnonymous({
++      headers: new Headers({ "content-type": "application/json" }),
++      body: {},
++    });
++
++    expect(result.user.isAnonymous).toBe(true);
++    expect(result.user.email).toMatch(/@kaneo\.app$/);
++    expect(result.user.name).toBeTruthy();
++  });
++
++  it("test_C7_backend_enforces_turnstile_and_disable_guest_access_PRVerify", async () => {
++    process.env.TURNSTILE_SECRET_KEY = "test-turnstile-secret";
++
++    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
++      const params = new URLSearchParams(String(init?.body ?? ""));
++      const token = params.get("response");
++      const ok = token === "valid-guest-token" || token === "valid-body-token";
++      return new Response(
++        JSON.stringify(
++          ok
++            ? { success: true }
++            : { success: false, "error-codes": ["invalid-input-response"] },
++        ),
++        {
++          status: 200,
++          headers: { "content-type": "application/json" },
++        },
++      );
++    });
++    globalThis.fetch = fetchMock as unknown as typeof fetch;
++
++    const authModule = await import("../../../apps/api/src/auth");
++
++    // 1) Missing Turnstile token must be rejected with 403 FORBIDDEN.
++    let missingError: unknown;
++    try {
++      await authModule.auth.api.signInAnonymous({
++        headers: new Headers({ "content-type": "application/json" }),
++        body: {},
++      });
++    } catch (err) {
++      missingError = err;
++    }
++    expect(missingError).toBeTruthy();
++    expect(
++      (missingError as { statusCode?: number; status?: string | number }).statusCode === 403 ||
++        (missingError as { status?: string | number }).status === "FORBIDDEN" ||
++        (missingError as { status?: string | number }).status === 403,
++    ).toBe(true);
++
++    // 2) Invalid Turnstile token must be rejected with 403 FORBIDDEN.
++    let invalidError: unknown;
++    try {
++      await authModule.auth.api.signInAnonymous({
++        headers: new Headers({
++          "content-type": "application/json",
++          "x-turnstile-token": "invalid-guest-token",
++          "cf-connecting-ip": "203.0.113.42",
++        }),
++        body: {},
++      });
++    } catch (err) {
++      invalidError = err;
++    }
++    expect(invalidError).toBeTruthy();
++    expect(
++      (invalidError as { statusCode?: number; status?: string | number }).statusCode === 403 ||
++        (invalidError as { status?: string | number }).status === "FORBIDDEN" ||
++        (invalidError as { status?: string | number }).status === 403,
++    ).toBe(true);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++
++    // 3) Valid token in header succeeds and creates an anonymous session.
++    const headerResult = await authModule.auth.api.signInAnonymous({
++      headers: new Headers({
++        "content-type": "application/json",
++        "x-turnstile-token": "valid-guest-token",
++        "cf-connecting-ip": "203.0.113.42",
++      }),
++      body: {},
++    });
++    expect(headerResult).toBeTruthy();
++    expect(headerResult.token).toBeTruthy();
++    expect(headerResult.user.isAnonymous).toBe(true);
++
++    // 4) Valid token in request body also succeeds via HTTP handler.
++    const bodyResponse = await authModule.auth.handler(
++      new Request("http://localhost:1337/api/auth/sign-in/anonymous", {
++        method: "POST",
++        headers: { "content-type": "application/json" },
++        body: JSON.stringify({ turnstileToken: "valid-body-token" }),
++      }),
++    );
++    expect(bodyResponse.status).toBe(200);
++
++    // 5) When DISABLE_GUEST_ACCESS=true, anonymous sign-in is unavailable/rejected.
++    vi.resetModules();
++    process.env.DISABLE_GUEST_ACCESS = "true";
++    const disabledAuthModule = await import("../../../apps/api/src/auth");
++    const disabledResponse = await disabledAuthModule.auth.handler(
++      new Request("http://localhost:1337/api/auth/sign-in/anonymous", {
++        method: "POST",
++        headers: {
++          "content-type": "application/json",
++          "x-turnstile-token": "valid-guest-token",
++        },
++        body: JSON.stringify({}),
++      }),
++    );
++    expect(disabledResponse.status).toBeGreaterThanOrEqual(400);
++  }, 30_000);
++
++  it("test_C8_backend_blocks_spoofed_anonymous_signup_and_never_promotes_guest_admin_PRVerify", async () => {
++    const authModule = await import("../../../apps/api/src/auth");
++
++    // 1) With DISABLE_REGISTRATION=true and 1 existing non-anonymous user,
++    // spoofing isAnonymous: true on /sign-up/email must still be rejected.
++    let spoofError: unknown;
++    try {
++      await authModule.auth.api.signUpEmail({
++        headers: new Headers({ "content-type": "application/json" }),
++        body: {
++          email: "attacker@example.com",
++          password: "StrongPassword123!",
++          name: "Attacker",
++          isAnonymous: true,
++        } as unknown as { email: string; password: string; name: string },
++      });
++    } catch (err) {
++      spoofError = err;
++    }
++    expect(spoofError).toBeTruthy();
++    expect(
++      (spoofError as { statusCode?: number; status?: string | number }).statusCode === 403 ||
++        (spoofError as { status?: string | number }).status === "FORBIDDEN" ||
++        (spoofError as { status?: string | number }).status === 403,
++    ).toBe(true);
++
++    // 2) On an empty instance (0 existing users, totalUserCount === 1 after insert),
++    // an anonymous guest sign-in must NEVER be promoted to role: "admin".
++    const guestTxUpdate = vi.fn(() => ({
++      set: vi.fn(() => ({
++        where: vi.fn(() => ({
++          returning: vi.fn(async () => [{}]),
++        })),
++      })),
++    }));
++    databaseMocks.select.mockImplementation(() => queryResult([{ value: 0 }]));
++    databaseMocks.transaction.mockImplementation(
++      async (cb: (tx: unknown) => Promise<unknown>) => {
++        return cb({
++          ...databaseMocks,
++          select: vi.fn(() => queryResult([{ value: 1 }])),
++          update: guestTxUpdate,
++        });
++      },
++    );
++    databaseMocks.update.mockClear();
++
++    const guestResult = await authModule.auth.api.signInAnonymous({
++      headers: new Headers({ "content-type": "application/json" }),
++      body: {},
++    });
++    expect(guestResult).toBeTruthy();
++    expect(guestResult.user.isAnonymous).toBe(true);
++    expect(guestResult.user.role).not.toBe("admin");
++    expect(guestTxUpdate).not.toHaveBeenCalled();
++    expect(databaseMocks.update).not.toHaveBeenCalled();
++
++    // 3) Existing anonymous guest accounts must NOT block first-real-user
++    // bootstrap or admin promotion when DISABLE_REGISTRATION=true:
++    // Table currently has 1 anonymous guest and 0 non-anonymous users.
++    // An unfiltered count(*) returns 1 before insert (and 2 after insert);
++    // a count(*) that excludes anonymous users returns 0 before insert (and 1 after insert).
++    const promotedPayloads: Array<Record<string, unknown>> = [];
++    const bootstrapTxUpdate = vi.fn(() => ({
++      set: vi.fn((payload: Record<string, unknown>) => {
++        promotedPayloads.push(payload);
++        return {
++          where: vi.fn(() => ({
++            returning: vi.fn(async () => [{ ...payload }]),
++          })),
++        };
++      }),
++    }));
++
++    databaseMocks.select.mockImplementation((fields?: Record<string, unknown>) => {
++      if (fields && typeof fields === "object" && "value" in fields) {
++        return queryResult([{ value: 1 }], {
++          onWhere: (condition) =>
++            conditionFiltersAnonymous(condition) ? [{ value: 0 }] : [{ value: 1 }],
++        });
++      }
++      // Better Auth's findOne(user by email) lookup expects no existing user.
++      return queryResult([]);
++    });
++
++    databaseMocks.transaction.mockImplementation(
++      async (cb: (tx: unknown) => Promise<unknown>) => {
++        return cb({
++          ...databaseMocks,
++          select: vi.fn((fields?: Record<string, unknown>) => {
++            if (fields && typeof fields === "object" && "value" in fields) {
++              return queryResult([{ value: 2 }], {
++                onWhere: (condition) =>
++                  conditionFiltersAnonymous(condition) ? [{ value: 1 }] : [{ value: 2 }],
++              });
++            }
++            return queryResult([]);
++          }),
++          update: bootstrapTxUpdate,
++        });
++      },
++    );
++
++    const bootstrapResult = await authModule.auth.api.signUpEmail({
++      headers: new Headers({ "content-type": "application/json" }),
++      body: {
++        email: "founder@example.com",
++        password: "StrongPassword123!",
++        name: "Founder",
++      },
++    });
++    expect(bootstrapResult).toBeTruthy();
++    expect(bootstrapResult.user).toBeTruthy();
++    expect(bootstrapResult.user.email).toBe("founder@example.com");
++    expect(promotedPayloads.some((p) => p.role === "admin")).toBe(true);
++  }, 30_000);
++});

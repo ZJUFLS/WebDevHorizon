@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-077",
+  "ordinal": 77,
+  "instance_id": "n8n-io_n8n_n8n_2.16.0_t36",
+  "source_task_key": "t-64aa07fc80fbd74e1930",
+  "repository": "n8n-io/n8n",
+  "upstream_url": "https://github.com/n8n-io/n8n",
+  "upstream_license": "Sustainable Use License (source-available)",
+  "base_commit": "864f869d9b67ff6cbdaa2bda547c0e17d469184f",
+  "release_tag": "n8n@2.16.0",
+  "release_date": "2026-04-07",
+  "release_url": "https://github.com/n8n-io/n8n/releases/tag/n8n%402.16.0",
+  "pr_urls": [
+    "https://github.com/n8n-io/n8n/pull/27981"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": true,
+  "request_words": 530,
+  "reference_patch_files_nontest": 9,
+  "reference_patch_lines_nontest": 143,
+  "target_check_count": 23,
+  "regression_check_count": 3,
+  "log_parser": "jest_playwright",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

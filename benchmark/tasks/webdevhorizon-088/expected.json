@@ -1,0 +1,27 @@
+{
+  "fail_to_pass": [
+    "test_C1_new_document_submenu_routes_before_after_and_nested_PRVerify",
+    "test_C2_api_create_inserts_published_document_at_requested_index_PRVerify",
+    "test_C3_document_new_passes_before_index_to_documents_create_PRVerify",
+    "test_C4_document_new_preserves_after_index_two_PRVerify",
+    "test_C6_api_create_inserts_published_child_document_at_requested_parent_index_PRVerify",
+    "test_C7_nested_current_before_preserves_parent_and_sibling_index_PRVerify",
+    "test_C8_nested_current_after_preserves_parent_and_sibling_index_PRVerify",
+    "test_C9_hides_before_and_after_in_alphabetically_sorted_collection_PRVerify",
+    "test_C10_enforces_parent_vs_active_permissions_in_submenu_PRVerify",
+    "test_C11_document_new_sanitizes_invalid_and_negative_index_query_PRVerify",
+    "test_C12_api_create_validates_clamps_index_and_ignores_index_for_drafts_PRVerify"
+  ],
+  "instance_id": "t-f60f5b04254c553d528f",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_C5_document_new_passes_nested_parent_document_id_PRVerify",
+    "test_P2_no_create_permission_hides_new_document_submenu_but_keeps_star_action_PRVerify",
+    "should fail if both id and shareId are absent_PRVerify"
+  ],
+  "scoped_test_files": [
+    "app/menus/DocumentMenu.PRVerify.test.tsx",
+    "app/scenes/DocumentNew.PRVerify.test.tsx",
+    "server/routes/api/documents/documents.PRVerify.test.ts"
+  ]
+}

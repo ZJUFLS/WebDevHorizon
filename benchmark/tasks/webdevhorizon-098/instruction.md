@@ -1,0 +1,3 @@
+For deployments with admin-panel FIDO authentication enabled (ADMIN_FIDO_REQUIRED=any or hardware), an admin must pass FIDO security-key authentication before reaching the admin panel. Successful authentication remains valid for 15 minutes, after which re-authentication is required.
+
+When a deployment is configured to require a hardware security key for admin access, accept only physical cross-platform keys and reject passkeys and platform authenticators. An admin who has no registered security key and tries to reach the admin panel should be sent to register a FIDO key first, and only granted access once that's done.

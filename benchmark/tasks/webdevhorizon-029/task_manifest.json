@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-029",
+  "ordinal": 29,
+  "instance_id": "documenso_documenso_v2.9.0_t22",
+  "source_task_key": "t-eb7fe52bcc4702e5f9a2",
+  "repository": "documenso/documenso",
+  "upstream_url": "https://github.com/documenso/documenso",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "0b9a23c5507cf713cf68b3f219627fa28098eef1",
+  "release_tag": "v2.9.0",
+  "release_date": "2026-04-18",
+  "release_url": "",
+  "pr_urls": [
+    "https://github.com/documenso/documenso/pull/2595"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Data & content",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": true,
+  "request_words": 580,
+  "reference_patch_files_nontest": 9,
+  "reference_patch_lines_nontest": 337,
+  "target_check_count": 11,
+  "regression_check_count": 3,
+  "log_parser": "playwright",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

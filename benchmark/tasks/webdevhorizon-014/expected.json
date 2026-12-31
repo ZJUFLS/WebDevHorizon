@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_opens_dialog_with_routing_guest_copy_and_host_PRVerify",
+    "test_C2_requires_notes_offers_assignee_shows_crm_info_and_confirms_PRVerify",
+    "test_C3_admin_subscribes_and_receives_complete_webhook_PRVerify",
+    "test_C5_personal_booking_accepts_suggested_assignee_email_PRVerify",
+    "test_R5_stored_report_is_replaced_and_webhook_fires_once_per_change_PRVerify",
+    "test_R5_same_report_submitted_concurrently_is_stored_and_delivered_once_PRVerify",
+    "test_R5_row_and_dialog_reflect_stored_reports_after_reload_PRVerify",
+    "test_R5_each_reporter_sees_own_report_and_row_lists_every_reporter_PRVerify",
+    "test_R5_rejected_submissions_leave_reports_and_webhooks_untouched_PRVerify"
+  ],
+  "instance_id": "t-bb13f7ba0f896bbd9733",
+  "log_parser": "vitest_playwright",
+  "pass_to_pass": [
+    "should be instance of correct class_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/playwright/wrong-assignment-report.e2e.ts",
+    "packages/trpc/server/routers/viewer/bookings/reportWrongAssignment.handler.test.ts",
+    "packages/features/webhooks/lib/factory/versioned/v2021-10-20/BookingPayloadBuilder.PRVerify.test.ts"
+  ]
+}

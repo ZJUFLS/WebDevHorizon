@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-012",
+  "ordinal": 12,
+  "instance_id": "calcom_cal.com_v6.1.4_t28",
+  "source_task_key": "t-7efba024e2f41f0572e7",
+  "repository": "calcom/cal.com",
+  "upstream_url": "https://github.com/calcom/cal.com",
+  "upstream_license": "AGPL-3.0 / Cal.com EE (source-available paths)",
+  "base_commit": "a40c3eebd666ab5b432de81598263029c57ed02b",
+  "release_tag": "v6.1.4",
+  "release_date": "2026-01-26",
+  "release_url": "https://github.com/calcom/cal.diy/releases/tag/v6.1.4",
+  "pr_urls": [
+    "https://github.com/calcom/cal.com/pull/23432"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Workflows & automation",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 261,
+  "reference_patch_files_nontest": 3,
+  "reference_patch_lines_nontest": 772,
+  "target_check_count": 6,
+  "regression_check_count": 3,
+  "log_parser": "vitest_playwright",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

@@ -1,0 +1,1089 @@
+diff --git a/packages/platform/atoms/event-types/__tests__/formatEventTypeDuration.PRVerify.test.ts b/packages/platform/atoms/event-types/__tests__/formatEventTypeDuration.PRVerify.test.ts
+new file mode 100644
+index 0000000..204495a
+--- /dev/null
++++ b/packages/platform/atoms/event-types/__tests__/formatEventTypeDuration.PRVerify.test.ts
+@@ -0,0 +1,22 @@
++import { describe, expect, it } from "vitest";
++
++import { formatEventTypeDuration } from "../lib/formatEventTypeDuration";
++
++describe("formatEventTypeDuration PR verification", () => {
++  // P2P from packages/platform/atoms/event-types/__tests__/formatEventTypeDuration.test.ts:6
++  it("should format single digit minutes_PRVerify", () => {
++    expect(formatEventTypeDuration(5)).toBe("5m");
++  });
++
++  // P2P from packages/platform/atoms/event-types/__tests__/formatEventTypeDuration.test.ts:24
++  it("should format single hour_PRVerify", () => {
++    expect(formatEventTypeDuration(60)).toBe("1h");
++  });
++
++  // P2P from packages/platform/atoms/event-types/__tests__/formatEventTypeDuration.test.ts:34
++  it("should format hours with minutes_PRVerify", () => {
++    expect(formatEventTypeDuration(75)).toBe("1h 15m");
++    expect(formatEventTypeDuration(150)).toBe("2h 30m");
++    expect(formatEventTypeDuration(195)).toBe("3h 15m");
++  });
++});
+diff --git a/packages/platform/atoms/hooks/event-types/public/__tests__/useAtomGetPublicEvent.relative-image.PRVerify.test.tsx b/packages/platform/atoms/hooks/event-types/public/__tests__/useAtomGetPublicEvent.relative-image.PRVerify.test.tsx
+new file mode 100644
+index 0000000..74aa31b
+--- /dev/null
++++ b/packages/platform/atoms/hooks/event-types/public/__tests__/useAtomGetPublicEvent.relative-image.PRVerify.test.tsx
+@@ -0,0 +1,1055 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++import { EventMembers } from "@calcom/web/modules/bookings/components/event-meta/Members";
++
++import { AtomsEventTypesController } from "../../../../../../../apps/api/v2/src/modules/atoms/controllers/atoms.event-types.controller";
++import { EventTypesAtomService } from "../../../../../../../apps/api/v2/src/modules/atoms/services/event-types-atom.service";
++import http from "../../../../lib/http";
++import { AtomsContext } from "../../../useAtomsContext";
++import { useAtomGetPublicEvent } from "../useAtomGetPublicEvent";
++
++// Request: in the Booker embed, team/organization profile images, entity logos, and host avatars
++// must reach the browser as valid absolute URLs anchored at the configured Cal.com app origin,
++// while preserving absolute/protocol-relative/data:/blob: URLs and empty/unset values, and keeping
++// non-embed queries isolated and null-safe.
++// This test runs the real public-event chain:
++//   database rows -> getPublicEvent (packages/features) -> EventTypesAtomService /
++//   AtomsEventTypesController (apps/api/v2) -> axios transport -> useAtomGetPublicEvent ->
++//   EventMembers (what the Booker renders).
++
++const mocks = vi.hoisted(() => {
++  // Trailing slash on the configured app URL verifies duplicate-slash prevention across layers.
++  const appUrl = "http://app.cal.local:3000/";
++  process.env.NEXT_PUBLIC_WEBAPP_URL = appUrl;
++  process.env.NEXT_PUBLIC_WEBSITE_URL = appUrl;
++  process.env.WEBAPP_URL = appUrl;
++  // Callable as a Nest decorator factory, a guard class or a plain constant.
++  const Stub = function Stub() {
++    return () => undefined;
++  };
++  const stubModule = () =>
++    new Proxy(
++      {},
++      {
++        get: (_target, key) => (key === "then" ? undefined : key === "__esModule" ? true : Stub),
++        has: () => true,
++      }
++    );
++  return { stubModule };
++});
++
++// apps/api/v2 uses a "@/" path alias that the atoms vitest config does not have. These modules are
++// Nest guards, decorators and DTOs that do not take part in building the response.
++vi.mock("@/lib/api-versions", mocks.stubModule);
++vi.mock("@/ee/event-types/event-types_2024_04_15/outputs/get-event-type-public.output", mocks.stubModule);
++vi.mock("@/ee/event-types/event-types_2024_06_14/transformers", mocks.stubModule);
++vi.mock("@/modules/atoms/inputs/event-types-app.input", mocks.stubModule);
++vi.mock("@/modules/atoms/inputs/get-atom-public-event-type-query-params.input", mocks.stubModule);
++vi.mock("@/modules/auth/decorators/billing/platform-plan.decorator", mocks.stubModule);
++vi.mock("@/modules/auth/decorators/get-user/get-user.decorator", mocks.stubModule);
++vi.mock("@/modules/auth/decorators/roles/roles.decorator", mocks.stubModule);
++vi.mock("@/modules/auth/guards/api-auth/api-auth.guard", mocks.stubModule);
++vi.mock("@/modules/auth/guards/billing/platform-plan.guard", mocks.stubModule);
++vi.mock("@/modules/auth/guards/organizations/is-admin-api-enabled.guard", mocks.stubModule);
++vi.mock("@/modules/auth/guards/organizations/is-org.guard", mocks.stubModule);
++vi.mock("@/modules/auth/guards/roles/roles.guard", mocks.stubModule);
++vi.mock("@/modules/auth/guards/teams/is-team-in-org.guard", mocks.stubModule);
++vi.mock("@/modules/users/users.repository", mocks.stubModule);
++
++// vitest.config.mts resolves the platform-libraries entry points to their source files (there is no
++// dist/ build in the unit test environment). event-types stays real, so getPublicEvent and anything
++// else a fix adds to that file are used; only its heavy re-exports that are unrelated to the public
++// event are stubbed below.
++vi.mock("@calcom/platform-libraries", mocks.stubModule);
++vi.mock("@calcom/platform-libraries/app-store", mocks.stubModule);
++vi.mock("@calcom/features/bookings/lib/EventManager", mocks.stubModule);
++vi.mock("@calcom/app-store/_utils/getBulkEventTypes", mocks.stubModule);
++vi.mock("@calcom/app-store/_utils/bulkUpdateEventsToDefaultLocation", mocks.stubModule);
++vi.mock("@calcom/app-store/_utils/bulkUpdateTeamEventsToDefaultLocation", mocks.stubModule);
++vi.mock("@calcom/trpc/server/routers/viewer/eventTypes/heavy/create.handler", mocks.stubModule);
++vi.mock("@calcom/trpc/server/routers/viewer/eventTypes/heavy/update.handler", mocks.stubModule);
++vi.mock("@calcom/features/eventtypes/lib/getEventTypesPublic", mocks.stubModule);
++vi.mock("@calcom/features/eventtypes/lib/getEventTypeById", mocks.stubModule);
++vi.mock("@calcom/features/eventtypes/lib/getEventTypesByViewer", mocks.stubModule);
++vi.mock("@calcom/features/ee/teams/lib/queries", mocks.stubModule);
++
++// getUsernameList is used by the hook and getPublicEvent; same behaviour as the real implementation,
++// without loading the heavy defaultEvents module graph into a unit test.
++vi.mock("@calcom/features/eventtypes/lib/defaultEvents", () => ({
++  getUsernameList: (usernames: string | string[] | undefined) =>
++    ([] as string[])
++      .concat(usernames ?? [])
++      .flatMap((user) => user.replace(/( |%20|%2b)/gi, "+").split("+"))
++      .filter(Boolean),
++}));
++
++// UserRepository.enrichUsersWithTheirProfiles calls ProfileRepository.findManyForUsers, which reads
++// the global @calcom/prisma singleton rather than the injected prisma client. Stubbing only
++// findManyForUsers lets multi-host events enrich users offline using personal profiles.
++vi.mock("@calcom/features/profile/repositories/ProfileRepository", async (importOriginal) => {
++  const actual = (await importOriginal()) as {
++    ProfileRepository: {
++      findManyForUsers: (userIds: number[]) => Promise<unknown[]>;
++      buildPersonalProfileFromUser: (...args: unknown[]) => unknown;
++    };
++  };
++  actual.ProfileRepository.findManyForUsers = vi.fn().mockResolvedValue([]);
++  return actual;
++});
++
++// Radix Avatar only renders its <img> once the browser reports the image as loaded. jsdom never
++// loads images, so report every image as loaded; the <img src> is then exactly what the app set.
++class LoadedImage {
++  onload: (() => void) | null = null;
++  onerror: (() => void) | null = null;
++  referrerPolicy = "";
++  private currentSrc = "";
++  get src() {
++    return this.currentSrc;
++  }
++  set src(value: string) {
++    this.currentSrc = value;
++    queueMicrotask(() => this.onload?.());
++  }
++}
++
++const APP_ORIGIN = "http://app.cal.local:3000";
++const TEAM_ID = 1;
++const ORG_ID = 2;
++
++type MockHostInput = {
++  id: number;
++  // A host without a username cannot be rendered by the Booker and must not be counted.
++  username: string | null;
++  name: string;
++  avatarUrl: string | null;
++};
++
++type ApiScenarioOptions = {
++  inOrganization?: boolean;
++  teamLogoUrl?: string | null;
++  orgLogoUrl?: string | null;
++  schedulingType?: "ROUND_ROBIN" | "COLLECTIVE" | "MANAGED";
++  hosts?: MockHostInput[];
++  hideBookATeamMember?: boolean;
++};
++
++const defaultTeamRow = {
++  slug: "relative-image-team",
++  name: "Relative Image Team",
++  logoUrl: "/api/avatar/team-profile.png",
++};
++
++const defaultOrgRow = {
++  slug: "relative-image-org",
++  name: "Relative Image Organization",
++  logoUrl: "/api/avatar/organization-logo.png",
++};
++
++function createEventTypeRow(options: ApiScenarioOptions) {
++  const inOrganization = options.inOrganization ?? false;
++  const teamLogoUrl = "teamLogoUrl" in options ? options.teamLogoUrl : defaultTeamRow.logoUrl;
++  const orgLogoUrl = "orgLogoUrl" in options ? options.orgLogoUrl : defaultOrgRow.logoUrl;
++  const schedulingType = options.schedulingType ?? "ROUND_ROBIN";
++  const hosts = (options.hosts ?? []).map((host) => ({
++    isFixed: true,
++    user: {
++      id: host.id,
++      avatarUrl: host.avatarUrl,
++      username: host.username,
++      name: host.name,
++      weekStart: "Monday",
++      brandColor: null,
++      darkBrandColor: null,
++      theme: null,
++      metadata: {},
++      organization: null,
++      defaultScheduleId: null,
++    },
++  }));
++
++  return {
++    id: 1,
++    title: "Relative image team event",
++    description: "Booker Embed image URL verification",
++    interfaceLanguage: null,
++    eventName: null,
++    slug: "relative-images",
++    isInstantEvent: false,
++    instantMeetingParameters: [],
++    aiPhoneCallConfig: null,
++    schedulingType,
++    length: 30,
++    locations: [],
++    enablePerHostLocations: false,
++    customInputs: [],
++    disableGuests: false,
++    metadata: {},
++    lockTimeZoneToggleOnBookingPage: false,
++    lockedTimeZone: null,
++    requiresConfirmation: false,
++    autoTranslateDescriptionEnabled: false,
++    fieldTranslations: [],
++    requiresBookerEmailVerification: false,
++    recurringEvent: null,
++    price: 0,
++    currency: "usd",
++    seatsPerTimeSlot: null,
++    disableCancelling: false,
++    disableRescheduling: false,
++    minimumRescheduleNotice: null,
++    allowReschedulingCancelledBookings: false,
++    seatsShowAvailabilityCount: true,
++    bookingFields: [],
++    teamId: TEAM_ID,
++    team: {
++      parentId: inOrganization ? ORG_ID : null,
++      metadata: {},
++      brandColor: null,
++      darkBrandColor: null,
++      slug: defaultTeamRow.slug,
++      name: defaultTeamRow.name,
++      logoUrl: teamLogoUrl,
++      theme: null,
++      hideTeamProfileLink: false,
++      hideBookATeamMember: options.hideBookATeamMember ?? false,
++      parent: inOrganization
++        ? {
++            slug: defaultOrgRow.slug,
++            name: defaultOrgRow.name,
++            bannerUrl: null,
++            logoUrl: orgLogoUrl,
++            organizationSettings: null,
++          }
++        : null,
++      isPrivate: false,
++      organizationSettings: null,
++    },
++    successRedirectUrl: null,
++    forwardParamsSuccessRedirect: true,
++    redirectUrlOnNoRoutingFormResponse: null,
++    workflows: [],
++    hosts,
++    owner: null,
++    schedule: null,
++    instantMeetingSchedule: null,
++    periodType: "UNLIMITED",
++    periodDays: null,
++    periodEndDate: null,
++    periodStartDate: null,
++    periodCountCalendarDays: null,
++    hidden: false,
++    assignAllTeamMembers: false,
++    rescheduleWithSameRoundRobinHost: false,
++    parent: null,
++  };
++}
++
++function createDatabase(options: ApiScenarioOptions) {
++  const orgLogoUrl = "orgLogoUrl" in options ? options.orgLogoUrl : defaultOrgRow.logoUrl;
++  return {
++    team: {
++      findUnique: async ({ where }: { where: { id: number } }) =>
++        where.id === TEAM_ID
++          ? { slug: defaultTeamRow.slug }
++          : where.id === ORG_ID
++            ? { slug: defaultOrgRow.slug }
++            : null,
++      findFirst: async ({ where }: { where: { slug?: string } }) =>
++        where.slug === defaultOrgRow.slug ? { logoUrl: orgLogoUrl, name: defaultOrgRow.name } : null,
++    },
++    eventType: {
++      findFirst: async () => createEventTypeRow(options),
++      findUniqueOrThrow: async () => ({ users: [] }),
++    },
++  };
++}
++
++function createApi(options: ApiScenarioOptions) {
++  const unused = {} as never;
++  const database = { prisma: createDatabase(options) } as never;
++  const service = new EventTypesAtomService(
++    unused,
++    unused,
++    unused,
++    unused,
++    unused,
++    database,
++    unused,
++    unused,
++    unused
++  );
++  return new AtomsEventTypesController(service);
++}
++
++const originalAdapter = http.instance.defaults.adapter;
++
++function serveApi(options: ApiScenarioOptions) {
++  const api = createApi(options);
++  http.instance.defaults.adapter = async (config) => {
++    const route = /\/atoms\/event-types\/([^/?]+)\/public$/.exec(config.url ?? "");
++    if (!route) throw new Error(`Unexpected request ${config.method} ${config.url}`);
++    const params = (config.params ?? {}) as Record<string, unknown>;
++    const body = await api.getPublicEventType(decodeURIComponent(route[1]), {
++      username: params.username as string | undefined,
++      teamId: params.teamId === undefined ? undefined : Number(params.teamId),
++      orgId: params.orgId === undefined ? undefined : Number(params.orgId),
++      isTeamEvent: params.isTeamEvent === true || params.isTeamEvent === "true",
++    } as never);
++    return {
++      data: JSON.parse(JSON.stringify(body)),
++      status: 200,
++      statusText: "OK",
++      headers: {},
++      config,
++      request: {},
++    };
++  };
++}
++
++function serveRawPublicEvent(payload: Record<string, unknown>) {
++  http.instance.defaults.adapter = async (config) => {
++    const route = /\/atoms\/event-types\/([^/?]+)\/public$/.exec(config.url ?? "");
++    if (!route) throw new Error(`Unexpected request ${config.method} ${config.url}`);
++    return {
++      data: {
++        status: "success",
++        data: JSON.parse(JSON.stringify(payload)),
++      },
++      status: 200,
++      statusText: "OK",
++      headers: {},
++      config,
++      request: {},
++    };
++  };
++}
++
++beforeEach(() => {
++  vi.stubGlobal("Image", LoadedImage);
++});
++
++afterEach(() => {
++  http.instance.defaults.adapter = originalAdapter;
++  vi.unstubAllGlobals();
++  cleanup();
++});
++
++function createAtomsContext(organizationId: number, isEmbed = true) {
++  return {
++    clientId: "clywuonwt0001regwyzy6subr",
++    accessToken: "mock-access-token",
++    options: { refreshUrl: "", apiUrl: "http://localhost:5555/api/v2" },
++    error: "",
++    getClient: () => undefined,
++    isRefreshing: false,
++    isAuth: false,
++    isValidClient: true,
++    isInit: true,
++    t: () => "",
++    i18n: {
++      language: "en",
++      defaultLocale: "en",
++      locales: ["en"],
++      exists: () => true,
++    },
++    organizationId,
++    isEmbed,
++  };
++}
++
++function BookerEventMeta({ onData }: { onData?: (data: any) => void }) {
++  const event = useAtomGetPublicEvent({
++    username: defaultTeamRow.slug,
++    eventSlug: "relative-images",
++    isTeamEvent: true,
++    teamId: TEAM_ID,
++    selectedDuration: null,
++  });
++  const data = event.data as any;
++  if (event.error) return <div>{`request failed: ${String(event.error)}`}</div>;
++  if (!data) return <div>loading</div>;
++  onData?.(data);
++  return (
++    <div data-testid="event-meta-ready">
++      <EventMembers
++        schedulingType={data.schedulingType}
++        users={data.subsetOfUsers}
++        profile={data.profile}
++        entity={data.entity}
++        isPrivateLink
++        hostCount={data.hostCount}
++      />
++    </div>
++  );
++}
++
++function renderBookerEventMeta({
++  organizationId = 0,
++  isEmbed = true,
++  onData,
++}: {
++  organizationId?: number;
++  isEmbed?: boolean;
++  onData?: (data: any) => void;
++}) {
++  const queryClient = new QueryClient({
++    defaultOptions: { queries: { retry: false, gcTime: 0 } },
++  });
++  return render(
++    <QueryClientProvider client={queryClient}>
++      <AtomsContext.Provider value={createAtomsContext(organizationId, isEmbed) as any}>
++        <BookerEventMeta onData={onData} />
++      </AtomsContext.Provider>
++    </QueryClientProvider>
++  );
++}
++
++async function findAvatarSrc(alt: string) {
++  const avatar = await screen.findByAltText(alt);
++  return avatar.getAttribute("src") ?? "";
++}
++
++function overflowBadge() {
++  return screen.queryByText(/^\+\d+$/);
++}
++
++function renderedImageSrcs() {
++  return Array.from(document.querySelectorAll("img")).map((image) => image.getAttribute("src") ?? "");
++}
++
++describe("Booker embed relative image resolution (API v2 -> atoms hook -> event meta)", () => {
++  it("test_C1_resolves_relative_profile_images_and_entity_logos_PRVerify", async () => {
++    // Organization logo with leading slash when app origin ends with a trailing slash:
++    // must resolve cleanly without duplicate slashes.
++    serveApi({
++      inOrganization: true,
++      orgLogoUrl: "/api/avatar/organization-logo.png",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++    });
++    renderBookerEventMeta({ organizationId: ORG_ID });
++    const logoSrc = await findAvatarSrc(defaultOrgRow.name);
++    expect(logoSrc).toBe(`${APP_ORIGIN}/api/avatar/organization-logo.png`);
++    cleanup();
++
++    // Team profile image without a leading slash when app origin ends with a trailing slash:
++    // must resolve to a single valid absolute URL without corrupting the hostname or duplicating slashes.
++    serveApi({
++      inOrganization: false,
++      teamLogoUrl: "api/avatar/team-profile.png",
++    });
++    renderBookerEventMeta({ organizationId: 0 });
++    const profileSrc = await findAvatarSrc(defaultTeamRow.name);
++    expect(profileSrc).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++  });
++
++  it("test_C2_resolves_collective_host_avatars_in_booker_embed_PRVerify", async () => {
++    let hookData: any;
++    serveApi({
++      inOrganization: false,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        {
++          id: 101,
++          username: "host-a",
++          name: "Host Alpha",
++          avatarUrl: "/api/avatar/host-a.png",
++        },
++        {
++          id: 102,
++          username: "host-b",
++          name: "Host Beta",
++          avatarUrl: "https://cdn.example.org/host-b.png",
++        },
++        {
++          id: 103,
++          username: "host-c",
++          name: "Host Gamma",
++          avatarUrl: "api/avatar/host-c.png",
++        },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        hookData = data;
++      },
++    });
++
++    const hostASrc = await findAvatarSrc("Host Alpha");
++    const hostBSrc = await findAvatarSrc("Host Beta");
++    const hostCSrc = await findAvatarSrc("Host Gamma");
++
++    expect(hostASrc).toBe(`${APP_ORIGIN}/api/avatar/host-a.png`);
++    expect(hostBSrc).toBe("https://cdn.example.org/host-b.png");
++    expect(hostCSrc).toBe(`${APP_ORIGIN}/api/avatar/host-c.png`);
++
++    expect(hookData.subsetOfUsers[0].avatarUrl).toBe(`${APP_ORIGIN}/api/avatar/host-a.png`);
++    expect(hookData.subsetOfUsers[1].avatarUrl).toBe("https://cdn.example.org/host-b.png");
++    expect(hookData.subsetOfUsers[2].avatarUrl).toBe(`${APP_ORIGIN}/api/avatar/host-c.png`);
++  });
++
++  it("test_C3_preserves_special_and_empty_image_urls_PRVerify", async () => {
++    const dataUri =
++      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
++    const blobUri = "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000";
++
++    // Protocol-relative organization logo + protocol-relative, data:, and blob: host avatars
++    // must be preserved verbatim (never prefixed with the app origin).
++    let specialData: any;
++    serveApi({
++      inOrganization: true,
++      schedulingType: "COLLECTIVE",
++      orgLogoUrl: "//cdn.example.com/org.png",
++      teamLogoUrl: dataUri,
++      hosts: [
++        {
++          id: 201,
++          username: "data-host",
++          name: "Data URI Host",
++          avatarUrl: dataUri,
++        },
++        {
++          id: 202,
++          username: "blob-host",
++          name: "Blob URI Host",
++          avatarUrl: blobUri,
++        },
++        {
++          id: 203,
++          username: "proto-host",
++          name: "Proto Relative Host",
++          avatarUrl: "//cdn.example.com/host.png",
++        },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: ORG_ID,
++      onData: (data) => {
++        specialData = data;
++      },
++    });
++
++    expect(await findAvatarSrc(defaultOrgRow.name)).toBe("//cdn.example.com/org.png");
++    expect(await findAvatarSrc("Data URI Host")).toBe(dataUri);
++    expect(await findAvatarSrc("Blob URI Host")).toBe(blobUri);
++    expect(await findAvatarSrc("Proto Relative Host")).toBe("//cdn.example.com/host.png");
++    expect(specialData.entity.logoUrl).toBe("//cdn.example.com/org.png");
++    expect(specialData.profile.image).toBe(dataUri);
++    expect(specialData.subsetOfUsers[0].avatarUrl).toBe(dataUri);
++    expect(specialData.subsetOfUsers[1].avatarUrl).toBe(blobUri);
++    expect(specialData.subsetOfUsers[2].avatarUrl).toBe("//cdn.example.com/host.png");
++    cleanup();
++
++    // Empty, whitespace-only, and null image values must stay empty/unset (never bare app origin),
++    // must not render a broken org/team avatar image, and blank host avatars must fall back cleanly
++    // without appending whitespace or duplicating slashes.
++    let emptyData: any;
++    serveRawPublicEvent({
++      id: 2,
++      slug: "relative-images",
++      schedulingType: "COLLECTIVE",
++      profile: {
++        name: "Empty Avatar Team",
++        image: "   ",
++      },
++      entity: {
++        orgSlug: null,
++        teamSlug: "empty-avatar-team",
++        name: "Empty Avatar Team",
++        logoUrl: "",
++        hideProfileLink: false,
++      },
++      subsetOfUsers: [
++        {
++          username: "blank-host",
++          name: "Blank Host",
++          avatarUrl: "   ",
++        },
++        {
++          username: "null-host",
++          name: "Null Host",
++          avatarUrl: null,
++        },
++      ],
++      users: [
++        {
++          username: "blank-host",
++          name: "Blank Host",
++          avatarUrl: "   ",
++        },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        emptyData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    expect((emptyData.profile.image ?? "").trim()).toBe("");
++    expect((emptyData.entity.logoUrl ?? "").trim()).toBe("");
++    expect((emptyData.subsetOfUsers[0].avatarUrl ?? "").trim()).toBe("");
++    expect(emptyData.subsetOfUsers[1].avatarUrl).toBeNull();
++    expect((emptyData.users[0].avatarUrl ?? "").trim()).toBe("");
++    expect(screen.queryByAltText("Empty Avatar Team")).toBeNull();
++    expect(await findAvatarSrc("Blank Host")).toBe(`${APP_ORIGIN}/avatar.svg`);
++    expect(await findAvatarSrc("Null Host")).toBe(`${APP_ORIGIN}/avatar.svg`);
++  });
++
++  it("test_C4_non_embed_and_missing_optional_fields_safe_PRVerify", async () => {
++    // Non-embed context (isEmbed: false): hook must not rewrite relative URLs to embed absolute URLs.
++    let nonEmbedData: any;
++    serveApi({
++      inOrganization: true,
++      schedulingType: "COLLECTIVE",
++      orgLogoUrl: "/api/avatar/organization-logo.png",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        {
++          id: 301,
++          username: "non-embed-host",
++          name: "Non Embed Host",
++          avatarUrl: "/api/avatar/non-embed-host.png",
++        },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: ORG_ID,
++      isEmbed: false,
++      onData: (data) => {
++        nonEmbedData = data;
++      },
++    });
++
++    await waitFor(() => expect(nonEmbedData).toBeDefined());
++    expect(nonEmbedData.entity.logoUrl).toBe("/api/avatar/organization-logo.png");
++    expect(nonEmbedData.profile.image).toBe("/api/avatar/team-profile.png");
++    expect(nonEmbedData.subsetOfUsers[0].avatarUrl).toBe("/api/avatar/non-embed-host.png");
++    cleanup();
++
++    // Missing/null entity and profile.image in embed context must not throw in hook or EventMembers.
++    let nullFieldsData: any;
++    serveRawPublicEvent({
++      id: 3,
++      slug: "relative-images",
++      schedulingType: "ROUND_ROBIN",
++      profile: {
++        name: "No Entity Team",
++        image: null,
++      },
++      entity: null,
++      subsetOfUsers: [],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      isEmbed: true,
++      onData: (data) => {
++        nullFieldsData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    expect(nullFieldsData.entity).toBeNull();
++    expect(nullFieldsData.profile.image).toBeNull();
++    expect(screen.getByText("No Entity Team")).toBeTruthy();
++  });
++
++  it("test_R5_host_avatars_are_capped_with_overflow_count_PRVerify", async () => {
++    // A collective event with six named hosts. The public payload carries only the hosts that fit,
++    // plus the true host count, so the Booker can show four avatars and a "+2" overflow label.
++    let hookData: any;
++    serveApi({
++      inOrganization: false,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        { id: 501, username: "host-1", name: "Host One", avatarUrl: "/api/avatar/host-1.png" },
++        { id: 502, username: "host-2", name: "Host Two", avatarUrl: "/api/avatar/host-2.png" },
++        { id: 503, username: "host-3", name: "Host Three", avatarUrl: "/api/avatar/host-3.png" },
++        { id: 504, username: "host-4", name: "Host Four", avatarUrl: "/api/avatar/host-4.png" },
++        { id: 505, username: "host-5", name: "Host Five", avatarUrl: "/api/avatar/host-5.png" },
++        { id: 506, username: "host-6", name: "Host Six", avatarUrl: "/api/avatar/host-6.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        hookData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(hookData).toBeDefined());
++
++    expect(hookData.hostCount).toBe(6);
++    expect(hookData.subsetOfUsers.map((user: any) => user.username)).toEqual([
++      "host-1",
++      "host-2",
++      "host-3",
++      "host-4",
++    ]);
++    // The atoms payload leaves `users` unset here; it may never carry more than the displayed hosts.
++    expect((hookData.users ?? []).length).toBeLessThanOrEqual(4);
++
++    for (const [index, name] of ["Host One", "Host Two", "Host Three", "Host Four"].entries()) {
++      expect(await findAvatarSrc(name)).toBe(`${APP_ORIGIN}/api/avatar/host-${index + 1}.png`);
++    }
++    expect(screen.queryByAltText("Host Five")).toBeNull();
++    expect(screen.queryByAltText("Host Six")).toBeNull();
++    expect(overflowBadge()?.textContent).toBe("+2");
++  });
++
++  it("test_R5_no_overflow_at_or_below_four_hosts_PRVerify", async () => {
++    // Exactly four hosts: all of them are returned and rendered, without an overflow label.
++    let fourHostsData: any;
++    serveApi({
++      inOrganization: false,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        { id: 601, username: "cap-1", name: "Cap Host One", avatarUrl: "/api/avatar/cap-1.png" },
++        { id: 602, username: "cap-2", name: "Cap Host Two", avatarUrl: "/api/avatar/cap-2.png" },
++        { id: 603, username: "cap-3", name: "Cap Host Three", avatarUrl: "/api/avatar/cap-3.png" },
++        { id: 604, username: "cap-4", name: "Cap Host Four", avatarUrl: "/api/avatar/cap-4.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        fourHostsData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(fourHostsData).toBeDefined());
++    expect(fourHostsData.hostCount).toBe(4);
++    expect(fourHostsData.subsetOfUsers).toHaveLength(4);
++    expect(await findAvatarSrc("Cap Host Four")).toBe(`${APP_ORIGIN}/api/avatar/cap-4.png`);
++    expect(overflowBadge()).toBeNull();
++    cleanup();
++
++    // Two hosts: still no overflow label, and both avatars render.
++    let twoHostsData: any;
++    serveApi({
++      inOrganization: false,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        { id: 611, username: "pair-1", name: "Pair Host One", avatarUrl: "/api/avatar/pair-1.png" },
++        { id: 612, username: "pair-2", name: "Pair Host Two", avatarUrl: "/api/avatar/pair-2.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        twoHostsData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(twoHostsData).toBeDefined());
++    expect(twoHostsData.hostCount).toBe(2);
++    expect(twoHostsData.subsetOfUsers).toHaveLength(2);
++    expect(await findAvatarSrc("Pair Host Two")).toBe(`${APP_ORIGIN}/api/avatar/pair-2.png`);
++    expect(overflowBadge()).toBeNull();
++  });
++
++  it("test_R5_host_count_ignores_hosts_without_username_and_handles_no_hosts_PRVerify", async () => {
++    // Only hosts with a public username can be displayed and counted.
++    let mixedData: any;
++    serveApi({
++      inOrganization: false,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        { id: 701, username: "named-a", name: "Named Host Alpha", avatarUrl: "/api/avatar/named-a.png" },
++        { id: 702, username: null, name: "Nameless Host One", avatarUrl: "/api/avatar/nameless-1.png" },
++        { id: 703, username: "named-b", name: "Named Host Beta", avatarUrl: "/api/avatar/named-b.png" },
++        { id: 704, username: null, name: "Nameless Host Two", avatarUrl: "/api/avatar/nameless-2.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        mixedData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(mixedData).toBeDefined());
++    expect(mixedData.hostCount).toBe(2);
++    expect(mixedData.subsetOfUsers.map((user: any) => user.username)).toEqual(["named-a", "named-b"]);
++    expect(await findAvatarSrc("Named Host Alpha")).toBe(`${APP_ORIGIN}/api/avatar/named-a.png`);
++    expect(await findAvatarSrc("Named Host Beta")).toBe(`${APP_ORIGIN}/api/avatar/named-b.png`);
++    expect(screen.queryByAltText("Nameless Host One")).toBeNull();
++    expect(screen.queryByAltText("Nameless Host Two")).toBeNull();
++    expect(overflowBadge()).toBeNull();
++    cleanup();
++
++    // No displayable host at all: an empty host list, no host avatars and no overflow label,
++    // while the team badge and its name still render.
++    let noHostsData: any;
++    serveApi({
++      inOrganization: false,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        { id: 711, username: null, name: "Anonymous Host One", avatarUrl: "/api/avatar/anonymous-1.png" },
++        { id: 712, username: null, name: "Anonymous Host Two", avatarUrl: "/api/avatar/anonymous-2.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        noHostsData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(noHostsData).toBeDefined());
++    expect(noHostsData.hostCount).toBe(0);
++    expect(noHostsData.subsetOfUsers).toEqual([]);
++    expect(noHostsData.users ?? []).toEqual([]);
++    expect(screen.queryByAltText("Anonymous Host One")).toBeNull();
++    expect(overflowBadge()).toBeNull();
++    expect(await findAvatarSrc(defaultTeamRow.name)).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++    expect(screen.getByText(defaultTeamRow.name)).toBeTruthy();
++  });
++
++  it("test_R5_hidden_team_members_are_not_public_in_payload_or_embed_PRVerify", async () => {
++    // The team hides its members from the booking page: no host identity may reach the browser.
++    let hookData: any;
++    serveApi({
++      inOrganization: false,
++      hideBookATeamMember: true,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        { id: 801, username: "hidden-1", name: "Hidden Host One", avatarUrl: "/api/avatar/hidden-1.png" },
++        { id: 802, username: "hidden-2", name: "Hidden Host Two", avatarUrl: "/api/avatar/hidden-2.png" },
++        { id: 803, username: "hidden-3", name: "Hidden Host Three", avatarUrl: "/api/avatar/hidden-3.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        hookData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(hookData).toBeDefined());
++    expect(hookData.hostCount).toBe(0);
++    expect(hookData.subsetOfUsers).toEqual([]);
++    expect(hookData.users ?? []).toEqual([]);
++    expect(screen.queryByAltText("Hidden Host One")).toBeNull();
++    expect(screen.queryByAltText("Hidden Host Two")).toBeNull();
++    expect(screen.queryByAltText("Hidden Host Three")).toBeNull();
++    expect(overflowBadge()).toBeNull();
++    expect(await findAvatarSrc(defaultTeamRow.name)).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++    expect(screen.getByText(defaultTeamRow.name)).toBeTruthy();
++  });
++
++  it("test_R5_hidden_members_same_for_org_and_team_entry_PRVerify", async () => {
++    // Hiding members is a team setting, so the organization entry and the plain team entry
++    // must produce identical public host data.
++    for (const inOrganization of [true, false]) {
++      let entryData: any;
++      serveApi({
++        inOrganization,
++        hideBookATeamMember: true,
++        schedulingType: "COLLECTIVE",
++        teamLogoUrl: "/api/avatar/team-profile.png",
++        hosts: [
++          { id: 811, username: "org-hidden-1", name: "Org Hidden Host One", avatarUrl: "/api/avatar/org-hidden-1.png" },
++          { id: 812, username: "org-hidden-2", name: "Org Hidden Host Two", avatarUrl: "/api/avatar/org-hidden-2.png" },
++        ],
++      });
++
++      renderBookerEventMeta({
++        organizationId: inOrganization ? ORG_ID : 0,
++        onData: (data) => {
++          entryData = data;
++        },
++      });
++
++      await screen.findByTestId("event-meta-ready");
++      await waitFor(() => expect(entryData).toBeDefined());
++      expect(entryData.hostCount).toBe(0);
++      expect(entryData.subsetOfUsers).toEqual([]);
++      expect(entryData.users ?? []).toEqual([]);
++      expect(screen.queryByAltText("Org Hidden Host One")).toBeNull();
++      expect(screen.queryByAltText("Org Hidden Host Two")).toBeNull();
++      cleanup();
++    }
++  });
++
++  it("test_R5_visible_members_report_host_count_PRVerify", async () => {
++    // When the team does not hide its members, all displayable hosts are public and counted.
++    let hookData: any;
++    serveApi({
++      inOrganization: false,
++      hideBookATeamMember: false,
++      schedulingType: "COLLECTIVE",
++      teamLogoUrl: "/api/avatar/team-profile.png",
++      hosts: [
++        { id: 821, username: "visible-1", name: "Visible Host One", avatarUrl: "/api/avatar/visible-1.png" },
++        { id: 822, username: "visible-2", name: "Visible Host Two", avatarUrl: "/api/avatar/visible-2.png" },
++        { id: 823, username: "visible-3", name: "Visible Host Three", avatarUrl: "/api/avatar/visible-3.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        hookData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(hookData).toBeDefined());
++    expect(hookData.hostCount).toBe(3);
++    expect(hookData.subsetOfUsers.map((user: any) => user.username)).toEqual([
++      "visible-1",
++      "visible-2",
++      "visible-3",
++    ]);
++    expect(await findAvatarSrc("Visible Host One")).toBe(`${APP_ORIGIN}/api/avatar/visible-1.png`);
++    expect(await findAvatarSrc("Visible Host Two")).toBe(`${APP_ORIGIN}/api/avatar/visible-2.png`);
++    expect(await findAvatarSrc("Visible Host Three")).toBe(`${APP_ORIGIN}/api/avatar/visible-3.png`);
++    expect(overflowBadge()).toBeNull();
++  });
++
++  it("test_R5_org_without_logo_falls_back_to_team_logo_PRVerify", async () => {
++    // An organization that never uploaded a logo: the badge uses the team's uploaded logo.
++    let orgEntryData: any;
++    serveApi({
++      inOrganization: true,
++      orgLogoUrl: null,
++      teamLogoUrl: "api/avatar/team-profile.png",
++      schedulingType: "COLLECTIVE",
++      hosts: [
++        { id: 901, username: "fallback-1", name: "Fallback Host One", avatarUrl: "/api/avatar/fallback-1.png" },
++        { id: 902, username: "fallback-2", name: "Fallback Host Two", avatarUrl: "/api/avatar/fallback-2.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: ORG_ID,
++      onData: (data) => {
++        orgEntryData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(orgEntryData).toBeDefined());
++    expect(orgEntryData.entity.logoUrl).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++    expect(orgEntryData.profile.image).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++    expect(await findAvatarSrc(defaultOrgRow.name)).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++    cleanup();
++
++    // The same team reached through its plain team entry reports the same badge image.
++    let teamEntryData: any;
++    serveApi({
++      inOrganization: false,
++      teamLogoUrl: "api/avatar/team-profile.png",
++      schedulingType: "COLLECTIVE",
++      hosts: [
++        { id: 911, username: "fallback-3", name: "Fallback Host Three", avatarUrl: "/api/avatar/fallback-3.png" },
++        { id: 912, username: "fallback-4", name: "Fallback Host Four", avatarUrl: "/api/avatar/fallback-4.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        teamEntryData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(teamEntryData).toBeDefined());
++    expect(teamEntryData.entity.logoUrl).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++    expect(teamEntryData.profile.image).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++    expect(await findAvatarSrc(defaultTeamRow.name)).toBe(`${APP_ORIGIN}/api/avatar/team-profile.png`);
++  });
++
++  it("test_R5_missing_logos_render_no_placeholder_badge_PRVerify", async () => {
++    // Neither the organization nor the team uploaded a logo: the badge is absent and no generated
++    // third-party placeholder image may be rendered anywhere.
++    let hookData: any;
++    serveApi({
++      inOrganization: true,
++      orgLogoUrl: null,
++      teamLogoUrl: null,
++      schedulingType: "COLLECTIVE",
++      hosts: [
++        { id: 921, username: "plain-1", name: "Plain Host One", avatarUrl: "/api/avatar/plain-1.png" },
++        { id: 922, username: "plain-2", name: "Plain Host Two", avatarUrl: "/api/avatar/plain-2.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: ORG_ID,
++      onData: (data) => {
++        hookData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(hookData).toBeDefined());
++    expect(hookData.entity.logoUrl).toBe("");
++    expect(hookData.profile.image).toBe("");
++    expect(screen.queryByAltText(defaultOrgRow.name)).toBeNull();
++    expect(renderedImageSrcs().some((src) => src.includes("ui-avatars"))).toBe(false);
++    expect(await findAvatarSrc("Plain Host One")).toBe(`${APP_ORIGIN}/api/avatar/plain-1.png`);
++    expect(await findAvatarSrc("Plain Host Two")).toBe(`${APP_ORIGIN}/api/avatar/plain-2.png`);
++  });
++
++  it("test_R5_plain_team_without_logo_reports_empty_images_PRVerify", async () => {
++    // A team outside any organization without a logo: no team badge and no placeholder image,
++    // while host avatars still render.
++    let hookData: any;
++    serveApi({
++      inOrganization: false,
++      teamLogoUrl: null,
++      schedulingType: "COLLECTIVE",
++      hosts: [
++        { id: 931, username: "bare-1", name: "Bare Host One", avatarUrl: "/api/avatar/bare-1.png" },
++        { id: 932, username: "bare-2", name: "Bare Host Two", avatarUrl: "/api/avatar/bare-2.png" },
++      ],
++    });
++
++    renderBookerEventMeta({
++      organizationId: 0,
++      onData: (data) => {
++        hookData = data;
++      },
++    });
++
++    await screen.findByTestId("event-meta-ready");
++    await waitFor(() => expect(hookData).toBeDefined());
++    expect(hookData.entity.logoUrl).toBe("");
++    expect(hookData.profile.image).toBe("");
++    expect(screen.queryByAltText(defaultTeamRow.name)).toBeNull();
++    expect(renderedImageSrcs().some((src) => src.includes("ui-avatars"))).toBe(false);
++    expect(await findAvatarSrc("Bare Host One")).toBe(`${APP_ORIGIN}/api/avatar/bare-1.png`);
++    expect(await findAvatarSrc("Bare Host Two")).toBe(`${APP_ORIGIN}/api/avatar/bare-2.png`);
++  });
++});

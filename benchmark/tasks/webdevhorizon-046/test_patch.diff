@@ -1,0 +1,655 @@
+diff --git a/frontend/tests/pivot_table_access.spec.js b/frontend/tests/pivot_table_access.spec.js
+new file mode 100644
+index 0000000..8da9d5d
+--- /dev/null
++++ b/frontend/tests/pivot_table_access.spec.js
+@@ -0,0 +1,649 @@
++import { expect, test } from '@playwright/test'
++import { writeFileSync } from 'node:fs'
++import { execFileSync } from 'node:child_process'
++
++const baseURL = 'http://frappe-insights:8000'
++
++const login = async () => {
++	await frappe.call('login', {
++		usr: 'frappe@example.com',
++		pwd: 'frappe',
++	})
++	await frappe.call('frappe.client.set_value', {
++		doctype: 'Insights Settings', name: 'Insights Settings',
++		fieldname: 'setup_complete', value: 1,
++	})
++}
++
++const loginAsInsightsUser = async (page) => {
++	await page.goto(`${baseURL}/`)
++	await page.evaluate(login)
++	await page.reload()
++
++	const loggedUserResponse = await page.request.get(
++		`${baseURL}/api/method/frappe.auth.get_logged_user`,
++	)
++	expect(loggedUserResponse.status()).toBe(200)
++	expect((await loggedUserResponse.json()).message).toBe('frappe@example.com')
++
++	return page.evaluate(() => frappe.csrf_token)
++}
++
++const authenticatedPost = (page, csrfToken, method, data) =>
++	page.request.post(`${baseURL}/api/method/${method}`, {
++		headers: { 'X-Frappe-CSRF-Token': csrfToken },
++		data,
++	})
++
++// POST JSON body: frappe v15 typing_validations (transform_parameter_types) rejects
++// URLSearchParams-stringified list params (indexes='["region"]' -> FrappeTypeError)
++// BEFORE the pivot body / guard runs. Sending real JSON lists matches how the actual
++// frontend (frappe-ui call()) invokes pivot, and lets the fix's Public-Key guard
++// actually execute in the POST leg.
++const pivotPost = async (request, publicKey) => {
++	const body = {
++		data: [{ region: 'West', amount: 10 }],
++		indexes: ['region'],
++		columns: [],
++		values: ['amount'],
++	}
++	if (publicKey !== undefined) body.public_key = publicKey
++	return request.post(`${baseURL}/api/method/insights.api.queries.pivot`, {
++		data: body,
++	})
++}
++
++const expectComputedPivot = async (response) => {
++	const body = await response.json().catch(() => ({}))
++	expect(response.status()).toBe(200)
++	expect(body.message).toEqual([{ region: 'West', amount: 10 }])
++}
++
++test('test_C1_blocks_guest_pivot_without_valid_public_key_PRVerify', async ({ request }) => {
++	const missingKeyResponse = await pivotPost(request)
++	const missingKeyBody = await missingKeyResponse.json().catch(() => ({}))
++	const missingKeyComputedData =
++		missingKeyBody && typeof missingKeyBody === 'object' && Array.isArray(missingKeyBody.message)
++			? missingKeyBody.message
++			: null
++
++	expect([400, 401, 403, 417]).toContain(missingKeyResponse.status())
++	// Denial status and absence of computed data are the public contract.
++	expect(missingKeyComputedData).toBeNull()
++
++	const invalidKeyResponse = await pivotPost(
++		request,
++		'prverify-key-that-does-not-belong-to-a-public-dashboard',
++	)
++	const invalidKeyBody = await invalidKeyResponse.json().catch(() => ({}))
++	const invalidKeyComputedData =
++		invalidKeyBody && typeof invalidKeyBody === 'object' && Array.isArray(invalidKeyBody.message)
++			? invalidKeyBody.message
++			: null
++
++	expect([400, 401, 403, 417]).toContain(invalidKeyResponse.status())
++	// Error wording is not part of the public pivot contract.
++	expect(invalidKeyComputedData).toBeNull()
++})
++
++test('test_C2_blocks_authenticated_user_without_insights_role_PRVerify', async ({
++	page,
++	playwright,
++}) => {
++	const csrfToken = await loginAsInsightsUser(page)
++	const ordinaryUser = `prverify-pivot-ordinary-${Date.now()}@example.com`
++	const ordinaryPassword = 'PRVerify-Pivot-2026!Aa'
++	let ordinaryRequest
++	let userCreated = false
++
++	try {
++		const createResponse = await authenticatedPost(page, csrfToken, 'frappe.client.insert', {
++			doc: {
++				doctype: 'User',
++				email: ordinaryUser,
++				first_name: 'PRVerify Pivot Ordinary',
++				enabled: 1,
++				send_welcome_email: 0,
++				user_type: 'System User',
++				new_password: ordinaryPassword,
++			},
++		})
++		expect(createResponse.status()).toBe(200)
++		userCreated = true
++
++		const userResponse = await authenticatedPost(page, csrfToken, 'frappe.client.get', {
++			doctype: 'User',
++			name: ordinaryUser,
++		})
++		expect(userResponse.status()).toBe(200)
++		const roles = (await userResponse.json()).message.roles.map(({ role }) => role)
++		expect(roles).not.toContain('Insights User')
++
++		ordinaryRequest = await playwright.request.newContext({ baseURL })
++		const loginResponse = await ordinaryRequest.post('/api/method/login', {
++			form: { usr: ordinaryUser, pwd: ordinaryPassword },
++		})
++		expect(loginResponse.status()).toBe(200)
++
++		const loggedUserResponse = await ordinaryRequest.get(
++			'/api/method/frappe.auth.get_logged_user',
++		)
++		expect(loggedUserResponse.status()).toBe(200)
++		expect((await loggedUserResponse.json()).message).toBe(ordinaryUser)
++
++		const response = await pivotPost(ordinaryRequest)
++		const body = await response.json().catch(() => ({}))
++		const computedData =
++			body && typeof body === 'object' && Array.isArray(body.message) ? body.message : null
++
++		expect(response.status()).toBe(403)
++		// A role-less user must receive 403 with no computed pivot data.
++		expect(computedData).toBeNull()
++	} finally {
++		await ordinaryRequest?.dispose()
++		if (userCreated) {
++			const deleteResponse = await authenticatedPost(page, csrfToken, 'frappe.client.delete', {
++				doctype: 'User',
++				name: ordinaryUser,
++			})
++			expect(deleteResponse.status()).toBe(200)
++		}
++	}
++})
++
++test('test_P1_allows_insights_user_without_public_key_PRVerify', async ({ page }) => {
++	await loginAsInsightsUser(page)
++	await expectComputedPivot(await pivotPost(page.request))
++})
++
++test('test_P2_allows_guest_with_valid_public_key_PRVerify', async ({ page, request }) => {
++	const csrfToken = await loginAsInsightsUser(page)
++	const title = `PRVerify public pivot ${Date.now()}`
++	let dashboardName
++
++	try {
++		const createResponse = await authenticatedPost(
++			page,
++			csrfToken,
++			'insights.api.dashboards.create_dashboard',
++			{ title },
++		)
++		expect(createResponse.status()).toBe(200)
++		dashboardName = (await createResponse.json()).message.name
++		expect(dashboardName).toBeTruthy()
++
++		const publishResponse = await authenticatedPost(page, csrfToken, 'frappe.client.set_value', {
++			doctype: 'Insights Dashboard',
++			name: dashboardName,
++			fieldname: 'is_public',
++			value: 1,
++		})
++		expect(publishResponse.status()).toBe(200)
++
++		const publicKeyResponse = await authenticatedPost(
++			page,
++			csrfToken,
++			'insights.api.public.get_public_key',
++			{
++				resource_type: 'Insights Dashboard',
++				resource_name: dashboardName,
++			},
++		)
++		expect(publicKeyResponse.status()).toBe(200)
++		const publicKey = (await publicKeyResponse.json()).message
++		expect(typeof publicKey).toBe('string')
++		expect(publicKey.length).toBeGreaterThan(10)
++
++		await expectComputedPivot(await pivotPost(request, publicKey))
++	} finally {
++		if (dashboardName) {
++			const deleteResponse = await authenticatedPost(page, csrfToken, 'frappe.client.delete', {
++				doctype: 'Insights Dashboard',
++				name: dashboardName,
++			})
++			expect(deleteResponse.status()).toBe(200)
++		}
++	}
++})
++
++// P2P from frontend/tests/dashboard_page.spec.js:10
++test('dashboard_page_PRVerify', async ({ page }) => {
++	await page.goto(`${baseURL}/`)
++	await page.evaluate(login)
++	await page.goto(`${baseURL}/insights`)
++	await expect(page.getByText('Dashboards', { exact: true }).first()).toBeVisible()
++})
++
++// Real persisted public/private dashboard key, not a fabricated token.
++async function withPublishedPivotFixture(page, callback) {
++ const csrf = await loginAsInsightsUser(page)
++ const call = async (method, data) => {
++  const response = await authenticatedPost(page, csrf, method, data)
++  const body = await response.json()
++  expect(response.status(), JSON.stringify(body)).toBe(200)
++  return body.message
++ }
++ let query, dashboard
++ try {
++  query = await call('frappe.client.insert', {doc: {doctype: 'Insights Query',
++   title: `PRVerify pivot query ${Date.now()}`, is_script_query: 1,
++   script: 'results = [["region", "amount"], ["West", 10], ["West", 20], ["East", 7]]'}})
++  dashboard = await call('frappe.client.insert', {doc: {doctype: 'Insights Dashboard',
++   title: `PRVerify shared pivot ${Date.now()}`, is_public: 1,
++   items: [{item_id: '460046', item_type: 'Pivot Table',
++    options: JSON.stringify({query: query.name, title: 'PRVerify shared pivot totals',
++     rows: [{label: 'region', value: 'region'}], columns: [],
++     values: [{label: 'amount', value: 'amount'}]}),
++    layout: JSON.stringify({x: 0, y: 0, w: 20, h: 8})}]}})
++  const key = await call('insights.api.public.get_public_key', {
++   resource_type: 'Insights Dashboard', resource_name: dashboard.name})
++  expect(typeof key).toBe('string'); expect(key.length).toBeGreaterThan(10)
++  await callback({call, dashboard, query, key})
++ } finally {
++  if (dashboard) await call('frappe.client.delete', {doctype: 'Insights Dashboard', name: dashboard.name})
++  if (query) await call('frappe.client.delete', {doctype: 'Insights Query', name: query.name})
++ }
++}
++
++test('test_C3_denies_existing_key_when_dashboard_is_private_PRVerify', async ({page, request}) => {
++ await withPublishedPivotFixture(page, async ({call, dashboard, key}) => {
++  await expectComputedPivot(await pivotPost(request, key))
++  await call('frappe.client.set_value', {doctype: 'Insights Dashboard', name: dashboard.name,
++   fieldname: 'is_public', value: 0})
++  const persisted = await call('frappe.client.get', {doctype: 'Insights Dashboard', name: dashboard.name})
++  expect(persisted.is_public).toBe(0)
++  // This specifically distinguishes a valid stored key from a random unknown key.
++  expect(persisted.public_key).toBe(key)
++  const response = await pivotPost(request, key)
++  const body = await response.json()
++  expect([400, 401, 403, 417], JSON.stringify(body)).toContain(response.status())
++  expect(Array.isArray(body.message)).toBe(false)
++ })
++})
++
++// Invalidate only the count cache after a real persisted query is created.
++// This tests the stale-cache hypothesis; it does not replace any router/auth behavior.
++function refreshPersistedQueryCountCache() {
++ const method = "(lambda: (lambda actual, before: (frappe.cache.delete_value(\"doctype:count:Insights Query\"), {\"actual\": actual, \"cached_before\": before, \"cached_after\": frappe.db.count(\"Insights Query\", cache=True), \"runtime_version\": getattr(frappe, \"__version__\", \"unknown\"), \"runtime_count_source\": __import__(\"inspect\").getsource(frappe.db.count)})[1])(frappe.db.count(\"Insights Query\", cache=False), frappe.db.count(\"Insights Query\", cache=True)))"
++ // The command contains only a fixed fixture lambda, never browser/candidate input.
++ const command = "cd /home/frappe/frappe-bench && bench --site frappe-insights execute '" + method + "'"
++ let raw
++ try {
++  raw = execFileSync('su', ['-', 'frappe', '-c', command], {encoding:'utf8', timeout:30000})
++ } catch (error) {
++  writeFileSync('/logs/verifier/pivot-query-count-cache.raw.log', String(error.stdout || '') + '\n' + String(error.stderr || ''))
++  throw error
++ }
++ writeFileSync('/logs/verifier/pivot-query-count-cache.raw.log', raw)
++ const records = raw.split(/\r?\n/).flatMap(line => { try { const value=JSON.parse(line); return value && Object.hasOwn(value,'cached_after') ? [value] : [] } catch { return [] } })
++ expect(records).toHaveLength(1)
++ const record = records[0]
++ writeFileSync('/logs/verifier/pivot-query-count-cache.json', JSON.stringify(record,null,2))
++ expect(Number.isInteger(record.actual)).toBe(true)
++ expect(record.actual).toBeGreaterThanOrEqual(1)
++ expect(record.cached_after).toBe(record.actual)
++}
++
++test('test_C4_public_dashboard_forwards_key_and_renders_real_pivot_PRVerify', async ({page, browser}) => {
++ test.setTimeout(60000)
++ await withPublishedPivotFixture(page, async ({key}) => {
++  refreshPersistedQueryCountCache()
++  const guest = await browser.newContext()
++  try {
++   expect((await guest.storageState()).cookies).toEqual([])
++   const shared = await guest.newPage()
++   const diagnostics = []; shared.on('pageerror', e => diagnostics.push({error:String(e)})); shared.on('response', r => diagnostics.push({path:new URL(r.url()).pathname,status:r.status()}));
++   try {
++   const pivotResponse = shared.waitForResponse(async response => {
++    if (!response.url().includes('/api/method/insights.api.queries.pivot')) return false
++    const request = response.request()
++    let payload
++    try { payload = request.postDataJSON() } catch { payload = Object.fromEntries(new URLSearchParams(request.postData() || '')) }
++    let rows = payload.data
++    if (typeof rows === 'string') { try { rows = JSON.parse(rows) } catch {} }
++    diagnostics.push({pivotRows:Array.isArray(rows)?rows.length:null,status:response.status()});
++    return Array.isArray(rows) && rows.length === 3
++   }, {timeout:30000})
++   await shared.goto(`${baseURL}/insights_v2/public/dashboard/${key}`)
++   const response = await pivotResponse
++   const request = response.request()
++   let payload
++   try { payload = request.postDataJSON() } catch { payload = Object.fromEntries(new URLSearchParams(request.postData() || '')) }
++   expect(payload.public_key).toBe(key)
++   const body = await response.json()
++   expect(response.status(), JSON.stringify(body)).toBe(200)
++   expect(body.message.slice().sort((a,b) => a.region.localeCompare(b.region))).toEqual([
++    {region: 'East', amount: 7}, {region: 'West', amount: 30}])
++   const chart = shared.locator('.dashboard-item').filter({hasText: 'PRVerify shared pivot totals'})
++   await expect(chart).toBeVisible()
++   for (const text of ['East', 'West', '7', '30']) await expect(chart.getByText(text, {exact: true})).toBeVisible()
++   } finally {
++    writeFileSync('/logs/verifier/pivot-ui-diagnostics.json', JSON.stringify(diagnostics));
++    writeFileSync('/logs/verifier/pivot-ui-page.html', await shared.content().catch(()=>''));
++    await shared.screenshot({path:'/logs/verifier/pivot-ui-page.png',fullPage:true}).catch(()=>{});
++   }
++  } finally { await guest.close() }
++ })
++})
++
++const expectDeniedPivot = async (response, allowedStatuses = [400, 401, 403, 417]) => {
++	const body = await response.json().catch(() => ({}))
++	const computedData =
++		body && typeof body === 'object' && Array.isArray(body.message) ? body.message : null
++	expect(allowedStatuses, JSON.stringify(body)).toContain(response.status())
++	expect(computedData).toBeNull()
++}
++
++async function withPublishedChartFixture(page, chartType, callback) {
++	const csrf = await loginAsInsightsUser(page)
++	const call = async (method, data) => {
++		const response = await authenticatedPost(page, csrf, method, data)
++		const body = await response.json()
++		expect(response.status(), JSON.stringify(body)).toBe(200)
++		return body.message
++	}
++	let query, chart
++	try {
++		query = await call('frappe.client.insert', {
++			doc: {
++				doctype: 'Insights Query',
++				title: `PRVerify chart pivot query ${Date.now()}`,
++				is_script_query: 1,
++				script:
++					'results = [["region", "amount"], ["West", 10], ["West", 20], ["East", 7]]',
++			},
++		})
++		const options =
++			chartType === 'Pivot Table'
++				? {
++						title: 'PRVerify public chart pivot totals',
++						rows: [{ label: 'region', value: 'region' }],
++						columns: [],
++						values: [{ label: 'amount', value: 'amount' }],
++					}
++				: {
++						title: 'PRVerify public non-pivot chart',
++						xAxis: 'region',
++						yAxis: ['amount'],
++					}
++		chart = await call('frappe.client.insert', {
++			doc: {
++				doctype: 'Insights Chart',
++				query: query.name,
++				chart_type: chartType,
++				is_public: 1,
++				options: JSON.stringify(options),
++			},
++		})
++		const key = await call('insights.api.public.get_public_key', {
++			resource_type: 'Insights Chart',
++			resource_name: chart.name,
++		})
++		expect(typeof key).toBe('string')
++		expect(key.length).toBeGreaterThan(10)
++		await callback({ call, csrf, chart, query, key })
++	} finally {
++		if (chart)
++			await call('frappe.client.delete', { doctype: 'Insights Chart', name: chart.name })
++		if (query)
++			await call('frappe.client.delete', { doctype: 'Insights Query', name: query.name })
++	}
++}
++
++async function withOrdinaryUser(page, csrf, playwright, callback) {
++	const ordinaryUser = `prverify-pivot-ordinary-${Date.now()}-${Math.floor(Math.random() * 10000)}@example.com`
++	const ordinaryPassword = 'PRVerify-Pivot-2026!Aa'
++	let userCreated = false
++	try {
++		const createResponse = await authenticatedPost(page, csrf, 'frappe.client.insert', {
++			doc: {
++				doctype: 'User',
++				email: ordinaryUser,
++				first_name: 'PRVerify Pivot Ordinary',
++				enabled: 1,
++				send_welcome_email: 0,
++				user_type: 'System User',
++				new_password: ordinaryPassword,
++			},
++		})
++		expect(createResponse.status()).toBe(200)
++		userCreated = true
++		await callback({ ordinaryUser, ordinaryPassword })
++	} finally {
++		if (userCreated) {
++			const deleteResponse = await authenticatedPost(page, csrf, 'frappe.client.delete', {
++				doctype: 'User',
++				name: ordinaryUser,
++			})
++			expect(deleteResponse.status()).toBe(200)
++		}
++	}
++}
++
++test('test_C5_public_pivot_chart_key_scoping_and_revocation_PRVerify', async ({
++	page,
++	request,
++}) => {
++	// 1) A public Insights Chart with chart_type="Pivot Table" authorizes guest pivot requests,
++	//    and revoking is_public (while public_key stays persisted) denies subsequent requests.
++	await withPublishedChartFixture(page, 'Pivot Table', async ({ call, chart, key }) => {
++		await expectComputedPivot(await pivotPost(request, key))
++
++		// Changing chart_type away from Pivot Table while still public must deny pivot requests.
++		await call('frappe.client.set_value', {
++			doctype: 'Insights Chart',
++			name: chart.name,
++			fieldname: 'chart_type',
++			value: 'Bar',
++		})
++		await expectDeniedPivot(await pivotPost(request, key))
++
++		// Restoring chart_type to Pivot Table re-enables access; then setting is_public=0 revokes it.
++		await call('frappe.client.set_value', {
++			doctype: 'Insights Chart',
++			name: chart.name,
++			fieldname: 'chart_type',
++			value: 'Pivot Table',
++		})
++		await expectComputedPivot(await pivotPost(request, key))
++
++		await call('frappe.client.set_value', {
++			doctype: 'Insights Chart',
++			name: chart.name,
++			fieldname: 'is_public',
++			value: 0,
++		})
++		const persisted = await call('frappe.client.get', {
++			doctype: 'Insights Chart',
++			name: chart.name,
++		})
++		expect(persisted.is_public).toBe(0)
++		expect(persisted.public_key).toBe(key)
++		await expectDeniedPivot(await pivotPost(request, key))
++	})
++
++	// 2) A public non-Pivot-Table Insights Chart (e.g. Bar) must never authorize pivot requests.
++	await withPublishedChartFixture(page, 'Bar', async ({ key }) => {
++		await expectDeniedPivot(await pivotPost(request, key))
++	})
++})
++
++test('test_C6_public_chart_view_forwards_key_and_renders_real_pivot_PRVerify', async ({
++	page,
++	browser,
++}) => {
++	test.setTimeout(60000)
++	await withPublishedChartFixture(page, 'Pivot Table', async ({ key }) => {
++		refreshPersistedQueryCountCache()
++		const guest = await browser.newContext()
++		try {
++			expect((await guest.storageState()).cookies).toEqual([])
++			const shared = await guest.newPage()
++			const pivotResponse = shared.waitForResponse(
++				async (response) => {
++					if (!response.url().includes('/api/method/insights.api.queries.pivot'))
++						return false
++					const req = response.request()
++					let payload
++					try {
++						payload = req.postDataJSON()
++					} catch {
++						payload = Object.fromEntries(new URLSearchParams(req.postData() || ''))
++					}
++					let rows = payload.data
++					if (typeof rows === 'string') {
++						try {
++							rows = JSON.parse(rows)
++						} catch {}
++					}
++					return Array.isArray(rows) && rows.length === 3
++				},
++				{ timeout: 30000 },
++			)
++			await shared.goto(`${baseURL}/insights_v2/public/chart/${key}`)
++			const response = await pivotResponse
++			const req = response.request()
++			let payload
++			try {
++				payload = req.postDataJSON()
++			} catch {
++				payload = Object.fromEntries(new URLSearchParams(req.postData() || ''))
++			}
++			expect(payload.public_key).toBe(key)
++			const body = await response.json()
++			expect(response.status(), JSON.stringify(body)).toBe(200)
++			expect(
++				body.message.slice().sort((a, b) => a.region.localeCompare(b.region)),
++			).toEqual([
++				{ region: 'East', amount: 7 },
++				{ region: 'West', amount: 30 },
++			])
++			for (const text of ['PRVerify public chart pivot totals', 'East', 'West', '7', '30']) {
++				await expect(shared.getByText(text, { exact: true }).first()).toBeVisible()
++			}
++		} finally {
++			await guest.close()
++		}
++	})
++})
++
++test('test_C7_authenticated_non_insights_user_can_view_public_pivot_surfaces_PRVerify', async ({
++	page,
++	browser,
++	playwright,
++}) => {
++	test.setTimeout(90000)
++	await withPublishedPivotFixture(page, async ({ key: dashboardKey }) => {
++		const csrf = await page.evaluate(() => frappe.csrf_token)
++		await withOrdinaryUser(page, csrf, playwright, async ({ ordinaryUser, ordinaryPassword }) => {
++			const ordinaryContext = await browser.newContext()
++			try {
++				const ordinaryPage = await ordinaryContext.newPage()
++				const loginResponse = await ordinaryPage.request.post(
++					`${baseURL}/api/method/login`,
++					{ form: { usr: ordinaryUser, pwd: ordinaryPassword } },
++				)
++				expect(loginResponse.status()).toBe(200)
++
++				// API-level: authenticated non-Insights user succeeds with valid public dashboard key,
++				// and still gets 403 without a public_key.
++				await expectComputedPivot(await pivotPost(ordinaryPage.request, dashboardKey))
++				await expectDeniedPivot(await pivotPost(ordinaryPage.request), [403])
++
++				// Browser-level: visiting the public dashboard while logged in as a non-Insights user
++				// must NOT redirect to /no-permission, and must forward public_key and render the pivot.
++				refreshPersistedQueryCountCache()
++				const dashboardPivotResp = ordinaryPage.waitForResponse(
++					async (response) => {
++						if (!response.url().includes('/api/method/insights.api.queries.pivot'))
++							return false
++						const req = response.request()
++						let payload
++						try {
++							payload = req.postDataJSON()
++						} catch {
++							payload = Object.fromEntries(new URLSearchParams(req.postData() || ''))
++						}
++						let rows = payload.data
++						if (typeof rows === 'string') {
++							try {
++								rows = JSON.parse(rows)
++							} catch {}
++						}
++						return Array.isArray(rows) && rows.length === 3
++					},
++					{ timeout: 30000 },
++				)
++				await ordinaryPage.goto(`${baseURL}/insights_v2/public/dashboard/${dashboardKey}`)
++				const resp = await dashboardPivotResp
++				expect(ordinaryPage.url()).toContain(`/public/dashboard/${dashboardKey}`)
++				expect(ordinaryPage.url()).not.toContain('/no-permission')
++				let payload
++				try {
++					payload = resp.request().postDataJSON()
++				} catch {
++					payload = Object.fromEntries(
++						new URLSearchParams(resp.request().postData() || ''),
++					)
++				}
++				expect(payload.public_key).toBe(dashboardKey)
++				expect(resp.status()).toBe(200)
++				const chart = ordinaryPage
++					.locator('.dashboard-item')
++					.filter({ hasText: 'PRVerify shared pivot totals' })
++				await expect(chart).toBeVisible()
++				for (const text of ['East', 'West', '7', '30']) {
++					await expect(chart.getByText(text, { exact: true })).toBeVisible()
++				}
++			} finally {
++				await ordinaryContext.close()
++			}
++		})
++	})
++})
++
++test('test_C8_enforces_auth_before_empty_data_and_rejects_explicit_invalid_key_PRVerify', async ({
++	page,
++	request,
++	playwright,
++}) => {
++	const emptyPivotPost = (req, publicKey) => {
++		const body = { data: [], indexes: [], columns: [], values: [] }
++		if (publicKey !== undefined) body.public_key = publicKey
++		return req.post(`${baseURL}/api/method/insights.api.queries.pivot`, { data: body })
++	}
++
++	// 1) Guest with empty payload & missing/whitespace/invalid key must still be denied (never 200 []).
++	await expectDeniedPivot(await emptyPivotPost(request))
++	await expectDeniedPivot(await emptyPivotPost(request, ''))
++	await expectDeniedPivot(await emptyPivotPost(request, '   '))
++	await expectDeniedPivot(await emptyPivotPost(request, 'prverify-invalid-empty-payload-key'))
++
++	// 2) Authenticated non-Insights user with empty payload & no key must still get 403 (never 200 []).
++	const csrf = await loginAsInsightsUser(page)
++	await withOrdinaryUser(page, csrf, playwright, async ({ ordinaryUser, ordinaryPassword }) => {
++		const ordinaryRequest = await playwright.request.newContext({ baseURL })
++		try {
++			const loginResponse = await ordinaryRequest.post('/api/method/login', {
++				form: { usr: ordinaryUser, pwd: ordinaryPassword },
++			})
++			expect(loginResponse.status()).toBe(200)
++			await expectDeniedPivot(await emptyPivotPost(ordinaryRequest), [403])
++			await expectDeniedPivot(await pivotPost(ordinaryRequest, '   '))
++		} finally {
++			await ordinaryRequest.dispose()
++		}
++	})
++
++	// 3) Authenticated Insights User passing an explicit invalid/empty/whitespace/revoked public_key
++	//    must be denied rather than silently falling back to session role.
++	await expectDeniedPivot(await pivotPost(page.request, ''))
++	await expectDeniedPivot(await pivotPost(page.request, '   '))
++	await expectDeniedPivot(await pivotPost(page.request, 'prverify-explicit-bogus-key'))
++	await expectDeniedPivot(await emptyPivotPost(page.request, 'prverify-explicit-bogus-key'))
++
++	// Also verify Insights User with valid empty payload and omitted public_key still returns [].
++	const validEmptyResp = await emptyPivotPost(page.request)
++	expect(validEmptyResp.status()).toBe(200)
++	expect((await validEmptyResp.json()).message).toEqual([])
++})

@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "Tests\\Feature\\AlbumPermissionsPRVerifyTest::test_C1_album_api_exposes_requester_edit_permission_PRVerify",
+    "Tests\\Feature\\AlbumPermissionsPRVerifyTest::test_H1_album_listing_overview_and_update_expose_permissions",
+    "Tests\\Feature\\AlbumPermissionsPRVerifyTest::test_H2_artist_api_exposes_requester_permissions_and_omits_on_embed",
+    "Tests\\Feature\\AlbumPermissionsPRVerifyTest::test_H3_radio_station_api_exposes_edit_and_delete_permissions_by_role_and_org",
+    "Tests\\Feature\\AlbumPermissionsPRVerifyTest::test_H4_resource_for_user_scoping_and_user_resource_preservation",
+    "Tests\\Feature\\KoelPlus\\AlbumPermissionsPRVerifyTest::test_C1_album_api_allows_owner_to_edit_PRVerify",
+    "Tests\\Feature\\KoelPlus\\AlbumPermissionsPRVerifyTest::test_H5_plus_album_permissions_enforce_ownership_over_admin_and_unknown",
+    "Tests\\Feature\\KoelPlus\\AlbumPermissionsPRVerifyTest::test_H6_plus_artist_permissions_enforce_ownership_and_special_artists",
+    "Tests\\Feature\\KoelPlus\\AlbumPermissionsPRVerifyTest::test_H7_plus_radio_station_permissions_respect_owner_same_org_admin_and_cross_org_boundary",
+    "test_C2_shows_edit_immediately_without_permission_request_PRVerify",
+    "test_H8_usePolicies_checks_embedded_permissions_synchronously_with_safe_fallback_and_preserves_user_acl",
+    "test_H9_album_context_menu_hides_edit_when_denied_or_missing_and_reacts_to_prop_change",
+    "test_H10_artist_context_menu_renders_edit_synchronously_and_reactively_without_acl",
+    "test_H11_radio_station_context_menu_evaluates_edit_and_delete_independently_and_reactively_without_acl",
+    "test_H12_album_and_artist_screens_load_without_acl_permission_requests"
+  ],
+  "instance_id": "t-1215ecd7dccaeacdb9ea",
+  "log_parser": "vitest_phpunit",
+  "pass_to_pass": [
+    "downloads_PRVerify",
+    "does not have an option to download if downloading is disabled_PRVerify",
+    "does not have an option to download or go to Unknown Album and Artist_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/Feature/AlbumPermissionsPRVerifyTest.php",
+    "tests/Feature/KoelPlus/AlbumPermissionsPRVerifyTest.php",
+    "resources/assets/js/components/album/AlbumContextMenu.PRVerify.spec.ts"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "fail_to_pass": [
+    "test_C1_serves_svg_asset_as_download_not_active_content_PRVerify",
+    "test_C2_rejects_svg_as_uploadable_image_content_type_PRVerify",
+    "test_C3_enforces_download_mime_matrix_and_rejects_svg_at_both_upload_boundaries_PRVerify"
+  ],
+  "instance_id": "t-200ae33f1771ce0682f0",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "exposes the supported branch patterns_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/api/utils/asset-serving-prverify.test.ts",
+    "apps/web/src/lib/upload-task-image.asset-security.test.ts"
+  ]
+}

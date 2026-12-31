@@ -1,0 +1,19 @@
+{
+  "fail_to_pass": [
+    "test_C1_tells_non_managers_email_and_managers_settings_shortcut_PRVerify",
+    "test_C2_places_a_direct_download_link_in_completion_email_PRVerify",
+    "test_C4_lets_the_requester_download_only_their_completed_export_PRVerify",
+    "test_C5_uploading_export_is_not_downloadable_PRVerify"
+  ],
+  "instance_id": "t-268b3b52bb157bd944aa",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should allow creating an api key with expiry_PRVerify",
+    "should allow creating an api key without expiry_PRVerify",
+    "should require authentication_PRVerify",
+    "test_C3_failure_email_still_points_at_export_settings_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/routes/api/fileOperations/exportBehavior.test.tsx"
+  ]
+}

@@ -1,0 +1,1358 @@
+diff --git a/packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template-prverify.spec.ts b/packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template-prverify.spec.ts
+new file mode 100644
+index 0000000..df2f2d7
+--- /dev/null
++++ b/packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template-prverify.spec.ts
+@@ -0,0 +1,324 @@
++import type { Locator, Page } from '@playwright/test';
++import { expect, test } from '@playwright/test';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { DEFAULT_EMBEDDED_EDITOR_CONFIG } from '@documenso/lib/types/envelope-editor';
++import { seedCompletedDocument } from '@documenso/prisma/seed/documents';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { prisma } from '@documenso/prisma';
++
++import { apiSignin } from '../fixtures/authentication';
++import {
++  clickAddMyselfButton,
++  getRecipientEmailInputs,
++  openDocumentEnvelopeEditor,
++  openEmbeddedEnvelopeEditor,
++} from '../fixtures/envelope-editor';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++
++// The embed switch name is not stated. Every action toggle lives under `actions` in
++// DEFAULT_EMBEDDED_EDITOR_CONFIG (packages/lib/types/envelope-editor.ts:127-134), so turn on
++// every switch listed there, whatever the implementation named the new one.
++const allEmbedActionsEnabled = {
++  ...DEFAULT_EMBEDDED_EDITOR_CONFIG,
++  actions: Object.fromEntries(
++    Object.keys(DEFAULT_EMBEDDED_EDITOR_CONFIG.actions).map((key) => [key, true]),
++  ),
++} as typeof DEFAULT_EMBEDDED_EDITOR_CONFIG;
++
++// Template edit page. A template created from a legacy (internalVersion 1) document is opened in
++// the legacy editor, which the base `/edit` route redirects to (the redirect can land before the URL is read).
++const TEMPLATE_EDIT_URL = /\/templates\/[^/]+\/(?:edit|legacy_editor)/;
++const TEMPLATE_EDIT_PATH = /\/templates\/([^/]+)\/(?:edit|legacy_editor)\/?$/;
++
++// The request names the action "save as template"; it gives no further wording.
++const SAVE_AS_TEMPLATE_NAME = /save\b.*\bas\b.*\btemplate/i;
++
++const saveAsTemplateAction = (root: Page) =>
++  root.getByRole('button', { name: SAVE_AS_TEMPLATE_NAME });
++
++// The dialog title is not stated; the dialog is the one offering the recipients copy option.
++const saveAsTemplateDialog = (page: Page) =>
++  page
++    .locator('[role="dialog"], [role="alertdialog"]')
++    .filter({ hasText: /recipients/i });
++
++const copyOptions = (page: Page) => {
++  const dialog = saveAsTemplateDialog(page);
++
++  return {
++    recipients: dialog.getByRole('checkbox', { name: /^(?!.*fields).*recipients.*$/i }),
++    fields: dialog.getByRole('checkbox', { name: /fields/i }),
++  };
++};
++
++const templateSubmitButton = (page: Page) => {
++  const dialog = saveAsTemplateDialog(page);
++  return dialog.getByRole('button', { name: SAVE_AS_TEMPLATE_NAME })
++    .or(dialog.getByRole('button', { name: /^create template$/i }));
++};
++
++const clickCreateTemplate = async (page: Page) => {
++  // A table refresh can re-render the open dialog so the button never stays
++  // still for a normal click (seen with the reference solution too). Only
++  // then, while the dialog is still open, click it directly. The created
++  // template checks still require exactly one new template.
++  const button = templateSubmitButton(page);
++  try {
++    await button.click({ timeout: 5_000 });
++  } catch (error) {
++    if (!(error instanceof Error) || !/timeout/i.test(error.message)) throw error;
++    if (!(await saveAsTemplateDialog(page).isVisible())) throw error;
++    await button.click({ force: true });
++  }
++};
++
++const expectTemplateCreatedConfirmation = async (page: Page) => {
++  await expect(
++    page
++      .getByText(/template.*created|created.*template/i)
++      .filter({ hasNotText: /could not|couldn.?t|not .*created|fail|error|wrong/i })
++      .first(),
++  ).toBeVisible();
++};
++
++const openMenuContainingSaveAsTemplate = async (
++  page: Page,
++  scope: Page | Locator = page,
++) => {
++  const initialTriggers = scope.locator('button[aria-haspopup="menu"]:visible');
++  // Wait for the menu triggers to render before counting them.
++  await expect(initialTriggers.first()).toBeVisible();
++  const count = await initialTriggers.count();
++
++  for (let index = 0; index < count; index += 1) {
++    // Resolve the scoped ordinal immediately before the real click. A reload
++    // below replaces the page DOM, so no trigger or menu handle is reused.
++    const triggers = scope.locator('button[aria-haspopup="menu"]:visible');
++    const trigger = triggers.nth(index);
++    await expect(trigger).toBeVisible();
++
++    // Open the menu and look for the action. A table refresh can close or
++    // re-render a just-opened menu, so reopen it whenever no menu is visible.
++    const openedMenu = page.locator('[role="menu"]:visible').last();
++    const item = openedMenu.getByRole('menuitem', { name: SAVE_AS_TEMPLATE_NAME });
++    const found = await expect(async () => {
++      if ((await page.locator('[role="menu"]:visible').count()) === 0) {
++        await trigger.click();
++      }
++      await expect(openedMenu).toBeVisible({ timeout: 1_000 });
++      await expect(item).toBeVisible({ timeout: 1_500 });
++    }).toPass({ timeout: 10_000 }).then(() => true, () => false);
++    if (found) {
++      return item;
++    }
++
++    // The feature does not define how unrelated menus close. Reload the same
++    // persisted document surface before trying the next real menu trigger,
++    // rather than requiring Escape, outside-click, or trigger-toggle behavior.
++    await page.reload();
++    await page.waitForLoadState('domcontentloaded');
++  }
++
++  throw new Error('No action menu exposed the Save as Template command');
++};
++
++const clickSaveAsTemplateMenuItem = async (
++  page: Page,
++  scope: Page | Locator = page,
++) => {
++  for (let attempt = 0; attempt < 2; attempt += 1) {
++    const item = await openMenuContainingSaveAsTemplate(page, scope);
++    const openedMenu = page.locator('[role="menu"]:visible').last();
++    const menuElement = await openedMenu.elementHandle();
++    if (!menuElement) {
++      throw new Error('The opened Save as Template menu disappeared before its action was clicked');
++    }
++
++    try {
++      // Keep opening the real menu and activating its real accessible action in
++      // one bounded interaction. Some candidates remount and close the menu
++      // during the first click, detaching the action before the dialog opens.
++      await item.click();
++      return;
++    } catch (error) {
++      if (
++        !(error instanceof Error) ||
++        !/element was detached from the DOM/i.test(error.message) ||
++        attempt === 1
++      ) {
++        throw error;
++      }
++
++      // A detached action can still have completed its work. Retry only when
++      // neither the target dialog nor any visible menu remains; functional
++      // failures and a still-open menu are surfaced unchanged.
++      if (await saveAsTemplateDialog(page).isVisible()) {
++        return;
++      }
++      if (await menuElement.isVisible()) {
++        throw error;
++      }
++      if ((await page.locator('[role="menu"]:visible').count()) !== 0) {
++        throw error;
++      }
++    }
++  }
++};
++
++const trpcTemplateSearch = async (page: Page, query: string) => {
++  const inputParam = encodeURIComponent(JSON.stringify({ json: { query } }));
++  const url = `${WEBAPP_BASE_URL}/api/trpc/template.search?input=${inputParam}`;
++
++  const res = await page.context().request.get(url);
++
++  return {
++    res,
++    data: res.ok()
++      ? // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
++        ((await res.json()).result.data.json as Array<{
++          title: string;
++          path: string;
++          value: string;
++        }>)
++      : null,
++  };
++};
++
++test.describe('save an existing document as a template', () => {
++  test('test_C1_action_is_available_from_all_document_surfaces_and_statuses_PRVerify', async ({
++    page,
++  }) => {
++    const editor = await openDocumentEnvelopeEditor(page);
++
++    const editorAction = saveAsTemplateAction(page);
++    await expect(editorAction).toBeVisible();
++    await editorAction.click();
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++    await page.keyboard.press('Escape');
++    await expect(saveAsTemplateDialog(page)).toBeHidden();
++
++    const { user, team } = await seedUser();
++    const title = `Completed save-as-template surfaces ${Date.now()}`;
++    const completedDocument = await seedCompletedDocument(user, team.id, [], {
++      createDocumentOptions: { title },
++    });
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++    const completedRow = page.getByRole('row', { name: new RegExp(title) });
++    await expect(completedRow).toBeVisible();
++    await clickSaveAsTemplateMenuItem(page, completedRow);
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++    // Dismiss via Escape: the Cancel button detaches mid-click when the dialog
++    // closes on remount, so clicking it races. Assert the dialog is gone instead.
++    await page.keyboard.press('Escape');
++    await expect(saveAsTemplateDialog(page)).toBeHidden();
++
++    await page.goto(`/t/${team.url}/documents/${completedDocument.id}`);
++    await expect(page.getByRole('heading', { name: title })).toBeVisible();
++    const pageAction = await openMenuContainingSaveAsTemplate(page);
++    await expect(pageAction).toBeVisible();
++    // Use the existing COMPLETED document: status must not block actual saving.
++    const beforeTemplates = await prisma.envelope.findMany({
++      where: { userId: user.id, teamId: team.id, type: 'TEMPLATE' },
++      select: { id: true },
++    });
++    expect(completedDocument.status).toBe('COMPLETED');
++    await pageAction.click();
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++    await clickCreateTemplate(page);
++    await expectTemplateCreatedConfirmation(page);
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++    const newTemplates = await prisma.envelope.findMany({
++      where: { userId: user.id, teamId: team.id, type: 'TEMPLATE',
++        id: { notIn: beforeTemplates.map(({ id }) => id) } },
++    });
++    expect(newTemplates).toHaveLength(1);
++    expect(newTemplates[0].type).toBe('TEMPLATE');
++    const templateRoute = new URL(page.url()).pathname.match(TEMPLATE_EDIT_PATH);
++    expect(templateRoute).not.toBeNull();
++    expect(decodeURIComponent(templateRoute![1])).toBe(newTemplates[0].id);
++  });
++
++  test('test_C2_dialog_defaults_dependencies_and_recipient_exclusion_are_applied_PRVerify', async ({
++    page,
++  }) => {
++    const editor = await openDocumentEnvelopeEditor(page);
++
++    await clickAddMyselfButton(editor.root);
++    await expect(getRecipientEmailInputs(editor.root).first()).toHaveValue(editor.userEmail);
++
++    const editorAction = saveAsTemplateAction(page);
++    await expect(editorAction).toBeVisible();
++    await editorAction.click();
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    const recipientsOption = copyOptions(page).recipients;
++    const fieldsOption = copyOptions(page).fields;
++
++    await expect(recipientsOption).toBeChecked();
++    await expect(fieldsOption).toBeChecked();
++    await expect(fieldsOption).toBeEnabled();
++
++    await recipientsOption.click();
++    await expect(recipientsOption).not.toBeChecked();
++    await expect(fieldsOption).not.toBeChecked();
++    await expect(fieldsOption).toBeDisabled();
++
++    await clickCreateTemplate(page);
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++    await expect(getRecipientEmailInputs(page).first()).toHaveValue('');
++  });
++
++  test('test_C3_success_shows_confirmation_and_opens_new_template_editor_PRVerify', async ({
++    page,
++  }) => {
++    await openDocumentEnvelopeEditor(page);
++
++    const editorAction = saveAsTemplateAction(page);
++    await expect(editorAction).toBeVisible();
++    await editorAction.click();
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++    await clickCreateTemplate(page);
++
++    await expectTemplateCreatedConfirmation(page);
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++  });
++
++  test('test_C4_embedded_editor_hides_action_by_default_and_configuration_enables_it_PRVerify', async ({
++    page,
++  }) => {
++    // Default embed features: the action is hidden.
++    await openEmbeddedEnvelopeEditor(page, {
++      envelopeType: 'DOCUMENT',
++      mode: 'edit',
++      tokenNamePrefix: 'e2e-t19',
++    });
++    await expect(saveAsTemplateAction(page)).toHaveCount(0);
++
++    // Embed configured with every action switch turned on: the action is shown.
++    await openEmbeddedEnvelopeEditor(page, {
++      envelopeType: 'DOCUMENT',
++      mode: 'edit',
++      tokenNamePrefix: 'e2e-t19',
++      features: allEmbedActionsEnabled,
++    });
++    await expect(saveAsTemplateAction(page)).toBeVisible();
++  });
++});
++
++// P2P from packages/app-tests/e2e/api/trpc/search-templates.spec.ts:256
++test('should reject unauthenticated requests_PRVerify', async ({ page }) => {
++  const { res } = await trpcTemplateSearch(page, 'anything');
++
++  expect(res.ok()).toBeFalsy();
++  expect(res.status()).toBe(401);
++});
+diff --git a/packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template.spec.ts b/packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template.spec.ts
+new file mode 100644
+index 0000000..e209a55
+--- /dev/null
++++ b/packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template.spec.ts
+@@ -0,0 +1,1022 @@
++import { type Locator, type Page, expect, test } from '@playwright/test';
++import {
++  DocumentVisibility,
++  EnvelopeType,
++  FieldType,
++  FolderType,
++  RecipientRole,
++  TeamMemberRole,
++} from '@prisma/client';
++import fs from 'node:fs';
++import path from 'node:path';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { prisma } from '@documenso/prisma';
++import { seedBlankFolder } from '@documenso/prisma/seed/folders';
++import { seedTeamMember } from '@documenso/prisma/seed/teams';
++import { seedBlankTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++import type {
++  TCreateEnvelopePayload,
++  TCreateEnvelopeResponse,
++} from '@documenso/trpc/server/envelope-router/create-envelope.types';
++import type { TCreateEnvelopeRecipientsRequest } from '@documenso/trpc/server/envelope-router/envelope-recipients/create-envelope-recipients.types';
++import type { TGetEnvelopeResponse } from '@documenso/trpc/server/envelope-router/get-envelope.types';
++
++import { apiSignin } from '../fixtures/authentication';
++import {
++  clickAddMyselfButton,
++  clickEnvelopeEditorStep,
++  getRecipientEmailInputs,
++  openDocumentEnvelopeEditor,
++} from '../fixtures/envelope-editor';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++const V2_API_BASE_URL = `${WEBAPP_BASE_URL}/api/v2-beta`;
++
++
++// Template edit page. A template created from a legacy (internalVersion 1) document is opened in
++// the legacy editor, which the base `/edit` route redirects to (the redirect can land before the URL is read).
++const TEMPLATE_EDIT_URL = /\/templates\/[^/]+\/(?:edit|legacy_editor)/;
++const TEMPLATE_EDIT_PATH = /\/templates\/([^/]+)\/(?:edit|legacy_editor)\/?$/;
++
++// The request names the action "save as template"; it gives no further wording.
++const SAVE_AS_TEMPLATE_NAME = /save\b.*\bas\b.*\btemplate/i;
++
++const saveAsTemplateAction = (root: Page) =>
++  root.getByRole('button', { name: SAVE_AS_TEMPLATE_NAME });
++
++// The dialog title is not stated; the dialog is the one offering the recipients copy option.
++const saveAsTemplateDialog = (page: Page) =>
++  page
++    .locator('[role="dialog"], [role="alertdialog"]')
++    .filter({ hasText: /recipients/i });
++
++const copyOptions = (page: Page) => {
++  const dialog = saveAsTemplateDialog(page);
++
++  return {
++    recipients: dialog.getByRole('checkbox', { name: /^(?!.*fields).*recipients.*$/i }),
++    fields: dialog.getByRole('checkbox', { name: /fields/i }),
++  };
++};
++
++const templateSubmitButton = (page: Page) => {
++  const dialog = saveAsTemplateDialog(page);
++  return dialog.getByRole('button', { name: SAVE_AS_TEMPLATE_NAME })
++    .or(dialog.getByRole('button', { name: /^create template$/i }));
++};
++
++const clickCreateTemplate = async (page: Page) => {
++  // A table refresh can re-render the open dialog so the button never stays
++  // still for a normal click (seen with the reference solution too). Only
++  // then, while the dialog is still open, click it directly. The created
++  // template checks still require exactly one new template.
++  const button = templateSubmitButton(page);
++  try {
++    await button.click({ timeout: 5_000 });
++  } catch (error) {
++    if (!(error instanceof Error) || !/timeout/i.test(error.message)) throw error;
++    if (!(await saveAsTemplateDialog(page).isVisible())) throw error;
++    await button.click({ force: true });
++  }
++};
++
++const expectTemplateCreatedConfirmation = async (page: Page) => {
++  await expect(
++    page
++      .getByText(/template.*created|created.*template/i)
++      .filter({ hasNotText: /could not|couldn.?t|not .*created|fail|error|wrong/i })
++      .first(),
++  ).toBeVisible();
++};
++
++const openMenuContainingSaveAsTemplate = async (
++  page: Page,
++  scope: Page | Locator = page,
++) => {
++  const initialTriggers = scope.locator('button[aria-haspopup="menu"]:visible');
++  // Wait for the menu triggers to render before counting them.
++  await expect(initialTriggers.first()).toBeVisible();
++  const count = await initialTriggers.count();
++
++  for (let index = 0; index < count; index += 1) {
++    // Resolve the scoped ordinal immediately before the real click. A reload
++    // below replaces the page DOM, so no trigger or menu handle is reused.
++    const triggers = scope.locator('button[aria-haspopup="menu"]:visible');
++    const trigger = triggers.nth(index);
++    await expect(trigger).toBeVisible();
++
++    // Open the menu and look for the action. A table refresh can close or
++    // re-render a just-opened menu, so reopen it whenever no menu is visible.
++    const openedMenu = page.locator('[role="menu"]:visible').last();
++    const item = openedMenu.getByRole('menuitem', { name: SAVE_AS_TEMPLATE_NAME });
++    const found = await expect(async () => {
++      if ((await page.locator('[role="menu"]:visible').count()) === 0) {
++        await trigger.click();
++      }
++      await expect(openedMenu).toBeVisible({ timeout: 1_000 });
++      await expect(item).toBeVisible({ timeout: 1_500 });
++    }).toPass({ timeout: 10_000 }).then(() => true, () => false);
++    if (found) {
++      return item;
++    }
++
++    // The feature does not define how unrelated menus close. Reload the same
++    // persisted document surface before trying the next real menu trigger,
++    // rather than requiring Escape, outside-click, or trigger-toggle behavior.
++    await page.reload();
++    await page.waitForLoadState('domcontentloaded');
++  }
++
++  throw new Error('No action menu exposed the Save as Template command');
++};
++
++const clickSaveAsTemplateMenuItem = async (
++  page: Page,
++  scope: Page | Locator = page,
++) => {
++  for (let attempt = 0; attempt < 2; attempt += 1) {
++    const item = await openMenuContainingSaveAsTemplate(page, scope);
++    const openedMenu = page.locator('[role="menu"]:visible').last();
++    const menuElement = await openedMenu.elementHandle();
++    if (!menuElement) {
++      throw new Error('The opened Save as Template menu disappeared before its action was clicked');
++    }
++
++    try {
++      // Keep opening the real menu and activating its real accessible action in
++      // one bounded interaction. Some candidates remount and close the menu
++      // during the first click, detaching the action before the dialog opens.
++      await item.click();
++      return;
++    } catch (error) {
++      if (
++        !(error instanceof Error) ||
++        !/element was detached from the DOM/i.test(error.message) ||
++        attempt === 1
++      ) {
++        throw error;
++      }
++
++      // A detached action can still have completed its work. Retry only when
++      // neither the target dialog nor any visible menu remains; functional
++      // failures and a still-open menu are surfaced unchanged.
++      if (await saveAsTemplateDialog(page).isVisible()) {
++        return;
++      }
++      if (await menuElement.isVisible()) {
++        throw error;
++      }
++      if ((await page.locator('[role="menu"]:visible').count()) !== 0) {
++        throw error;
++      }
++    }
++  }
++};
++
++const templateIdsFor = async (userId: number, teamId: number) =>
++  new Set(
++    (
++      await prisma.envelope.findMany({
++        where: { userId, teamId, type: EnvelopeType.TEMPLATE },
++        select: { id: true },
++      })
++    ).map(({ id }) => id),
++  );
++
++const createdTemplateFromNavigation = async (
++  page: Page,
++  userId: number,
++  teamId: number,
++  idsBefore: Set<string>,
++) => {
++  const templates = await prisma.envelope.findMany({
++    where: { userId, teamId, type: EnvelopeType.TEMPLATE },
++    include: { recipients: { include: { fields: true } } },
++  });
++  const created = templates.filter(({ id }) => !idsBefore.has(id));
++  expect(created).toHaveLength(1);
++
++  const route = new URL(page.url()).pathname.match(TEMPLATE_EDIT_PATH);
++  expect(route).not.toBeNull();
++  expect(decodeURIComponent(route![1])).toBe(created[0].id);
++
++  return created[0];
++};
++
++const examplePdfBuffer = fs.readFileSync(path.join(__dirname, '../../../../assets/example.pdf'));
++
++/**
++ * Place a field on the PDF canvas in the envelope editor.
++ */
++const placeFieldOnPdf = async (
++  root: Page,
++  fieldName: 'Signature' | 'Text',
++  position: { x: number; y: number },
++) => {
++  await root.getByRole('button', { name: fieldName, exact: true }).click();
++
++  const canvas = root.locator('.konva-container canvas').first();
++  await expect(canvas).toBeVisible();
++  await canvas.click({ position });
++};
++
++/**
++ * Create a V2 document envelope via the API with a single SIGNER recipient
++ * and a SIGNATURE field, suitable for testing save-as-template with data.
++ *
++ * Returns the envelope ID, user, team, and recipient email.
++ */
++const createDocumentWithRecipientAndField = async () => {
++  const { user, team } = await seedUser();
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: `e2e-save-as-template-${Date.now()}`,
++    expiresIn: null,
++  });
++
++  const recipientEmail = `save-template-${Date.now()}@test.documenso.com`;
++
++  // 1. Create envelope with a PDF.
++  const payload = {
++    type: EnvelopeType.DOCUMENT,
++    title: `E2E Save as Template ${Date.now()}`,
++  } satisfies TCreateEnvelopePayload;
++
++  const formData = new FormData();
++  formData.append('payload', JSON.stringify(payload));
++  formData.append(
++    'files',
++    new File([examplePdfBuffer], 'example.pdf', { type: 'application/pdf' }),
++  );
++
++  const createRes = await fetch(`${V2_API_BASE_URL}/envelope/create`, {
++    method: 'POST',
++    headers: { Authorization: `Bearer ${token}` },
++    body: formData,
++  });
++
++  expect(createRes.ok).toBeTruthy();
++  const createResponse = (await createRes.json()) as TCreateEnvelopeResponse;
++
++  // 2. Create a SIGNER recipient.
++  const createRecipientsRequest: TCreateEnvelopeRecipientsRequest = {
++    envelopeId: createResponse.id,
++    data: [
++      {
++        email: recipientEmail,
++        name: 'Template Test Signer',
++        role: RecipientRole.SIGNER,
++        accessAuth: [],
++        actionAuth: [],
++      },
++    ],
++  };
++
++  const recipientsRes = await fetch(`${V2_API_BASE_URL}/envelope/recipient/create-many`, {
++    method: 'POST',
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json',
++    },
++    body: JSON.stringify(createRecipientsRequest),
++  });
++
++  expect(recipientsRes.ok).toBeTruthy();
++  const recipientsResponse = await recipientsRes.json();
++  const recipients = recipientsResponse.data;
++
++  // 3. Get envelope to find the envelope item ID.
++  const getRes = await fetch(`${V2_API_BASE_URL}/envelope/${createResponse.id}`, {
++    headers: { Authorization: `Bearer ${token}` },
++  });
++
++  const envelope = (await getRes.json()) as TGetEnvelopeResponse;
++  const envelopeItem = envelope.envelopeItems[0];
++
++  // 4. Create a SIGNATURE field for the recipient.
++  const createFieldsRequest = {
++    envelopeId: createResponse.id,
++    data: [
++      {
++        recipientId: recipients[0].id,
++        envelopeItemId: envelopeItem.id,
++        type: FieldType.SIGNATURE,
++        page: 1,
++        positionX: 100,
++        positionY: 100,
++        width: 50,
++        height: 50,
++      },
++    ],
++  };
++
++  const fieldsRes = await fetch(`${V2_API_BASE_URL}/envelope/field/create-many`, {
++    method: 'POST',
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json',
++    },
++    body: JSON.stringify(createFieldsRequest),
++  });
++
++  expect(fieldsRes.ok).toBeTruthy();
++
++  return {
++    user,
++    team,
++    envelopeId: createResponse.id,
++    recipientEmail,
++    title: payload.title,
++  };
++};
++
++test.describe('document editor', () => {
++  test('save document as template from editor sidebar', async ({ page }) => {
++    const surface = await openDocumentEnvelopeEditor(page);
++    const templateIdsBefore = await templateIdsFor(surface.userId, surface.teamId);
++
++    // Add the current user as a recipient via the UI.
++    await clickAddMyselfButton(surface.root);
++    await expect(getRecipientEmailInputs(surface.root).first()).toHaveValue(surface.userEmail);
++
++    // Navigate to the add fields step and place a signature field.
++    await clickEnvelopeEditorStep(surface.root, 'addFields');
++    await expect(surface.root.locator('.konva-container canvas').first()).toBeVisible();
++    await placeFieldOnPdf(surface.root, 'Signature', { x: 120, y: 140 });
++
++    // Navigate back to the upload step so the sidebar actions are available.
++    await clickEnvelopeEditorStep(surface.root, 'upload');
++
++    // Click the "Save as Template" sidebar action.
++    await saveAsTemplateAction(page).click();
++
++    // The save as template dialog should appear.
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    // Both checkboxes should be checked by default.
++    await expect(copyOptions(page).recipients).toBeChecked();
++    await expect(copyOptions(page).fields).toBeChecked();
++
++    // Click "Save as Template".
++    await clickCreateTemplate(page);
++
++    // Assert toast appears.
++    await expectTemplateCreatedConfirmation(page);
++
++    // The page should have navigated to the new template's edit page.
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    // Identify exactly the template created by this action and link it to the edit URL.
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      surface.userId,
++      surface.teamId,
++      templateIdsBefore,
++    );
++
++    // CRITICAL: Verify the secondaryId uses the template_ prefix, not document_.
++    // This confirms incrementTemplateId was called, not incrementDocumentId.
++    expect(createdTemplate!.secondaryId).toMatch(/^template_\d+$/);
++    expect(createdTemplate!.type).toBe(EnvelopeType.TEMPLATE);
++
++    // Verify recipients were included.
++    expect(createdTemplate!.recipients.length).toBe(1);
++    expect(createdTemplate!.recipients[0].email).toBe(surface.userEmail);
++
++    // Verify fields were included.
++    expect(createdTemplate!.recipients[0].fields.length).toBe(1);
++    expect(createdTemplate!.recipients[0].fields[0].type).toBe(FieldType.SIGNATURE);
++  });
++
++  test('save document as template without recipients', async ({ page }) => {
++    const { user, team, envelopeId } = await createDocumentWithRecipientAndField();
++    const templateIdsBefore = await templateIdsFor(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${envelopeId}/edit`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++
++    // Click the "Save as Template" sidebar action.
++    await saveAsTemplateAction(page).click();
++
++    // The dialog should appear.
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    // Uncheck "Include Recipients" - "Include Fields" should auto-disable.
++    await copyOptions(page).recipients.click();
++    await expect(copyOptions(page).recipients).not.toBeChecked();
++    await expect(copyOptions(page).fields).not.toBeChecked();
++    await expect(copyOptions(page).fields).toBeDisabled();
++
++    // Click "Save as Template".
++    await clickCreateTemplate(page);
++
++    // Assert toast appears.
++    await expectTemplateCreatedConfirmation(page);
++
++    // The page should have navigated to the new template's edit page.
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      user.id,
++      team.id,
++      templateIdsBefore,
++    );
++
++    // CRITICAL: Verify the secondaryId uses the template_ prefix.
++    expect(createdTemplate!.secondaryId).toMatch(/^template_\d+$/);
++
++    // Verify no recipients were included.
++    expect(createdTemplate!.recipients.length).toBe(0);
++  });
++
++  test('save document as template without fields but with recipients', async ({ page }) => {
++    const { user, team, envelopeId, recipientEmail } =
++      await createDocumentWithRecipientAndField();
++    const templateIdsBefore = await templateIdsFor(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${envelopeId}/edit`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++
++    // Click the "Save as Template" sidebar action.
++    await saveAsTemplateAction(page).click();
++
++    // The dialog should appear.
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    // Uncheck "Include Fields" but keep "Include Recipients".
++    await copyOptions(page).fields.click();
++    await expect(copyOptions(page).recipients).toBeChecked();
++    await expect(copyOptions(page).fields).not.toBeChecked();
++
++    // Click "Save as Template".
++    await clickCreateTemplate(page);
++
++    // Assert toast appears.
++    await expectTemplateCreatedConfirmation(page);
++
++    // The page should have navigated to the new template's edit page.
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      user.id,
++      team.id,
++      templateIdsBefore,
++    );
++
++    // CRITICAL: Verify the secondaryId uses the template_ prefix.
++    expect(createdTemplate!.secondaryId).toMatch(/^template_\d+$/);
++
++    // Verify recipients were included.
++    expect(createdTemplate!.recipients.length).toBe(1);
++    expect(createdTemplate!.recipients[0].email).toBe(recipientEmail);
++
++    // Verify no fields were included.
++    expect(createdTemplate!.recipients[0].fields.length).toBe(0);
++  });
++});
++
++test.describe('documents table', () => {
++  test('save as template from document row dropdown', async ({ page }) => {
++    const { user, team, envelopeId, title } = await createDocumentWithRecipientAndField();
++    const templateIdsBefore = await templateIdsFor(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents`,
++    });
++
++    // Wait for the documents table to load.
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++
++    // Click the actions dropdown for the document row.
++    const documentRow = page.getByRole('row', { name: new RegExp(title) });
++    await expect(documentRow).toBeVisible();
++    // Select the semantic action from whichever document menu exposes it.
++    await clickSaveAsTemplateMenuItem(page, documentRow);
++
++    // The dialog should appear.
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    // Click "Save as Template".
++    await clickCreateTemplate(page);
++
++    // Assert toast appears.
++    await expectTemplateCreatedConfirmation(page);
++
++    // The page should have navigated to the new template's edit page.
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      user.id,
++      team.id,
++      templateIdsBefore,
++    );
++
++    // CRITICAL: Verify the secondaryId uses the template_ prefix.
++    expect(createdTemplate!.secondaryId).toMatch(/^template_\d+$/);
++    expect(createdTemplate!.type).toBe(EnvelopeType.TEMPLATE);
++
++    // Verify recipients and fields were included (defaults are both checked).
++    expect(createdTemplate!.recipients.length).toBe(1);
++    expect(createdTemplate!.recipients[0].fields.length).toBe(1);
++  });
++});
++
++test.describe('document index page', () => {
++  test('save as template from document page dropdown', async ({ page }) => {
++    const { user, team, envelopeId } = await createDocumentWithRecipientAndField();
++    const templateIdsBefore = await templateIdsFor(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${envelopeId}`,
++    });
++
++    // Wait for the document page to load.
++    await expect(page.getByRole('heading', { name: /E2E Save as Template/ })).toBeVisible();
++
++    // Click the more actions dropdown trigger.
++    // Select the semantic action without assuming an implementation-only test id.
++    await clickSaveAsTemplateMenuItem(page);
++
++    // The dialog should appear.
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    // Click "Save as Template".
++    await clickCreateTemplate(page);
++
++    // Assert toast appears.
++    await expectTemplateCreatedConfirmation(page);
++
++    // The page should have navigated to the new template's edit page.
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      user.id,
++      team.id,
++      templateIdsBefore,
++    );
++
++    // CRITICAL: Verify the secondaryId uses the template_ prefix.
++    expect(createdTemplate!.secondaryId).toMatch(/^template_\d+$/);
++    expect(createdTemplate!.type).toBe(EnvelopeType.TEMPLATE);
++  });
++});
++
++test.describe('legacy ID correctness', () => {
++  test('save as template uses template counter, not document counter', async ({ page }) => {
++    // Record the current counter values before the operation.
++    const [documentCounterBefore, templateCounterBefore] = await Promise.all([
++      prisma.counter.findUnique({ where: { id: 'document' } }),
++      prisma.counter.findUnique({ where: { id: 'template' } }),
++    ]);
++
++    const surface = await openDocumentEnvelopeEditor(page);
++    const templateIdsBefore = await templateIdsFor(surface.userId, surface.teamId);
++
++    // Click the "Save as Template" sidebar action.
++    await saveAsTemplateAction(page).click();
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    // Click "Save as Template".
++    await clickCreateTemplate(page);
++    await expectTemplateCreatedConfirmation(page);
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    // Record the counter values after the operation.
++    const [documentCounterAfter, templateCounterAfter] = await Promise.all([
++      prisma.counter.findUnique({ where: { id: 'document' } }),
++      prisma.counter.findUnique({ where: { id: 'template' } }),
++    ]);
++
++    // The template counter MUST have incremented (at least once - could be more due to
++    // the seedBlankDocument call in openDocumentEnvelopeEditor seeding other templates).
++    expect(templateCounterAfter!.value).toBeGreaterThan(templateCounterBefore!.value);
++
++    // Verify the exact newly-created template uses the current template counter.
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      surface.userId,
++      surface.teamId,
++      templateIdsBefore,
++    );
++    expect(createdTemplate!.secondaryId).toBe(`template_${templateCounterAfter!.value}`);
++    expect(createdTemplate!.secondaryId).not.toMatch(/^document_/);
++  });
++});
++
++const titleInputInDialog = (page: Page) =>
++  saveAsTemplateDialog(page).getByRole('textbox').first();
++
++// The destination may be a visible list or an expandable picker.
++const selectTemplateFolder = async (page: Page, name: string, excluded: string) => {
++  const dialog = saveAsTemplateDialog(page);
++  const native = dialog.locator('select:visible');
++  const choices = (label: string) => dialog.getByRole('button', { name: label, exact: true })
++    .or(dialog.getByRole('radio', { name: label, exact: true }))
++    .or(page.getByRole('option', { name: label, exact: true }))
++    .or(page.getByRole('menuitem', { name: label, exact: true }))
++    .or(page.getByRole('treeitem', { name: label, exact: true }));
++  await expect(async () => {
++    if (await native.count()) {
++      await expect(native.locator('option').filter({ hasText: excluded })).toHaveCount(0);
++      await native.selectOption({ label: name });
++      return;
++    }
++    if (!(await choices(name).count())) {
++      const opener = dialog.getByRole('combobox').or(dialog.getByRole('button', { name: /folder|destination/i }));
++      await opener.click({ timeout: 1000 });
++    }
++    await expect(choices(name)).toBeVisible({ timeout: 1500 });
++    await expect(choices(excluded)).toHaveCount(0);
++    await choices(name).click();
++  }).toPass({ timeout: 10000 });
++};
++
++const attachmentsOptionInDialog = (page: Page) =>
++  saveAsTemplateDialog(page).getByRole('checkbox', { name: /attachments/i });
++
++test.describe('hardened dialog configuration: title, folder, and attachments', () => {
++  test('save document as template with custom title, destination template folder, and attachments included', async ({
++    page,
++  }) => {
++    const { user, team, envelopeId, title } = await createDocumentWithRecipientAndField();
++
++    await prisma.envelopeAttachment.createMany({
++      data: [
++        {
++          envelopeId,
++          type: 'link',
++          label: 'Terms PDF',
++          data: 'https://example.com/terms',
++        },
++        {
++          envelopeId,
++          type: 'link',
++          label: 'Pricing Sheet',
++          data: 'https://example.com/pricing',
++        },
++      ],
++    });
++
++    const templateFolder = await seedBlankFolder(user, team.id, {
++      createFolderOptions: {
++        name: `Sales Templates ${Date.now()}`,
++        type: FolderType.TEMPLATE,
++      },
++    });
++    // Also create a document folder to confirm only template folders are offered.
++    const documentFolder = await seedBlankFolder(user, team.id, {
++      createFolderOptions: {
++        name: `Docs Only Folder ${Date.now()}`,
++        type: FolderType.DOCUMENT,
++      },
++    });
++
++    const templateIdsBefore = await templateIdsFor(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${envelopeId}`,
++    });
++
++    await expect(page.getByRole('heading', { name: title })).toBeVisible();
++    await clickSaveAsTemplateMenuItem(page);
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    // Title input is prefilled with `<document title> (copy)`.
++    const titleInput = titleInputInDialog(page);
++    await expect(titleInput).toHaveValue(`${title} (copy)`);
++
++    // Blank/whitespace-only title must not create a template.
++    await titleInput.fill('   ');
++    const submitBtn = templateSubmitButton(page);
++    const isDisabled = await submitBtn.isDisabled();
++    if (!isDisabled) {
++      await submitBtn.click();
++      await expect(saveAsTemplateDialog(page)).toBeVisible();
++    } else {
++      await expect(submitBtn).toBeDisabled();
++    }
++
++    const customTitle = `Custom Master Agreement ${Date.now()}`;
++    await titleInput.fill(`  ${customTitle}  `);
++
++    // Attachments checkbox defaults to checked.
++    const attachmentsCheckbox = attachmentsOptionInDialog(page);
++    await expect(attachmentsCheckbox).toBeChecked();
++
++    // Choose the accessible template folder. A document folder must not be offered.
++    await selectTemplateFolder(page, templateFolder.name, documentFolder.name);
++
++    await clickCreateTemplate(page);
++    await expectTemplateCreatedConfirmation(page);
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      user.id,
++      team.id,
++      templateIdsBefore,
++    );
++
++    expect(createdTemplate.title).toBe(customTitle);
++    expect(createdTemplate.folderId).toBe(templateFolder.id);
++
++    const copiedAttachments = await prisma.envelopeAttachment.findMany({
++      where: { envelopeId: createdTemplate.id },
++      orderBy: { label: 'asc' },
++    });
++    expect(copiedAttachments).toHaveLength(2);
++    expect(copiedAttachments.map((a) => ({ label: a.label, data: a.data }))).toEqual([
++      { label: 'Pricing Sheet', data: 'https://example.com/pricing' },
++      { label: 'Terms PDF', data: 'https://example.com/terms' },
++    ]);
++  });
++
++  test('save document as template excluding attachments while keeping recipients and keeping attachments independent of recipients', async ({
++    page,
++  }) => {
++    const { user, team, envelopeId, title } = await createDocumentWithRecipientAndField();
++
++    await prisma.envelopeAttachment.create({
++      data: {
++        envelopeId,
++        type: 'link',
++        label: 'Excluded Attachment',
++        data: 'https://example.com/excluded',
++      },
++    });
++
++    const templateIdsBefore = await templateIdsFor(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${envelopeId}`,
++    });
++
++    await expect(page.getByRole('heading', { name: title })).toBeVisible();
++    await clickSaveAsTemplateMenuItem(page);
++    await expect(saveAsTemplateDialog(page)).toBeVisible();
++
++    const { recipients, fields } = copyOptions(page);
++    const attachments = attachmentsOptionInDialog(page);
++
++    // Unchecking recipients disables fields, but attachments stays enabled and checked.
++    await recipients.click();
++    await expect(recipients).not.toBeChecked();
++    await expect(fields).not.toBeChecked();
++    await expect(fields).toBeDisabled();
++    await expect(attachments).toBeEnabled();
++    await expect(attachments).toBeChecked();
++
++    // Re-enable recipients, then uncheck attachments.
++    await recipients.click();
++    await expect(recipients).toBeChecked();
++    await attachments.click();
++    await expect(attachments).not.toBeChecked();
++
++    await clickCreateTemplate(page);
++    await expectTemplateCreatedConfirmation(page);
++    await expect(page).toHaveURL(TEMPLATE_EDIT_URL);
++
++    const createdTemplate = await createdTemplateFromNavigation(
++      page,
++      user.id,
++      team.id,
++      templateIdsBefore,
++    );
++
++    expect(createdTemplate.folderId).toBeNull();
++    expect(createdTemplate.recipients).toHaveLength(1);
++
++    const copiedAttachments = await prisma.envelopeAttachment.findMany({
++      where: { envelopeId: createdTemplate.id },
++    });
++    expect(copiedAttachments).toHaveLength(0);
++  });
++});
++
++test.describe('public v2 REST API save-as-template', () => {
++  test('POST /api/v2-beta/envelope/save-as-template supports custom title, folder, copy flags, and server-side recipient/field invariant', async ({
++    request,
++  }) => {
++    const { user, team, envelopeId, title } = await createDocumentWithRecipientAndField();
++    const { token } = await createApiToken({
++      userId: user.id,
++      teamId: team.id,
++      tokenName: `api-save-template-${Date.now()}`,
++      expiresIn: null,
++    });
++
++    await prisma.envelopeAttachment.create({
++      data: {
++        envelopeId,
++        type: 'link',
++        label: 'API Reference Doc',
++        data: 'https://example.com/api-ref',
++      },
++    });
++
++    const templateFolder = await seedBlankFolder(user, team.id, {
++      createFolderOptions: {
++        name: `API Target Folder ${Date.now()}`,
++        type: FolderType.TEMPLATE,
++      },
++    });
++
++    // 1. Defaults: copies recipients, fields, attachments, uses `<title> (copy)`, root folder.
++    const defaultRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: { envelopeId },
++    });
++    expect(defaultRes.status()).toBe(200);
++    const defaultBody = (await defaultRes.json()) as { id: string };
++    expect(defaultBody.id).toBeTruthy();
++
++    const defaultTemplate = await prisma.envelope.findUnique({
++      where: { id: defaultBody.id },
++      include: {
++        recipients: { include: { fields: true } },
++        envelopeAttachments: true,
++      },
++    });
++    expect(defaultTemplate).not.toBeNull();
++    expect(defaultTemplate!.type).toBe(EnvelopeType.TEMPLATE);
++    expect(defaultTemplate!.title).toBe(`${title} (copy)`);
++    expect(defaultTemplate!.folderId).toBeNull();
++    expect(defaultTemplate!.recipients).toHaveLength(1);
++    expect(defaultTemplate!.recipients[0].fields).toHaveLength(1);
++    expect(defaultTemplate!.envelopeAttachments).toHaveLength(1);
++    expect(defaultTemplate!.envelopeAttachments[0].label).toBe('API Reference Doc');
++
++    // 2. Custom title, folderId, includeRecipients=false with includeFields=true (must drop fields),
++    //    and includeAttachments=true (must preserve attachments).
++    const customTitle = `API Saved Template ${Date.now()}`;
++    const customRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: {
++        envelopeId,
++        title: `  ${customTitle}  `,
++        folderId: templateFolder.id,
++        includeRecipients: false,
++        includeFields: true,
++        includeAttachments: true,
++      },
++    });
++    expect(customRes.status()).toBe(200);
++    const customBody = (await customRes.json()) as { id: string };
++
++    const customTemplate = await prisma.envelope.findUnique({
++      where: { id: customBody.id },
++      include: {
++        recipients: { include: { fields: true } },
++        fields: true,
++        envelopeAttachments: true,
++      },
++    });
++    expect(customTemplate).not.toBeNull();
++    expect(customTemplate!.title).toBe(customTitle);
++    expect(customTemplate!.folderId).toBe(templateFolder.id);
++    expect(customTemplate!.recipients).toHaveLength(0);
++    expect(customTemplate!.fields).toHaveLength(0);
++    expect(customTemplate!.envelopeAttachments).toHaveLength(1);
++
++    // 3. Explicit includeAttachments=false omits attachments.
++    const noAttachmentsRes = await request.post(`${WEBAPP_BASE_URL}/api/v2/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: {
++        envelopeId,
++        includeAttachments: false,
++      },
++    });
++    expect(noAttachmentsRes.status()).toBe(200);
++    const noAttachmentsBody = (await noAttachmentsRes.json()) as { id: string };
++    const noAttachmentsCount = await prisma.envelopeAttachment.count({
++      where: { envelopeId: noAttachmentsBody.id },
++    });
++    expect(noAttachmentsCount).toBe(0);
++  });
++
++  test('POST /api/v2-beta/envelope/save-as-template enforces auth, envelope type, title, and folder authorization', async ({
++    request,
++  }) => {
++    const { user: userA, team: teamA, envelopeId: docAId } = await createDocumentWithRecipientAndField();
++    const { token: tokenA } = await createApiToken({
++      userId: userA.id,
++      teamId: teamA.id,
++      tokenName: `api-auth-a-${Date.now()}`,
++      expiresIn: null,
++    });
++
++    const { user: userB, team: teamB } = await seedUser();
++    const { token: tokenB } = await createApiToken({
++      userId: userB.id,
++      teamId: teamB.id,
++      tokenName: `api-auth-b-${Date.now()}`,
++      expiresIn: null,
++    });
++
++    // Unauthenticated request -> 401
++    const unauthRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      data: { envelopeId: docAId },
++    });
++    expect(unauthRes.status()).toBe(401);
++
++    // Cross-team source document -> 404
++    const crossTeamRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${tokenB}` },
++      data: { envelopeId: docAId },
++    });
++    expect(crossTeamRes.status()).toBe(404);
++
++    // Saving a template envelope as a template -> 400
++    const existingTemplate = await seedBlankTemplate(userA, teamA.id);
++    const templateSourceRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${tokenA}` },
++      data: { envelopeId: existingTemplate.id },
++    });
++    expect(templateSourceRes.status()).toBe(400);
++
++    // Whitespace-only title -> 400
++    const blankTitleRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${tokenA}` },
++      data: { envelopeId: docAId, title: '    ' },
++    });
++    expect(blankTitleRes.status()).toBe(400);
++
++    // Wrong folder type (DOCUMENT instead of TEMPLATE) -> 404
++    const docFolderA = await seedBlankFolder(userA, teamA.id, {
++      createFolderOptions: {
++        name: `Doc Folder ${Date.now()}`,
++        type: FolderType.DOCUMENT,
++      },
++    });
++    const wrongFolderTypeRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${tokenA}` },
++      data: { envelopeId: docAId, folderId: docFolderA.id },
++    });
++    expect(wrongFolderTypeRes.status()).toBe(404);
++
++    // Cross-team template folder -> 404
++    const templateFolderB = await seedBlankFolder(userB, teamB.id, {
++      createFolderOptions: {
++        name: `Team B Template Folder ${Date.now()}`,
++        type: FolderType.TEMPLATE,
++      },
++    });
++    const crossTeamFolderRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${tokenA}` },
++      data: { envelopeId: docAId, folderId: templateFolderB.id },
++    });
++    expect(crossTeamFolderRes.status()).toBe(404);
++
++    // Role-restricted (ADMIN-only) template folder rejected for MANAGER -> 404
++    const manager = await seedTeamMember({
++      teamId: teamA.id,
++      role: TeamMemberRole.MANAGER,
++    });
++    const { token: managerToken } = await createApiToken({
++      userId: manager.id,
++      teamId: teamA.id,
++      tokenName: `api-manager-${Date.now()}`,
++      expiresIn: null,
++    });
++    const adminOnlyTemplateFolder = await seedBlankFolder(userA, teamA.id, {
++      createFolderOptions: {
++        name: `Admin Only Folder ${Date.now()}`,
++        type: FolderType.TEMPLATE,
++        visibility: DocumentVisibility.ADMIN,
++      },
++    });
++    const restrictedFolderRes = await request.post(`${V2_API_BASE_URL}/envelope/save-as-template`, {
++      headers: { Authorization: `Bearer ${managerToken}` },
++      data: { envelopeId: docAId, folderId: adminOnlyTemplateFolder.id },
++    });
++    expect(restrictedFolderRes.status()).toBe(404);
++  });
++});
++

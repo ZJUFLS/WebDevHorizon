@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-044",
+  "ordinal": 44,
+  "instance_id": "frangoteam_FUXA_v1.3.3_t6",
+  "source_task_key": "t-e8220a685581c5851549",
+  "repository": "frangoteam/FUXA",
+  "upstream_url": "https://github.com/frangoteam/FUXA",
+  "upstream_license": "MIT",
+  "base_commit": "096ff9d1bfbac214eee0b9559c82e72ad24f876e",
+  "release_tag": "v1.3.3",
+  "release_date": "2026-06-21",
+  "release_url": "https://github.com/frangoteam/FUXA/releases/tag/v1.3.3",
+  "pr_urls": [
+    "https://github.com/frangoteam/FUXA/pull/2386"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Configuration & operations",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 506,
+  "reference_patch_files_nontest": 23,
+  "reference_patch_lines_nontest": 359,
+  "target_check_count": 12,
+  "regression_check_count": 4,
+  "log_parser": "tap",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

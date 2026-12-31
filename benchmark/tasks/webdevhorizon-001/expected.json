@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_reports_errors_traces_and_client_session_replays_PRVerify",
+    "test_C2_initializes_server_error_monitoring_with_tracing_PRVerify",
+    "test_C3_client_reads_monitoring_settings_from_environment_PRVerify",
+    "test_C4_server_prefers_private_settings_and_falls_back_to_public_PRVerify",
+    "test_C5_without_dsn_nothing_is_reported_and_hooks_still_work_PRVerify",
+    "test_C6_client_reports_only_unexpected_errors_and_returns_event_id_PRVerify",
+    "test_C7_server_reports_only_unexpected_errors_and_returns_event_id_PRVerify",
+    "test_C8_server_reports_identify_user_by_id_only_and_tag_org_PRVerify",
+    "test_C9_client_sends_trace_headers_only_to_the_api_PRVerify",
+    "test_C10_api_preflight_allows_trace_headers_from_the_frontend_PRVerify"
+  ],
+  "instance_id": "t-8fcc2b9464b5c56fdc27",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_get_request_info_with_forwarded_for_PRVerify",
+    "test_get_request_info_none_request_PRVerify",
+    "test_logout_PRVerify"
+  ],
+  "scoped_test_files": [
+    "backend/common/tests/test_error_monitoring.py"
+  ]
+}

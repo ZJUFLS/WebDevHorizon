@@ -1,0 +1,1165 @@
+diff --git a/apps/web/core/components/pages/teams/team/team-members-views/user-team-card/index.spec.tsx b/apps/web/core/components/pages/teams/team/team-members-views/user-team-card/index.spec.tsx
+new file mode 100644
+index 0000000..cdefa0b
+--- /dev/null
++++ b/apps/web/core/components/pages/teams/team/team-members-views/user-team-card/index.spec.tsx
+@@ -0,0 +1,1159 @@
++const mockCookieStore: Record<string, string> = {};
++
++jest.mock('next/server', () => {
++	class MockNextResponse {
++		status: number;
++		headers: Map<string, string>;
++		private _body: unknown;
++
++		constructor(body?: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			this._body = body;
++			this.status = init?.status ?? 200;
++			this.headers = new Map(Object.entries(init?.headers || {}));
++		}
++
++		async json() {
++			return this._body;
++		}
++
++		async text() {
++			return typeof this._body === 'string' ? this._body : JSON.stringify(this._body);
++		}
++
++		static json(data: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			return new MockNextResponse(data, init);
++		}
++	}
++
++	return {
++		NextResponse: MockNextResponse,
++		NextRequest: class MockNextRequest {}
++	};
++});
++
++jest.mock('cookies-next', () => ({
++	getCookie: jest.fn((name: string) => {
++		if (name.includes('totalChunks')) return undefined;
++		return mockCookieStore[name];
++	}),
++	setCookie: jest.fn((name: string, value: unknown) => {
++		mockCookieStore[name] = value === undefined || value === null ? '' : String(value);
++	}),
++	deleteCookie: jest.fn((name: string) => {
++		delete mockCookieStore[name];
++	})
++}));
++
++import '@testing-library/jest-dom';
++import React from 'react';
++import { createStore, Provider as JotaiProvider } from 'jotai';
++import { fireEvent, render, screen, waitFor, cleanup, within } from '@testing-library/react';
++
++import { activeTeamState, dailyPlanViewHeaderTabs, userDetailAccordion } from '@/core/stores';
++import { useDailyPlan } from '@/core/hooks';
++import { UserTeamCard } from './index';
++
++// ---------------------------------------------------------------------------
++// Module-level mock variables (`mock` prefix keeps them visible to hoisted
++// jest.mock factories while keeping the heavy app graph out of jsdom).
++// ---------------------------------------------------------------------------
++var mockUser: any = null;
++var mockProfile: any = null;
++var mockProfileDailyPlans: any = null;
++var mockFuturePlans: any = null;
++
++jest.mock('next-intl', () => ({
++	useTranslations: () => (key: string) => {
++		const labels: Record<string, string> = {
++			'common.ASSIGNED': 'Assigned',
++			'common.UNASSIGNED': 'Unassigned',
++			'common.DAILYPLAN': 'Planned',
++			'common.WORKED': 'Worked',
++			'common.FILTER': 'Filter',
++			'common.ADD_TIME': 'Add time',
++			'common.ASSIGN_TASK': 'Assign task',
++			'common.LAST_24_HOURS': 'Last 24 hours',
++			'common.NOW': 'Now',
++			'common.TOTAL_TIME': 'Total time',
++			'common.TOTAL_WORK': 'Total work',
++			'common.LOADING': 'Loading',
++			'common.DELETE': 'Delete',
++			'common.CANCEL': 'Cancel',
++			'common.PEOPLE': 'people',
++			'common.plan.DELETE_THIS_PLAN': 'Delete this plan',
++			'pages.taskDetails.TOTAL_TIME': 'Total time',
++			'task.tabFilter.ASSIGNED_DESCRIPTION': 'Assigned tasks',
++			'task.tabFilter.UNASSIGNED_DESCRIPTION': 'Unassigned tasks',
++			'task.tabFilter.DAILYPLAN_DESCRIPTION': 'Planned tasks',
++			'task.tabFilter.WORKED_DESCRIPTION': 'Worked tasks',
++			'task.tabFilter.TODAY_TASKS': 'Today Tasks',
++			'task.tabFilter.FUTURE_TASKS': 'Future Tasks',
++			'task.tabFilter.PAST_TASKS': 'Past Tasks',
++			'task.tabFilter.ALL_TASKS': 'All Tasks',
++			'task.tabFilter.OUTSTANDING': 'Outstanding',
++			'task.tabFilter.NO_TASK_USER_ASSIGNED': 'No task user assigned'
++		};
++		return labels[key] ?? key;
++	}
++}));
++
++jest.mock('next/navigation', () => ({
++	usePathname: () => '/team/team-1'
++}));
++
++jest.mock('next/link', () => {
++	const React = require('react');
++	return ({ children, href, ...props }: any) => (
++		<a href={String(href)} {...props}>
++			{children}
++		</a>
++	);
++});
++
++jest.mock('@heroicons/react/20/solid', () => ({
++	ChevronDoubleDownIcon: (props: any) => <span data-testid="chevron-icon" {...props} />
++}));
++
++jest.mock('@radix-ui/react-icons', () => ({
++	ClockIcon: (props: any) => <span data-testid="clock-icon" {...props} />,
++	ReloadIcon: (props: any) => <span data-testid="reload-icon" {...props} />,
++	StarIcon: (props: any) => <span data-testid="star-icon" {...props} />
++}));
++
++jest.mock('lucide-react', () => ({
++	CalendarArrowDown: (props: any) => <span data-testid="calendar-arrow-down-icon" {...props} />,
++	Loader: (props: any) => <span data-testid="loader-icon" {...props} />,
++	UserPlusIcon: (props: any) => <span data-testid="user-plus-icon" {...props} />
++}));
++
++jest.mock('assets/svg', () => ({
++	SearchNormalIcon: (props: any) => <span data-testid="search-icon" {...props} />,
++	SettingFilterIcon: (props: any) => <span data-testid="setting-filter-icon" {...props} />,
++	SixSquareGridIcon: (props: any) => <span data-testid="six-square-icon" {...props} />,
++	ThreeCircleOutlineVerticalIcon: (props: any) => <span data-testid="menu-icon" {...props} />
++}));
++
++jest.mock('@/core/components/svgs/expand', () => ({
++	CollapseUpIcon: (props: any) => <span data-testid="collapse-icon" {...props} />,
++	ExpandIcon: (props: any) => <span data-testid="expand-icon" {...props} />
++}));
++
++jest.mock('@/core/components/icons', () => ({
++	IconsCalendarMonthOutline: (props: any) => <span data-testid="calendar-icon" {...props} />
++}));
++
++jest.mock('@/core/components', () => ({
++	AlertPopup: ({ buttonOpen, children }: any) => (
++		<div>
++			{buttonOpen}
++			{children}
++		</div>
++	),
++	Button: ({ children, loading, ...props }: any) => (
++		<button type="button" {...props}>
++			{loading ? 'Loading ' : null}
++			{children}
++		</button>
++	),
++	Container: ({ children }: any) => <div>{children}</div>,
++	Divider: () => <hr />,
++	SpinnerLoader: () => <span>Loading</span>,
++	Text: ({ children }: any) => <span>{children}</span>
++}));
++
++jest.mock('@/core/components/duplicated-components/_button', () => ({
++	Button: ({ children, loading, ...props }: any) => (
++		<button type="button" {...props}>
++			{loading ? 'Loading ' : null}
++			{children}
++		</button>
++	)
++}));
++
++jest.mock('@/core/components/duplicated-components/_input', () => ({
++	InputField: (props: any) => <input {...props} />
++}));
++
++jest.mock('@/core/components/duplicated-components/separator', () => ({
++	HorizontalSeparator: () => <hr />,
++	VerticalSeparator: () => <span data-testid="vertical-separator" />
++}));
++
++jest.mock('@/core/components/duplicated-components/tooltip', () => ({
++	Tooltip: ({ children }: any) => <>{children}</>
++}));
++
++jest.mock('@/core/components/common/ever-card', () => ({
++	EverCard: ({ children }: any) => <section>{children}</section>
++}));
++
++jest.mock('@/core/components/common/select', () => ({
++	Select: ({ children }: any) => <div>{children}</div>,
++	SelectContent: ({ children }: any) => <div>{children}</div>,
++	SelectItem: ({ children }: any) => <div>{children}</div>,
++	SelectTrigger: ({ children }: any) => <button type="button">{children}</button>,
++	SelectValue: ({ placeholder }: any) => <span>{placeholder}</span>
++}));
++
++jest.mock('@/core/components/common/accordion', () => ({
++	Accordion: ({ children }: any) => <div>{children}</div>,
++	AccordionContent: ({ children }: any) => <div>{children}</div>,
++	AccordionItem: ({ children }: any) => <div>{children}</div>,
++	AccordionTrigger: ({ children }: any) => <button type="button">{children}</button>
++}));
++
++jest.mock('@hello-pangea/dnd', () => ({
++	DragDropContext: ({ children }: any) => <div>{children}</div>,
++	Droppable: ({ children }: any) =>
++		children({ innerRef: jest.fn(), droppableProps: {}, placeholder: null }, { isDraggingOver: false }),
++	Draggable: ({ children }: any) =>
++		children({ innerRef: jest.fn(), draggableProps: { style: {} }, dragHandleProps: {} }, {})
++}));
++
++jest.mock('@/core/stores', () => {
++	const { atom } = jest.requireActual('jotai');
++	return {
++		activeTaskStatisticsState: atom<any>({ total: { duration: 0 } }),
++		activeTeamManagersState: atom<any[]>([]),
++		activeTeamState: atom<any>(null),
++		activeTeamTaskId: atom<any>({ id: '' }),
++		activeTeamTaskState: atom<any>(null),
++		dailyPlanViewHeaderTabs: atom<any>('CARDS'),
++		timeLogsDailyReportState: atom<any[]>([]),
++		timerSecondsState: atom<number>(0),
++		timerStatusState: atom<any>(null),
++		userDetailAccordion: atom<string>('')
++	};
++});
++
++jest.mock('@/core/stores/common/full-width', () => {
++	const { atom } = jest.requireActual('jotai');
++	return { fullWidthState: atom<boolean>(true) };
++});
++
++jest.mock('@/core/stores/timer/activity-type', () => {
++	const { atom } = jest.requireActual('jotai');
++	return { activityTypeState: atom<any>({}) };
++});
++
++jest.mock('@/core/hooks', () => {
++	const actual = jest.requireActual('@/core/hooks/common/use-local-storage-state');
++	return {
++		useCanSeeActivityScreen: () => true,
++		useCollaborative: () => ({
++			collaborativeSelect: false,
++			onUserSelect: jest.fn(),
++			user_selected: () => false
++		}),
++		useDailyPlan: jest.fn(),
++		useLiveTimerStatus: () => ({ time: { h: 0, m: 0 }, timerStatus: null }),
++		useLocalStorageState: actual.useLocalStorageState,
++		useModal: () => ({
++			closeModal: jest.fn(),
++			isOpen: false,
++			openModal: jest.fn()
++		}),
++		useOutsideClick: () => ({
++			ignoreElementRef: { current: null },
++			targetEl: { current: null }
++		}),
++		useTaskStatistics: () => ({
++			activeTaskDailyStat: { duration: 0 },
++			activeTaskTotalStat: { duration: 0 },
++			addSeconds: 0,
++			getEstimation: () => 0
++		}),
++		useTeamMemberCard: (member: any) => ({
++			assignTask: jest.fn(() => Promise.resolve()),
++			assignTaskLoading: false,
++			isAuthTeamManager: false,
++			isAuthUser: false,
++			isTeamCreator: false,
++			isTeamManager: false,
++			isTeamOwner: false,
++			makeMemberManager: jest.fn(),
++			member,
++			memberTask: null,
++			memberUnassignTasks: [],
++			memberUser: member?.employee?.user,
++			removeMemberFromTeam: jest.fn(),
++			unAssignTaskLoading: false,
++			unMakeMemberManager: jest.fn(),
++			unassignTask: jest.fn(() => Promise.resolve()),
++			updateOTeamLoading: false
++		}),
++		useTimer: () => ({ hasPlan: null }),
++		useTMCardTaskEdit: () => ({
++			editMode: false,
++			estimateEditMode: false,
++			loading: false,
++			setEditMode: jest.fn(),
++			setEstimateEditMode: jest.fn(),
++			taskEditIgnoreElement: { ignoreElementRef: { current: null }, targetEl: { current: null } },
++			updateTask: jest.fn(() => Promise.resolve())
++		}),
++		useUserProfilePage: () => mockProfile
++	};
++});
++
++jest.mock('@/core/hooks/queries/user-user.query', () => ({
++	useUserQuery: () => ({ data: mockUser })
++}));
++
++jest.mock('@/core/hooks/daily-plans/use-date-range', () => ({
++	useDateRange: () => ({ date: undefined, setDate: jest.fn() })
++}));
++
++jest.mock('@/core/constants/config/constants', () => {
++	const actual = jest.requireActual('@/core/constants/config/constants');
++	return {
++		...actual,
++		DAILY_PLAN_SUGGESTION_MODAL_DATE: 'daily-plan-suggestion-modal-date',
++		HAS_SEEN_DAILY_PLAN_SUGGESTION_MODAL: 'has-seen-daily-plan-suggestion-modal',
++		HAS_VISITED_OUTSTANDING_TASKS: 'has-visited-outstanding-tasks'
++	};
++});
++
++jest.mock('@/core/components/tasks/daily-plan', () => {
++	const countTasks = (plans?: any[]) => (plans ?? []).reduce((total, plan) => total + (plan.tasks?.length ?? 0), 0);
++	const Placeholder = ({ filter }: any) => <div>{filter}</div>;
++	return {
++		estimatedTotalTime: (data: any) => ({
++			totalTasks: Array.isArray(data) ? data.flatMap((plan: any) => plan.tasks ?? []).length : 0,
++			timesEstimated: 0
++		}),
++		getTotalTasks: countTasks,
++		Outstanding: Placeholder,
++		OutstandingAll: () => <div>Outstanding all</div>,
++		OutstandingFilterDate: () => <div>Outstanding date</div>,
++		PastTasks: () => <div>Past tasks</div>
++	};
++});
++
++jest.mock('@/core/components/tasks/daily-plan/future-tasks', () => ({
++	FutureTasks: ({ employeeId, user }: any) => {
++		const { useDailyPlan } = jest.requireMock('@/core/hooks');
++		const targetEmployeeId = employeeId ?? user?.employee?.id ?? user?.employeeId ?? '';
++		const { futurePlans } = useDailyPlan(targetEmployeeId);
++		return (
++			<div>
++				{(futurePlans ?? []).flatMap((plan: any) => plan.tasks ?? []).map((task: any) => (
++					<div key={task.id}>{task.title}</div>
++				))}
++			</div>
++		);
++	}
++}));
++
++jest.mock('@/core/components/tasks/daily-plan/views-header-tabs', () => ({
++	__esModule: true,
++	default: () => <div>Views</div>
++}));
++
++// Keep the production UserProfilePlans -> AllPlans selection/rendering path.
++// EmptyPlans is a non-target fallback shell, so it remains lightweight.
++jest.mock('@/core/components/daily-plan', () => {
++	const { AllPlans } = jest.requireActual('@/core/components/daily-plan/all-plans');
++	return {
++		AllPlans,
++		EmptyPlans: ({ planMode }: any) => <div>No plans {planMode}</div>
++	};
++});
++
++jest.mock('@/core/components/daily-plan/plan-header', () => ({
++	PlanHeader: () => <div>Plan header</div>
++}));
++
++jest.mock('@/core/components/tasks/task-issue', () => ({
++	TaskIssueStatus: () => <span data-testid="task-issue-status" />
++}));
++
++jest.mock('@/core/components/tasks/task-input', () => ({
++	TaskInput: () => <input aria-label="task input" />
++}));
++
++jest.mock('@/core/components/tasks/daily-plan/table-view', () => ({
++	__esModule: true,
++	default: () => <div>Table view not under test</div>
++}));
++
++jest.mock('@/core/components/optimized-components', () => ({
++	LazyActivityCalendar: () => <div>Activity calendar</div>,
++	LazyAddManualTimeModal: () => null,
++	LazyMenuKanbanCard: () => null,
++	LazyTaskAllStatusTypes: () => null,
++	LazyTaskCard: ({ task }: any) => {
++		const { TaskNameInfoDisplay } = jest.requireActual('@/core/components/tasks/task-displays');
++		return (
++			<div data-testid={`task-card-${task?.id}`}>
++				<TaskNameInfoDisplay task={task} />
++			</div>
++		);
++	},
++	LazyUserProfileTask: (props: any) => {
++		const { UserProfileTask } = jest.requireActual('@/core/components/pages/profile/user-profile-tasks');
++		return (
++			<div data-testid="card-task-screen">
++				<nav data-testid="card-task-tabs">
++					{props.tabFiltered.tabs.map((item: any) => (
++						<button key={item.tab} type="button" onClick={() => props.tabFiltered.setTab(item.tab)}>
++							{item.name} {item.count}
++						</button>
++					))}
++				</nav>
++				<UserProfileTask {...props} />
++			</div>
++		);
++	},
++	LazyUserTeamActivity: () => null
++}));
++
++jest.mock('@/core/components/pages/profile/apps', () => ({ AppsTab: () => <div>Apps</div> }));
++jest.mock('@/core/components/pages/profile/visited-sites', () => ({ VisitedSitesTab: () => <div>Visited</div> }));
++jest.mock('@/core/components/pages/profile/screenshots/screenshoots', () => ({
++	ScreenshootTab: () => <div>Screenshots</div>
++}));
++jest.mock('@/app/[locale]/(main)/profile/[memberId]/page', () => ({}));
++
++jest.mock('./user-info', () => ({ UserInfo: () => <div>Member One</div> }));
++jest.mock('./user-team-card-menu', () => ({ UserTeamCardMenu: () => null }));
++jest.mock('./task-estimate', () => ({ TaskEstimateInfo: () => <div>Estimate</div> }));
++jest.mock('./task-info', () => ({ TaskInfo: () => <div>Current task</div> }));
++jest.mock('@/core/components/tasks/task-times', () => ({
++	TaskTimes: () => <div>Task times</div>,
++	TodayWorkedTime: () => <div>Today worked</div>
++}));
++
++// Defensive: type-only imports that could survive emit in isolatedModules mode.
++jest.mock('@/core/components/pages/profile/task-filters', () => ({ TaskFilter: () => null }));
++jest.mock('@/core/hooks/users', () => ({}));
++
++type Profile = {
++	activeUserTeamTask?: unknown;
++	assignTask: (task: unknown) => Promise<void>;
++	isAuthUser: boolean;
++	loadTaskStatsIObserverRef: { current: null };
++	member: { employeeId: string; employee: { id: string; userId: string; user: { id: string } } };
++	tasksGrouped: {
++		assignedTasks: any[];
++		planned: number;
++		unassignedTasks: any[];
++		workedTasks: any[];
++	};
++	userProfile: { id: string };
++	[key: string]: unknown;
++};
++
++const teamMember = {
++	id: 'member-1',
++	employeeId: 'emp-1',
++	employee: {
++		id: 'emp-1',
++		userId: 'user-1',
++		user: { id: 'user-1', firstName: 'Member', lastName: 'One' }
++	}
++};
++
++const makeTask = (id: string, title: string) => ({
++	id,
++	estimate: 0,
++	members: [{ id: 'emp-1', userId: 'user-1', user: { id: 'user-1', firstName: 'Member' } }],
++	number: id,
++	status: 'open',
++	taskNumber: id,
++	title
++});
++
++const assignedTask = makeTask('A-1', 'Assigned task');
++const dailyPlanTask = makeTask('P-1', 'Daily plan task');
++
++const makeProfile = (options: { assignedTasks?: any[]; planned?: number; workedTasks?: any[] } = {}): Profile => ({
++	activeUserTeamTask: null,
++	assignTask: jest.fn(() => Promise.resolve()),
++	isAuthUser: false,
++	loadTaskStatsIObserverRef: { current: null },
++	member: teamMember,
++	tasksGrouped: {
++		assignedTasks: options.assignedTasks ?? [assignedTask],
++		planned: options.planned ?? 0,
++		unassignedTasks: [],
++		workedTasks: options.workedTasks ?? []
++	},
++	userProfile: { id: 'user-1' }
++});
++
++const plansWithTasks = (task = dailyPlanTask) => ({
++	items: [{ id: 'plan-1', date: new Date().toISOString(), tasks: [task] }],
++	total: 1
++});
++
++function activeTeam() {
++	return {
++		id: 'team-1',
++		members: [teamMember],
++		name: 'Product Team',
++		shareProfileView: true
++	};
++}
++
++function renderExpandedCard(profile = makeProfile()) {
++	mockProfile = profile;
++	const store = createStore();
++	store.set(activeTeamState, activeTeam());
++	store.set(dailyPlanViewHeaderTabs, 'CARDS');
++	store.set(userDetailAccordion, 'user-1');
++
++	const view = render(
++		<JotaiProvider store={store}>
++			<UserTeamCard
++				currentExit={false}
++				draggable={false}
++				member={teamMember}
++				onDragEnd={jest.fn()}
++				onDragEnter={jest.fn()}
++				onDragOver={jest.fn()}
++				onDragStart={jest.fn()}
++			/>
++		</JotaiProvider>
++	);
++
++	const rerenderCard = (nextProfile = profile) => {
++		mockProfile = nextProfile;
++		view.rerender(
++			<JotaiProvider store={store}>
++				<UserTeamCard
++					currentExit={false}
++					draggable={false}
++					member={teamMember}
++					onDragEnd={jest.fn()}
++					onDragEnter={jest.fn()}
++					onDragOver={jest.fn()}
++					onDragStart={jest.fn()}
++				/>
++			</JotaiProvider>
++		);
++	};
++
++	return { rerenderCard, store, view };
++}
++
++const originalFetch = global.fetch;
++
++function makeFetchResponse(data: unknown, status = 200): Response {
++	return {
++		ok: status >= 200 && status < 300,
++		status,
++		statusText: status >= 400 ? 'Error' : 'OK',
++		json: async () => data,
++		text: async () => (typeof data === 'string' ? data : JSON.stringify(data))
++	} as unknown as Response;
++}
++
++function makeRequest(url: string, method = 'GET'): Request {
++	return {
++		url,
++		method,
++		headers: { get: () => null, has: () => false }
++	} as unknown as Request;
++}
++
++async function invokeRoute<T>(call: () => Promise<T>): Promise<T> {
++	try {
++		return await call();
++	} catch (err: any) {
++		if (err && typeof err.catch === 'function') {
++			err.catch(() => undefined);
++		}
++		throw err;
++	}
++}
++
++function setAuthCookies() {
++	mockCookieStore['auth-token'] = 'test-token';
++	mockCookieStore['auth-tenant-id'] = 'tenant-1';
++	mockCookieStore['auth-organization-id'] = 'org-1';
++}
++
++type SummaryTask = { id: string; title: string };
++
++function summaryPayload(employeeId: string, planTasks: SummaryTask[], teamId = 'team-1') {
++	return {
++		employeeId,
++		teamId,
++		hasPlanTasks: planTasks.length > 0,
++		defaultTab: planTasks.length > 0 ? 'dailyplan' : 'assigned',
++		plannedTaskCount: planTasks.length,
++		planTasks
++	};
++}
++
++/**
++ * Serve `/api/tasks/member-summary` per employee. A value may be a payload or a promise
++ * (used to simulate a summary that arrives after the card is already interactive).
++ */
++function mockSummaryFetch(byEmployee: Record<string, any>, fallbackStatus = 404) {
++	global.fetch = jest.fn((input: unknown) => {
++		const url = String(input);
++		const match = url.match(/employeeId=([^&]+)/);
++		const employeeId = match ? decodeURIComponent(match[1]) : '';
++		const value = byEmployee[employeeId];
++		if (!value) {
++			return Promise.resolve(makeFetchResponse({ error: 'No summary' }, fallbackStatus));
++		}
++		if (value instanceof Promise) {
++			return value;
++		}
++		return Promise.resolve(makeFetchResponse(value));
++	}) as unknown as typeof fetch;
++}
++
++beforeEach(() => {
++	for (const key of Object.keys(mockCookieStore)) {
++		delete mockCookieStore[key];
++	}
++	global.fetch = jest.fn(() =>
++		Promise.resolve(makeFetchResponse({ error: 'Summary not available in this check' }, 503))
++	) as unknown as typeof fetch;
++	window.localStorage.clear();
++	mockUser = { id: 'user-1', employeeId: 'emp-1', employee: { id: 'emp-1', userId: 'user-1' } };
++	mockProfile = makeProfile();
++	mockProfileDailyPlans = null;
++	mockFuturePlans = null;
++	(global as any).ResizeObserver = class {
++		observe = jest.fn();
++		disconnect = jest.fn();
++	};
++	(useDailyPlan as jest.Mock).mockImplementation(() => {
++		const plans = mockProfileDailyPlans?.items ?? [];
++		const endOfToday = new Date();
++		endOfToday.setHours(23, 59, 59, 0);
++		const future =
++			mockFuturePlans ??
++			plans.filter((plan: any) => new Date(plan.date).getTime() > endOfToday.getTime());
++		const listed = plans;
++		return {
++			createDailyPlan: jest.fn(),
++			deleteDailyPlan: jest.fn(() => Promise.resolve()),
++			deleteDailyPlanLoading: false,
++			futurePlans: future,
++			getDayPlansByEmployeeLoading: false,
++			getMyDailyPlansLoading: false,
++			outstandingPlans: [],
++			pastPlans: [],
++			profileDailyPlans: mockProfileDailyPlans,
++			myDailyPlans: mockProfileDailyPlans,
++			employeePlans: plans,
++			sortedPlans: listed,
++			todayPlan: plans,
++			updateDailyPlan: jest.fn()
++		};
++	});
++});
++
++afterEach(() => {
++	cleanup();
++	global.fetch = originalFetch;
++});
++
++// Re-query the card's task area on every use so the checks do not depend on the card keeping the same DOM node
++// across updates (an implementation may legitimately remount the task area when the tab changes).
++const cardTasks = () => within(screen.getByTestId('card-task-screen'));
++
++describe('UserTeamCard task tabs (useTaskFilter isolated auto state)', () => {
++	it('test_C1_expanded_card_uses_daily_plan_tasks_without_profile_tab_state_PRVerify', async () => {
++		window.localStorage.setItem('task-tab', 'worked');
++		mockProfileDailyPlans = plansWithTasks();
++		renderExpandedCard(makeProfile({ planned: 1 }));
++		await screen.findByTestId('card-task-screen');
++		await waitFor(() => expect(cardTasks().getByText(/Daily plan task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Assigned task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C2_loaded_daily_plan_updates_default_but_keeps_explicit_card_choice_PRVerify', async () => {
++		const { rerenderCard } = renderExpandedCard(makeProfile({ planned: 0 }));
++		await screen.findByTestId('card-task-screen');
++		expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument();
++		mockProfileDailyPlans = plansWithTasks();
++		rerenderCard(makeProfile({ planned: 1 }));
++		await waitFor(() => expect(cardTasks().getByText(/Daily plan task/)).toBeInTheDocument());
++		fireEvent.click(cardTasks().getByRole('button', { name: /Assigned/ }));
++		await waitFor(() => expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument());
++		mockProfileDailyPlans = plansWithTasks(makeTask('P-2', 'Daily plan task refreshed'));
++		rerenderCard(makeProfile({ planned: 1 }));
++		await waitFor(() => expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Daily plan task refreshed/)).not.toBeInTheDocument();
++	});
++
++	it('test_C3_expanded_card_renders_daily_plan_tasks_instead_of_leaked_profile_tab_PRVerify', async () => {
++		window.localStorage.setItem('task-tab', 'assigned');
++		mockProfileDailyPlans = plansWithTasks();
++
++		renderExpandedCard(makeProfile({ planned: 1 }));
++		await screen.findByTestId('card-task-screen');
++
++		await waitFor(() => {
++			expect(cardTasks().getByText(/Daily plan task/)).toBeInTheDocument();
++		});
++		expect(cardTasks().queryByText(/Assigned task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C4_card_updates_visible_tasks_when_daily_plan_finishes_loading_PRVerify', async () => {
++		mockProfileDailyPlans = null;
++		const { rerenderCard } = renderExpandedCard(makeProfile({ planned: 0 }));
++		await screen.findByTestId('card-task-screen');
++
++		expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument();
++		expect(cardTasks().queryByText(/Daily plan task/)).not.toBeInTheDocument();
++
++		mockProfileDailyPlans = plansWithTasks();
++		rerenderCard(makeProfile({ planned: 1 }));
++
++		await waitFor(() => {
++			expect(cardTasks().getByText(/Daily plan task/)).toBeInTheDocument();
++		});
++		expect(cardTasks().queryByText(/Assigned task/)).not.toBeInTheDocument();
++	});
++
++	it('card_keeps_explicit_assigned_choice_when_daily_plan_refreshes_PRVerify', async () => {
++		mockProfileDailyPlans = plansWithTasks();
++		const { rerenderCard } = renderExpandedCard(makeProfile({ planned: 1 }));
++		await screen.findByTestId('card-task-screen');
++
++		fireEvent.click(cardTasks().getByRole('button', { name: /Assigned/ }));
++
++		await waitFor(() => {
++			expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument();
++		});
++
++		mockProfileDailyPlans = plansWithTasks(makeTask('P-2', 'Daily plan task refreshed'));
++		rerenderCard(makeProfile({ planned: 1 }));
++
++		await waitFor(() => {
++			expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument();
++		});
++		expect(cardTasks().queryByText(/Daily plan task refreshed/)).not.toBeInTheDocument();
++	});
++
++	it('test_C5_empty_plan_lists_and_blank_titles_do_not_count_as_daily_plans_PRVerify', async () => {
++		window.localStorage.setItem('task-tab', 'worked');
++		mockProfileDailyPlans = {
++			items: [
++				{ id: 'plan-empty', date: new Date().toISOString(), tasks: [] },
++				{ id: 'plan-blank', date: new Date().toISOString(), tasks: [makeTask('P-blank', '   ')] }
++			],
++			total: 2
++		};
++		renderExpandedCard(makeProfile({ planned: 2 }));
++		await screen.findByTestId('card-task-screen');
++		await waitFor(() => expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Daily plan task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C6_future_plan_tasks_select_the_planned_tab_PRVerify', async () => {
++		window.localStorage.setItem('task-tab', 'assigned');
++		const tomorrow = new Date();
++		tomorrow.setDate(tomorrow.getDate() + 1);
++		mockProfileDailyPlans = {
++			items: [{ id: 'plan-future', date: tomorrow.toISOString(), tasks: [makeTask('F-1', 'Future plan task')] }],
++			total: 1
++		};
++		renderExpandedCard(makeProfile({ planned: 0 }));
++		await screen.findByTestId('card-task-screen');
++		fireEvent.click(cardTasks().getByText(/Future Tasks/));
++		await waitFor(() => expect(cardTasks().getByText(/Future plan task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Assigned task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C7_removing_every_plan_task_returns_the_default_to_assigned_PRVerify', async () => {
++		mockProfileDailyPlans = plansWithTasks();
++		const { rerenderCard } = renderExpandedCard(makeProfile({ planned: 1 }));
++		await screen.findByTestId('card-task-screen');
++		await waitFor(() => expect(cardTasks().getByText(/Daily plan task/)).toBeInTheDocument());
++
++		mockProfileDailyPlans = { items: [{ id: 'plan-1', date: new Date().toISOString(), tasks: [] }], total: 1 };
++		rerenderCard(makeProfile({ planned: 0 }));
++
++		await waitFor(() => expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Daily plan task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C8_two_expanded_cards_keep_independent_tab_choices_PRVerify', async () => {
++		mockProfileDailyPlans = plansWithTasks();
++		const store = createStore();
++		store.set(activeTeamState, activeTeam());
++		store.set(dailyPlanViewHeaderTabs, 'CARDS');
++		store.set(userDetailAccordion, 'user-1');
++		mockProfile = makeProfile({ planned: 1 });
++
++		const card = (key: string) => (
++			<UserTeamCard
++				key={key}
++				currentExit={false}
++				draggable={false}
++				member={teamMember}
++				onDragEnd={jest.fn()}
++				onDragEnter={jest.fn()}
++				onDragOver={jest.fn()}
++				onDragStart={jest.fn()}
++			/>
++		);
++
++		render(
++			<JotaiProvider store={store}>
++				<div data-testid="card-one">{card('one')}</div>
++				<div data-testid="card-two">{card('two')}</div>
++			</JotaiProvider>
++		);
++
++		const first = () => within(within(screen.getByTestId('card-one')).getByTestId('card-task-screen'));
++		const second = () => within(within(screen.getByTestId('card-two')).getByTestId('card-task-screen'));
++
++		await waitFor(() => expect(first().getByText(/Daily plan task/)).toBeInTheDocument());
++		await waitFor(() => expect(second().getByText(/Daily plan task/)).toBeInTheDocument());
++
++		fireEvent.click(first().getByRole('button', { name: /Assigned/ }));
++		await waitFor(() => expect(first().getByText(/Assigned task/)).toBeInTheDocument());
++		expect(second().getByText(/Daily plan task/)).toBeInTheDocument();
++		expect(second().queryByText(/Assigned task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C9_search_on_the_card_narrows_the_visible_tasks_PRVerify', async () => {
++		window.localStorage.setItem('task-tab', 'dailyplan');
++		mockProfileDailyPlans = null;
++		renderExpandedCard(
++			makeProfile({
++				assignedTasks: [makeTask('A-1', 'Assigned task'), makeTask('A-2', 'Second assigned task')],
++				planned: 0
++			})
++		);
++		await screen.findByTestId('card-task-screen');
++		await waitFor(() => expect(cardTasks().getByText(/^Assigned task$/)).toBeInTheDocument());
++		expect(cardTasks().getByText(/^Second assigned task$/)).toBeInTheDocument();
++
++		fireEvent.change(screen.getByRole('searchbox', { name: /search tasks/i }), {
++			target: { value: 'second' }
++		});
++
++		await waitFor(() => expect(cardTasks().queryByText(/^Assigned task$/)).not.toBeInTheDocument());
++		expect(cardTasks().getByText(/^Second assigned task$/)).toBeInTheDocument();
++	});
++
++	it('should render_PRVerify', () => {
++		renderExpandedCard(makeProfile({ planned: 0 }));
++		const cardTasks = screen.getByTestId('card-task-screen');
++
++		expect(within(cardTasks).getByRole('button', { name: /Assigned/ })).toBeInTheDocument();
++		expect(within(cardTasks).getByRole('button', { name: /Worked/ })).toBeInTheDocument();
++		expect(within(cardTasks).getByRole('button', { name: /Unassigned/ })).toBeInTheDocument();
++		expect(within(cardTasks).getByRole('button', { name: /Planned/ })).toBeInTheDocument();
++	});
++});
++
++describe('Member task summary API (GET /api/tasks/member-summary)', () => {
++	// Loaded lazily so a missing route fails only the checks that need it.
++	const getMemberTaskSummary = (): ((req: Request) => Promise<any>) => {
++		const route = require('@/app/api/tasks/member-summary/route');
++		return route.GET;
++	};
++
++	const callSummary = (query: string) =>
++		invokeRoute(() =>
++			getMemberTaskSummary()(makeRequest(`http://localhost/api/tasks/member-summary?${query}`))
++		);
++
++	const calledUrls = (mock: jest.Mock) => (mock.mock.calls as any[]).map((call) => String(call[0]));
++
++	it('test_C10_member_summary_aggregates_team_plan_tasks_PRVerify', async () => {
++		setAuthCookies();
++		const plans = [
++			{
++				id: 'plan-late',
++				date: '2026-01-02T00:00:00.000Z',
++				organizationTeamId: 'team-a',
++				tasks: [
++					{ id: 'task-b', title: '  Second task  ' },
++					{ id: 'task-blank', title: '   ' }
++				]
++			},
++			{
++				id: 'plan-early',
++				date: '2026-01-01T00:00:00.000Z',
++				organizationTeamId: 'team-a',
++				tasks: [
++					{ id: 'task-a', title: 'First task' },
++					{ id: 'task-b', title: 'First occurrence wins' }
++				]
++			},
++			{
++				id: 'plan-other',
++				date: '2025-12-31T00:00:00.000Z',
++				organizationTeamId: 'team-other',
++				tasks: [{ id: 'task-other', title: 'Other team task' }]
++			},
++			{
++				id: 'plan-generic',
++				date: '2025-12-30T00:00:00.000Z',
++				tasks: [{ id: 'task-generic', title: 'Generic task' }]
++			}
++		];
++
++		global.fetch = jest.fn((input: unknown) => {
++			const url = String(input);
++			if (url.includes('/user/me')) {
++				return Promise.resolve(makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } }));
++			}
++			if (url.includes('/organization-team/team-a')) {
++				return Promise.resolve(
++					makeFetchResponse({ id: 'team-a', members: [{ employeeId: 'emp-1' }, { employeeId: 'emp-2' }] })
++				);
++			}
++			if (url.includes('/daily-plan/employee/emp-1')) {
++				return Promise.resolve(makeFetchResponse({ items: plans, total: plans.length }));
++			}
++			return Promise.resolve(makeFetchResponse({ error: `unexpected ${url}` }, 404));
++		}) as unknown as typeof fetch;
++
++		const res = await callSummary('teamId=team-a&employeeId=emp-1');
++		expect(res.status).toBe(200);
++		const body = await res.json();
++
++		expect(body).toEqual({
++			employeeId: 'emp-1',
++			teamId: 'team-a',
++			hasPlanTasks: true,
++			defaultTab: 'dailyplan',
++			plannedTaskCount: 3,
++			planTasks: [
++				{ id: 'task-generic', title: 'Generic task' },
++				{ id: 'task-a', title: 'First task' },
++				{ id: 'task-b', title: 'First occurrence wins' }
++			]
++		});
++	});
++
++	it('test_C11_member_summary_rejects_unauthenticated_and_non_members_PRVerify', async () => {
++		// No auth cookie: the summary must not be produced and no team/plan data is read.
++		const unauthFetch = jest.fn((input: unknown) => {
++			const url = String(input);
++			if (url.includes('/user/me')) {
++				return Promise.resolve(makeFetchResponse({ statusCode: 401, message: 'Unauthorized' }));
++			}
++			return Promise.resolve(makeFetchResponse({ error: `unexpected ${url}` }, 404));
++		});
++		global.fetch = unauthFetch as unknown as typeof fetch;
++
++		const unauth = await callSummary('teamId=team-a&employeeId=emp-1');
++		expect(unauth.status).toBe(401);
++		expect((await unauth.json()).error).toBeTruthy();
++		expect(calledUrls(unauthFetch).some((url) => url.includes('/organization-team'))).toBe(false);
++		expect(calledUrls(unauthFetch).some((url) => url.includes('/daily-plan'))).toBe(false);
++
++		// Authenticated but missing the employee scope: rejected before any team lookup.
++		setAuthCookies();
++		const missingFetch = jest.fn((input: unknown) => {
++			const url = String(input);
++			if (url.includes('/user/me')) {
++				return Promise.resolve(makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } }));
++			}
++			return Promise.resolve(makeFetchResponse({ error: `unexpected ${url}` }, 404));
++		});
++		global.fetch = missingFetch as unknown as typeof fetch;
++
++		const missing = await callSummary('teamId=team-a');
++		expect(missing.status).toBe(400);
++		expect((await missing.json()).error).toBeTruthy();
++		expect(calledUrls(missingFetch).some((url) => url.includes('/organization-team'))).toBe(false);
++
++		// Authenticated and scoped, but not a member of the requested team: no plan lookup.
++		const nonMemberFetch = jest.fn((input: unknown) => {
++			const url = String(input);
++			if (url.includes('/user/me')) {
++				return Promise.resolve(makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } }));
++			}
++			if (url.includes('/organization-team/team-a')) {
++				return Promise.resolve(makeFetchResponse({ id: 'team-a', members: [{ employeeId: 'emp-other' }] }));
++			}
++			if (url.includes('/daily-plan')) {
++				return Promise.resolve(makeFetchResponse({ items: [] }));
++			}
++			return Promise.resolve(makeFetchResponse({ error: `unexpected ${url}` }, 404));
++		});
++		global.fetch = nonMemberFetch as unknown as typeof fetch;
++
++		const nonMember = await callSummary('teamId=team-a&employeeId=emp-1');
++		expect(nonMember.status).toBe(404);
++		expect((await nonMember.json()).error).toBeTruthy();
++		expect(calledUrls(nonMemberFetch).some((url) => url.includes('/daily-plan'))).toBe(false);
++	});
++
++	it('test_C12_member_summary_returns_no_summary_when_upstream_fails_PRVerify', async () => {
++		setAuthCookies();
++
++		// Team lookup fails: no partial summary.
++		global.fetch = jest.fn((input: unknown) => {
++			const url = String(input);
++			if (url.includes('/user/me')) {
++				return Promise.resolve(makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } }));
++			}
++			if (url.includes('/organization-team')) {
++				return Promise.reject(new Error('team upstream down'));
++			}
++			return Promise.resolve(makeFetchResponse({ error: `unexpected ${url}` }, 404));
++		}) as unknown as typeof fetch;
++
++		const teamFailure = await callSummary('teamId=team-a&employeeId=emp-1');
++		expect(teamFailure.status).toBe(502);
++		const teamFailureBody = await teamFailure.json();
++		expect(teamFailureBody.error).toBeTruthy();
++		expect(teamFailureBody).not.toHaveProperty('planTasks');
++		expect(teamFailureBody).not.toHaveProperty('hasPlanTasks');
++
++		// Plan lookup fails after a valid team/member check: still no partial summary.
++		global.fetch = jest.fn((input: unknown) => {
++			const url = String(input);
++			if (url.includes('/user/me')) {
++				return Promise.resolve(makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } }));
++			}
++			if (url.includes('/organization-team/team-a')) {
++				return Promise.resolve(makeFetchResponse({ id: 'team-a', members: [{ employeeId: 'emp-1' }] }));
++			}
++			if (url.includes('/daily-plan')) {
++				return Promise.reject(new Error('plans upstream down'));
++			}
++			return Promise.resolve(makeFetchResponse({ error: `unexpected ${url}` }, 404));
++		}) as unknown as typeof fetch;
++
++		const planFailure = await callSummary('teamId=team-a&employeeId=emp-1');
++		expect(planFailure.status).toBe(502);
++		const planFailureBody = await planFailure.json();
++		expect(planFailureBody.error).toBeTruthy();
++		expect(planFailureBody).not.toHaveProperty('planTasks');
++		expect(planFailureBody).not.toHaveProperty('plannedTaskCount');
++	});
++});
++
++describe('UserTeamCard follows the server member summary', () => {
++	it('test_C13_card_uses_member_summary_instead_of_stale_client_plans_PRVerify', async () => {
++		window.localStorage.setItem('task-tab', 'worked');
++		mockProfileDailyPlans = plansWithTasks(makeTask('P-stale', 'Stale client plan task'));
++		mockSummaryFetch({
++			'emp-1': summaryPayload('emp-1', [{ id: 'S-1', title: 'Server planned task' }])
++		});
++
++		renderExpandedCard(makeProfile({ planned: 1 }));
++		await screen.findByTestId('card-task-screen');
++
++		await waitFor(() => expect(cardTasks().getByText(/Server planned task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Stale client plan task/)).not.toBeInTheDocument();
++		expect(cardTasks().getByRole('button', { name: /Planned 1/ })).toBeInTheDocument();
++	});
++
++	it('test_C14_member_summary_without_tasks_keeps_card_on_assigned_PRVerify', async () => {
++		mockProfileDailyPlans = plansWithTasks(makeTask('P-stale', 'Stale client plan task'));
++		mockSummaryFetch({ 'emp-1': summaryPayload('emp-1', []) });
++
++		renderExpandedCard(makeProfile({ planned: 1 }));
++		await screen.findByTestId('card-task-screen');
++
++		await waitFor(() => expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Stale client plan task/)).not.toBeInTheDocument();
++		expect(cardTasks().getByRole('button', { name: /Planned 0/ })).toBeInTheDocument();
++	});
++
++	it('test_C15_viewer_tab_choice_wins_over_a_late_member_summary_PRVerify', async () => {
++		let resolveSummary!: (value: unknown) => void;
++		const lateSummary = new Promise((resolve) => {
++			resolveSummary = resolve;
++		});
++		mockProfileDailyPlans = null;
++		mockSummaryFetch({ 'emp-1': lateSummary });
++
++		renderExpandedCard(makeProfile({ planned: 0 }));
++		await screen.findByTestId('card-task-screen');
++
++		expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument();
++		fireEvent.click(cardTasks().getByRole('button', { name: /Assigned/ }));
++
++		resolveSummary(makeFetchResponse(summaryPayload('emp-1', [{ id: 'S-2', title: 'Late server plan task' }])));
++
++		await waitFor(() => expect(cardTasks().getByRole('button', { name: /Planned 1/ })).toBeInTheDocument());
++		expect(cardTasks().getByText(/Assigned task/)).toBeInTheDocument();
++		expect(cardTasks().queryByText(/Late server plan task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C16_card_uses_the_summary_of_the_member_it_displays_PRVerify', async () => {
++		const memberTwo = {
++			id: 'member-2',
++			employeeId: 'emp-2',
++			employee: {
++				id: 'emp-2',
++				userId: 'user-2',
++				user: { id: 'user-2', firstName: 'Member', lastName: 'Two' }
++			}
++		};
++
++		mockProfileDailyPlans = null;
++		mockSummaryFetch({
++			'emp-1': summaryPayload('emp-1', [{ id: 'S-1', title: 'Member one plan task' }]),
++			'emp-2': summaryPayload('emp-2', [{ id: 'S-2', title: 'Member two plan task' }])
++		});
++
++		mockProfile = makeProfile({ planned: 0 });
++		const store = createStore();
++		store.set(activeTeamState, activeTeam());
++		store.set(dailyPlanViewHeaderTabs, 'CARDS');
++		store.set(userDetailAccordion, 'user-1');
++
++		const card = (member: any) => (
++			<JotaiProvider store={store}>
++				<UserTeamCard
++					currentExit={false}
++					draggable={false}
++					member={member}
++					onDragEnd={jest.fn()}
++					onDragEnter={jest.fn()}
++					onDragOver={jest.fn()}
++					onDragStart={jest.fn()}
++				/>
++			</JotaiProvider>
++		);
++
++		const view = render(card(teamMember));
++		await screen.findByTestId('card-task-screen');
++		await waitFor(() => expect(cardTasks().getByText(/Member one plan task/)).toBeInTheDocument());
++
++		store.set(userDetailAccordion, 'user-2');
++		mockUser = {
++			id: 'user-2',
++			employeeId: 'emp-2',
++			employee: { id: 'emp-2', userId: 'user-2' }
++		};
++		view.rerender(card(memberTwo));
++
++		await waitFor(() => expect(cardTasks().getByText(/Member two plan task/)).toBeInTheDocument());
++		expect(cardTasks().queryByText(/Member one plan task/)).not.toBeInTheDocument();
++	});
++
++	it('test_C17_search_narrows_member_summary_plan_tasks_PRVerify', async () => {
++		mockProfileDailyPlans = null;
++		mockSummaryFetch({
++			'emp-1': summaryPayload('emp-1', [
++				{ id: 'S-a', title: 'Server alpha' },
++				{ id: 'S-b', title: 'Server beta' }
++			])
++		});
++
++		renderExpandedCard(makeProfile({ planned: 0 }));
++		await screen.findByTestId('card-task-screen');
++
++		await waitFor(() => expect(cardTasks().getByText(/Server alpha/)).toBeInTheDocument());
++		expect(cardTasks().getByText(/Server beta/)).toBeInTheDocument();
++
++		fireEvent.change(screen.getByRole('searchbox', { name: /search tasks/i }), {
++			target: { value: 'beta' }
++		});
++
++		await waitFor(() => expect(cardTasks().queryByText(/Server alpha/)).not.toBeInTheDocument());
++		expect(cardTasks().getByText(/Server beta/)).toBeInTheDocument();
++	});
++});

@@ -1,0 +1,3 @@
+Let users order search results by field and direction, both on the search screen and through the search API. On the search screen, add a sort control offering Relevance, Recently updated, Least recently updated, Newest, Oldest, A → Z, and Z → A; choosing an option should reorder the results and be reflected in the page URL, with Relevance clearing the sort parameters.
+
+The document search and title-search API endpoints should accept optional `sort` (`createdAt`, `updatedAt`, `title`) and `direction` (`ASC`, `DESC`) parameters that order the returned results accordingly. Reject other values, and when these parameters are omitted, fall back to most-recently-updated order.

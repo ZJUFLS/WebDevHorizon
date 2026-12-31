@@ -1,0 +1,40 @@
+{
+  "fail_to_pass": [
+    "test_C1_nautical_units_convert_consistently_PRVerify",
+    "test_C2_workout_type_sailing_nautical_PRVerify",
+    "test_C3_sailing_import_aliases_and_type_metadata_PRVerify",
+    "test_C4_sailing_production_surfaces_use_nautical_units_PRVerify",
+    "test_C5_mixed_statistics_series_use_own_units_and_opposite_axis_PRVerify",
+    "TestNauticalManualInput_PRVerify",
+    "test_C1_sailing_workout_datajson_shows_nautical_units_PRVerify",
+    "test_C2_sailing_workout_details_show_nautical_units_PRVerify",
+    "test_H1_sailing_statistics_values_in_nautical_units_PRVerify",
+    "test_H2_other_statistics_speeds_in_preferred_speed_unit_PRVerify",
+    "test_H3_route_segment_trend_all_nautical_in_knots_PRVerify",
+    "test_H5_equipment_nautical_only_totals_in_nm_PRVerify",
+    "test_H6_equipment_mixed_totals_keep_preferred_unit_PRVerify",
+    "test_H7_breakdown_per_nautical_mile_PRVerify"
+  ],
+  "instance_id": "t-c42a730431ff4821b298",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "TestGorm_Connect_PRVerify",
+    "test_C1_running_workout_datajson_keeps_user_units_PRVerify",
+    "test_C2_running_workout_details_keep_user_units_PRVerify",
+    "test_H4_route_segment_trend_mixed_types_single_preferred_unit_PRVerify",
+    "test_H8_breakdown_unknown_unit_still_rejected_PRVerify",
+    "TestStatisticsItem_CalcultateSpeed_PRVerify",
+    "TestStatisticsItem_StatisticsPerKilometer_PRVerify"
+  ],
+  "scoped_test_files": [
+    "pkg/templatehelpers/nautical_prverify_test.go",
+    "pkg/database/sailing_type_prverify_test.go",
+    "pkg/database/gorm_prverify_test.go",
+    "views/workouts/nautical_ui_prverify_test.go",
+    "views/workouts/nautical_surfaces_prverify_test.go",
+    "frontend/src/views/user/statistics.prverify.test.mjs",
+    "pkg/app/nautical_input_prverify_test.go",
+    "views/workouts/nautical_units_more_prverify_test.go",
+    "pkg/database/workouts_statistics_nautical_prverify_test.go"
+  ]
+}

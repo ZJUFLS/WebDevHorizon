@@ -1,0 +1,21 @@
+{
+  "fail_to_pass": [
+    "test_C1_skips_account_selection_and_opens_event_types_PRVerify",
+    "test_C2_renumbers_reduced_wizard_steps_PRVerify",
+    "test_C3_direct_routes_and_idempotent_auto_install_for_non_admin_users_PRVerify",
+    "test_C4_non_event_type_app_auto_installs_and_redirects_to_installed_PRVerify",
+    "test_C5_team_admin_keeps_account_selection_three_steps_and_blocks_unauthorized_team_PRVerify",
+    "test_C6_auth_and_invalid_params_redirect_safely_PRVerify"
+  ],
+  "instance_id": "t-7efba024e2f41f0572e7",
+  "log_parser": "vitest_playwright",
+  "pass_to_pass": [
+    "should return a JSON response when handler resolves with a result_PRVerify",
+    "should return an empty JSON response when handler resolves with no result_PRVerify",
+    "should respond with status code 409 for NoAvailableUsersFound_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/playwright/apps/installation-no-teams.e2e.ts",
+    "apps/web/app/api/defaultResponderForAppDir.PRVerify.test.ts"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "test_C1_lists_titles_without_child_count_suffix_PRVerify",
+    "test_H1_team_workflow_only_child_event_types_falls_back_to_no_active_event_types_PRVerify",
+    "test_H2_personal_workflow_keeps_child_event_types_and_renders_without_count_field_PRVerify",
+    "test_H3_org_workflow_prioritizes_activeOnTeams_over_activeOn_and_filters_blank_duplicates_PRVerify",
+    "test_H4_org_workflow_without_valid_teams_shows_no_active_teams_even_when_activeOn_present_PRVerify",
+    "test_H5_deduplicates_trims_and_caps_event_type_tooltip_at_five_with_overflow_summary_PRVerify",
+    "test_H6_caps_team_tooltip_at_five_with_overflow_summary_PRVerify",
+    "test_H7_blank_only_event_types_falls_back_to_no_active_event_types_PRVerify",
+    "test_H8_workflow_repository_queries_omit_children_count_PRVerify",
+    "test_H9_workflow_order_and_event_type_workflows_omit_children_count_PRVerify",
+    "test_H10_event_type_repository_workflow_selects_omit_children_count_PRVerify"
+  ],
+  "instance_id": "t-a949f4d2ce06a090fdcf",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should allow undefined aiPhoneCallConfig_PRVerify",
+    "should pass validation with valid aiPhoneCallConfig_PRVerify",
+    "should preserve existing values when provided_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/modules/ee/workflows/components/WorkflowListPage.PRVerify.test.tsx",
+    "packages/trpc/server/routers/viewer/eventTypes/__tests__/types.PRVerify.test.ts"
+  ]
+}

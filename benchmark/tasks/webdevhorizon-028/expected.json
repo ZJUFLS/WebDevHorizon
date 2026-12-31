@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_action_is_available_from_all_document_surfaces_and_statuses_PRVerify",
+    "test_C2_dialog_defaults_dependencies_and_recipient_exclusion_are_applied_PRVerify",
+    "test_C3_success_shows_confirmation_and_opens_new_template_editor_PRVerify",
+    "test_C4_embedded_editor_hides_action_by_default_and_configuration_enables_it_PRVerify",
+    "save document as template from editor sidebar",
+    "save document as template without fields but with recipients",
+    "save document as template with custom title, destination template folder, and attachments included",
+    "save document as template excluding attachments while keeping recipients and keeping attachments independent of recipients",
+    "POST /api/v2-beta/envelope/save-as-template supports custom title, folder, copy flags, and server-side recipient/field invariant",
+    "POST /api/v2-beta/envelope/save-as-template enforces auth, envelope type, title, and folder authorization"
+  ],
+  "instance_id": "t-cc32764f41d7de8f3e71",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "should reject unauthenticated requests_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template.spec.ts",
+    "packages/app-tests/e2e/envelope-editor-v2/envelope-save-as-template-prverify.spec.ts"
+  ]
+}

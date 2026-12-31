@@ -1,0 +1,28 @@
+{
+  "fail_to_pass": [
+    "test_C1_resolves_relative_profile_images_and_entity_logos_PRVerify",
+    "test_C2_resolves_collective_host_avatars_in_booker_embed_PRVerify",
+    "test_C3_preserves_special_and_empty_image_urls_PRVerify",
+    "test_C4_non_embed_and_missing_optional_fields_safe_PRVerify",
+    "test_R5_host_avatars_are_capped_with_overflow_count_PRVerify",
+    "test_R5_no_overflow_at_or_below_four_hosts_PRVerify",
+    "test_R5_host_count_ignores_hosts_without_username_and_handles_no_hosts_PRVerify",
+    "test_R5_hidden_team_members_are_not_public_in_payload_or_embed_PRVerify",
+    "test_R5_hidden_members_same_for_org_and_team_entry_PRVerify",
+    "test_R5_visible_members_report_host_count_PRVerify",
+    "test_R5_org_without_logo_falls_back_to_team_logo_PRVerify",
+    "test_R5_missing_logos_render_no_placeholder_badge_PRVerify",
+    "test_R5_plain_team_without_logo_reports_empty_images_PRVerify"
+  ],
+  "instance_id": "t-e1b9c6095852f36f653f",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should format single digit minutes_PRVerify",
+    "should format single hour_PRVerify",
+    "should format hours with minutes_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/platform/atoms/hooks/event-types/public/__tests__/useAtomGetPublicEvent.relative-image.PRVerify.test.tsx",
+    "packages/platform/atoms/event-types/__tests__/formatEventTypeDuration.PRVerify.test.ts"
+  ]
+}

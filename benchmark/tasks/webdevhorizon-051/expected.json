@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_returns_structured_validation_errors_and_plain_business_bad_request_PRVerify",
+    "test_C2_web_shows_structured_validation_path_and_message_PRVerify",
+    "test_C3_returns_one_entry_per_nested_field_with_exact_shape_PRVerify",
+    "test_C4_query_validation_is_structured_and_business_errors_stay_plain_PRVerify",
+    "test_C5_web_lists_every_nested_path_and_does_not_truncate_PRVerify",
+    "test_C6_web_skips_toast_when_notify_is_false_and_keeps_plain_limit_PRVerify",
+    "test_C7_album_user_id_param_failures_use_structured_body_PRVerify",
+    "test_C8_upload_without_asset_file_is_a_validation_failure_PRVerify",
+    "test_C9_client_error_hook_shows_the_same_validation_details_PRVerify"
+  ],
+  "instance_id": "t-e6adf77bcce058d5f447",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should be an authenticated route_PRVerify",
+    "should be an authenticated route for change password_PRVerify",
+    "test_P1_web_preserves_plain_server_error_message_PRVerify",
+    "should accept metadata_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/src/controllers/validation-error.contract.spec.ts",
+    "web/src/lib/utils/handle-error.prverify.spec.ts"
+  ]
+}

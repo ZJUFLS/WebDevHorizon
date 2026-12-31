@@ -1,0 +1,32 @@
+{
+  "fail_to_pass": [
+    "test_C1_displays_nested_employee_name_PRVerify",
+    "test_H1_normalizes_whitespace_and_falls_back_to_email_and_unknown",
+    "test_H2_member_list_item_tooltip_and_fallback_avatar",
+    "test_H3_member_list_item_keyboard_accessibility_and_loading_guard",
+    "test_R5_api_task_get_and_team_routes_canonicalize_and_merge_duplicates",
+    "test_R5_client_task_service_normalizes_team_employee_and_deduplicates_members",
+    "test_R5_api_rejects_malformed_ids_json_and_invalid_members_with_400",
+    "test_R5_api_propagates_upstream_write_errors_without_refetch",
+    "test_R5_api_put_serializes_same_task_writes_and_recovers_after_failure",
+    "test_R5_hook_matches_nested_identities_and_uses_resolved_toast_names",
+    "test_R5_hook_deduplicates_concurrent_same_member_mutations",
+    "test_R5_hook_composes_concurrent_different_members_and_isolates_rollback",
+    "test_C2_task_details_shows_fallback_name_in_real_member_link_PRVerify",
+    "test_H4_creator_resolves_fallback_name_and_team_member_enrichment",
+    "test_H5_creator_falls_back_to_email_and_unknown_when_no_names",
+    "test_H6_assignees_enrich_from_active_team_and_deduplicate_entries",
+    "test_H7_assignee_without_user_id_renders_without_broken_profile_link",
+    "test_R5_task_main_info_merges_richer_duplicate_assignee_fields",
+    "test_R5_task_avatars_canonicalizes_deduplicates_and_omits_broken_links"
+  ],
+  "instance_id": "t-fac1951c5a8451d17db6",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_preserves_existing_employee_full_name_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/core/components/pages/task/details-section/blocks/member-list-item.spec.tsx",
+    "apps/web/core/components/pages/task/details-section/blocks/task-main-info.prverify.spec.tsx"
+  ]
+}

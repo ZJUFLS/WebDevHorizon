@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "test_C1_hides_unfinished_workflows_from_the_workflow_list_PRVerify",
+    "test_C2_success_archives_intermediate_and_keeps_promoted_main_active_PRVerify",
+    "test_C2_cancel_archives_intermediate_and_keeps_promoted_main_active_PRVerify",
+    "test_C2_handled_error_archives_intermediate_and_keeps_promoted_main_active_PRVerify",
+    "test_C2_thread_cleanup_archives_intermediate_and_keeps_promoted_main_active_PRVerify",
+    "test_C3_artifacts_panel_shows_archived_workflow_as_dimmed_struck_and_labeled_PRVerify",
+    "test_C3_activity_tree_shows_archived_workflow_as_dimmed_struck_and_labeled_PRVerify",
+    "test_C3_timeline_shows_archived_workflow_as_dimmed_struck_and_labeled_PRVerify",
+    "test_C5_folder_list_and_counts_exclude_unfinished_workflows_PRVerify",
+    "test_C5_thread_isolation_leaves_other_threads_workflows_untouched_PRVerify",
+    "test_C5_persisted_temporary_state_survives_service_restart_PRVerify",
+    "test_C6_recovered_archived_intermediate_stays_visible_and_is_not_rearchived_PRVerify",
+    "test_C6_failed_build_without_promotion_archives_all_drafts_PRVerify",
+    "test_C6_multi_draft_builder_only_promotes_final_deliverable_PRVerify",
+    "test_C7_hydrated_history_without_live_sse_shows_archived_across_all_views_PRVerify",
+    "test_C7_recovering_archived_workflow_clears_archived_presentation_across_all_views_PRVerify",
+    "test_C7_cancelled_and_errored_runs_show_archived_workflows_across_all_views_PRVerify",
+    "test_C7_thread_switching_isolates_archived_state_between_threads_PRVerify"
+  ],
+  "instance_id": "t-50b5874b1d8b4b21df4a",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_C4_preview_tab_bar_keeps_existing_workflow_labels_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/cli/src/modules/instance-ai/__tests__/ai-builder-workflow-lifecycle-real.prverify.test.ts",
+    "packages/frontend/editor-ui/src/features/ai/instanceAi/__tests__/AiBuilderWorkflowLifecycle.spec.ts"
+  ]
+}

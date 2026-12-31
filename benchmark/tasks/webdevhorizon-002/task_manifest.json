@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-002",
+  "ordinal": 2,
+  "instance_id": "MicroPyramid_Django-CRM_0.43_t2",
+  "source_task_key": "t-1d5fe24e2d6a6f5c9997",
+  "repository": "MicroPyramid/Django-CRM",
+  "upstream_url": "https://github.com/MicroPyramid/Django-CRM",
+  "upstream_license": "MIT",
+  "base_commit": "2ca6afa01dd24dc1da6c9fae87327c3f1d8b1049",
+  "release_tag": "0.43",
+  "release_date": "2026-05-13",
+  "release_url": "https://github.com/MicroPyramid/Django-CRM/releases/tag/0.43",
+  "pr_urls": [
+    "https://github.com/MicroPyramid/Django-CRM/pull/664"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Configuration & operations",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 569,
+  "reference_patch_files_nontest": 28,
+  "reference_patch_lines_nontest": 1694,
+  "target_check_count": 15,
+  "regression_check_count": 5,
+  "log_parser": "pytest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

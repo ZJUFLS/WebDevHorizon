@@ -1,0 +1,42 @@
+{
+  "fail_to_pass": [
+    "test_C1_assets_v2_stream_contains_integer_and_null_duration_PRVerify",
+    "test_C2_partner_assets_v2_stream_contains_integer_duration_PRVerify",
+    "test_C3_album_assets_v2_stream_contains_integer_duration_PRVerify",
+    "test_C4_sync_stream_accepts_and_dispatches_v2_asset_types_PRVerify",
+    "test_F1_upload_duration_normalization_validation_and_persistence_PRVerify",
+    "test_F2_metadata_extraction_converts_duration_seconds_to_integer_ms_PRVerify",
+    "test_F3_websocket_v2_events_emit_numeric_and_null_duration_PRVerify",
+    "test_F4_mobile_v2_sync_ws_and_dto_duration_PRVerify",
+    "test_F5_schema_integer_column_and_reversible_duration_migration_PRVerify",
+    "test_F6_rest_asset_and_timeline_bucket_return_integer_and_null_duration_PRVerify",
+    "test_F7_sync_v2_backfill_update_ack_lifecycle_and_v1_deprecation_PRVerify",
+    "test_G1_uploaded_duration_is_reported_identically_by_every_surface_PRVerify",
+    "test_G2_reuploading_the_same_file_never_changes_the_duration_PRVerify",
+    "test_G3_server_measurement_replaces_the_uploaded_value_everywhere_PRVerify",
+    "test_G4_unusable_measurements_are_stored_as_null_without_losing_other_metadata_PRVerify",
+    "test_G5_migration_converts_every_legacy_duration_losslessly_PRVerify",
+    "test_G6_migration_round_trip_restores_every_duration_PRVerify",
+    "test_W1_web_duration_text_is_identical_in_info_panel_and_thumbnails_PRVerify",
+    "test_M1_mobile_duration_text_in_details_PRVerify"
+  ],
+  "instance_id": "t-1840ee6dca29081cddb6",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "test_P1_sync_stream_rejects_unknown_type_PRVerify",
+    "should be an authenticated route_PRVerify",
+    "should not allow more than 1,000 entries_PRVerify",
+    "should require sync request type enums_PRVerify",
+    "should require sync response type enums_PRVerify"
+  ],
+  "scoped_test_files": [
+    "mobile/test/mobile_duration_text_prverify_test.dart",
+    "server/src/controllers/mobile-compatibility.prverify.helper.ts",
+    "server/src/controllers/sync-contract.prverify.spec.ts",
+    "server/src/controllers/web-duration.prverify.helper.ts",
+    "server/src/services/duration-invariants.prverify.suite.ts",
+    "server/src/services/sync-duration-v2.contract.prverify.spec.ts",
+    "web/src/lib/components/asset-viewer/__test__/duration-text.prverify.spec.ts",
+    "web/vitest.prverify.config.ts"
+  ]
+}

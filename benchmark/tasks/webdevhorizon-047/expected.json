@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_public_dashboard_loads_real_chart_data_with_list_filters_PRVerify",
+    "test_C2_private_dashboard_loads_real_chart_data_with_list_filters_PRVerify",
+    "test_C3_private_dashboard_omits_empty_filters_and_renders_chart_PRVerify",
+    "test_C4_public_dashboard_omits_empty_filters_and_renders_chart_PRVerify",
+    "test_H1_assisted_query_filters_isolated_cache_keys_and_non_mutating_doc",
+    "test_H2_numeric_zero_filter_value_preserved_in_backend_and_public_ui",
+    "test_H3_item_id_int_or_str_and_guest_column_values_search",
+    "test_H4_public_default_filter_reset_persists_and_toggles_badge",
+    "test_H5_private_default_filter_hydration_reset_and_public_isset_default",
+    "test_H6_concurrent_filter_change_supersedes_inflight_chart_request"
+  ],
+  "instance_id": "t-906fcd89f197404c99c1",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "test_P1_public_dashboard_http_loads_real_chart_data_when_filters_omitted_PRVerify"
+  ],
+  "scoped_test_files": [
+    "frontend/tests/dashboard_filters_real_chart.spec.js"
+  ]
+}

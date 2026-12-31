@@ -1,0 +1,29 @@
+{
+  "fail_to_pass": [
+    "Tests\\Feature\\ArtistPermissionsPRVerifyTest::test_C1_artist_payload_exposes_requesting_users_edit_permission_PRVerify",
+    "Tests\\Feature\\ArtistPermissionsPRVerifyTest::test_H1_artist_listing_and_update_expose_inline_edit_permission",
+    "Tests\\Feature\\ArtistPermissionsPRVerifyTest::test_H2_radio_station_listing_exposes_per_user_edit_and_delete_permissions",
+    "Tests\\Feature\\ArtistPermissionsPRVerifyTest::test_H3_radio_station_store_and_update_expose_permissions_and_json_structure",
+    "Tests\\Feature\\ArtistPermissionsPRVerifyTest::test_H4_radio_station_resource_for_user_enforces_cross_organization_isolation",
+    "Tests\\Feature\\KoelPlus\\ArtistPermissionsPRVerifyTest::test_C1_owner_receives_edit_permission_PRVerify",
+    "Tests\\Feature\\KoelPlus\\ArtistPermissionsPRVerifyTest::test_H5_plus_non_owner_and_non_owner_admin_receive_false_edit_permission_for_artist",
+    "Tests\\Feature\\KoelPlus\\ArtistPermissionsPRVerifyTest::test_H6_plus_radio_station_permissions_allow_same_org_admin_and_block_other_org",
+    "test_C2_shows_edit_option_immediately_for_permitted_artist_PRVerify",
+    "test_H7_artist_context_menu_hides_edit_when_denied_and_updates_reactively_on_prop_change",
+    "test_H8_radio_station_context_menu_renders_edit_and_delete_independently_and_reactively_without_acl",
+    "test_H9_use_policies_evaluates_artist_and_radio_station_permissions_synchronously",
+    "test_H10_artist_screen_loads_without_calling_acl_permission_check"
+  ],
+  "instance_id": "t-e5d7e6c2133f6110c631",
+  "log_parser": "vitest_phpunit",
+  "pass_to_pass": [
+    "Tests\\Feature\\ArtistPermissionsPRVerifyTest::show_PRVerify",
+    "does not have an option to download Unknown Artist_PRVerify",
+    "does not have an option to download Various Artist_PRVerify"
+  ],
+  "scoped_test_files": [
+    "resources/assets/js/components/artist/ArtistContextMenu.PRVerify.spec.ts",
+    "tests/Feature/ArtistPermissionsPRVerifyTest.php",
+    "tests/Feature/KoelPlus/ArtistPermissionsPRVerifyTest.php"
+  ]
+}

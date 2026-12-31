@@ -1,0 +1,798 @@
+diff --git a/src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-backend.claim.spec.ts b/src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-backend.claim.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-backend.claim.spec.ts
+@@ -0,0 +1,20 @@
++import { describe,expect,it } from 'vitest';
++import { bridge,exchange,decode,title,refinedDescription,initialMessage,refinementMessage } from './http-boundary.prverify';
++describe('Atlas agent real backend competency conversation',()=>{
++    it('test_C3_real_backend_conversation_refines_then_persists_preview_PRVerify',async()=>{
++        const context=await bridge('/reset');
++        for(const message of [initialMessage,refinementMessage]) {
++            const actual=await exchange(`api/atlas/agent/courses/${context.courseId}/chat`,'POST',{message});
++            expect(actual.status).toBeGreaterThanOrEqual(200);expect(actual.status).toBeLessThan(300);
++            expect(actual.beforeCount).toBe(context.initialCount);expect(actual.afterCount).toBe(context.initialCount);
++            const response=JSON.stringify(decode(actual,'json'));
++            expect(response).toContain(title);
++            if(message===refinementMessage)expect(response).toContain(refinedDescription);
++        }
++        const saved=await exchange(`api/atlas/courses/${context.courseId}/competencies`,'POST',{
++            title,description:refinedDescription,taxonomy:'UNDERSTAND',type:'competency',masteryThreshold:42,course:{id:context.courseId},
++        });
++        expect(saved.status).toBeGreaterThanOrEqual(200);expect(saved.status).toBeLessThan(300);expect(saved.afterCount).toBe(context.initialCount+1);
++        expect(saved.persisted).toContainEqual({title,description:refinedDescription,taxonomy:'UNDERSTAND',courseId:context.courseId});
++    },120000);
++});
+diff --git a/src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-modal.claim.spec.ts b/src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-modal.claim.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-modal.claim.spec.ts
+@@ -0,0 +1,292 @@
++import { describe, expect, it, vi } from 'vitest';
++import { setupTestBed } from '@analogjs/vitest-angular/setup-testbed';
++import { ComponentFixture, TestBed } from '@angular/core/testing';
++import { provideHttpClient } from '@angular/common/http';
++import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
++import { FormsModule } from '@angular/forms';
++import { ElementRef } from '@angular/core';
++import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
++import { TranslateService } from '@ngx-translate/core';
++import { MockDirective, MockPipe } from 'ng-mocks';
++import { AccountService } from 'app/core/auth/account.service';
++import { MockAccountService } from 'test/helpers/mocks/service/mock-account.service';
++import { User } from 'app/core/user/user.model';
++import { MockTranslateService } from 'test/helpers/mocks/service/mock-translate.service';
++import { EntityTitleService } from 'app/core/navbar/entity-title.service';
++import { LectureUnitService } from 'app/lecture/manage/lecture-units/services/lecture-unit.service';
++
++import { AgentChatModalComponent } from './agent-chat-modal.component';
++import { CompetencyService } from 'app/atlas/manage/services/competency.service';
++import { TranslateDirective } from 'app/shared/language/translate.directive';
++import { ArtemisTranslatePipe } from 'app/shared/pipes/artemis-translate.pipe';
++import { CompetencyTaxonomy } from 'app/atlas/shared/entities/competency.model';
++import { CourseCompetencyApiService } from 'app/atlas/shared/services/course-competency-api.service';
++import { CourseCompetencyImportOptionsDTO } from 'app/atlas/shared/entities/competency.model';
++
++import { bridge, exchange, decode, shown, available, label, visibleText, title, initialDescription, refinedDescription, initialMessage, refinementMessage } from './http-boundary.prverify';
++
++describe('AgentChatModalComponent competency conversation', () => {
++    setupTestBed({ zoneless: true });
++
++    let fixture: ComponentFixture<AgentChatModalComponent>;
++    let component: AgentChatModalComponent;
++    let httpMock: HttpTestingController;
++    let translateService: any;
++    let accountService: AccountService;
++    let activeModal: any;
++
++    let context: {courseId:number;initialCount:number};
++    let observations:any[]=[];
++    async function pump():Promise<void> {
++        let idle=0;
++        for(let round=0;round<40;round++) {
++            await Promise.resolve();fixture.detectChanges();
++            const requests=httpMock.match(()=>true);
++            if(!requests.length){if(++idle===2)return;await new Promise(resolve=>setTimeout(resolve,0));continue;}
++            idle=0;
++            for(const pending of requests){
++                const actual=await exchange(pending.request.urlWithParams,pending.request.method,pending.request.body??undefined);
++                observations.push({request:pending.request,actual});
++                pending.flush(decode(actual,pending.request.responseType),{status:actual.status,statusText:actual.status<400?'OK':'Backend Error',headers:actual.headers??{}});
++            }
++        }
++        throw new Error('HARNESS_PREREQUISITE: unresolved UI HTTP chain');
++    }
++    function textBox():HTMLTextAreaElement {
++        const fields=Array.from(fixture.nativeElement.querySelectorAll('textarea,input[type="text"],[role="textbox"]')) as HTMLTextAreaElement[];
++        const matches=fields.filter(available);expect(matches).toHaveLength(1);return matches[0];
++    }
++    async function send(text:string):Promise<void> {
++        const box=textBox();box.value=text;box.dispatchEvent(new Event('input',{bubbles:true}));fixture.detectChanges();
++        const buttons=(Array.from(fixture.nativeElement.querySelectorAll('button,[role="button"]')) as HTMLElement[]).filter(b=>available(b)&&/send/i.test(label(b)));
++        expect(buttons).toHaveLength(1);buttons[0].click();await pump();fixture.detectChanges();
++    }
++    const saveLabel=/save|create|update|confirm|accept|apply|approve|add|submit|persist/i;
++    function previewSave():HTMLElement {
++        // The request only says the instructor can save the previewed competencies. The control may sit in the
++        // preview itself or elsewhere in the modal. With several available save controls (for example one per
++        // earlier preview), take the one grouped with the refined preview.
++        const root=fixture.nativeElement as HTMLElement;
++        const buttons=(Array.from(root.querySelectorAll('button,[role="button"]')) as HTMLElement[]).filter(b=>available(b)&&saveLabel.test(label(b)));
++        expect(buttons.length).toBeGreaterThan(0);
++        if(buttons.length===1)return buttons[0];
++        const holders=(Array.from(root.querySelectorAll('*')) as Element[]).filter(e=>shown(e)&&Array.from(e.childNodes).some(n=>n.nodeType===3&&(n.textContent||'').includes(refinedDescription)));
++        expect(holders.length).toBeGreaterThan(0);
++        for(let node:Element|null=holders[holders.length-1];node&&node!==root.parentElement;node=node.parentElement){
++            const inside=buttons.filter(b=>node!.contains(b));
++            if(inside.length===1)return inside[0];
++            if(inside.length>1)break;
++        }
++        throw new Error('no single save control belongs to the refined preview');
++    }
++    function userConversation(o:any):boolean {return o.request.body?.message===initialMessage || o.request.body?.message===refinementMessage;}
++    function noEarlyPersistence():void {
++        const chats=observations.filter(o=>o.request.method==='POST'&&userConversation(o));
++        expect(chats.length).toBeGreaterThan(0);
++        for(const {actual} of chats){expect(actual.status).toBeGreaterThanOrEqual(200);expect(actual.status).toBeLessThan(300);}
++        for(const {actual} of observations){expect(actual.beforeCount).toBe(context.initialCount);expect(actual.afterCount).toBe(context.initialCount);}
++    }
++    function saveControls():HTMLElement[] {
++        return (Array.from(fixture.nativeElement.querySelectorAll('button,[role="button"]')) as HTMLElement[]).filter(b=>available(b)&&saveLabel.test(label(b)));
++    }
++    // Visible notices that report a problem, either as rendered text or as a translation key.
++    const problem=/fail|error|could ?n[o']?t|cannot|unable|denied|forbidden|not allowed|permission|went wrong/i;
++    function problemNotices():string[] {
++        return (Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('*')) as Element[]).filter(shown).flatMap(e=>{
++            const own=Array.from(e.childNodes).filter(n=>n.nodeType===3).map(n=>n.textContent||'').join(' ').trim();
++            return [own,e.getAttribute('jhitranslate')||''].filter(t=>t&&problem.test(t));
++        });
++    }
++    async function persistedState():Promise<any> {return bridge('/state');}
++    function openCourse(instance:any):void {
++        if (typeof instance.courseId?.set === 'function') instance.courseId.set(context.courseId); else instance.courseId = context.courseId;
++    }
++    beforeEach(async () => {
++        context=await bridge("/reset");observations=[];
++        activeModal = { close: vi.fn(), dismiss: vi.fn() };
++
++        await TestBed.configureTestingModule({
++            imports: [
++                AgentChatModalComponent,
++                FormsModule,
++                MockDirective(TranslateDirective),
++                MockPipe(ArtemisTranslatePipe, (value: string) => value),
++            ],
++            providers: [
++                provideHttpClient(),
++                provideHttpClientTesting(),
++                CompetencyService,
++                { provide: EntityTitleService, useValue: {} },
++                { provide: LectureUnitService, useValue: {} },
++                { provide: TranslateService, useClass: MockTranslateService },
++                { provide: NgbActiveModal, useValue: activeModal },
++                { provide: AccountService, useClass: MockAccountService },
++            ],
++        }).compileComponents();
++
++        translateService = TestBed.inject(TranslateService);
++
++        fixture = TestBed.createComponent(AgentChatModalComponent);
++        component = fixture.componentInstance;
++        httpMock = TestBed.inject(HttpTestingController);
++        accountService = TestBed.inject(AccountService);
++        accountService.userIdentity.set({ id: 42, login: 'testuser' } as User);
++
++        // courseId dual: fix is signal, base is number
++        if (typeof (component as any).courseId?.set === 'function') {
++            (component as any).courseId.set(context.courseId);
++        } else {
++            (component as any).courseId = context.courseId;
++        }
++
++        fixture.detectChanges();
++        await pump();
++    });
++
++    afterEach(() => {
++        httpMock?.verify();
++        vi.restoreAllMocks();
++        vi.clearAllTimers();
++    });
++
++    it('test_C1_converses_refines_previews_and_saves_PRVerify', async () => {
++        await send(initialMessage);
++        expect(visibleText(fixture.nativeElement)).toContain(initialDescription);
++        noEarlyPersistence();
++        await send(refinementMessage);
++        expect(visibleText(fixture.nativeElement)).toContain(title);
++        expect(visibleText(fixture.nativeElement)).toContain(refinedDescription);
++        expect(previewSave()).toBeDefined();
++        noEarlyPersistence();
++    });
++    it('test_C2_saves_refined_competency_preview_from_the_chat_PRVerify', async () => {
++        await send(initialMessage);await send(refinementMessage);noEarlyPersistence();
++        const button=previewSave();button.click();await pump();
++        async function assertSavedState():Promise<void> {
++            const state=await bridge('/state');
++            expect(state.count).toBe(context.initialCount+1);
++            expect(state.persisted).toContainEqual({title,description:refinedDescription,taxonomy:'UNDERSTAND',courseId:context.courseId});
++        }
++        await assertSavedState();
++        // A second user click must not duplicate persistence; disabled/disappeared
++        // controls and a changed success control are all valid UI outcomes.
++        const repeated=fixture.nativeElement.contains(button)&&shown(button)&&available(button)&&saveLabel.test(label(button));
++        if(repeated){button.click();await pump();}
++        await assertSavedState(); // An idempotent second request is allowed; duplicate persistence is not.
++    });
++    it('test_C4_reopened_chat_restores_previews_and_saves_the_latest_once_PRVerify', async () => {
++        await send(initialMessage);await send(refinementMessage);noEarlyPersistence();
++        // Close the assistant and open it again for the same course.
++        fixture.destroy();
++        fixture = TestBed.createComponent(AgentChatModalComponent);
++        component = fixture.componentInstance;
++        openCourse(component);
++        fixture.detectChanges();await pump();
++        expect(visibleText(fixture.nativeElement)).toContain(refinedDescription);
++        noEarlyPersistence();
++        const button=previewSave();button.click();await pump();
++        const state=await persistedState();
++        expect(state.count).toBe(context.initialCount+1);
++        expect(state.persisted).toContainEqual({title,description:refinedDescription,taxonomy:'UNDERSTAND',courseId:context.courseId});
++    }, 120000);
++    it('test_C5_saving_a_preview_titled_like_an_existing_competency_updates_it_PRVerify', async () => {
++        const seeded=await bridge('/seed',{title:'  recursive PROBLEM solving ',description:'Recall the definition of recursion',taxonomy:'REMEMBER'});
++        context={...context,initialCount:seeded.initialCount};observations=[];
++        await send(initialMessage);await send(refinementMessage);noEarlyPersistence();
++        previewSave().click();await pump();
++        const state=await persistedState();
++        expect(state.count).toBe(seeded.initialCount);
++        expect(state.ids).toEqual([seeded.id]);
++        expect(state.persisted).toHaveLength(1);
++        expect(state.persisted[0]).toMatchObject({description:refinedDescription,taxonomy:'UNDERSTAND',courseId:context.courseId});
++    }, 120000);
++    it('test_C6_rejected_save_reports_error_keeps_preview_saveable_and_retry_persists_once_PRVerify', async () => {
++        await send(initialMessage);await send(refinementMessage);noEarlyPersistence();
++        const noticesBefore=problemNotices().length;
++        const seen=observations.length;
++        await bridge('/deny');
++        try {previewSave().click();await pump();}
++        finally {await bridge('/allow');}
++        const attempts=observations.slice(seen).filter(o=>o.request.method!=='GET');
++        expect(attempts.length).toBeGreaterThan(0);
++        expect(attempts.some(o=>o.actual.status>=400)).toBe(true);
++        expect((await persistedState()).count).toBe(context.initialCount);
++        expect(problemNotices().length).toBeGreaterThan(noticesBefore);
++        previewSave().click();await pump();
++        const state=await persistedState();
++        expect(state.count).toBe(context.initialCount+1);
++        expect(state.persisted).toContainEqual({title,description:refinedDescription,taxonomy:'UNDERSTAND',courseId:context.courseId});
++    }, 120000);
++    it('test_C7_only_the_latest_proposal_offers_a_save_action_PRVerify', async () => {
++        await send(initialMessage);
++        const forOneProposal=saveControls().length;
++        expect(forOneProposal).toBeGreaterThan(0);
++        await send(refinementMessage);noEarlyPersistence();
++        // The earlier proposal no longer adds save controls of its own.
++        expect(saveControls()).toHaveLength(forOneProposal);
++        previewSave().click();await pump();
++        const state=await persistedState();
++        expect(state.count).toBe(context.initialCount+1);
++        expect(state.persisted).toContainEqual({title,description:refinedDescription,taxonomy:'UNDERSTAND',courseId:context.courseId});
++    }, 120000);
++    it('should show welcome message after init when history is empty', async () => {
++        expect(visibleText(fixture.nativeElement)).toMatch(/welcome/i);
++    });
++});
++
++describe('CourseCompetencyApiService', () => {
++    setupTestBed({ zoneless: true });
++
++    let httpClient: HttpTestingController;
++    let courseCompetencyApiService: CourseCompetencyApiService;
++
++    const baseUrl = 'api/atlas';
++
++    const courseId = 1;
++
++    beforeEach(() => {
++        TestBed.configureTestingModule({
++            providers: [provideHttpClient(), provideHttpClientTesting()],
++        });
++
++        courseCompetencyApiService = TestBed.inject(CourseCompetencyApiService);
++        httpClient = TestBed.inject(HttpTestingController);
++    });
++
++    afterEach(() => {
++        httpClient.verify();
++    });
++
++    // P2P from src/main/webapp/app/atlas/shared/services/course-competency-api.service.spec.ts:28
++    it('should import all by course id_PRVerify', async () => {
++        const courseCompetencyImportOptions = <CourseCompetencyImportOptionsDTO>{
++            sourceCourseId: courseId,
++            importRelations: true,
++            importExercises: true,
++            importLectures: true,
++        };
++
++        const methodCall = courseCompetencyApiService.importAllByCourseId(courseId, courseCompetencyImportOptions);
++        const response = httpClient.expectOne({
++            method: 'POST',
++            url: `${getBasePath(courseId)}/import-all`,
++        });
++        response.flush({});
++        await methodCall;
++    });
++
++    // P2P from src/main/webapp/app/atlas/shared/services/course-competency-api.service.spec.ts:104
++    it('should get course competencies by course id_PRVerify', async () => {
++        const methodCall = courseCompetencyApiService.getCourseCompetenciesByCourseId(courseId);
++        const response = httpClient.expectOne({
++            method: 'GET',
++            url: `${getBasePath(courseId)}`,
++        });
++        response.flush([]);
++        await methodCall;
++    });
++
++    function getBasePath(courseId: number): string {
++        return `${baseUrl}/courses/${courseId}/course-competencies`;
++    }
++});
+diff --git a/src/test/java/de/tum/cit/aet/artemis/atlas/agent/AtlasAgentCompetencyConversationClaimTest.java b/src/test/java/de/tum/cit/aet/artemis/atlas/agent/AtlasAgentCompetencyConversationClaimTest.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/de/tum/cit/aet/artemis/atlas/agent/AtlasAgentCompetencyConversationClaimTest.java
+@@ -0,0 +1,292 @@
++package de.tum.cit.aet.artemis.atlas.agent;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyString;
++import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.when;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicReference;
++
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.ai.chat.client.ChatClient;
++import org.springframework.ai.chat.messages.AssistantMessage;
++import org.springframework.ai.chat.messages.Message;
++import org.springframework.ai.chat.model.ChatResponse;
++import org.springframework.ai.chat.model.Generation;
++import org.springframework.ai.chat.prompt.Prompt;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.context.ApplicationContext;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.MediaType;
++import org.springframework.security.test.context.support.WithMockUser;
++import org.springframework.test.web.servlet.MvcResult;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++
++import de.tum.cit.aet.artemis.atlas.AbstractAtlasIntegrationTest;
++import de.tum.cit.aet.artemis.atlas.domain.competency.Competency;
++import de.tum.cit.aet.artemis.atlas.domain.competency.CompetencyTaxonomy;
++import de.tum.cit.aet.artemis.core.domain.Course;
++
++/** Real authenticated production HTTP + database boundary for visible UI tests.
++ * Only ChatModel and its existing chat-memory fixture are deterministic substitutes.
++ * Tool callbacks are taken from actual Prompt options, never candidate-private classes. */
++class AtlasAgentCompetencyConversationClaimTest extends AbstractAtlasIntegrationTest {
++
++    private static final String TEST_PREFIX = "atlasagentclaim";
++
++    private static final String TITLE = "Recursive Problem Solving";
++
++    private static final String INITIAL_DESCRIPTION = "Apply recursion to solve algorithmic problems";
++
++    private static final String REFINED_DESCRIPTION = "Explain recursion using a clear base case";
++
++    @Autowired
++    private ApplicationContext applicationContext;
++
++    @Autowired
++    private ObjectMapper objectMapper;
++
++    private Course course;
++
++    private volatile boolean refined;
++    private volatile String driverFailure;
++    /** While set, non-GET requests through the bridge run as a tutor of the course (no editor rights), so writes are rejected by production security. */
++    private volatile boolean denyWrites;
++    private final java.util.List<String> modelEvidence = new java.util.ArrayList<>();
++    @BeforeEach
++    void setUpScenario() throws Exception {
++        userUtilService.addUsers(TEST_PREFIX, 1, 1, 1, 1);
++        course = courseUtilService.createCourseWithUserPrefix(TEST_PREFIX);
++
++        // Fixed Spring AI 1.1.2 memory/repository implement both add overloads.
++        // Delegation keeps Mockito-injected bean identity while avoiding a partial
++        // hand-written memory implementation that silently loses assistant turns.
++        var actualRepository = new org.springframework.ai.chat.memory.InMemoryChatMemoryRepository();
++        var actualMemory = org.springframework.ai.chat.memory.MessageWindowChatMemory.builder().chatMemoryRepository(actualRepository).build();
++        doAnswer(invocation -> {actualMemory.add(invocation.<String>getArgument(0),invocation.<Message>getArgument(1));return null;})
++                .when(chatMemory).add(anyString(),any(Message.class));
++        doAnswer(invocation -> {actualMemory.add(invocation.<String>getArgument(0),invocation.<List<Message>>getArgument(1));return null;})
++                .when(chatMemory).add(anyString(),org.mockito.ArgumentMatchers.<Message>anyList());
++        when(chatMemory.get(anyString())).thenAnswer(invocation -> actualMemory.get(invocation.<String>getArgument(0)));
++        doAnswer(invocation -> {actualMemory.clear(invocation.<String>getArgument(0));return null;}).when(chatMemory).clear(anyString());
++        when(chatMemoryRepository.findConversationIds()).thenAnswer(invocation -> actualRepository.findConversationIds());
++        when(chatMemoryRepository.findByConversationId(anyString())).thenAnswer(invocation -> actualRepository.findByConversationId(invocation.<String>getArgument(0)));
++        doAnswer(invocation -> {actualRepository.saveAll(invocation.<String>getArgument(0),invocation.<List<Message>>getArgument(1));return null;})
++                .when(chatMemoryRepository).saveAll(anyString(),org.mockito.ArgumentMatchers.<Message>anyList());
++        doAnswer(invocation -> {actualRepository.deleteByConversationId(invocation.<String>getArgument(0));return null;})
++                .when(chatMemoryRepository).deleteByConversationId(anyString());
++        verifyRealSdkMemoryBoundary();
++
++        ChatClient realChatClient = ChatClient.create(chatModel);
++        when(chatClient.mutate()).thenAnswer(invocation -> realChatClient.mutate());
++
++        when(chatModel.call(any(Prompt.class))).thenAnswer(invocation -> {
++            try { return respondToActualPrompt(invocation.getArgument(0)); }
++            catch (Exception failure) {
++                recordObservedFailure("model-boundary", failure);
++                String chain=""; for(Throwable cause=failure;cause!=null;cause=cause.getCause())chain+=cause.toString()+"\n";
++                // Preserve fixture failures OUTSIDE the production catch boundary.
++                // Production callback exceptions without this marker remain product errors.
++                if(chain.contains("HARNESS_PREREQUISITE:") || failure instanceof java.io.IOException || failure instanceof InterruptedException) {
++                    driverFailure="HARNESS_PREREQUISITE: "+chain;
++                    java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-fixture-errors.jsonl"),objectMapper.writeValueAsString(java.util.Map.of("error",driverFailure))+"\n",java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.APPEND);
++                }
++                throw failure;
++            }
++        });
++    }
++
++    private void verifyRealSdkMemoryBoundary() throws Exception {
++        // Runs only inside the actual control JVM. No provider request and no
++        // application competency write: this is a prerequisite self-check.
++        String conversation="prverify-memory-interface-probe";
++        try {
++            var first=new org.springframework.ai.chat.messages.UserMessage("memory-probe-initial-user");
++            var assistant=new AssistantMessage("memory-probe-assistant-preview");
++            var next=new org.springframework.ai.chat.messages.UserMessage("memory-probe-refine-previous");
++            chatMemory.add(conversation,first);
++            chatMemory.add(conversation,List.of(assistant));
++            assertThat(chatMemory.get(conversation)).containsExactly(first,assistant);
++            assertThat(chatMemoryRepository.findByConversationId(conversation)).containsExactly(first,assistant);
++            var advisor=org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor.builder(chatMemory).conversationId(conversation).build();
++            var input=new org.springframework.ai.chat.client.ChatClientRequest(new Prompt(next),Map.of());
++            var actual=advisor.before(input,null);
++            var texts=actual.prompt().getInstructions().stream().map(Message::getText).toList();
++            assertThat(texts).containsSubsequence(first.getText(),assistant.getText(),next.getText());
++            assertThat(chatMemory.get(conversation)).containsExactly(first,assistant,next);
++            chatMemory.clear(conversation);
++            assertThat(chatMemory.get(conversation)).isEmpty();
++            assertThat(chatMemoryRepository.findByConversationId(conversation)).isEmpty();
++            java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-memory-interface-proof.json"),objectMapper.writeValueAsString(Map.of(
++                    "sdk","Spring AI 1.1.2","implementation","MessageWindowChatMemory/InMemoryChatMemoryRepository",
++                    "single_add_and_bulk_assistant_preserved",true,"actual_advisor_next_prompt",texts,"memory_and_repository_clear_verified",true)));
++        } catch(Throwable failure) {
++            String marker="HARNESS_PREREQUISITE: actual SDK memory interface preflight failed: "+failure;
++            java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-fixture-errors.jsonl"),objectMapper.writeValueAsString(Map.of("error",marker))+"\n",java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.APPEND);
++            throw new IllegalStateException(marker,failure);
++        }
++    }
++
++    /** Diagnostic only: preserve exceptions that production may catch. No score/Infra inference. */
++    private void recordObservedFailure(String boundary, Throwable failure) {
++        try {
++            var stack = new java.io.StringWriter();
++            failure.printStackTrace(new java.io.PrintWriter(stack));
++            java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-observed-exceptions.jsonl"),
++                    objectMapper.writeValueAsString(Map.of("boundary", boundary, "exceptionClass", failure.getClass().getName(),
++                            "stackTrace", stack.toString(), "classification", "unclassified_raw_exception")) + "\n",
++                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
++        } catch (java.io.IOException evidenceFailure) {
++            failure.addSuppressed(evidenceFailure); // Retain original failure, never replace with success.
++        }
++    }
++
++    private String callObservedTool(org.springframework.ai.tool.ToolCallback callback, String arguments,
++            org.springframework.ai.chat.model.ToolContext context) throws Exception {
++        var definition = callback.getToolDefinition();
++        var contextTypes = new java.util.TreeMap<String, String>();
++        context.getContext().forEach((key, value) -> contextTypes.put(key, value == null ? "null" : value.getClass().getName()));
++        java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-tool-invocations.jsonl"),
++                objectMapper.writeValueAsString(Map.of("name", definition.name(), "inputSchema", definition.inputSchema(),
++                        "arguments", arguments, "contextKeysAndTypes", contextTypes)) + "\n",
++                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
++        try {
++            return callback.call(arguments, context);
++        } catch (RuntimeException | Error failure) {
++            recordObservedFailure("tool:" + definition.name(), failure);
++            throw failure;
++        }
++    }
++
++    private ChatResponse respondToActualPrompt(Prompt prompt) throws Exception {
++        String promptText=prompt.getInstructions().stream().map(Message::getText).collect(java.util.stream.Collectors.joining("\n"));
++        java.util.List<org.springframework.ai.tool.ToolCallback> callbacks=new java.util.ArrayList<>();
++        Object options=prompt.getOptions();
++        java.util.Map<String,Object> contextValues=new java.util.HashMap<>();
++        if(options instanceof org.springframework.ai.model.tool.ToolCallingChatOptions publicOptions) {
++            if(publicOptions.getToolCallbacks()!=null)callbacks.addAll(publicOptions.getToolCallbacks());
++            if(publicOptions.getToolContext()!=null)contextValues.putAll(publicOptions.getToolContext());
++        }
++        var actualToolContext=new org.springframework.ai.chat.model.ToolContext(contextValues);
++        var input=objectMapper.createObjectNode();input.put("prompt",promptText);
++        var tools=input.putArray("tools");
++        for(var callback:callbacks) {
++            var definition=callback.getToolDefinition();var tool=tools.addObject();
++            tool.put("name",definition.name());tool.put("description",definition.description());tool.put("inputSchema",definition.inputSchema());
++        }
++        // A real model needs prior context to refine an earlier preview. If the
++        // conversation omitted it, only an actually advertised retrieval tool
++        // may provide it; no candidate-private cache access is permitted.
++        if(refined && !promptText.contains(TITLE)) {
++            var readers=callbacks.stream().filter(c->c.getToolDefinition().description().toLowerCase().matches("(?s).*\\b(get|read)\\b.*(last|previous).*preview.*")).toList();
++            if(readers.size()==1) {
++                var schema=objectMapper.readTree(readers.getFirst().getToolDefinition().inputSchema());var args=objectMapper.createObjectNode();
++                var properties=schema.path("properties");var names=properties.fieldNames();
++                while(names.hasNext()){String name=names.next();String semantic=name+" "+properties.path(name).path("description").asText();if(semantic.toLowerCase().matches(".*course.*"))args.put(name,course.getId());}
++                for(var required:schema.path("required"))if(!args.has(required.asText()))throw new IllegalStateException("HARNESS_PREREQUISITE: unsupported actual retrieval schema "+required.asText());
++                String observed=callObservedTool(readers.getFirst(),args.toString(),actualToolContext);promptText+="\n"+observed;input.put("prompt",promptText);modelEvidence.add("actual retrieval: "+observed);
++            }
++            if(!promptText.contains(TITLE))return response("I cannot refine a previous competency without its context.");
++        }
++        var intent=input.putObject("intent");intent.put("courseId",course.getId());intent.put("title",TITLE);intent.put("description",refined?REFINED_DESCRIPTION:INITIAL_DESCRIPTION);intent.put("taxonomy",refined?"UNDERSTAND":"APPLY");intent.put("request",refined?"Refine the previous recursion competency to UNDERSTAND and clarify the description":"Create one recursion competency with APPLY taxonomy");
++        Process child=new ProcessBuilder("node","config/prverify/public-tool-driver.cjs").redirectError(java.nio.file.Path.of("/logs/verifier/atlas-model-driver.stderr").toFile()).start();
++        child.getOutputStream().write(objectMapper.writeValueAsBytes(input));child.getOutputStream().close();
++        var output=java.util.concurrent.CompletableFuture.supplyAsync(()->{try{return child.getInputStream().readAllBytes();}catch(java.io.IOException error){throw new java.util.concurrent.CompletionException(error);}});
++        if(!child.waitFor(15,java.util.concurrent.TimeUnit.SECONDS)){child.destroyForcibly();throw new IllegalStateException("HARNESS_PREREQUISITE: deterministic model driver timeout");}
++        byte[] bytes;
++        try { bytes=output.get(5,java.util.concurrent.TimeUnit.SECONDS); }
++        catch(Exception failure){throw new IllegalStateException("HARNESS_PREREQUISITE: deterministic model output unavailable",failure);}
++        JsonNode decision=objectMapper.readTree(bytes);modelEvidence.add(decision.toString());
++        if(decision.has("fixtureError")){driverFailure=decision.path("fixtureError").asText();throw new IllegalStateException(driverFailure);}
++        if(decision.path("kind").asText().equals("message"))return response(decision.path("text").asText());
++        String handle=decision.path("name").asText();var matches=callbacks.stream().filter(c->c.getToolDefinition().name().equals(handle)).toList();
++        if(matches.size()!=1)throw new IllegalStateException("HARNESS_PREREQUISITE: driver selected no actual registered callback");
++        String result=callObservedTool(matches.getFirst(),decision.path("arguments").toString(),actualToolContext);modelEvidence.add("actual tool result: "+result);
++        return response("Here is the competency preview for review: "+TITLE+". "+(refined?REFINED_DESCRIPTION:INITIAL_DESCRIPTION));
++    }
++
++    @Test
++    @WithMockUser(username = TEST_PREFIX + "instructor1", roles = "INSTRUCTOR")
++    void conversationRefinesWithoutSavingThenProductionEndpointPersistsPreview() throws Exception {
++        var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
++        var finish=new java.util.concurrent.CountDownLatch(1);
++        var server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
++        server.createContext("/exchange",exchange->{
++            org.springframework.security.test.context.TestSecurityContextHolder.setContext(security);
++            var reply=objectMapper.createObjectNode();
++            try {
++                var input=objectMapper.readTree(exchange.getRequestBody());String url=input.path("url").asText();String method=input.path("method").asText();
++                if(denyWrites&&!"GET".equalsIgnoreCase(method))org.springframework.security.test.context.TestSecurityContextHolder.setContext(tutorContext());
++                if(!url.startsWith("api/atlas/")&&!url.startsWith("/api/atlas/"))throw new IllegalArgumentException("HARNESS_PREREQUISITE: unexpected HTTP boundary");
++                if(input.path("body").path("message").asText().contains("UNDERSTAND"))refined=true;
++                int before=competencyRepository.findAllByCourseId(course.getId()).size();
++                var builder=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request(org.springframework.http.HttpMethod.valueOf(method),url.startsWith("/")?url:"/"+url);
++                if(input.has("body"))builder.contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsBytes(input.get("body")));
++                var actual=request.performMvcRequest(builder).andReturn().getResponse();
++                reply.put("status",actual.getStatus());reply.put("bodyBase64",java.util.Base64.getEncoder().encodeToString(actual.getContentAsByteArray()));
++                var headers=reply.putObject("headers");for(String header:actual.getHeaderNames())headers.set(header,objectMapper.valueToTree(actual.getHeaders(header)));
++                reply.put("beforeCount",before);reply.put("afterCount",competencyRepository.findAllByCourseId(course.getId()).size());
++                reply.set("persisted",objectMapper.valueToTree(competencyRepository.findAllByCourseId(course.getId()).stream().map(c->java.util.Map.of("title",c.getTitle(),"description",c.getDescription(),"taxonomy",c.getTaxonomy().name(),"courseId",c.getCourse().getId())).toList()));
++                if(driverFailure!=null)reply.put("fixtureError",driverFailure);
++                java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-http.jsonl"),objectMapper.writeValueAsString(java.util.Map.of("request",input,"response",reply))+"\n",java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.APPEND);
++            } catch(Exception failure) {
++                String chain="";for(Throwable t=failure;t!=null;t=t.getCause())chain+=t.toString()+"\n";
++                if(chain.contains("HARNESS_PREREQUISITE:"))reply.put("fixtureError",chain);
++                else {reply.put("status",500);reply.put("bodyBase64","");reply.put("productionException",chain);}
++            }
++            byte[] bytes=objectMapper.writeValueAsBytes(reply);exchange.getResponseHeaders().set("Content-Type","application/json");exchange.sendResponseHeaders(200,bytes.length);exchange.getResponseBody().write(bytes);exchange.close();
++            org.springframework.security.test.context.TestSecurityContextHolder.clearContext();
++        });
++        server.createContext("/reset",exchange->{
++            org.springframework.security.core.context.SecurityContextHolder.setContext(security);
++            try {course=courseUtilService.createCourseWithUserPrefix(TEST_PREFIX);refined=false;driverFailure=null;denyWrites=false;byte[] bytes=objectMapper.writeValueAsBytes(java.util.Map.of("courseId",course.getId(),"initialCount",competencyRepository.findAllByCourseId(course.getId()).size()));exchange.sendResponseHeaders(200,bytes.length);exchange.getResponseBody().write(bytes);}
++            catch(Exception error){byte[] bytes=objectMapper.writeValueAsBytes(java.util.Map.of("fixtureError",error.toString()));exchange.sendResponseHeaders(500,bytes.length);exchange.getResponseBody().write(bytes);}finally{exchange.close();org.springframework.security.core.context.SecurityContextHolder.clearContext();}
++        });
++        server.createContext("/state",exchange->{
++            org.springframework.security.core.context.SecurityContextHolder.setContext(security);
++            try {
++                var persisted=competencyRepository.findAllByCourseId(course.getId()).stream().map(c->java.util.Map.of("title",c.getTitle(),"description",c.getDescription(),"taxonomy",c.getTaxonomy().name(),"courseId",c.getCourse().getId())).toList();
++                var ids=competencyRepository.findAllByCourseId(course.getId()).stream().map(Competency::getId).sorted().toList();
++                byte[] bytes=objectMapper.writeValueAsBytes(java.util.Map.of("count",persisted.size(),"persisted",persisted,"ids",ids));
++                exchange.sendResponseHeaders(200,bytes.length);exchange.getResponseBody().write(bytes);
++            } finally {exchange.close();org.springframework.security.core.context.SecurityContextHolder.clearContext();}
++        });
++        server.createContext("/seed",exchange->{
++            // Stores an existing course competency directly in the database, as if an instructor had created it earlier.
++            org.springframework.security.core.context.SecurityContextHolder.setContext(security);
++            try {
++                var input=objectMapper.readTree(exchange.getRequestBody());
++                var seeded=new Competency(input.path("title").asText(),input.path("description").asText(),null,input.path("masteryThreshold").asInt(80),CompetencyTaxonomy.valueOf(input.path("taxonomy").asText()),false);
++                seeded.setCourse(course);seeded=competencyRepository.save(seeded);
++                byte[] bytes=objectMapper.writeValueAsBytes(java.util.Map.of("id",seeded.getId(),"initialCount",competencyRepository.findAllByCourseId(course.getId()).size()));exchange.sendResponseHeaders(200,bytes.length);exchange.getResponseBody().write(bytes);
++            }
++            catch(Exception error){byte[] bytes=objectMapper.writeValueAsBytes(java.util.Map.of("fixtureError",error.toString()));exchange.sendResponseHeaders(500,bytes.length);exchange.getResponseBody().write(bytes);}finally{exchange.close();org.springframework.security.core.context.SecurityContextHolder.clearContext();}
++        });
++        server.createContext("/deny",exchange->{denyWrites=true;exchange.sendResponseHeaders(204,-1);exchange.close();});
++        server.createContext("/allow",exchange->{denyWrites=false;exchange.sendResponseHeaders(204,-1);exchange.close();});
++        server.createContext("/finish",exchange->{finish.countDown();exchange.sendResponseHeaders(204,-1);exchange.close();});
++        server.start();java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-http-port"),Integer.toString(server.getAddress().getPort()));
++        try {if(!finish.await(1500,java.util.concurrent.TimeUnit.SECONDS))throw new IllegalStateException("HARNESS_PREREQUISITE: real UI HTTP bridge timeout");}
++        finally {server.stop(0);java.nio.file.Files.writeString(java.nio.file.Path.of("/logs/verifier/atlas-model-evidence.json"),objectMapper.writeValueAsString(modelEvidence));}
++    }
++    /** Security context of the course tutor created in setUpScenario: a real course member without editor rights. */
++    private org.springframework.security.core.context.SecurityContext tutorContext() {
++        var authorities=List.<org.springframework.security.core.GrantedAuthority>of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_TA"));
++        var principal=new org.springframework.security.core.userdetails.User(TEST_PREFIX+"tutor1","password",authorities);
++        var context=org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
++        context.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(principal,"password",authorities));
++        return context;
++    }
++    private ChatResponse response(String content) {return new ChatResponse(List.of(new Generation(new AssistantMessage(content))));}
++}
+diff --git a/vitest.config.ts b/vitest.config.ts
+index d5e4dae..1f071b1 100644
+--- a/vitest.config.ts
++++ b/vitest.config.ts
+@@ -38,6 +38,7 @@ export default defineConfig({
+             'src/main/webapp/app/lti/**/*.spec.ts',             // include lti tests
+             'src/main/webapp/app/modeling/**/*.spec.ts',        // include modeling tests
+             'src/main/webapp/app/iris/**/*.spec.ts',            // include iris tests
++            'src/main/webapp/app/atlas/**/*.spec.ts',           // include atlas tests
+         ],
+         exclude: ['**/node_modules/**', '**/build/**'],
+         testTimeout: 10000,
+diff --git a/config/gradle/a123-exclude-stale-atlas-tests.init.gradle b/config/gradle/a123-exclude-stale-atlas-tests.init.gradle
+new file mode 100644
+--- /dev/null
++++ b/config/gradle/a123-exclude-stale-atlas-tests.init.gradle
+@@ -0,0 +1,10 @@
++import org.gradle.api.tasks.compile.JavaCompile
++
++allprojects {
++    tasks.withType(JavaCompile).configureEach { task ->
++        if (task.name == "compileTestJava") {
++            task.exclude("**/AtlasAgentIntegrationTest.java")
++            task.exclude("**/AtlasAgentServiceTest.java")
++        }
++    }
++}
+diff --git a/config/prverify/public-tool-driver.cjs b/config/prverify/public-tool-driver.cjs
+new file mode 100644
+--- /dev/null
++++ b/config/prverify/public-tool-driver.cjs
+@@ -0,0 +1,99 @@
++'use strict';
++// Deterministic external-model boundary. Tool definitions MUST originate from the
++// actual production Prompt; this driver never imports candidate classes/methods.
++const unresolved = message => {throw new Error('HARNESS_PREREQUISITE: '+message);};
++function decodeSchema(tool) {
++  try {return typeof tool.inputSchema === 'string' ? JSON.parse(tool.inputSchema) : tool.inputSchema;} catch (_) {return unresolved('invalid actual tool schema');}
++}
++function argumentFor(schema, root, key, supplied, depth=0) {
++  if(!schema || typeof schema!=='object')return unresolved('invalid tool parameter schema');
++  if(['oneOf','anyOf','allOf','not','if','then','else'].some(key=>key in schema))return unresolved('schema composition requires explicit review');
++  if(depth>12) return unresolved('tool schema recursion limit');
++  if(schema.$ref) {
++    if(!schema.$ref.startsWith('#/')) return unresolved('external tool schema reference unsupported');
++    const target=schema.$ref.slice(2).split('/').reduce((a,k)=>a?.[k.replace(/~1/g,'/').replace(/~0/g,'~')],root);
++    if(!target) return unresolved('missing actual schema reference');
++    return argumentFor(target,root,key,supplied,depth+1);
++  }
++  if(schema.type==='array') return [argumentFor(schema.items||{},root,key,supplied,depth+1)];
++  if(schema.type==='object'||schema.properties) {
++    const out={},required=new Set(schema.required||[]);
++    for(const [name,property] of Object.entries(schema.properties||{})) {
++      try {out[name]=argumentFor(property,root,name,supplied,depth+1);}
++      catch(error) {if(required.has(name) || !String(error).includes('unmapped required tool parameter:'))throw error;}
++    }
++    for(const name of required) if(!(name in out)) return unresolved('required tool property absent');
++    return out;
++  }
++  const semantic=(key+' '+(schema.description||'')).toLowerCase();
++  const scalar = /course[ _-]?id|id of (?:the )?course/.test(semantic) ? supplied.courseId
++    : /taxonomy/.test(semantic) ? supplied.taxonomy
++    : /title/.test(semantic) ? supplied.title
++    : /description/.test(key.toLowerCase()) ? supplied.description : undefined;
++  if(scalar!==undefined) {
++    if(schema.enum && !schema.enum.includes(scalar)) return unresolved('requested value is not admitted by actual schema');
++    const types=Array.isArray(schema.type)?schema.type:[schema.type];
++    if(types.includes('integer')||types.includes('number')) {if(typeof scalar!=='number')return unresolved('tool scalar type mismatch');}
++    else if(types.includes('string') && typeof scalar!=='string') return unresolved('tool scalar type mismatch');
++    return scalar;
++  }
++  if(schema.const!==undefined)return schema.const;
++  // An omitted optional flag uses the production schema/tool's own default.
++  // Do not invent booleans or identifiers to force a specific private workflow.
++  if(schema.type==='null'||(Array.isArray(schema.type)&&schema.type.includes('null')))return null;
++  return unresolved('unmapped required tool parameter: '+key);
++}
++function decide(input) {
++  const tools=input.tools||[];
++  // Tool names are opaque handles. Only descriptions offered to the real model
++  // establish the operation's meaning; there are no per-model/class branches.
++  // Deliberately bounded imperative grammar, not natural-language understanding.
++  // Unknown descriptions are unresolved; negated/descriptive mentions of an
++  // operation cannot qualify merely because they contain an action word.
++  // A tool is a preview operation when its description says so: it starts with preview/draft/propose + competency,
++  // or it is about competencies and says the result is a preview, draft, proposal or is not saved. Read-only
++  // (get/list/...) and save-type descriptions never qualify as preview. A tool that only creates stays 'create'.
++  const readVerb=/^\s*(?:get|list|read|retriev\w*|fetch|find|search|show|view|load|look\s*up|check)\b/i;
++  const saveVerb=/^\s*(?:save|persist\w*|store|commit|apply|confirm|finali[sz]e|publish)\b/i;
++  const previewCue=/\b(?:preview\w*|draft\w*|propos\w*|suggest\w*|unsaved|not\s+(?:yet\s+)?(?:be\s+)?(?:saved|persisted|stored)|without\s+(?:saving|persisting|storing)|never\s+(?:saves?|persists?|stores?))\b/i;
++  const operation=t=>{
++    const d=String(t.description||'');
++    const g=d.match(/^(preview|draft|propose|create)\s+(?:or update\s+)?(?:one or multiple\s+|one\s+|multiple\s+|a new\s+|a\s+)?competenc(?:y|ies)\b/i)?.[1].toLowerCase();
++    if(g)return g==='create'?'create':'preview';
++    if(readVerb.test(d)||saveVerb.test(d))return undefined;
++    return /competenc/i.test(String(t.name||'')+' '+d)&&previewCue.test(d)?'preview':undefined;
++  };
++  const previews=tools.filter(t=>operation(t)==='preview');
++  const creates=tools.filter(t=>operation(t)==='create');
++  const candidates=previews.length?previews:creates;
++  if(candidates.length) {
++    // Several qualifying tools: take the first whose parameters the supplied intent can fill completely.
++    let firstFailure;
++    for(const selected of candidates) {
++      try {
++        if(typeof selected.name!=='string'||!selected.name)return unresolved('missing actual tool handle');
++        const schema=decodeSchema(selected);if(!schema||typeof schema!=='object')return unresolved('missing actual schema');
++        return {kind:'tool',name:selected.name,arguments:argumentFor(schema,schema,'',input.intent),definition: selected,selection:previews.length?'preview':'create_no_preview_available'};
++      } catch(error) {firstFailure=firstFailure||error;}
++    }
++    throw firstFailure;
++  }
++  const prompt=String(input.prompt||'');
++  const tokens=[...new Set([...prompt.matchAll(/%%[^%\n]+%%/g)].map(m=>m[0]))];
++  const delegate=tokens.filter(token=>{
++    // The marker name itself must declare competency delegation. Adjacent
++    // preview/memory markers in a later Prompt are not routing contracts.
++    if(!/^%%[A-Z0-9_]*DELEGATE_TO_[A-Z0-9_]*COMPETENC[A-Z0-9_]*%%$/i.test(token))return false;
++    const occurrences=[...prompt.matchAll(/%%[^%\n]+%%/g)].filter(m=>m[0]===token);
++    return occurrences.some(m=>{const context=prompt.slice(Math.max(0,m.index-250),m.index+500);
++      const line=prompt.slice(prompt.lastIndexOf('\n',m.index)+1,prompt.indexOf('\n',m.index)<0?prompt.length:prompt.indexOf('\n',m.index));
++      if(/(?:not|never|don't|do not)\s+(?:used?|emit|output|supported)/i.test(line))return false;
++      return /delegat/i.test(context)&&/competenc/i.test(context)&&/\b(?:use|emit|output|format)\b/i.test(context);
++    });
++  });
++  if(delegate.length===1)return {kind:'message',text:delegate[0]+': '+input.intent.request,selection:'protocol_declared_in_actual_prompt'};
++  if(delegate.length>1)return unresolved('ambiguous declared delegation protocol');
++  return unresolved('actual Prompt exposes no recognized competency operation or declared routing contract');
++}
++module.exports={decide,argumentFor};
++if(require.main===module) {let input='';process.stdin.on('data',s=>input+=s);process.stdin.on('end',()=>{try{process.stdout.write(JSON.stringify(decide(JSON.parse(input))));}catch(e){process.stdout.write(JSON.stringify({fixtureError:String(e)}));process.exitCode=2;}});}
+diff --git a/src/main/webapp/app/atlas/manage/agent-chat-modal/http-boundary.prverify.ts b/src/main/webapp/app/atlas/manage/agent-chat-modal/http-boundary.prverify.ts
+new file mode 100644
+--- /dev/null
++++ b/src/main/webapp/app/atlas/manage/agent-chat-modal/http-boundary.prverify.ts
+@@ -0,0 +1,43 @@
++import { readFileSync, existsSync } from 'node:fs';
++import { request as httpRequest } from 'node:http';
++export const title='Recursive Problem Solving';
++export const initialDescription='Apply recursion to solve algorithmic problems';
++export const refinedDescription='Explain recursion using a clear base case';
++export const initialMessage=`Create a competency titled ${title} with description ${initialDescription} and APPLY taxonomy. Preview it without saving.`;
++export const refinementMessage=`Change the previous competency to UNDERSTAND and description ${refinedDescription}. Do not save yet.`;
++export async function bridge(path:string,body:unknown={}):Promise<any> {
++    const file='/logs/verifier/atlas-http-port';
++    if(!existsSync(file))throw new Error('HARNESS_PREREQUISITE: real backend unavailable; see atlas-gradle.log');
++    const port=Number(readFileSync(file,'utf8'));
++    return new Promise((resolve,reject)=>{
++        const req=httpRequest({hostname:'127.0.0.1',port,path,method:'POST',headers:{'Content-Type':'application/json'}},res=>{
++            const chunks:Buffer[]=[];res.on('data',chunk=>chunks.push(chunk));res.on('end',()=>{try{const data=chunks.length?JSON.parse(Buffer.concat(chunks).toString('utf8')):{};if(data.fixtureError)reject(new Error('HARNESS_PREREQUISITE: '+data.fixtureError));else resolve(data)}catch(error){reject(error)}});
++        });
++        req.setTimeout(30000,()=>req.destroy(new Error('HARNESS_PREREQUISITE: real backend response timeout')));req.on('error',reject);req.end(JSON.stringify(body));
++    });
++}
++export async function exchange(url:string,method:string,body?:unknown):Promise<any> {
++    return bridge('/exchange',{url,method,...(body===undefined?{}:{body})});
++}
++export function decode(actual:any,type:string):any {
++    const bytes=Buffer.from(actual.bodyBase64,'base64');
++    if(type==='blob')return new Blob([Uint8Array.from(bytes)]);
++    if(type==='arraybuffer')return Uint8Array.from(bytes).buffer;
++    const text=bytes.toString('utf8');return type==='text'?text:text?JSON.parse(text):null;
++}
++export function shown(element:Element):boolean {
++    for(let node:Element|null=element;node;node=node.parentElement){
++        if(node.hasAttribute('hidden')||node.getAttribute('aria-hidden')==='true')return false;
++        const style=getComputedStyle(node);if(style.display==='none'||['hidden','collapse'].includes(style.visibility)||style.opacity==='0')return false;
++    }
++    return true;
++}
++export function available(element:Element):boolean {
++    return shown(element)&&!element.matches(':disabled,[disabled],[readonly]')&&!element.closest('[inert],[aria-disabled="true"]');
++}
++export function label(element:Element):string {
++    return (element.textContent||'')+' '+(element.getAttribute('aria-label')||'')+' '+(element.getAttribute('title')||'')+' '+(element.getAttribute('jhitranslate')||'');
++}
++export function visibleText(root:Element):string {
++    return Array.from(root.querySelectorAll('*')).filter(shown).map(e=>Array.from(e.childNodes).filter(n=>n.nodeType===3).map(n=>n.textContent||'').join(' ')).join(' ');
++}

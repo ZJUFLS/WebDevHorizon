@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_rejects_missing_and_unsafe_redirect_uris_PRVerify",
+    "test_C2_rejects_invalid_authorization_parameters_without_redirecting_PRVerify",
+    "test_C3_requires_consent_and_returns_approval_or_denial_redirects_PRVerify",
+    "test_C4_refuses_unauthenticated_and_cross_origin_approval_PRVerify",
+    "test_C5_rejects_replayed_and_expired_consent_requests_PRVerify",
+    "test_C6_preserves_the_request_when_sending_an_unsigned_visitor_to_kaneo_PRVerify",
+    "test_C7_enforces_registered_redirects_and_blocks_the_device_callback_path_PRVerify",
+    "test_C8_emits_code_issued_event_with_client_user_and_redirect_PRVerify",
+    "test_C9_renders_consent_details_and_preserves_request_for_sign_in_PRVerify"
+  ],
+  "instance_id": "t-adaa40d2dbc3252970ce",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "merges tailwind classes and resolves conflicts_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/api/mcp-oauth-claims.PRVerify.test.ts",
+    "apps/web/src/routes/mcp.authorize.dom.test.tsx"
+  ]
+}

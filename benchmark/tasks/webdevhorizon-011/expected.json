@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_redirects_accepted_team_invitee_to_personal_settings_PRVerify",
+    "test_C2_redirects_accepted_organization_team_invitee_to_personal_settings_PRVerify",
+    "test_C3_invite_signup_skips_email_verification_and_plan_selection_PRVerify",
+    "test_C4_plan_selection_is_answered_with_redirect_for_members_PRVerify",
+    "test_C5_unfinished_member_entering_app_goes_to_personal_settings_PRVerify",
+    "test_C6_personal_settings_offers_back_only_to_non_members_PRVerify",
+    "test_C7_personal_settings_shows_loading_while_user_request_is_pending_PRVerify"
+  ],
+  "instance_id": "t-d4ea6f590bdbd3e70639",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "test_P1_shows_loading_while_membership_request_is_pending_PRVerify",
+    "test_P2_keeps_no_membership_user_on_getting_started_PRVerify",
+    "Signup fields prefilled with query params_PRVerify",
+    "Signup with token prefils correct fields_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/playwright/onboarding-invite-redirect.e2e.ts"
+  ]
+}

@@ -1,0 +1,913 @@
+diff --git a/app/components/Notifications/Notifications.test.tsx b/app/components/Notifications/Notifications.test.tsx
+new file mode 100644
+index 0000000..f96c472
+--- /dev/null
++++ b/app/components/Notifications/Notifications.test.tsx
+@@ -0,0 +1,396 @@
++/* eslint-disable @typescript-eslint/no-var-requires */
++// Everything below the mocks is loaded lazily with require() so the preference
++// helper (which installs its own hook mocks) cannot leak into the real app.
++
++jest.mock("react-dnd", () => ({
++  __esModule: true,
++  DndProvider: ({ children }: any) => children,
++  useDrag: () => [{}, () => undefined, () => undefined],
++  useDrop: () => [{}, () => undefined],
++  useDragLayer: () => ({}),
++}));
++jest.mock("react-dnd-html5-backend", () => ({
++  __esModule: true,
++  HTML5Backend: {},
++}));
++jest.mock("react-merge-refs", () => ({
++  mergeRefs:
++    (refs: any[]) =>
++    (value: any): void => {
++      refs.forEach((ref) => {
++        if (typeof ref === "function") {
++          ref(value);
++        } else if (ref) {
++          ref.current = value;
++        }
++      });
++    },
++}));
++// Vite-only plugin loading and the command bar are unrelated to the badge.
++jest.mock("~/utils/PluginManager", () => ({
++  __esModule: true,
++  Hook: new Proxy({}, { get: (_t, name) => String(name) }),
++  PluginManager: {
++    getHooks: () => [],
++    getHook: () => undefined,
++    add: () => undefined,
++    loadPlugins: async () => undefined,
++  },
++  usePluginValue: () => undefined,
++}));
++jest.mock("sonner", () => ({
++  __esModule: true,
++  toast: Object.assign(jest.fn(), {
++    success: jest.fn(),
++    error: jest.fn(),
++    info: jest.fn(),
++    warning: jest.fn(),
++    dismiss: jest.fn(),
++  }),
++  Toaster: () => null,
++}));
++jest.mock("~/components/CommandBar", () => ({
++  __esModule: true,
++  default: () => null,
++}));
++
++const {
++  createHost,
++  interpretNativeCount,
++} = require("/tmp/prverify087-outline-runtime-v1/outline-badge-protocol.cjs");
++
++const wait = (ms: number) =>
++  new Promise<void>((resolve) => setTimeout(resolve, ms));
++
++const restoreRealHooks = () => {
++  jest.unmock("~/hooks/useCurrentUser");
++  jest.unmock("~/hooks/useStores");
++};
++
++describe("app icon notification badge", () => {
++  it("test_C3_real_notification_effect_applies_count_indicator_and_disabled_PRVerify", async () => {
++    // Which preference key and stored value belongs to each choice is read
++    // from the settings UI the user would use, in an isolated module registry.
++    let discovered: any;
++    await jest.isolateModulesAsync(async () => {
++      const {
++        collectBadgePreferenceChoices,
++      } = require("~/scenes/Settings/collectBadgePreference.PRVerify");
++      discovered = await collectBadgePreferenceChoices();
++    });
++    const { key, choices } = discovered;
++
++    // From here on the real app runs: real stores, real User model and the
++    // real authenticated layout, so the badge is observed wherever it is wired.
++    restoreRealHooks();
++    jest.resetModules();
++    const React = require("react");
++    const ReactDOM = require("react-dom");
++    const { act } = require("react-dom/test-utils");
++    const { runInAction } = require("mobx");
++    const { Provider } = require("mobx-react");
++    const { HelmetProvider } = require("react-helmet-async");
++    const { MemoryRouter } = require("react-router-dom");
++    const { ThemeProvider } = require("styled-components");
++    const { light: theme } = require("@shared/styles/theme");
++    const stores = require("~/stores").default;
++    const { client } = require("~/utils/ApiClient");
++    const { ActionContextProvider } = require("~/hooks/useActionContext");
++    const AuthenticatedLayout =
++      require("~/components/AuthenticatedLayout").default;
++    const Desktop = require("~/utils/Desktop").default;
++
++    Object.defineProperty(window, "matchMedia", {
++      configurable: true,
++      value: jest.fn((query: string) => ({
++        matches: false,
++        media: query,
++        addListener: jest.fn(),
++        removeListener: jest.fn(),
++        addEventListener: jest.fn(),
++        removeEventListener: jest.fn(),
++        dispatchEvent: jest.fn(),
++      })),
++    });
++    class Observer {
++      observe() {}
++      unobserve() {}
++      disconnect() {}
++      takeRecords() {
++        return [];
++      }
++    }
++    (window as any).ResizeObserver = Observer;
++    (globalThis as any).ResizeObserver = Observer;
++    (window as any).IntersectionObserver = Observer;
++    (globalThis as any).IntersectionObserver = Observer;
++    HTMLElement.prototype.scrollIntoView = jest.fn();
++    const baseUser = {
++      id: "user-id",
++      name: "Test User",
++      email: "user@example.com",
++      role: "admin",
++      notificationSettings: {},
++      language: "en_US",
++      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
++    };
++    const baseTeam = { id: "team-id", name: "Team", defaultCollectionId: null };
++    const policies = [{ id: "team-id", abilities: { createDocument: true } }];
++    // The app may re-read its session while it runs: answer with the current
++    // signed-in user so the session stays intact.
++    (client.post as jest.Mock).mockImplementation(async (url: string) => {
++      if (url.includes("auth.info")) {
++        return {
++          data: {
++            user: {
++              ...baseUser,
++              preferences: stores.auth.user?.preferences ?? {},
++            },
++            team: baseTeam,
++            groups: [],
++            groupUsers: [],
++            availableTeams: [],
++          },
++          policies,
++        };
++      }
++      if (url.includes("notifications")) {
++        return { data: { notifications: [] } };
++      }
++      // Every other list endpoint answers "nothing here", whatever the shape.
++      const empty = new Proxy([] as any, {
++        get: (target: any, name: string | symbol) =>
++          name in target || typeof name !== "string" ? target[name] : [],
++      });
++      return { data: empty, pagination: {}, policies: [] };
++    });
++
++    // Let the session request started when the stores were created finish
++    // before signing in.
++    await wait(50);
++    stores.auth.rehydrate({
++      user: { ...baseUser, preferences: {} },
++      team: baseTeam,
++      policies,
++    } as any);
++    for (let i = 0; i < 7; i++) {
++      stores.notifications.add({
++        id: `notification-${i}`,
++        event: "documents.publish",
++        viewedAt: null,
++        archivedAt: null,
++        createdAt: new Date().toISOString(),
++      } as any);
++    }
++
++    const container = document.createElement("div");
++    document.body.appendChild(container);
++
++    const nativeSetBadgeCount = jest.fn();
++    const pwaEvents: Array<{ type: "set" | "clear"; args?: unknown[] }> = [];
++    const setAppBadge = jest.fn(async (...args: unknown[]) => {
++      pwaEvents.push({ type: "set", args });
++    });
++    const clearAppBadge = jest.fn(async () => {
++      pwaEvents.push({ type: "clear" });
++    });
++
++    const setPlatform = (platform: "desktop" | "pwa") => {
++      if (platform === "desktop") {
++        const host = createHost(nativeSetBadgeCount);
++        // Only setNotificationCount is part of the badge contract. Other bridge
++        // calls made by the app shell are accepted and ignored, but feature
++        // detection ("x" in bridge) sees exactly the pinned bridge's methods.
++        Desktop.bridge = new Proxy(host, {
++          get: (target: any, name: string | symbol) =>
++            name in target || typeof name !== "string" ? target[name] : jest.fn(),
++        });
++        delete (navigator as any).setAppBadge;
++        delete (navigator as any).clearAppBadge;
++      } else {
++        Desktop.bridge = undefined;
++        Object.defineProperty(navigator, "setAppBadge", {
++          configurable: true,
++          value: setAppBadge,
++        });
++        Object.defineProperty(navigator, "clearAppBadge", {
++          configurable: true,
++          value: clearAppBadge,
++        });
++      }
++      Object.defineProperty(navigator, "userAgent", {
++        configurable: true,
++        value: platform === "desktop" ? "Electron/41.10.7" : "Mozilla/5.0",
++      });
++    };
++
++    const prepare = (choice: string | undefined, unread: number) => {
++      runInAction(() => {
++        stores.auth.user.preferences =
++          choice === undefined ? {} : { [key]: choices[choice] };
++        stores.notifications.orderedData.forEach((notification: any) => {
++          notification.viewedAt = unread > 0 ? null : "2026-01-01T00:00:00.000Z";
++        });
++      });
++    };
++
++    const applied = () =>
++      nativeSetBadgeCount.mock.calls.length + pwaEvents.length;
++
++    const mountAndOpenNotifications = async () => {
++      nativeSetBadgeCount.mockClear();
++      pwaEvents.length = 0;
++      setAppBadge.mockClear();
++      clearAppBadge.mockClear();
++      await act(async () => {
++        ReactDOM.render(
++          React.createElement(
++            HelmetProvider,
++            null,
++            React.createElement(
++              Provider,
++              { ...stores },
++              React.createElement(
++                MemoryRouter,
++                { initialEntries: ["/home"] },
++                React.createElement(
++                  ThemeProvider,
++                  { theme },
++                  React.createElement(
++                    ActionContextProvider,
++                    null,
++                    React.createElement(
++                      AuthenticatedLayout,
++                      null,
++                      React.createElement("div", null, "content")
++                    )
++                  )
++                )
++              )
++            )
++          ),
++          container
++        );
++      });
++      await act(async () => {
++        await wait(20);
++      });
++      // Open the notifications panel the way a user does.
++      const trigger = document.querySelector(
++        '[aria-label="Notifications"]'
++      ) as HTMLElement | null;
++      await act(async () => {
++        trigger?.click();
++      });
++      for (let i = 0; i < 25 && applied() === 0; i++) {
++        await act(async () => {
++          await wait(20);
++        });
++      }
++      await act(async () => {
++        await wait(30);
++      });
++    };
++
++    const unmount = async () => {
++      await act(async () => {
++        ReactDOM.unmountComponentAtNode(container);
++      });
++    };
++
++    const lastDesktopBadge = () => {
++      const calls = nativeSetBadgeCount.mock.calls;
++      expect(calls.length).toBeGreaterThan(0);
++      return interpretNativeCount(calls[calls.length - 1][0]);
++    };
++
++    const expectBadge = (
++      platform: string,
++      shown: "clear" | "count" | "indicator",
++      unread: number
++    ) => {
++      if (platform === "desktop") {
++        // The request does not say how the desktop app is told to show a dot
++        // (window.d.ts only types setNotificationCount(count)), so the exact
++        // argument is not pinned. The last bridge call must still be a dot:
++        // not the count, not a clear, and a short mark with no digits.
++        if (shown === "indicator") {
++          const calls = nativeSetBadgeCount.mock.calls;
++          expect(calls.length).toBeGreaterThan(0);
++          const arg = calls[calls.length - 1][0];
++          let kind = "unknown";
++          try {
++            kind = interpretNativeCount(arg).kind;
++          } catch {
++            // an unrecognised argument is fine here
++          }
++          expect(kind).not.toBe("count");
++          expect(kind).not.toBe("clear");
++          expect(typeof arg).toBe("string");
++          expect(String(arg).trim()).not.toBe("");
++          expect(String(arg)).not.toMatch(/[0-9]/);
++          expect(String(arg).length).toBeLessThanOrEqual(2);
++          return;
++        }
++        expect(lastDesktopBadge()).toEqual(
++          shown === "count"
++            ? { kind: "count", value: unread }
++            : { kind: shown }
++        );
++        return;
++      }
++      const last = pwaEvents[pwaEvents.length - 1];
++      expect(last).toBeDefined();
++      if (shown === "clear") {
++        expect(pwaEvents.filter((event) => event.type === "set")).toEqual([]);
++        expect(last.type).toBe("clear");
++      } else if (shown === "count") {
++        expect(last).toEqual({ type: "set", args: [unread] });
++      } else {
++        expect(last.type).toBe("set");
++        expect((last.args ?? []).length).toBeLessThanOrEqual(1);
++        expect((last.args ?? [])[0]).toBeUndefined();
++        expect(pwaEvents.filter((event) => event.type === "clear")).toEqual([]);
++      }
++    };
++
++    const platformResults: Record<string, string> = {};
++    for (const platform of ["desktop", "pwa"] as const) {
++      try {
++        setPlatform(platform);
++        // Default preference: the unread count.
++        prepare(undefined, 7);
++        await mountAndOpenNotifications();
++        expectBadge(platform, "count", 7);
++        await unmount();
++
++        for (const choice of ["disabled", "indicator", "count"]) {
++          for (const unread of [7, 0]) {
++            prepare(choice, unread);
++            await mountAndOpenNotifications();
++            expectBadge(
++              platform,
++              unread === 0 || choice === "disabled"
++                ? "clear"
++                : (choice as "count" | "indicator"),
++              unread
++            );
++            await unmount();
++          }
++        }
++        platformResults[platform] = "passed";
++      } catch (error) {
++        platformResults[platform] = String(error);
++      } finally {
++        await unmount();
++      }
++    }
++    container.remove();
++    // Always observe both public platforms, even if the desktop leg fails.
++    require("fs").appendFileSync(
++      "/logs/verifier/badge-platform-results.jsonl",
++      JSON.stringify(platformResults) + "\n"
++    );
++    expect(platformResults).toEqual({ desktop: "passed", pwa: "passed" });
++  }, 120000);
++});
+diff --git a/app/scenes/Settings/Preferences.test.tsx b/app/scenes/Settings/Preferences.test.tsx
+new file mode 100644
+index 0000000..f5db146
+--- /dev/null
++++ b/app/scenes/Settings/Preferences.test.tsx
+@@ -0,0 +1,6 @@
++import { collectBadgePreferenceChoices } from "./collectBadgePreference.PRVerify";
++describe("personal notification badge preference", () => {
++  it("test_C2_user_selects_notification_badge_preference_in_real_ui_PRVerify", async () => {
++    await collectBadgePreferenceChoices();
++  });
++});
+diff --git a/app/scenes/Settings/collectBadgePreference.PRVerify.tsx b/app/scenes/Settings/collectBadgePreference.PRVerify.tsx
+new file mode 100644
+index 0000000..a099bdf
+--- /dev/null
++++ b/app/scenes/Settings/collectBadgePreference.PRVerify.tsx
+@@ -0,0 +1,393 @@
++import { Provider } from "mobx-react";
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { HelmetProvider } from "react-helmet-async";
++import { MemoryRouter } from "react-router-dom";
++import { ThemeProvider } from "styled-components";
++import { light as theme } from "@shared/styles/theme";
++import { ActionContextProvider } from "~/hooks/useActionContext";
++import User from "~/models/User";
++import SettingsNotifications from "./Notifications";
++import Preferences from "./Preferences";
++
++jest.mock("sonner", () => ({
++  toast: {
++    success: jest.fn(),
++  },
++}));
++
++jest.mock("~/hooks/useMobile", () => ({
++  __esModule: true,
++  default: jest.fn(() => false),
++}));
++
++jest.mock("react-merge-refs", () => ({
++  mergeRefs:
++    (refs: React.Ref<any>[]) =>
++    (value: any): void => {
++      refs.forEach((ref) => {
++        if (typeof ref === "function") {
++          ref(value);
++        } else if (ref) {
++          (ref as React.MutableRefObject<any>).current = value;
++        }
++      });
++    },
++}));
++
++const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
++
++const installBrowserMocks = () => {
++  Object.defineProperty(window, "matchMedia", {
++    configurable: true,
++    value: jest.fn((query: string) => ({
++      matches: false,
++      media: query,
++      addListener: jest.fn(),
++      removeListener: jest.fn(),
++      addEventListener: jest.fn(),
++      removeEventListener: jest.fn(),
++      dispatchEvent: jest.fn(),
++    })),
++  });
++
++  Object.defineProperty(window, "ResizeObserver", {
++    configurable: true,
++    value: class {
++      observe() {}
++      unobserve() {}
++      disconnect() {}
++    },
++  });
++
++  Object.defineProperty(globalThis, "ResizeObserver", {configurable: true, writable: true, value: window.ResizeObserver});
++  HTMLElement.prototype.scrollIntoView = jest.fn();
++  HTMLElement.prototype.hasPointerCapture = jest.fn(() => false);
++  HTMLElement.prototype.setPointerCapture = jest.fn();
++  HTMLElement.prototype.releasePointerCapture = jest.fn();
++
++  if (!window.PointerEvent) {
++    Object.defineProperty(window, "PointerEvent", {
++      configurable: true,
++      value: MouseEvent,
++    });
++  }
++};
++
++const text = (element: Element) =>
++  element.textContent?.replace(/\s+/g, " ").trim() ?? "";
++
++// The request names the three choices (disabled, unread count, unread indicator)
++// and the default (unread count). The control is found by those words, not by a
++// particular widget or page. The offered choices must be exactly these three
++// labels (compared case-insensitively), with no extra options or synonyms.
++const CHOICE_LABELS = ["disabled", "unread count", "unread indicator"];
++const CHOICES = {
++  disabled: /\bdisabled\b/i,
++  count: /unread count/i,
++  indicator: /unread indicator/i,
++} as const;
++type ChoiceKey = keyof typeof CHOICES;
++const CHOICE_KEYS = Object.keys(CHOICES) as ChoiceKey[];
++
++// A label that names the count or the indicator is never the disabled choice,
++// so a synonym word inside such a label cannot change its meaning.
++const choiceKeyOf = (label: string): ChoiceKey | undefined => {
++  const named = (["count", "indicator"] as const).filter((key) =>
++    CHOICES[key].test(label)
++  );
++  if (named.length > 0) {
++    return named.length === 1 ? named[0] : undefined;
++  }
++  return CHOICES.disabled.test(label) ? "disabled" : undefined;
++};
++
++const labelOf = (element: HTMLElement) => {
++  const own = text(element);
++  if (own) {
++    return own;
++  }
++  const id = element.getAttribute("id");
++  const wrapping = element.closest("label");
++  const explicit = id
++    ? document.querySelector(`label[for="${id}"]`)
++    : undefined;
++  return text(wrapping ?? explicit ?? element) || (element.getAttribute("aria-label") ?? "");
++};
++
++const selectables = (container: HTMLElement) =>
++  Array.from(
++    container.querySelectorAll('select, [role="combobox"]')
++  ) as HTMLElement[];
++
++const radios = (container: HTMLElement) =>
++  Array.from(
++    container.querySelectorAll('input[type="radio"], [role="radio"]')
++  ).filter((element) => choiceKeyOf(labelOf(element as HTMLElement))) as HTMLElement[];
++
++const shownValue = (element: HTMLElement) =>
++  element instanceof HTMLSelectElement
++    ? text(element.options[element.selectedIndex])
++    : text(element);
++
++type Control =
++  | { kind: "select"; index: number }
++  | { kind: "radio" };
++
++// A select or combobox currently showing "unread count", or a radio group offering the choices.
++const findControl = (container: HTMLElement): Control | undefined => {
++  const index = selectables(container).findIndex((element) =>
++    CHOICES.count.test(shownValue(element))
++  );
++  if (index >= 0) {
++    return { kind: "select", index };
++  }
++  if (radios(container).length >= 3) {
++    return { kind: "radio" };
++  }
++  return undefined;
++};
++
++const shownChoice = (container: HTMLElement, control: Control) => {
++  if (control.kind === "select") {
++    return choiceKeyOf(shownValue(selectables(container)[control.index]));
++  }
++  const checked = radios(container).find(
++    (element) =>
++      (element as HTMLInputElement).checked ||
++      element.getAttribute("aria-checked") === "true"
++  );
++  return checked ? choiceKeyOf(labelOf(checked)) : undefined;
++};
++
++const pointerEvent = (type: string) => {
++  const event = new window.PointerEvent(type, {
++    bubbles: true,
++    cancelable: true,
++    button: 0,
++    buttons: 1,
++    ctrlKey: false,
++  }) as MouseEvent & { pointerId: number; pointerType: string };
++
++  Object.defineProperty(event, "pointerId", { value: 1 });
++  Object.defineProperty(event, "pointerType", { value: "mouse" });
++  return event;
++};
++
++const userEvent = {
++  async click(element: HTMLElement) {
++    await act(async () => {
++      element.dispatchEvent(pointerEvent("pointerdown"));
++      element.dispatchEvent(pointerEvent("pointermove"));
++      element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
++      element.dispatchEvent(pointerEvent("pointerup"));
++      element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
++      element.dispatchEvent(
++        new MouseEvent("click", { bubbles: true, cancelable: true })
++      );
++    });
++    await flush();
++  },
++  async press(element: HTMLElement, key: string) {
++    element.focus();
++    await act(async () => {
++      element.dispatchEvent(
++        new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key })
++      );
++      element.dispatchEvent(
++        new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key })
++      );
++    });
++    await flush();
++  },
++};
++
++// Opens the control (if needed) and returns the offered choices as displayed text.
++const offeredChoices = async (container: HTMLElement, control: Control) => {
++  if (control.kind === "radio") {
++    return radios(container).map(labelOf);
++  }
++  const element = selectables(container)[control.index];
++  if (element instanceof HTMLSelectElement) {
++    return Array.from(element.options).map(text);
++  }
++  await userEvent.click(element);
++  return Array.from(document.querySelectorAll('[role="option"]')).map(text);
++};
++
++// Picks the choice the way a user does: click/keyboard on the real control.
++const pickChoice = async (
++  container: HTMLElement,
++  control: Control,
++  key: ChoiceKey
++) => {
++  if (control.kind === "radio") {
++    const radio = radios(container).find((element) =>
++      choiceKeyOf(labelOf(element)) === key
++    )!;
++    await userEvent.click(radio);
++    return;
++  }
++  const element = selectables(container)[control.index];
++  if (element instanceof HTMLSelectElement) {
++    const option = Array.from(element.options).find((item) =>
++      choiceKeyOf(text(item)) === key
++    )!;
++    const setter = Object.getOwnPropertyDescriptor(
++      HTMLSelectElement.prototype,
++      "value"
++    )!.set!;
++    await act(async () => {
++      setter.call(element, option.value);
++      element.dispatchEvent(new Event("change", { bubbles: true }));
++    });
++    await flush();
++    return;
++  }
++  const option = Array.from(document.querySelectorAll('[role="option"]')).find(
++    (item) => choiceKeyOf(text(item)) === key
++  ) as HTMLElement | undefined;
++  expect(option).toBeDefined();
++  await userEvent.press(option!, "Enter");
++};
++
++import { runInAction } from "mobx";
++
++jest.mock("~/hooks/useCurrentUser", () => ({ __esModule: true, default: jest.fn() }));
++jest.mock("~/hooks/useStores", () => ({ __esModule: true, default: jest.fn() }));
++
++export async function collectBadgePreferenceChoices(
++  onChoice?: (choice: ChoiceKey, user: User, stores: any) => Promise<void>
++) {
++  installBrowserMocks();
++  const container = document.createElement("div");
++  document.body.appendChild(container);
++  const user = new User({id: "user-id", name: "Preference User", email: "user@example.com", language: "en_US", preferences: {}, notificationSettings: {}}, {} as any);
++  const savePayloads: any[] = [];
++  // Only the persistence transport is bounded here. Model preference access is
++  // production getPreference(key), never a key-independent replacement.
++  user.save = jest.fn(async function(this: User, params?: any) {
++    const payload = JSON.parse(JSON.stringify(params ?? this.toAPI()));
++    savePayloads.push(payload);
++    if (payload.preferences) runInAction(() => { this.preferences = {...payload.preferences}; });
++    return this;
++  }) as typeof user.save;
++    const stores = {
++      notifications: { active: [], approximateUnreadCount: 7, fetchPage: jest.fn(async () => []) },
++      auth: {
++        user,
++        team: {
++          id: "team-id",
++          name: "Team",
++          getPreference: () => false,
++        },
++        config: null,
++      },
++      dialogs: {
++        openModal: jest.fn(),
++        closeAllModals: jest.fn(),
++      },
++      policies: {
++        get: jest.fn(),
++        abilities: jest.fn(() => ({ delete: false })),
++      },
++      ui: {
++        theme: "system",
++        sidebarIsClosed: false,
++        resolvedTheme: "light",
++        activeCollectionId: undefined,
++        activeDocumentId: undefined,
++        activeModels: new Map(),
++        getActiveModels: jest.fn(() => []),
++        isModelActive: jest.fn(() => false),
++        setTheme: jest.fn(),
++        toggleMobileSidebar: jest.fn(),
++      },
++      collections: {
++        get: jest.fn(),
++      },
++      documents: {
++        get: jest.fn(),
++      },
++    };
++
++
++  require("~/hooks/useCurrentUser").default.mockReturnValue(user);
++  require("~/hooks/useStores").default.mockReturnValue(stores);
++    const renderScene = async (Scene: React.ComponentType) => {
++      await act(async () => {
++        ReactDOM.render(
++          <HelmetProvider>
++            <Provider {...stores}>
++              <MemoryRouter>
++                <ThemeProvider theme={theme}>
++                  <ActionContextProvider>
++                    <Scene />
++                  </ActionContextProvider>
++                </ThemeProvider>
++              </MemoryRouter>
++            </Provider>
++          </HelmetProvider>,
++          container
++        );
++      });
++      await flush();
++    };
++
++
++  try {
++    // The request does not name a settings page: look at the personal settings
++    // pages that exist at the base commit and use the one offering the control.
++    let Scene: React.ComponentType | undefined;
++    let control: Control | undefined;
++    for (const candidate of [Preferences, SettingsNotifications]) {
++      await renderScene(candidate);
++      control = findControl(container);
++      if (control) {
++        Scene = candidate;
++        break;
++      }
++    }
++    if (!Scene || !control) {
++      throw new Error(
++        "No control showing the default 'Unread count' was found on the Preferences or Notifications settings page"
++      );
++    }
++    let key: string | undefined;
++    const choices = {} as Record<ChoiceKey, unknown>;
++    for (const choice of ["disabled", "indicator", "count"] as ChoiceKey[]) {
++      const offered = await offeredChoices(container, control);
++      expect(offered).toHaveLength(3);
++      expect(offered.map((label) => label.trim().toLowerCase()).sort()).toEqual(
++        [...CHOICE_LABELS].sort()
++      );
++      expect(offered.map((label) => choiceKeyOf(label)).sort()).toEqual(
++        [...CHOICE_KEYS].sort()
++      );
++      const before = savePayloads.length;
++      await pickChoice(container, control, choice);
++      expect(savePayloads.length).toBe(before + 1);
++      const saved = savePayloads[savePayloads.length - 1].preferences;
++      expect(saved).toBeDefined();
++      // Starting with empty preferences identifies the key from a real UI save,
++      // without reflection over candidate enums or prescribed serialized values.
++      const keys = Object.keys(saved);
++      expect(keys).toHaveLength(1);
++      if (key) expect(keys[0]).toBe(key);
++      key = keys[0];
++      choices[choice] = saved[key];
++      expect(user.getPreference(key as any)).toEqual(saved[key]);
++      await renderScene(Scene);
++      expect(shownChoice(container, control)).toBe(choice);
++      if (onChoice) await onChoice(choice, user, stores);
++    }
++    expect(new Set(Object.values(choices)).size).toBe(3);
++    const defaultUser = new User({id: "default-user", preferences: {}}, {} as any);
++    expect(defaultUser.getPreference(key as any)).toEqual(choices.count);
++    return { key: key!, choices, saves: savePayloads };
++  } finally {
++    await act(async () => { ReactDOM.unmountComponentAtNode(container); });
++    container.remove();
++  }
++}
+diff --git a/server/routes/api/users/notificationBadge.test.ts b/server/routes/api/users/notificationBadge.test.ts
+new file mode 100644
+index 0000000..b4481d8
+--- /dev/null
++++ b/server/routes/api/users/notificationBadge.test.ts
+@@ -0,0 +1,94 @@
++import { buildUser } from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++describe("notification badge preference", () => {
++  let dom: any;
++  const previous = new Map<string, PropertyDescriptor | undefined>();
++  beforeAll(() => {
++    const { JSDOM } = require("jsdom");
++    dom = new JSDOM("<!doctype html><html><body></body></html>", {url: "http://localhost", pretendToBeVisual: true});
++    for (const name of ["window", "document", "navigator", "screen", "HTMLElement", "Element", "Node", "Event", "MouseEvent", "KeyboardEvent", "CustomEvent", "Document", "DocumentFragment", "HTMLInputElement", "HTMLSelectElement", "SVGElement", "MutationObserver", "ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame", "localStorage", "getComputedStyle"]) {
++      previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
++      const value = name === "window" ? dom.window : dom.window[name];
++      Object.defineProperty(globalThis, name, {configurable: true, writable: true, value: ["getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"].includes(name) && value ? value.bind(dom.window) : value});
++    }
++  });
++  afterAll(() => {
++    dom?.window.close();
++    for (const [name, descriptor] of previous) {
++      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
++      else delete (globalThis as any)[name];
++    }
++  });
++  it("test_C1_persists_all_notification_badge_choices_through_users_api_PRVerify", async () => {
++    const user = await buildUser();
++
++    // Server setup and imports keep their original Node/process environment.
++    // Load the real UI in a separate Jest module registry after DOM creation so
++    // history/React/hooks agree on browser availability without resetting server modules.
++    const transportGlobals = new Map(["fetch", "fetchMock", "Response", "Request", "Headers"].map((name) =>
++      [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const));
++    let collected: any;
++    try {
++      await jest.isolateModulesAsync(async () => {
++        require("../../../../__mocks__/window");
++        require("~/test/setup");
++        const { collectBadgePreferenceChoices } = require("~/scenes/Settings/collectBadgePreference.PRVerify");
++        collected = await collectBadgePreferenceChoices();
++      });
++    } finally {
++      // App setup installs its own fetch mock; actual API requests below must
++      // use the untouched server transport and its original dontMock state.
++      for (const [name, descriptor] of transportGlobals) {
++        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
++        else delete (globalThis as any)[name];
++      }
++    }
++    const { key: badgePreferenceKey, choices } = collected;
++    for (const value of Object.values(choices)) {
++      const updateResponse = await server.post("/api/users.update", {
++        body: {
++          token: user.getJwtToken(),
++          preferences: {
++            [badgePreferenceKey]: value,
++          },
++        },
++      });
++      const updateBody = await updateResponse.json();
++
++      expect(updateResponse.status).toEqual(200);
++      await user.reload();
++      expect(user.getPreference(badgePreferenceKey as any)).toEqual(value);
++      expect(updateBody?.data?.preferences?.[badgePreferenceKey]).toEqual(value);
++
++      const infoResponse = await server.post("/api/users.info", {
++        body: {
++          token: user.getJwtToken(),
++        },
++      });
++      const infoBody = await infoResponse.json();
++
++      expect(infoResponse.status).toEqual(200);
++      expect(infoBody?.data?.preferences?.[badgePreferenceKey]).toEqual(value);
++    }
++  });
++
++});
++
++describe("existing users API regression", () => {
++  // P2P from server/routes/api/users/users.test.ts:403
++  it("should return current user with no id_PRVerify", async () => {
++    const user = await buildUser();
++    const res = await server.post("/api/users.info", {
++      body: {
++        token: user.getJwtToken(),
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.id).toEqual(user.id);
++    expect(body.data.name).toEqual(user.name);
++  });
++});

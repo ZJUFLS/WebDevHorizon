@@ -1,0 +1,20 @@
+{
+  "fail_to_pass": [
+    "test_C1_recipient_toggle_clears_fields_and_omits_both_PRVerify",
+    "test_C1_fields_toggle_omits_fields_but_keeps_recipients_PRVerify",
+    "test_C2_api_options_control_copy_and_omitted_options_default_true_PRVerify",
+    "test_H1_dialog_custom_title_attachments_toggle_and_cancel_reset",
+    "test_H2_api_attachments_copied_by_default_and_controlled_independently",
+    "test_H3_api_custom_title_and_validation_reject_invalid_inputs_without_side_effects",
+    "test_H4_folder_preservation_override_and_security_validation",
+    "test_H5_document_and_template_duplicate_endpoints_parity"
+  ],
+  "instance_id": "t-80c9ecaa084be5b9ec45",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "duplicate document_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/envelope-editor-v2/envelope-duplicate-options.spec.ts"
+  ]
+}

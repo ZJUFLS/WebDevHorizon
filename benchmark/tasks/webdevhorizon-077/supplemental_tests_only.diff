@@ -1,0 +1,582 @@
+diff --git a/packages/cli/test/integration/execution-redaction-startup.prverify.test.ts b/packages/cli/test/integration/execution-redaction-startup.prverify.test.ts
+new file mode 100644
+index 00000000..bc1ffeed
+--- /dev/null
++++ b/packages/cli/test/integration/execution-redaction-startup.prverify.test.ts
+@@ -0,0 +1,395 @@
++import {
++	createTeamProject,
++	createWorkflow,
++	linkUserToProject,
++	mockInstance,
++	testDb,
++} from '@n8n/backend-test-utils';
++import type { User } from '@n8n/db';
++import { parse, stringify } from 'flatted';
++import type { IRunExecutionData, WorkflowExecuteMode, WorkflowSettings } from 'n8n-workflow';
++import { createRunExecutionData } from 'n8n-workflow';
++
++import { ConcurrencyControlService } from '@/concurrency/concurrency-control.service';
++import { WaitTracker } from '@/wait-tracker';
++
++import { createExecution } from './shared/db/executions';
++import { createMember, createOwner, createOwnerWithApiKey } from './shared/db/users';
++import { setupTestServer } from './shared/utils';
++
++const originalExecutionRedactionFlag = process.env.N8N_ENV_FEAT_EXECUTION_REDACTION;
++delete process.env.N8N_ENV_FEAT_EXECUTION_REDACTION;
++
++mockInstance(WaitTracker);
++mockInstance(ConcurrencyControlService, {
++	// @ts-expect-error Private property
++	isEnabled: false,
++});
++
++const testServer = setupTestServer({
++	endpointGroups: ['executions', 'workflows', 'publicApi'],
++	modules: ['redaction'],
++});
++
++let owner: User;
++let member: User;
++let publicApiOwner: User;
++
++beforeEach(async () => {
++	await testDb.truncate(['ExecutionEntity', 'WorkflowEntity', 'SharedWorkflow']);
++	testServer.license.reset();
++	testServer.license.enable('feat:dataRedaction');
++	owner = await createOwner();
++	member = await createMember();
++	publicApiOwner = await createOwnerWithApiKey();
++});
++
++afterAll(() => {
++	if (originalExecutionRedactionFlag === undefined) {
++		delete process.env.N8N_ENV_FEAT_EXECUTION_REDACTION;
++	} else {
++		process.env.N8N_ENV_FEAT_EXECUTION_REDACTION = originalExecutionRedactionFlag;
++	}
++});
++
++function buildSensitiveRunData(opts?: {
++	policy?: unknown;
++	mode?: WorkflowExecuteMode;
++}): IRunExecutionData {
++	return createRunExecutionData({
++		resultData: {
++			runData: {
++				'Sensitive Node': [
++					{
++						startTime: 0,
++						executionIndex: 0,
++						executionTime: 0,
++						executionStatus: 'success',
++						source: [],
++						data: {
++							main: [[{ json: { secret: 'must-not-be-visible' } }]],
++						},
++					},
++				],
++			},
++		},
++		executionData:
++			opts?.policy !== undefined
++				? {
++						runtimeData: {
++							version: 1,
++							establishedAt: Date.now(),
++							source: opts.mode ?? 'trigger',
++							redaction: {
++								version: 1,
++								policy: opts.policy as WorkflowSettings.RedactionPolicy,
++							},
++						},
++					}
++				: undefined,
++	});
++}
++
++test('test_C1_redacts_execution_after_startup_without_environment_flag_PRVerify', async () => {
++	const workflow = await createWorkflow({}, owner);
++	const runData = buildSensitiveRunData({ policy: 'all', mode: 'trigger' });
++	const execution = await createExecution(
++		{ data: stringify(runData), mode: 'trigger' },
++		workflow,
++	);
++
++	const response = await testServer.authAgentFor(owner).get(`/executions/${execution.id}`);
++
++	expect(response.status).toBe(200);
++	const serializedData: unknown = response.body?.data?.data;
++	expect(typeof serializedData).toBe('string');
++	if (typeof serializedData !== 'string') return;
++
++	const responseData = parse(serializedData) as IRunExecutionData;
++	const item = responseData.resultData.runData['Sensitive Node']?.[0]?.data?.main?.[0]?.[0];
++	expect(item).toBeDefined();
++	if (item === undefined) return;
++
++	expect(item.json).toEqual({});
++	expect(item.redaction?.redacted).toBe(true);
++	expect(responseData.redactionInfo?.isRedacted).toBe(true);
++});
++
++describe('Invalid redactExecutionData query parameter validation', () => {
++	test('rejects invalid redactExecutionData query parameter with 400 on REST GET /executions/:id', async () => {
++		const workflow = await createWorkflow({}, owner);
++		const runData = buildSensitiveRunData({ policy: 'all', mode: 'trigger' });
++		const execution = await createExecution(
++			{ data: stringify(runData), mode: 'trigger' },
++			workflow,
++		);
++
++		for (const invalidValue of ['invalid', '1', '0', 'yes', '']) {
++			const response = await testServer
++				.authAgentFor(owner)
++				.get(`/executions/${execution.id}`)
++				.query({ redactExecutionData: invalidValue });
++
++			expect(response.status).toBe(400);
++		}
++	});
++
++	test('rejects invalid redactExecutionData query parameter with 400 on REST GET /workflows/:workflowId/executions/last-successful', async () => {
++		const workflow = await createWorkflow({}, owner);
++		const runData = buildSensitiveRunData({ policy: 'all', mode: 'trigger' });
++		await createExecution(
++			{ data: stringify(runData), mode: 'trigger', status: 'success' },
++			workflow,
++		);
++
++		const response = await testServer
++			.authAgentFor(owner)
++			.get(`/workflows/${workflow.id}/executions/last-successful`)
++			.query({ redactExecutionData: 'not-a-boolean' });
++
++		expect(response.status).toBe(400);
++	});
++
++	test('rejects invalid redactExecutionData query parameter with 400 on REST POST /executions/:id/retry', async () => {
++		const workflow = await createWorkflow({}, owner);
++		const runData = buildSensitiveRunData({ policy: 'all', mode: 'trigger' });
++		const execution = await createExecution(
++			{ data: stringify(runData), mode: 'trigger', status: 'error' },
++			workflow,
++		);
++
++		const response = await testServer
++			.authAgentFor(owner)
++			.post(`/executions/${execution.id}/retry`)
++			.query({ redactExecutionData: 'maybe' });
++
++		expect(response.status).toBe(400);
++	});
++
++	test('rejects invalid redactExecutionData query parameter with 400 on REST and Public API execution endpoints', async () => {
++		const workflow = await createWorkflow({}, owner);
++		const runData = buildSensitiveRunData({ policy: 'all', mode: 'trigger' });
++		const execution = await createExecution(
++			{ data: stringify(runData), mode: 'trigger' },
++			workflow,
++		);
++
++		const restResponse = await testServer
++			.authAgentFor(owner)
++			.get(`/executions/${execution.id}`)
++			.query({ redactExecutionData: 'trueish' });
++		expect(restResponse.status).toBe(400);
++
++		const pubWorkflow = await createWorkflow({}, publicApiOwner);
++		const pubExecution = await createExecution(
++			{ data: stringify(runData), mode: 'trigger' },
++			pubWorkflow,
++		);
++
++		const getOneResponse = await testServer
++			.publicApiAgentFor(publicApiOwner)
++			.get(`/executions/${pubExecution.id}?includeData=true&redactExecutionData=invalid`);
++		expect(getOneResponse.status).toBe(400);
++
++		const getAllResponse = await testServer
++			.publicApiAgentFor(publicApiOwner)
++			.get('/executions?includeData=true&redactExecutionData=invalid');
++		expect(getAllResponse.status).toBe(400);
++	});
++});
++
++describe('Workflow settings.redactionPolicy validation on create and update', () => {
++	test('rejects invalid settings.redactionPolicy with 400 on POST /workflows even when unlicensed', async () => {
++		testServer.license.reset();
++
++		const invalidResponse = await testServer.authAgentFor(owner).post('/workflows').send({
++			name: 'Invalid Redaction Policy Workflow',
++			nodes: [],
++			connections: {},
++			settings: {
++				executionOrder: 'v1',
++				redactionPolicy: 'everything',
++			},
++		});
++		expect(invalidResponse.status).toBe(400);
++
++		const nonStringResponse = await testServer.authAgentFor(owner).post('/workflows').send({
++			name: 'Non-String Redaction Policy Workflow',
++			nodes: [],
++			connections: {},
++			settings: {
++				executionOrder: 'v1',
++				redactionPolicy: 123,
++			},
++		});
++		expect(nonStringResponse.status).toBe(400);
++
++		// Valid redactionPolicy still succeeds and is stripped when unlicensed
++		const validUnlicensedResponse = await testServer.authAgentFor(owner).post('/workflows').send({
++			name: 'Valid Unlicensed Workflow',
++			nodes: [],
++			connections: {},
++			settings: {
++				executionOrder: 'v1',
++				redactionPolicy: 'all',
++			},
++		});
++		expect(validUnlicensedResponse.status).toBe(200);
++		expect(validUnlicensedResponse.body?.data?.settings?.redactionPolicy).toBeUndefined();
++	});
++
++	test('rejects invalid settings.redactionPolicy with 400 on PATCH /workflows/:workflowId and persists valid values when licensed', async () => {
++		const workflow = await createWorkflow({ settings: { executionOrder: 'v1' } }, owner);
++
++		const invalidPatch = await testServer
++			.authAgentFor(owner)
++			.patch(`/workflows/${workflow.id}`)
++			.send({
++				name: workflow.name,
++				nodes: [],
++				connections: {},
++				settings: {
++					executionOrder: 'v1',
++					redactionPolicy: 'custom-invalid',
++				},
++			});
++		expect(invalidPatch.status).toBe(400);
++
++		const validPatch = await testServer
++			.authAgentFor(owner)
++			.patch(`/workflows/${workflow.id}`)
++			.send({
++				name: workflow.name,
++				nodes: [],
++				connections: {},
++				settings: {
++					executionOrder: 'v1',
++					redactionPolicy: 'manual-only',
++				},
++			});
++		expect(validPatch.status).toBe(200);
++		expect(validPatch.body?.data?.settings?.redactionPolicy).toBe('manual-only');
++	});
++
++	test('rejects invalid settings.redactionPolicy with 400 even for editor lacking workflow:updateRedactionSetting scope', async () => {
++		testServer.license.enable('feat:sharing');
++		const teamProject = await createTeamProject();
++		await linkUserToProject(member, teamProject, 'project:editor');
++		const workflow = await createWorkflow(
++			{ settings: { executionOrder: 'v1', redactionPolicy: 'non-manual' } },
++			teamProject,
++		);
++
++		const invalidPatch = await testServer
++			.authAgentFor(member)
++			.patch(`/workflows/${workflow.id}`)
++			.send({
++				name: workflow.name,
++				nodes: [],
++				connections: {},
++				settings: {
++					executionOrder: 'v1',
++					redactionPolicy: 'invalid-policy',
++				},
++			});
++		expect(invalidPatch.status).toBe(400);
++
++		// Valid policy change by editor without scope is stripped, preserving existing policy
++		const validPatch = await testServer
++			.authAgentFor(member)
++			.patch(`/workflows/${workflow.id}`)
++			.send({
++				name: workflow.name,
++				nodes: [],
++				connections: {},
++				settings: {
++					executionOrder: 'v1',
++					redactionPolicy: 'none',
++				},
++			});
++		expect(validPatch.status).toBe(200);
++		expect(validPatch.body?.data?.settings?.redactionPolicy).toBe('non-manual');
++	});
++});
++
++describe('Fail-closed redaction for unrecognized stored policies', () => {
++	test('fails closed by redacting both trigger and manual executions when runtimeData policy is unrecognized', async () => {
++		const workflow = await createWorkflow({}, owner);
++		const triggerRunData = buildSensitiveRunData({
++			policy: 'unexpected-legacy-policy',
++			mode: 'trigger',
++		});
++		const triggerExecution = await createExecution(
++			{ data: stringify(triggerRunData), mode: 'trigger' },
++			workflow,
++		);
++
++		const manualRunData = buildSensitiveRunData({
++			policy: 'unexpected-legacy-policy',
++			mode: 'manual',
++		});
++		const manualExecution = await createExecution(
++			{ data: stringify(manualRunData), mode: 'manual' },
++			workflow,
++		);
++
++		for (const execution of [triggerExecution, manualExecution]) {
++			const response = await testServer
++				.authAgentFor(owner)
++				.get(`/executions/${execution.id}`)
++				.expect(200);
++
++			const responseData = parse(response.body.data.data as string) as IRunExecutionData;
++			const item = responseData.resultData.runData['Sensitive Node']?.[0]?.data?.main?.[0]?.[0];
++			expect(item?.json).toEqual({});
++			expect(item?.redaction).toEqual({ redacted: true, reason: 'workflow_redaction_policy' });
++			expect(responseData.redactionInfo).toEqual({
++				isRedacted: true,
++				reason: 'workflow_redaction_policy',
++				canReveal: true,
++			});
++		}
++	});
++
++	test('fails closed when workflow settings fallback policy is unrecognized and enforces execution:reveal on reveal attempt', async () => {
++		testServer.license.enable('feat:sharing');
++		const teamProject = await createTeamProject();
++		await linkUserToProject(member, teamProject, 'project:editor');
++
++		const workflow = await createWorkflow(
++			{
++				settings: {
++					redactionPolicy: 'corrupted-policy' as unknown as WorkflowSettings.RedactionPolicy,
++				},
++			},
++			teamProject,
++		);
++		const runData = buildSensitiveRunData({ mode: 'manual' });
++		const execution = await createExecution(
++			{ data: stringify(runData), mode: 'manual' },
++			workflow,
++		);
++
++		// Default fetch redacts and sets canReveal=false for project editor
++		const redactedResponse = await testServer
++			.authAgentFor(member)
++			.get(`/executions/${execution.id}`)
++			.expect(200);
++		const redactedData = parse(redactedResponse.body.data.data as string) as IRunExecutionData;
++		expect(
++			redactedData.resultData.runData['Sensitive Node']?.[0]?.data?.main?.[0]?.[0]?.json,
++		).toEqual({});
++		expect(redactedData.redactionInfo).toEqual({
++			isRedacted: true,
++			reason: 'workflow_redaction_policy',
++			canReveal: false,
++		});
++
++		// Explicit reveal by editor lacking execution:reveal returns 403
++		const revealResponse = await testServer
++			.authAgentFor(member)
++			.get(`/executions/${execution.id}`)
++			.query({ redactExecutionData: 'false' });
++		expect(revealResponse.status).toBe(403);
++	});
++});
+diff --git a/packages/frontend/editor-ui/src/app/components/ChatEmbedModal.prverify.test.ts b/packages/frontend/editor-ui/src/app/components/ChatEmbedModal.prverify.test.ts
+new file mode 100644
+index 00000000..ea5d1e18
+--- /dev/null
++++ b/packages/frontend/editor-ui/src/app/components/ChatEmbedModal.prverify.test.ts
+@@ -0,0 +1,67 @@
++import ChatEmbedModal from '@/app/components/ChatEmbedModal.vue';
++import { createTestingPinia } from '@pinia/testing';
++import { CHAT_EMBED_MODAL_KEY, WEBHOOK_NODE_TYPE } from '@/app/constants';
++import { STORES } from '@n8n/stores';
++import { createComponentRenderer } from '@/__tests__/render';
++import { waitFor } from '@testing-library/vue';
++import NodeTitle from '@/app/components/NodeTitle.vue';
++
++const renderComponent = createComponentRenderer(ChatEmbedModal, {
++	pinia: createTestingPinia({
++		initialState: {
++			[STORES.UI]: {
++				modalsById: {
++					[CHAT_EMBED_MODAL_KEY]: { open: true },
++				},
++			},
++			[STORES.WORKFLOWS]: {
++				workflow: {
++					nodes: [{ type: WEBHOOK_NODE_TYPE }],
++				},
++			},
++		},
++	}),
++});
++
++describe('ChatEmbedModal', () => {
++	// P2P from packages/frontend/editor-ui/src/app/components/ChatEmbedModal.test.ts:28
++	it('should render correctly_PRVerify', async () => {
++		const { getByTestId } = renderComponent();
++
++		await waitFor(() => expect(getByTestId('chatEmbed-modal')).toBeInTheDocument());
++
++		const modalContainer = getByTestId('chatEmbed-modal');
++		const tabs = modalContainer.querySelectorAll('.n8n-tabs .tab');
++		const activeTab = modalContainer.querySelector('.n8n-tabs .tab.activeTab');
++		const editor = modalContainer.querySelector('.cm-editor');
++
++		expect(tabs).toHaveLength(4);
++		expect(activeTab).toBeVisible();
++		expect(activeTab).toHaveTextContent('CDN Embed');
++		expect(editor).toBeVisible();
++	});
++
++	// P2P from packages/frontend/editor-ui/src/app/components/NodeTitle.test.ts:19
++	it('renders the component_PRVerify', () => {
++		const renderNodeTitle = createComponentRenderer(NodeTitle);
++		const { getByTestId } = renderNodeTitle({
++			props: {
++				modelValue: 'Test Node',
++			},
++		});
++		expect(getByTestId('node-title-container')).toBeInTheDocument();
++		expect(getByTestId('inline-edit-input')).toBeInTheDocument();
++	});
++
++	// P2P from packages/frontend/editor-ui/src/app/components/NodeTitle.test.ts:29
++	it('displays the node title_PRVerify', () => {
++		const renderNodeTitle = createComponentRenderer(NodeTitle);
++		const { getByTestId } = renderNodeTitle({
++			props: {
++				modelValue: 'Test Node',
++			},
++		});
++		const renamePreview = getByTestId('inline-edit-preview');
++		expect(renamePreview).toHaveTextContent('Test Node');
++	});
++});
+diff --git a/packages/testing/playwright/tests/e2e/workflows/workflow-settings-redaction.prverify.spec.ts b/packages/testing/playwright/tests/e2e/workflows/workflow-settings-redaction.prverify.spec.ts
+new file mode 100644
+index 00000000..99ffcb0b
+--- /dev/null
++++ b/packages/testing/playwright/tests/e2e/workflows/workflow-settings-redaction.prverify.spec.ts
+@@ -0,0 +1,102 @@
++import { expect, test } from '../../../fixtures/base';
++
++const originalExecutionRedactionFlag = process.env.N8N_ENV_FEAT_EXECUTION_REDACTION;
++const originalRedactionPolicyFlag = process.env.N8N_ENV_FEAT_REDACTION_POLICY;
++delete process.env.N8N_ENV_FEAT_EXECUTION_REDACTION;
++delete process.env.N8N_ENV_FEAT_REDACTION_POLICY;
++
++test.afterAll(() => {
++	if (originalExecutionRedactionFlag === undefined) {
++		delete process.env.N8N_ENV_FEAT_EXECUTION_REDACTION;
++	} else {
++		process.env.N8N_ENV_FEAT_EXECUTION_REDACTION = originalExecutionRedactionFlag;
++	}
++
++	if (originalRedactionPolicyFlag === undefined) {
++		delete process.env.N8N_ENV_FEAT_REDACTION_POLICY;
++	} else {
++		process.env.N8N_ENV_FEAT_REDACTION_POLICY = originalRedactionPolicyFlag;
++	}
++});
++
++test('test_C2_shows_redaction_policy_without_environment_flag_PRVerify', async ({ n8n }) => {
++	const createResponse = await n8n.api.request.post('/rest/workflows', {
++		data: {
++			name: 'Redaction policy visibility',
++			nodes: [],
++			connections: {},
++			settings: {
++				executionOrder: 'v1',
++			},
++		},
++	});
++
++	expect(createResponse.status()).toBe(200);
++	if (!createResponse.ok()) return;
++
++	const responseBody = (await createResponse.json()) as {
++		data?: { id?: string };
++		id?: string;
++	};
++	const workflowId = responseBody.data?.id ?? responseBody.id;
++	expect(typeof workflowId).toBe('string');
++	if (typeof workflowId !== 'string') return;
++
++	await n8n.page.goto(`/workflow/${workflowId}`);
++	await n8n.page.getByTestId('workflow-menu').click();
++	await n8n.page.getByTestId('workflow-menu-item-settings').click();
++
++	await expect(n8n.page.getByTestId('workflow-settings-redaction-policy')).toBeVisible();
++});
++
++test('rejects invalid settings.redactionPolicy via REST API during workflow create and update', async ({
++	n8n,
++}) => {
++	const invalidCreate = await n8n.api.request.post('/rest/workflows', {
++		data: {
++			name: 'Invalid redaction policy create',
++			nodes: [],
++			connections: {},
++			settings: {
++				executionOrder: 'v1',
++				redactionPolicy: 'invalid-policy-value',
++			},
++		},
++	});
++	expect(invalidCreate.status()).toBe(400);
++
++	const validCreate = await n8n.api.request.post('/rest/workflows', {
++		data: {
++			name: 'Valid workflow for invalid redaction patch',
++			nodes: [],
++			connections: {},
++			settings: {
++				executionOrder: 'v1',
++			},
++		},
++	});
++	expect(validCreate.status()).toBe(200);
++	const body = (await validCreate.json()) as {
++		data?: { id?: string; versionId?: string };
++		id?: string;
++		versionId?: string;
++	};
++	const workflowId = body.data?.id ?? body.id;
++	const versionId = body.data?.versionId ?? body.versionId;
++	expect(typeof workflowId).toBe('string');
++	if (typeof workflowId !== 'string') return;
++
++	const invalidPatch = await n8n.api.request.patch(`/rest/workflows/${workflowId}`, {
++		data: {
++			name: 'Valid workflow for invalid redaction patch',
++			nodes: [],
++			connections: {},
++			versionId,
++			settings: {
++				executionOrder: 'v1',
++				redactionPolicy: 'invalid-policy-value',
++			},
++		},
++	});
++	expect(invalidPatch.status()).toBe(400);
++});

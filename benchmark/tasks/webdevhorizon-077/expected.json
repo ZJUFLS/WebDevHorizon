@@ -1,0 +1,41 @@
+{
+  "fail_to_pass": [
+    "test_C1_redacts_execution_after_startup_without_environment_flag_PRVerify",
+    "test_C2_shows_redaction_policy_without_environment_flag_PRVerify",
+    "should initialize ExecutionRedactionService and wire up proxy",
+    "should make repeated init calls idempotent without re-initializing",
+    "should unregister proxy on shutdown and allow clean re-initialization",
+    "rejects invalid redactExecutionData query parameter with 400 on REST GET /executions/:id",
+    "rejects invalid redactExecutionData query parameter with 400 on REST GET /workflows/:workflowId/executions/last-successful",
+    "rejects invalid redactExecutionData query parameter with 400 on REST POST /executions/:id/retry",
+    "rejects invalid redactExecutionData query parameter with 400 on REST and Public API execution endpoints",
+    "rejects invalid settings.redactionPolicy with 400 on POST /workflows even when unlicensed",
+    "rejects invalid settings.redactionPolicy with 400 on PATCH /workflows/:workflowId and persists valid values when licensed",
+    "rejects invalid settings.redactionPolicy with 400 even for editor lacking workflow:updateRedactionSetting scope",
+    "fails closed by redacting both trigger and manual executions when runtimeData policy is unrecognized",
+    "fails closed when workflow settings fallback policy is unrecognized and enforces execution:reveal on reveal attempt",
+    "should render disabled redaction policy controls with upgrade badges when unlicensed even without updateRedactionSetting scope",
+    "should render redaction policy when module is active and user has scope",
+    "should render two redaction dropdowns with correct options",
+    "should save redaction policy as non-manual when only production is set to redact",
+    "should save redaction policy as manual-only when only manual is set to redact",
+    "should save redaction policy as all when both are set to redact",
+    "should display both redaction selects as Redact when stored redactionPolicy is unrecognized",
+    "should disable production redaction select and force \"Redact\" when dynamic credentials are configured",
+    "rejects invalid settings.redactionPolicy via REST API during workflow create and update"
+  ],
+  "instance_id": "t-64aa07fc80fbd74e1930",
+  "log_parser": "jest_playwright",
+  "pass_to_pass": [
+    "should render correctly_PRVerify",
+    "renders the component_PRVerify",
+    "displays the node title_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/cli/src/modules/redaction/__tests__/redaction.module.test.ts",
+    "packages/cli/test/integration/execution-redaction-startup.prverify.test.ts",
+    "packages/frontend/editor-ui/src/app/components/WorkflowSettings.test.ts",
+    "packages/frontend/editor-ui/src/app/components/ChatEmbedModal.prverify.test.ts",
+    "packages/testing/playwright/tests/e2e/workflows/workflow-settings-redaction.prverify.spec.ts"
+  ]
+}

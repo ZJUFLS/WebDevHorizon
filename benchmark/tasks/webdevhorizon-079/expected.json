@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_opens_only_linked_execution_PRVerify",
+    "test_C2_managed_gateway_url_carries_execution_and_workflow_ids_PRVerify",
+    "test_C3_managed_credential_url_follows_gateway_execution_prefix_contract_PRVerify",
+    "test_C4_gateway_token_is_shared_across_executions_of_a_user_PRVerify",
+    "test_C5_ctrl_or_cmd_click_opens_execution_in_new_tab_PRVerify",
+    "test_C6_open_execution_control_only_on_linked_rows_PRVerify"
+  ],
+  "instance_id": "t-5a54dee81eeb81732ad3",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should render table rows for each entry_PRVerify",
+    "returns synthetic credential with apiKey (JWT) and host (gateway URL)_PRVerify",
+    "fetches token from gateway with HeadersMetadataDto headers and licenseCert body_PRVerify",
+    "deduplicates in-flight token fetches for the same user_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/cli/src/services/__tests__/ai-gateway.service.pr-verify.test.ts",
+    "packages/frontend/editor-ui/src/features/ai/gateway/views/SettingsAiGatewayView.pr-verify.test.ts"
+  ]
+}

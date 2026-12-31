@@ -1,0 +1,1597 @@
+diff --git a/pkg/app/workout_chart_prverify_test.go b/pkg/app/workout_chart_prverify_test.go
+new file mode 100644
+index 0000000..2d2ede6
+--- /dev/null
++++ b/pkg/app/workout_chart_prverify_test.go
+@@ -0,0 +1,1591 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"html"
++	"io"
++	"log/slog"
++	"math"
++	"net/http"
++	"net/http/cookiejar"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/fsouza/slognil"
++	"github.com/google/uuid"
++	"github.com/invopop/ctxi18n"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	"github.com/jovandeginste/workout-tracker/v2/views/workouts"
++	session "github.com/spazzymoto/echo-scs-session"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestApp_NewApp_PRVerify(t *testing.T) {
++	a := defaultApp(t)
++	require.NotNil(t, a.rawLogger)
++	require.NotNil(t, a.logger)
++	require.IsType(t, slognil.Handler{}, a.logger.Handler())
++	require.Equal(t, "test", a.Version.RefName)
++}
++
++func TestApp_NewLogger_PRVerify(t *testing.T) {
++	l := newLogger(false)
++	require.IsType(t, slognil.Handler{}, l.Handler())
++
++	l = newLogger(true)
++	require.IsType(t, &slog.JSONHandler{}, l.Handler())
++}
++
++const workoutChartPRVerifyGPX = `<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>chart-prverify</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>2024-01-01T00:00:00Z</time></trkpt>
++    <trkpt lat="50.000900" lon="4.000000"><ele>100</ele><time>2024-01-01T00:01:00Z</time></trkpt>
++  </trkseg></trk>
++</gpx>`
++
++type workoutChartDataset struct {
++	Label string
++	Data  []any
++}
++
++// sharedChartWorkoutHTTP builds a workout with a sentinel "distance" extra
++// metric via DB setup, then returns a real TCP httptest server (full app
++// router) and the public /share/<uuid> path for it.
++func sharedChartWorkoutHTTP(t *testing.T) (baseURL string, sharePath string) {
++	t.Helper()
++
++	a := configuredApp(t)
++
++	u := defaultUser(a.db)
++	require.NoError(t, u.Save(a.db))
++
++	ws, err := database.NewWorkout(u, database.WorkoutTypeRunning, "", "workout.gpx", []byte(workoutChartPRVerifyGPX))
++	require.NoError(t, err)
++	require.Len(t, ws, 1)
++
++	// First save materializes the workout / map_data / map_data_details rows.
++	require.NoError(t, ws[0].Save(a.db))
++
++	// Reload through the database layer so Details has a real MapDataID, then
++	// inject the sentinel extra metric before the public page is served.
++	w2, err := database.GetWorkoutDetails(a.db, ws[0].ID)
++	require.NoError(t, err)
++	require.NotNil(t, w2.Data)
++	require.NotNil(t, w2.Data.Details, "map_data_details must round-trip from the database")
++	require.Len(t, w2.Data.Details.Points, 2)
++
++	for i := 0; i < len(w2.Data.Details.Points); i++ {
++		if w2.Data.Details.Points[i].ExtraMetrics == nil {
++			w2.Data.Details.Points[i].ExtraMetrics = database.ExtraMetrics{}
++		}
++		w2.Data.Details.Points[i].ExtraMetrics["distance"] = 123
++	}
++	w2.Data.UpdateExtraMetrics()
++	require.Contains(t, w2.Data.ExtraMetrics, "distance")
++
++	pub := uuid.New()
++	w2.PublicUUID = &pub
++	require.NoError(t, w2.Save(a.db))
++
++	srv := httptest.NewServer(a.echo)
++	t.Cleanup(srv.Close)
++
++	return srv.URL, "/share/" + pub.String()
++}
++
++// extractScriptJSON pulls the JSON object out of a <script id="<id>" ...> element.
++func extractScriptJSON[T any](t *testing.T, page string, scriptID string) T {
++	t.Helper()
++
++	marker := `id="` + scriptID + `"`
++	idx := strings.Index(page, marker)
++	require.GreaterOrEqual(t, idx, 0, "page must contain the %s script element", scriptID)
++
++	gt := strings.Index(page[idx:], ">")
++	require.GreaterOrEqual(t, gt, 0, "script open tag must terminate")
++
++	start := idx + gt + 1
++	end := strings.Index(page[start:], "</script>")
++	require.GreaterOrEqual(t, end, 0, "script close tag must be present")
++
++	raw := strings.TrimSpace(page[start : start+end])
++
++	var out T
++	require.NoError(t, json.Unmarshal([]byte(raw), &out))
++	return out
++}
++
++// extractWorkoutData pulls the JSON object out of the
++// <script id="workout-data" ...> element of the rendered public page.
++func extractWorkoutData(t *testing.T, page string) map[string]workoutChartDataset {
++	t.Helper()
++	return extractScriptJSON[map[string]workoutChartDataset](t, page, "workout-data")
++}
++
++// createSignedInChartClient creates an active user with a bcrypt password and
++// preferred units, signs in via POST /user/signin over real HTTP, and returns
++// the app, user, httptest server URL, and authenticated HTTP client.
++func createSignedInChartClient(t *testing.T, elevationUnit string) (*App, *database.User, string, *http.Client) {
++	t.Helper()
++
++	return createSignedInChartClientWithUnits(t, database.UserPreferredUnits{ElevationRaw: elevationUnit})
++}
++
++// createSignedInChartClientWithUnits is createSignedInChartClient with a full
++// set of preferred units for the signed-in viewer.
++func createSignedInChartClientWithUnits(t *testing.T, units database.UserPreferredUnits) (*App, *database.User, string, *http.Client) {
++	t.Helper()
++
++	a := configuredApp(t)
++
++	u := defaultUser(a.db)
++	u.Profile.Language = "en"
++	u.Profile.PreferredUnits = units
++	require.NoError(t, u.SetPassword("my-password"))
++	require.NoError(t, u.Save(a.db))
++
++	srv := httptest.NewServer(a.echo)
++	t.Cleanup(srv.Close)
++
++	jar, err := cookiejar.New(nil)
++	require.NoError(t, err)
++	client := &http.Client{Jar: jar}
++
++	form := url.Values{
++		"username": {"my-username"},
++		"password": {"my-password"},
++	}
++	resp, err := client.PostForm(srv.URL+"/user/signin", form)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	_, _ = io.ReadAll(resp.Body)
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++
++	return a, u, srv.URL, client
++}
++
++func saveChartWorkout(t *testing.T, a *App, u *database.User, mutate func(w *database.Workout)) *database.Workout {
++	t.Helper()
++
++	ws, err := database.NewWorkout(u, database.WorkoutTypeRunning, "", "workout.gpx", []byte(workoutChartPRVerifyGPX))
++	require.NoError(t, err)
++	require.Len(t, ws, 1)
++	require.NoError(t, ws[0].Save(a.db))
++
++	w, err := database.GetWorkoutDetails(a.db, ws[0].ID)
++	require.NoError(t, err)
++	require.NotNil(t, w.Data)
++	require.NotNil(t, w.Data.Details)
++	require.Len(t, w.Data.Details.Points, 2)
++
++	if mutate != nil {
++		mutate(w)
++	}
++
++	pub := uuid.New()
++	w.PublicUUID = &pub
++	require.NoError(t, w.Save(a.db))
++	return w
++}
++
++func fetchHTML(t *testing.T, client *http.Client, targetURL string) string {
++	t.Helper()
++
++	resp, err := client.Get(targetURL)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	return string(body)
++}
++
++// renderAnonymousChartData renders the public DataJson component for an
++// anonymous viewer (English, metric defaults) and returns the workout-data JSON.
++func renderAnonymousChartData(t *testing.T, w *database.Workout) map[string]workoutChartDataset {
++	t.Helper()
++
++	ctx, err := ctxi18n.WithLocale(context.Background(), "en")
++	require.NoError(t, err)
++
++	var buf bytes.Buffer
++	require.NoError(t, workouts.DataJson(w).Render(ctx, &buf))
++
++	return extractWorkoutData(t, buf.String())
++}
++
++func chartWorkoutWithPoints(points []database.MapPoint, extraMetrics []string) *database.Workout {
++	w := &database.Workout{
++		Data: &database.MapData{
++			Details: &database.MapDataDetails{Points: points},
++		},
++	}
++	w.Data.ExtraMetrics = extraMetrics
++
++	return w
++}
++
++type workoutMapConfig struct {
++	CenterLat     float64
++	CenterLng     float64
++	MinElevation  float64
++	MaxElevation  float64
++	MaxSpeed      float64
++	SpeedName     string
++	ElevationName string
++	SlopeName     string
++	StreetsName   string
++	AerialName    string
++	ShowElevation bool
++}
++
++type breakdownAPIEnvelope struct {
++	Results *database.WorkoutBreakdown `json:"results"`
++	Errors  []string                   `json:"errors"`
++}
++
++func extractTagAttr(t *testing.T, page, tagPrefix, attrName string) string {
++	t.Helper()
++
++	start := strings.Index(page, tagPrefix)
++	require.GreaterOrEqual(t, start, 0, "page must contain %s element", tagPrefix)
++
++	end := strings.Index(page[start:], ">")
++	require.GreaterOrEqual(t, end, 0, "%s opening tag must terminate", tagPrefix)
++
++	tag := page[start : start+end]
++	marker := " " + attrName + `="`
++	idx := strings.Index(tag, marker)
++	require.GreaterOrEqual(t, idx, 0, "%s must contain %s attribute", tagPrefix, attrName)
++
++	valStart := idx + len(marker)
++	valEnd := strings.Index(tag[valStart:], `"`)
++	require.GreaterOrEqual(t, valEnd, 0, "%s attribute must terminate", attrName)
++
++	return html.UnescapeString(tag[valStart : valStart+valEnd])
++}
++
++func extractMapConfig(t *testing.T, page string) workoutMapConfig {
++	t.Helper()
++
++	raw := extractTagAttr(t, page, "<wt-map", "map-config")
++	var cfg workoutMapConfig
++	require.NoError(t, json.Unmarshal([]byte(raw), &cfg), "map-config must be valid JSON: %s", raw)
++	return cfg
++}
++
++func extractWorkoutStatsLangAndTranslations(t *testing.T, page string) (string, map[string]string) {
++	t.Helper()
++
++	lang := extractTagAttr(t, page, "<workout-stats", "lang")
++	raw := extractTagAttr(t, page, "<workout-stats", "translations")
++	var tr map[string]string
++	require.NoError(t, json.Unmarshal([]byte(raw), &tr), "workout-stats translations must be valid JSON: %s", raw)
++	return lang, tr
++}
++
++func createAndSignInChartUser(t *testing.T, a *App, baseURL, username, name, lang string, units database.UserPreferredUnits, apiKey string) (*database.User, *http.Client) {
++	t.Helper()
++
++	u := &database.User{
++		UserData: database.UserData{
++			Username: username,
++			Name:     name,
++			Active:   true,
++		},
++		Profile: database.Profile{
++			Language:       lang,
++			PreferredUnits: units,
++			APIActive:      apiKey != "",
++		},
++	}
++	u.SetDB(a.db)
++	if apiKey != "" {
++		u.APIKey = apiKey
++	}
++	require.NoError(t, u.SetPassword("my-password"))
++	require.NoError(t, u.Save(a.db))
++	u.Profile.UserID = u.ID
++	require.NoError(t, u.Profile.Save(a.db))
++
++	jar, err := cookiejar.New(nil)
++	require.NoError(t, err)
++	client := &http.Client{Jar: jar}
++
++	resp, err := client.PostForm(baseURL+"/user/signin", url.Values{
++		"username": {username},
++		"password": {"my-password"},
++	})
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	_, _ = io.ReadAll(resp.Body)
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++
++	return u, client
++}
++
++var chartWorkoutSeq int
++
++func saveUniqueChartWorkout(t *testing.T, a *App, u *database.User, mutate func(w *database.Workout)) *database.Workout {
++	t.Helper()
++
++	chartWorkoutSeq++
++	seq := chartWorkoutSeq
++	t0 := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(seq) * time.Hour)
++	t1 := t0.Add(time.Minute)
++	gpxXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>chart-prverify-%d</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>%s</time></trkpt>
++    <trkpt lat="50.000900" lon="4.000000"><ele>100</ele><time>%s</time></trkpt>
++  </trkseg></trk>
++</gpx>`, seq, t0.Format(time.RFC3339), t1.Format(time.RFC3339))
++
++	ws, err := database.NewWorkout(u, database.WorkoutTypeRunning, "", fmt.Sprintf("workout-%d.gpx", seq), []byte(gpxXML))
++	require.NoError(t, err)
++	require.Len(t, ws, 1)
++	require.NoError(t, ws[0].Save(a.db))
++
++	w, err := database.GetWorkoutDetails(a.db, ws[0].ID)
++	require.NoError(t, err)
++	require.NotNil(t, w.Data)
++	require.NotNil(t, w.Data.Details)
++	require.Len(t, w.Data.Details.Points, 2)
++
++	if mutate != nil {
++		mutate(w)
++	}
++
++	pub := uuid.New()
++	w.PublicUUID = &pub
++	require.NoError(t, w.Save(a.db))
++	return w
++}
++
++func saveBreakdownChartWorkout(t *testing.T, a *App, u *database.User) *database.Workout {
++	t.Helper()
++
++	return saveUniqueChartWorkout(t, a, u, func(w *database.Workout) {
++		start := time.Date(2024, 5, 1, 8, 0, 0, 0, time.UTC)
++		w.Data.MinElevation = 100
++		w.Data.MaxElevation = 200
++		w.Data.MaxSpeed = 10
++		w.Data.TotalDistance = 1400
++		w.Data.TotalDuration = 140 * time.Second
++		w.Data.AverageSpeed = 10
++		w.Data.Details.Points = []database.MapPoint{
++			{
++				Lat: 50.0, Lng: 4.0, Time: start,
++				Distance: 0, TotalDistance: 0, Duration: 0, TotalDuration: 0,
++				ExtraMetrics: database.ExtraMetrics{"elevation": 100, "heart-rate": 150, "cadence": 80},
++			},
++			{
++				Lat: 50.0063, Lng: 4.0, Time: start.Add(70 * time.Second),
++				Distance: 700, TotalDistance: 700, Duration: 70 * time.Second, TotalDuration: 70 * time.Second,
++				ExtraMetrics: database.ExtraMetrics{"elevation": 120, "heart-rate": 160, "cadence": 85},
++			},
++			{
++				Lat: 50.0126, Lng: 4.0, Time: start.Add(140 * time.Second),
++				Distance: 700, TotalDistance: 1400, Duration: 70 * time.Second, TotalDuration: 140 * time.Second,
++				ExtraMetrics: database.ExtraMetrics{"elevation": 200, "heart-rate": 170, "cadence": 90},
++			},
++		}
++		w.Data.UpdateExtraMetrics()
++	})
++}
++
++func fetchWithHeadersAndCookies(t *testing.T, client *http.Client, targetURL string, headers map[string]string, cookies []*http.Cookie) (int, string) {
++	t.Helper()
++
++	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
++	require.NoError(t, err)
++	for k, v := range headers {
++		req.Header.Set(k, v)
++	}
++	for _, ck := range cookies {
++		req.AddCookie(ck)
++	}
++
++	resp, err := client.Do(req)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	return resp.StatusCode, string(body)
++}
++
++func fetchBreakdownAPI(t *testing.T, client *http.Client, targetURL, authHeader string) (int, breakdownAPIEnvelope) {
++	t.Helper()
++
++	headers := map[string]string{}
++	if authHeader != "" {
++		headers["Authorization"] = authHeader
++	}
++	code, body := fetchWithHeadersAndCookies(t, client, targetURL, headers, nil)
++
++	var env breakdownAPIEnvelope
++	require.NoError(t, json.Unmarshal([]byte(body), &env), "breakdown API must return valid JSON (status=%d): %s", code, body)
++	return code, env
++}
++
++func TestWorkoutChartDataJSON_PRVerify(t *testing.T) {
++	// P2P from pkg/app/routes_test.go:60 (TestRoute_UserRender), body unchanged.
++	t.Run("TestRoute_UserRender_PRVerify", func(t *testing.T) {
++		t.Run("should render for the user", func(t *testing.T) {
++			a := configuredApp(t)
++
++			e := a.echo
++
++			req := httptest.NewRequest(http.MethodGet, e.Reverse("dashboard"), nil)
++			rec := httptest.NewRecorder()
++
++			c := contextValue{e.NewContext(req, rec)}
++			a.setContext(c)
++			c.Set("user_info", defaultUser(a.db))
++
++			s := session.LoadAndSave(a.sessionManager)
++			h := s(a.dashboardHandler)
++
++			require.NoError(t, h(c))
++			assert.Empty(t, c.Get("errors"))
++			assert.Equal(t, http.StatusOK, rec.Code)
++			assert.Contains(t, rec.Body.String(), "Dashboard for my-name")
++		})
++	})
++
++	// P2P from pkg/app/routes_test.go:115 (TestRoute_NoUserRedirect), body unchanged.
++	t.Run("TestRoute_NoUserRedirect_PRVerify", func(t *testing.T) {
++		t.Run("should redirect", func(t *testing.T) {
++			a := configuredApp(t)
++
++			e := a.echo
++
++			req := httptest.NewRequest(http.MethodGet, e.Reverse("dashboard"), nil)
++			rec := httptest.NewRecorder()
++
++			c := contextValue{e.NewContext(req, rec)}
++			a.setContext(c)
++			s := session.LoadAndSave(a.sessionManager)
++			h := s(a.dashboardHandler)
++
++			require.NoError(t, h(c))
++			assert.NotEmpty(t, a.sessionManager.Get(c.Request().Context(), "errors"))
++			assert.Equal(t, http.StatusFound, rec.Code)
++		})
++	})
++
++	// P2P from pkg/app/routes_test.go:83 (TestRoute_UserRenderLang), body unchanged.
++	t.Run("TestRoute_UserRenderLang_PRVerify", func(t *testing.T) {
++		langTests := map[string]string{
++			"en": "Dashboard for",
++			"nl": "Dashboard voor",
++		}
++
++		for lang, expected := range langTests {
++			t.Run("should render in "+lang+" for the user", func(t *testing.T) {
++				a := configuredApp(t)
++
++				e := a.echo
++
++				req := httptest.NewRequest(http.MethodGet, e.Reverse("dashboard"), nil)
++				rec := httptest.NewRecorder()
++
++				req.Header.Set("Accept-Language", lang)
++
++				c := contextValue{e.NewContext(req, rec)}
++				a.setContext(c)
++				c.Set("user_info", defaultUser(a.db))
++
++				s := session.LoadAndSave(a.sessionManager)
++				h := s(a.dashboardHandler)
++
++				require.NoError(t, h(c))
++				assert.Empty(t, c.Get("errors"))
++				assert.Equal(t, http.StatusOK, rec.Code)
++				assert.Contains(t, rec.Body.String(), expected+" my-name")
++			})
++		}
++	})
++
++	t.Run("test_C1_omits_extra_metric_distance_series_PRVerify", func(t *testing.T) {
++		baseURL, sharePath := sharedChartWorkoutHTTP(t)
++
++		// Real TCP HTTP through the full app router via an external client.
++		resp, err := http.Get(baseURL + sharePath)
++		require.NoError(t, err)
++		defer resp.Body.Close()
++
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++
++		body, err := io.ReadAll(resp.Body)
++		require.NoError(t, err)
++
++		data := extractWorkoutData(t, string(body))
++
++		distance, ok := data["distance"]
++		require.True(t, ok, "workout-data must include a distance dataset")
++
++		// The gold fix stops the extra-metric "distance" value (123) from being
++		// appended to the built-in distance series, so the series must only
++		// contain the built-in HumanDistance values.
++		require.Len(t, distance.Data, 2, "distance series must contain only the built-in values")
++		require.NotContains(t, distance.Data, float64(123), "sentinel extra-metric value must not leak into the distance series")
++	})
++
++	t.Run("test_C2_protects_all_native_series_and_removes_unused_climb", func(t *testing.T) {
++		a, u, baseURL, _ := createSignedInChartClient(t, "m")
++		w := saveChartWorkout(t, a, u, func(w *database.Workout) {
++			for i := range w.Data.Details.Points {
++				if w.Data.Details.Points[i].ExtraMetrics == nil {
++					w.Data.Details.Points[i].ExtraMetrics = database.ExtraMetrics{}
++				}
++				w.Data.Details.Points[i].ExtraMetrics["position"] = 901
++				w.Data.Details.Points[i].ExtraMetrics["time"] = 902
++				w.Data.Details.Points[i].ExtraMetrics["distance"] = 903
++				w.Data.Details.Points[i].ExtraMetrics["speed"] = 2.5
++				w.Data.Details.Points[i].ExtraMetrics["duration"] = 904
++				w.Data.Details.Points[i].ExtraMetrics["slope"] = 905
++				w.Data.Details.Points[i].ExtraMetrics["heart-rate"] = float64(150 + i*5)
++			}
++			w.Data.UpdateExtraMetrics()
++		})
++
++		page := fetchHTML(t, http.DefaultClient, baseURL+"/share/"+w.PublicUUID.String())
++		data := extractWorkoutData(t, page)
++
++		_, hasClimb := data["climb"]
++		require.False(t, hasClimb, "unused climb dataset must not be emitted when climb is not an extra metric")
++
++		expectedLabels := map[string]string{
++			"position": "",
++			"time":     "Time",
++			"distance": "Distance",
++			"speed":    "Speed",
++			"duration": "Duration",
++			"slope":    "Slope",
++		}
++		for key, expectedLabel := range expectedLabels {
++			ds, ok := data[key]
++			require.True(t, ok, "native series %q must exist", key)
++			require.Equal(t, expectedLabel, ds.Label, "native series %q must preserve its built-in label", key)
++			require.Len(t, ds.Data, 2, "native series %q must contain exactly 1 value per track point", key)
++		}
++
++		// Native position stays [lat, lng] tuples, not sentinel 901.
++		pos0, ok := data["position"].Data[0].([]any)
++		require.True(t, ok, "position entries must remain [lat, lng] coordinates")
++		require.Len(t, pos0, 2)
++		require.InDelta(t, 50.0, pos0[0], 0.0001)
++		require.InDelta(t, 4.0, pos0[1], 0.0001)
++
++		// Native time stays RFC3339 timestamps, not sentinel 902.
++		for _, v := range data["time"].Data {
++			_, isStr := v.(string)
++			require.True(t, isStr, "time entries must remain timestamp strings")
++		}
++
++		// Native duration and slope must not be polluted by extra-metric sentinels.
++		require.NotContains(t, data["distance"].Data, float64(903))
++		require.NotContains(t, data["duration"].Data, float64(904))
++		require.NotContains(t, data["slope"].Data, float64(905))
++
++		// Native speed uses positive extra-metric speed (2.5 m/s -> 9 km/h) without duplicating entries.
++		require.Equal(t, []any{float64(9), float64(9)}, data["speed"].Data)
++
++		// Non-native extra metrics remain intact.
++		hr, ok := data["heart-rate"]
++		require.True(t, ok)
++		require.Equal(t, "Heart rate", hr.Label)
++		require.Equal(t, []any{float64(150), float64(155)}, hr.Data)
++	})
++
++	t.Run("test_C3_converts_elevation_to_viewer_preferred_units", func(t *testing.T) {
++		a, u, baseURL, authClient := createSignedInChartClient(t, "ft")
++		w := saveChartWorkout(t, a, u, func(w *database.Workout) {
++			w.Data.Details.Points[0].ExtraMetrics = database.ExtraMetrics{"elevation": 100.0}
++			w.Data.Details.Points[1].ExtraMetrics = database.ExtraMetrics{}
++			w.Data.ExtraMetrics = []string{"elevation"}
++		})
++
++		// Authenticated imperial viewer on /workouts/:id gets feet (100 m -> 328.08 ft, missing -> null).
++		authPage := fetchHTML(t, authClient, fmt.Sprintf("%s/workouts/%d", baseURL, w.ID))
++		authUnits := extractScriptJSON[map[string]string](t, authPage, "workout-preferred-units")
++		require.Equal(t, "ft", authUnits["elevation"])
++
++		authData := extractWorkoutData(t, authPage)
++		authElev, ok := authData["elevation"]
++		require.True(t, ok, "elevation dataset must be present")
++		require.Equal(t, "Elevation", authElev.Label)
++		require.Len(t, authElev.Data, 2)
++		require.Equal(t, float64(328.08), authElev.Data[0])
++		require.Nil(t, authElev.Data[1])
++
++		// Anonymous viewer on /share/:uuid gets metric meters (100 m -> 100, missing -> null).
++		sharePage := fetchHTML(t, http.DefaultClient, baseURL+"/share/"+w.PublicUUID.String())
++		shareUnits := extractScriptJSON[map[string]string](t, sharePage, "workout-preferred-units")
++		require.Equal(t, "m", shareUnits["elevation"])
++
++		shareData := extractWorkoutData(t, sharePage)
++		shareElev, ok := shareData["elevation"]
++		require.True(t, ok, "elevation dataset must be present on share page")
++		require.Len(t, shareElev.Data, 2)
++		require.Equal(t, float64(100), shareElev.Data[0])
++		require.Nil(t, shareElev.Data[1])
++	})
++
++	t.Run("test_C4_labels_known_and_custom_extra_metrics_and_ignores_empty_key", func(t *testing.T) {
++		a, u, baseURL, _ := createSignedInChartClient(t, "m")
++		w := saveChartWorkout(t, a, u, func(w *database.Workout) {
++			w.Data.Details.Points[0].ExtraMetrics = database.ExtraMetrics{
++				"heading":        180.5,
++				"enhanced_speed": 3.2,
++				"power_watts":    245.0,
++				"":               99.0,
++			}
++			w.Data.Details.Points[1].ExtraMetrics = database.ExtraMetrics{
++				"heading": 195.0,
++			}
++			w.Data.ExtraMetrics = []string{"heading", "enhanced_speed", "power_watts", ""}
++		})
++
++		page := fetchHTML(t, http.DefaultClient, baseURL+"/share/"+w.PublicUUID.String())
++		data := extractWorkoutData(t, page)
++
++		_, hasEmpty := data[""]
++		require.False(t, hasEmpty, "empty extra-metric key must be ignored")
++
++		heading, ok := data["heading"]
++		require.True(t, ok)
++		require.Equal(t, "Heading", heading.Label)
++		require.Equal(t, []any{float64(180.5), float64(195)}, heading.Data)
++
++		enhSpeed, ok := data["enhanced_speed"]
++		require.True(t, ok)
++		require.Equal(t, "Enhanced speed", enhSpeed.Label)
++		require.Equal(t, []any{float64(3.2), nil}, enhSpeed.Data)
++
++		power, ok := data["power_watts"]
++		require.True(t, ok)
++		require.Equal(t, "power_watts", power.Label)
++		require.Equal(t, []any{float64(245), nil}, power.Data)
++	})
++
++	t.Run("test_C5_handles_nil_workout_data_and_non_finite_floats_safely", func(t *testing.T) {
++		a, u, baseURL, authClient := createSignedInChartClient(t, "m")
++
++		// 1) Manual workout without GPS/track details (w.Data.Details == nil) renders safely over HTTP.
++		pub := uuid.New()
++		manualWorkout := &database.Workout{
++			Name:       "manual-no-details",
++			Type:       database.WorkoutTypeRunning,
++			Date:       time.Date(2024, 1, 2, 10, 0, 0, 0, time.UTC),
++			UserID:     u.ID,
++			PublicUUID: &pub,
++			Data:       &database.MapData{},
++		}
++		require.NoError(t, manualWorkout.Save(a.db))
++
++		authPage := fetchHTML(t, authClient, fmt.Sprintf("%s/workouts/%d", baseURL, manualWorkout.ID))
++		emptyData := extractWorkoutData(t, authPage)
++		for _, key := range []string{"position", "time", "distance", "speed", "duration", "slope"} {
++			ds, ok := emptyData[key]
++			require.True(t, ok, "native series %q must exist even when track details are absent", key)
++			require.Empty(t, ds.Data, "native series %q must be empty when track details are absent", key)
++		}
++		_, hasClimb := emptyData["climb"]
++		require.False(t, hasClimb)
++
++		// 2) Direct public component rendering with w == nil, w.Data == nil, and NaN/+Inf/-Inf metric values.
++		ctx, err := ctxi18n.WithLocale(context.Background(), "en")
++		require.NoError(t, err)
++
++		for _, tc := range []struct {
++			name string
++			w    *database.Workout
++		}{
++			{name: "nil_workout", w: nil},
++			{name: "nil_data", w: &database.Workout{Name: "no-data"}},
++		} {
++			var buf bytes.Buffer
++			require.NoError(t, workouts.DataJson(tc.w).Render(ctx, &buf), tc.name)
++			nilCompData := extractWorkoutData(t, buf.String())
++			for _, key := range []string{"position", "time", "distance", "speed", "duration", "slope"} {
++				ds, ok := nilCompData[key]
++				require.True(t, ok, "%s: native series %q must exist", tc.name, key)
++				require.Empty(t, ds.Data, "%s: native series %q must be empty", tc.name, key)
++			}
++			_, hasClimb := nilCompData["climb"]
++			require.False(t, hasClimb, "%s: unused climb must be omitted", tc.name)
++		}
++
++		wNonFinite := &database.Workout{
++			Data: &database.MapData{
++				Details: &database.MapDataDetails{
++					Points: []database.MapPoint{
++						{
++							Lat:           50.0,
++							Lng:           4.0,
++							Time:          time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
++							Distance:      100,
++							TotalDistance: 100,
++							Duration:      10 * time.Second,
++							TotalDuration: 10 * time.Second,
++							ExtraMetrics: database.ExtraMetrics{
++								"heart-rate": math.NaN(),
++								"elevation":  math.Inf(1),
++								"speed":      math.NaN(),
++							},
++						},
++						{
++							Lat:           50.001,
++							Lng:           4.0,
++							Time:          time.Date(2024, 1, 1, 0, 0, 10, 0, time.UTC),
++							Distance:      100,
++							TotalDistance: 200,
++							Duration:      10 * time.Second,
++							TotalDuration: 20 * time.Second,
++							ExtraMetrics: database.ExtraMetrics{
++								"heart-rate": math.Inf(-1),
++								"elevation":  150.0,
++								"speed":      math.Inf(1),
++							},
++						},
++					},
++				},
++			},
++		}
++		wNonFinite.Data.ExtraMetrics = []string{"heart-rate", "elevation", "speed"}
++
++		var nonFiniteBuf bytes.Buffer
++		require.NoError(t, workouts.DataJson(wNonFinite).Render(ctx, &nonFiniteBuf))
++		nfData := extractWorkoutData(t, nonFiniteBuf.String())
++
++		require.Equal(t, []any{nil, nil}, nfData["heart-rate"].Data)
++		require.Equal(t, []any{nil, float64(150)}, nfData["elevation"].Data)
++		// Non-finite extra-metric speed is ignored and falls back to AverageSpeed() (100m / 10s = 10 m/s = 36 km/h).
++		require.Equal(t, []any{float64(36), float64(36)}, nfData["speed"].Data)
++	})
++
++	t.Run("test_C6_distance_series_is_numeric_in_viewer_distance_unit", func(t *testing.T) {
++		a, u, baseURL, authClient := createSignedInChartClientWithUnits(t, database.UserPreferredUnits{DistanceRaw: "mi"})
++		w := saveChartWorkout(t, a, u, func(w *database.Workout) {
++			w.Data.Details.Points[0].TotalDistance = 0
++			w.Data.Details.Points[1].TotalDistance = 16093.44 // exactly 10 miles
++		})
++
++		// Signed-in viewer who prefers miles: JSON numbers in miles.
++		authPage := fetchHTML(t, authClient, fmt.Sprintf("%s/workouts/%d", baseURL, w.ID))
++		authUnits := extractScriptJSON[map[string]string](t, authPage, "workout-preferred-units")
++		require.Equal(t, "mi", authUnits["distance"])
++		require.Equal(t, []any{float64(0), float64(10)}, extractWorkoutData(t, authPage)["distance"].Data)
++
++		// Anonymous viewer of the shared page: JSON numbers in kilometers, two decimals.
++		sharePage := fetchHTML(t, http.DefaultClient, baseURL+"/share/"+w.PublicUUID.String())
++		shareUnits := extractScriptJSON[map[string]string](t, sharePage, "workout-preferred-units")
++		require.Equal(t, "km", shareUnits["distance"])
++		require.Equal(t, []any{float64(0), float64(16.09)}, extractWorkoutData(t, sharePage)["distance"].Data)
++	})
++
++	t.Run("test_C7_speed_is_null_when_unknown_and_zero_when_stopped", func(t *testing.T) {
++		a, u, baseURL, authClient := createSignedInChartClientWithUnits(t, database.UserPreferredUnits{SpeedRaw: "mph"})
++		w := saveChartWorkout(t, a, u, func(w *database.Workout) {
++			start := w.Data.Details.Points[0].Time
++			w.Data.Details.Points = []database.MapPoint{
++				// First point: no elapsed time, no imported speed -> unknown.
++				{Lat: 50.0, Lng: 4.0, Time: start, ExtraMetrics: database.ExtraMetrics{}},
++				// 100 m in 10 s -> 10 m/s.
++				{
++					Lat: 50.0009, Lng: 4.0, Time: start.Add(10 * time.Second),
++					Distance: 100, TotalDistance: 100, Duration: 10 * time.Second, TotalDuration: 10 * time.Second,
++					ExtraMetrics: database.ExtraMetrics{},
++				},
++				// Stopped for 60 s -> 0.
++				{
++					Lat: 50.0009, Lng: 4.0, Time: start.Add(70 * time.Second),
++					Distance: 0, TotalDistance: 100, Duration: 60 * time.Second, TotalDuration: 70 * time.Second,
++					ExtraMetrics: database.ExtraMetrics{},
++				},
++				// Same timestamp, but the device recorded 5 m/s.
++				{
++					Lat: 50.0009, Lng: 4.0, Time: start.Add(70 * time.Second),
++					Distance: 0, TotalDistance: 100, Duration: 0, TotalDuration: 70 * time.Second,
++					ExtraMetrics: database.ExtraMetrics{"speed": 5},
++				},
++				// Same timestamp, imported speed 0 is not positive -> unknown.
++				{
++					Lat: 50.0009, Lng: 4.0, Time: start.Add(70 * time.Second),
++					Distance: 0, TotalDistance: 100, Duration: 0, TotalDuration: 70 * time.Second,
++					ExtraMetrics: database.ExtraMetrics{"speed": 0},
++				},
++			}
++			w.Data.UpdateExtraMetrics()
++		})
++
++		// Signed-in viewer who prefers mph.
++		authPage := fetchHTML(t, authClient, fmt.Sprintf("%s/workouts/%d", baseURL, w.ID))
++		authUnits := extractScriptJSON[map[string]string](t, authPage, "workout-preferred-units")
++		require.Equal(t, "mph", authUnits["speed"])
++		authSpeed := extractWorkoutData(t, authPage)["speed"]
++		require.Equal(t, "Speed", authSpeed.Label)
++		require.Equal(t, []any{nil, float64(22.37), float64(0), float64(11.18), nil}, authSpeed.Data)
++
++		// Anonymous viewer of the shared page gets km/h.
++		sharePage := fetchHTML(t, http.DefaultClient, baseURL+"/share/"+w.PublicUUID.String())
++		shareUnits := extractScriptJSON[map[string]string](t, sharePage, "workout-preferred-units")
++		require.Equal(t, "km/h", shareUnits["speed"])
++		require.Equal(t, []any{nil, float64(36), float64(0), float64(18), nil}, extractWorkoutData(t, sharePage)["speed"].Data)
++	})
++
++	t.Run("test_C8_repeated_extra_metric_is_emitted_once_with_one_value_per_point", func(t *testing.T) {
++		start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
++		w := chartWorkoutWithPoints([]database.MapPoint{
++			{
++				Lat: 50.0, Lng: 4.0, Time: start,
++				Distance: 50, TotalDistance: 50, Duration: 10 * time.Second, TotalDuration: 10 * time.Second,
++				ExtraMetrics: database.ExtraMetrics{"heart-rate": 150, "cadence": 80, "elevation": 12.5},
++			},
++			{
++				Lat: 50.001, Lng: 4.0, Time: start.Add(10 * time.Second),
++				Distance: 50, TotalDistance: 100, Duration: 10 * time.Second, TotalDuration: 20 * time.Second,
++				ExtraMetrics: database.ExtraMetrics{"heart-rate": 155, "elevation": 13},
++			},
++		}, []string{"heart-rate", "cadence", "heart-rate", "elevation", "cadence", "elevation"})
++
++		data := renderAnonymousChartData(t, w)
++
++		keys := []string{}
++		for k := range data {
++			keys = append(keys, k)
++		}
++		require.ElementsMatch(t, []string{
++			"position", "time", "distance", "speed", "duration", "slope",
++			"heart-rate", "cadence", "elevation",
++		}, keys)
++
++		for _, k := range keys {
++			require.Len(t, data[k].Data, 2, "series %q must have exactly one value per track point", k)
++		}
++
++		require.Equal(t, "Heart rate", data["heart-rate"].Label)
++		require.Equal(t, []any{float64(150), float64(155)}, data["heart-rate"].Data)
++		require.Equal(t, "Cadence", data["cadence"].Label)
++		require.Equal(t, []any{float64(80), nil}, data["cadence"].Data)
++		require.Equal(t, "Elevation", data["elevation"].Label)
++		require.Equal(t, []any{float64(12.5), float64(13)}, data["elevation"].Data)
++	})
++
++	t.Run("test_C9_point_without_timestamp_has_null_time", func(t *testing.T) {
++		start := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
++		w := chartWorkoutWithPoints([]database.MapPoint{
++			{
++				Lat: 50.0, Lng: 4.0, Time: start,
++				Distance: 0, TotalDistance: 0, Duration: 10 * time.Second, TotalDuration: 10 * time.Second,
++				ExtraMetrics: database.ExtraMetrics{"heart-rate": 140},
++			},
++			{
++				// No recorded timestamp (zero time).
++				Lat: 50.001, Lng: 4.0,
++				Distance: 100, TotalDistance: 100, Duration: 10 * time.Second, TotalDuration: 20 * time.Second,
++				ExtraMetrics: database.ExtraMetrics{"heart-rate": 145},
++			},
++			{
++				Lat: 50.002, Lng: 4.0, Time: start.Add(20 * time.Second),
++				Distance: 100, TotalDistance: 200, Duration: 10 * time.Second, TotalDuration: 30 * time.Second,
++				ExtraMetrics: database.ExtraMetrics{"heart-rate": 150},
++			},
++		}, []string{"heart-rate"})
++
++		data := renderAnonymousChartData(t, w)
++
++		times := data["time"].Data
++		require.Len(t, times, 3)
++		require.Nil(t, times[1], "a point without a recorded timestamp must have null time")
++
++		for i, want := range map[int]time.Time{0: start, 2: start.Add(20 * time.Second)} {
++			s, ok := times[i].(string)
++			require.True(t, ok, "time %d must be a timestamp string", i)
++			got, err := time.Parse(time.RFC3339Nano, s)
++			require.NoError(t, err)
++			require.True(t, want.Equal(got), "time %d: want %s, got %s", i, want, got)
++		}
++
++		// The point keeps its other values.
++		pos1, ok := data["position"].Data[1].([]any)
++		require.True(t, ok, "position of the point without timestamp must remain [lat, lng]")
++		require.InDelta(t, 50.001, pos1[0], 0.000001)
++		require.Equal(t, []any{float64(10), float64(20), float64(30)}, data["duration"].Data)
++		require.Equal(t, []any{float64(140), float64(145), float64(150)}, data["heart-rate"].Data)
++		for _, k := range []string{"distance", "speed", "slope"} {
++			require.Len(t, data[k].Data, 3, "series %q", k)
++		}
++	})
++
++	t.Run("test_C10_non_finite_native_values_are_null", func(t *testing.T) {
++		start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
++		w := chartWorkoutWithPoints([]database.MapPoint{
++			{
++				Lat: 50.0, Lng: 4.0, Time: start, SlopeGrade: 0.05,
++				Distance: 0, TotalDistance: 0, Duration: 10 * time.Second, TotalDuration: 10 * time.Second,
++			},
++			{
++				Lat: math.NaN(), Lng: 4.0, Time: start.Add(10 * time.Second), SlopeGrade: math.NaN(),
++				Distance: 100, TotalDistance: math.Inf(1), Duration: 10 * time.Second, TotalDuration: 20 * time.Second,
++			},
++			{
++				Lat: 50.002, Lng: math.Inf(-1), Time: start.Add(20 * time.Second), SlopeGrade: math.Inf(1),
++				Distance: 100, TotalDistance: 300, Duration: 10 * time.Second, TotalDuration: 30 * time.Second,
++			},
++		}, nil)
++
++		data := renderAnonymousChartData(t, w)
++
++		pos := data["position"].Data
++		require.Len(t, pos, 3)
++		pos0, ok := pos[0].([]any)
++		require.True(t, ok)
++		require.InDelta(t, 50.0, pos0[0], 0.000001)
++		require.InDelta(t, 4.0, pos0[1], 0.000001)
++		require.Nil(t, pos[1], "non-finite latitude must give a null position")
++		require.Nil(t, pos[2], "non-finite longitude must give a null position")
++
++		require.Equal(t, []any{float64(0.05), nil, nil}, data["slope"].Data)
++
++		dist := data["distance"].Data
++		require.Len(t, dist, 3)
++		require.Nil(t, dist[1], "non-finite total distance must be null")
++
++		require.Equal(t, []any{float64(10), float64(20), float64(30)}, data["duration"].Data)
++		require.Len(t, data["time"].Data, 3)
++		require.Len(t, data["speed"].Data, 3)
++	})
++
++	t.Run("test_C11_signed_in_viewer_on_share_page_uses_own_units_and_language", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		alice, _ := createAndSignInChartUser(t, a, srv.URL, "alice", "Alice", "en", database.UserPreferredUnits{
++			DistanceRaw: "km", SpeedRaw: "km/h", ElevationRaw: "m",
++		}, "")
++		_, bobClient := createAndSignInChartUser(t, a, srv.URL, "bob", "Bob", "nl", database.UserPreferredUnits{
++			DistanceRaw: "mi", SpeedRaw: "mph", ElevationRaw: "ft",
++		}, "")
++
++		w := saveBreakdownChartWorkout(t, a, alice)
++		shareURL := srv.URL + "/share/" + w.PublicUUID.String()
++
++		// Signed-in Bob viewing Alice's shared workout sees Bob's imperial units and Dutch locale everywhere.
++		bobPage := fetchHTML(t, bobClient, shareURL)
++		bobUnits := extractScriptJSON[map[string]string](t, bobPage, "workout-preferred-units")
++		require.Equal(t, "mi", bobUnits["distance"])
++		require.Equal(t, "mph", bobUnits["speed"])
++		require.Equal(t, "ft", bobUnits["elevation"])
++
++		bobData := extractWorkoutData(t, bobPage)
++		require.Equal(t, "Afstand", bobData["distance"].Label)
++		require.Equal(t, []any{float64(0), float64(0.43), float64(0.87)}, bobData["distance"].Data)
++		require.Equal(t, "Snelheid", bobData["speed"].Label)
++		require.Equal(t, []any{nil, float64(22.37), float64(22.37)}, bobData["speed"].Data)
++		require.Equal(t, "Hoogte", bobData["elevation"].Label)
++		require.Equal(t, []any{float64(328.08), float64(393.7), float64(656.17)}, bobData["elevation"].Data)
++		require.Equal(t, "Hartslag", bobData["heart-rate"].Label)
++		require.Equal(t, "Tijd", bobData["time"].Label)
++		require.Equal(t, "Duur", bobData["duration"].Label)
++		require.Equal(t, "Helling", bobData["slope"].Label)
++
++		bobLang, bobTr := extractWorkoutStatsLangAndTranslations(t, bobPage)
++		require.Equal(t, "nl", bobLang)
++		require.Equal(t, "Afstand", bobTr["distance"])
++		require.Equal(t, "Snelheid", bobTr["speed"])
++		require.Equal(t, "Hoogte", bobTr["elevation"])
++		require.Equal(t, "Hartslag", bobTr["heart-rate"])
++
++		bobMap := extractMapConfig(t, bobPage)
++		require.Equal(t, float64(328.08), bobMap.MinElevation)
++		require.Equal(t, float64(656.17), bobMap.MaxElevation)
++		require.Equal(t, float64(22.37), bobMap.MaxSpeed)
++		require.Equal(t, "Hoogte", bobMap.ElevationName)
++		require.Equal(t, "Helling", bobMap.SlopeName)
++		require.Equal(t, "Gemiddelde snelheid", bobMap.SpeedName)
++
++		// Rendered summary table also reflects Bob's units (mi / ft / mph).
++		require.Contains(t, bobPage, "0.87 mi")
++		require.Contains(t, bobPage, "656.17 ft")
++
++		// Anonymous viewer on the exact same share URL still receives metric defaults and English.
++		anonPage := fetchHTML(t, http.DefaultClient, shareURL)
++		anonUnits := extractScriptJSON[map[string]string](t, anonPage, "workout-preferred-units")
++		require.Equal(t, "km", anonUnits["distance"])
++		require.Equal(t, "km/h", anonUnits["speed"])
++		require.Equal(t, "m", anonUnits["elevation"])
++
++		anonData := extractWorkoutData(t, anonPage)
++		require.Equal(t, "Distance", anonData["distance"].Label)
++		require.Equal(t, []any{float64(0), float64(0.7), float64(1.4)}, anonData["distance"].Data)
++		require.Equal(t, []any{nil, float64(36), float64(36)}, anonData["speed"].Data)
++		require.Equal(t, []any{float64(100), float64(120), float64(200)}, anonData["elevation"].Data)
++		anonLang, _ := extractWorkoutStatsLangAndTranslations(t, anonPage)
++		require.Equal(t, "en", anonLang)
++	})
++
++	t.Run("test_C12_share_page_falls_back_to_anonymous_on_invalid_or_deactivated_cookie", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		u, authClient := createAndSignInChartUser(t, a, srv.URL, "impuser", "Imp User", "nl", database.UserPreferredUnits{
++			DistanceRaw: "mi", SpeedRaw: "mph", ElevationRaw: "ft",
++		}, "")
++		w := saveBreakdownChartWorkout(t, a, u)
++		shareURL := srv.URL + "/share/" + w.PublicUUID.String()
++
++		// 1) While active, signed-in user sees imperial + Dutch on /share/:uuid.
++		activePage := fetchHTML(t, authClient, shareURL)
++		require.Equal(t, "mi", extractScriptJSON[map[string]string](t, activePage, "workout-preferred-units")["distance"])
++		require.Equal(t, "Afstand", extractWorkoutData(t, activePage)["distance"].Label)
++
++		// 2) Invalid/tampered token cookie on /share/:uuid still succeeds with 200 OK in anonymous metric defaults + Accept-Language.
++		noRedirectAnon := &http.Client{
++			CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
++		}
++		code, invalidCookiePage := fetchWithHeadersAndCookies(
++			t,
++			noRedirectAnon,
++			shareURL,
++			map[string]string{"Accept-Language": "nl"},
++			[]*http.Cookie{{Name: "token", Value: "not-a-valid-jwt"}},
++		)
++		require.Equal(t, http.StatusOK, code, "invalid cookie must not cause redirect on /share/:uuid")
++		require.Equal(t, "km", extractScriptJSON[map[string]string](t, invalidCookiePage, "workout-preferred-units")["distance"])
++		require.Equal(t, "m", extractScriptJSON[map[string]string](t, invalidCookiePage, "workout-preferred-units")["elevation"])
++		require.Equal(t, "Afstand", extractWorkoutData(t, invalidCookiePage)["distance"].Label)
++		invalidLang, _ := extractWorkoutStatsLangAndTranslations(t, invalidCookiePage)
++		require.Equal(t, "nl", invalidLang)
++
++		// 3) Deactivate the signed-in user; same cookie must fall back to anonymous metric on /share/:uuid (200 OK)
++		// and be rejected on /workouts/:id.
++		u.Active = false
++		require.NoError(t, u.Save(a.db))
++
++		noRedirectAuth := &http.Client{
++			Jar:           authClient.Jar,
++			CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
++		}
++		shareCode, deactSharePage := fetchWithHeadersAndCookies(t, noRedirectAuth, shareURL+"?lang=de", nil, nil)
++		require.Equal(t, http.StatusOK, shareCode, "deactivated cookie must still get 200 OK on /share/:uuid")
++		deactUnits := extractScriptJSON[map[string]string](t, deactSharePage, "workout-preferred-units")
++		require.Equal(t, "km", deactUnits["distance"])
++		require.Equal(t, "km/h", deactUnits["speed"])
++		require.Equal(t, "m", deactUnits["elevation"])
++		deactData := extractWorkoutData(t, deactSharePage)
++		require.Equal(t, "Distanz", deactData["distance"].Label)
++		require.Equal(t, "Geschwindigkeit", deactData["speed"].Label)
++		require.Equal(t, "Höhe", deactData["elevation"].Label)
++		require.Equal(t, []any{float64(100), float64(120), float64(200)}, deactData["elevation"].Data)
++		deactLang, _ := extractWorkoutStatsLangAndTranslations(t, deactSharePage)
++		require.Equal(t, "de", deactLang)
++
++		detailCode, _ := fetchWithHeadersAndCookies(t, noRedirectAuth, fmt.Sprintf("%s/workouts/%d", srv.URL, w.ID), nil, nil)
++		require.Equal(t, http.StatusFound, detailCode, "deactivated user must be redirected away from /workouts/:id")
++	})
++
++	t.Run("test_C13_language_precedence_with_browser_profile_and_query_override", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		// User has "browser" language preference (default for registered users).
++		u, authClient := createAndSignInChartUser(t, a, srv.URL, "browserlang", "Browser Lang", BrowserLanguage, database.UserPreferredUnits{}, "")
++		w := saveBreakdownChartWorkout(t, a, u)
++
++		detailURL := fmt.Sprintf("%s/workouts/%d", srv.URL, w.ID)
++		shareURL := srv.URL + "/share/" + w.PublicUUID.String()
++
++		// 1) Profile language "browser" falls through to Accept-Language: nl on both /workouts/:id and /share/:uuid.
++		for _, target := range []string{detailURL, shareURL} {
++			code, page := fetchWithHeadersAndCookies(t, authClient, target, map[string]string{"Accept-Language": "nl"}, nil)
++			require.Equal(t, http.StatusOK, code)
++			data := extractWorkoutData(t, page)
++			require.Equal(t, "Afstand", data["distance"].Label, "browser profile should honor Accept-Language on %s", target)
++			require.Equal(t, "Snelheid", data["speed"].Label, target)
++			lang, tr := extractWorkoutStatsLangAndTranslations(t, page)
++			require.Equal(t, "nl", lang, target)
++			require.Equal(t, "Afstand", tr["distance"], target)
++		}
++
++		// 2) Explicit profile language ("nl") overrides Accept-Language ("en") on both pages.
++		resp, err := authClient.PostForm(srv.URL+"/user/profile", url.Values{
++			"language":    {"nl"},
++			"theme":       {"browser"},
++			"totals_show": {"running"},
++		})
++		require.NoError(t, err)
++		_, _ = io.ReadAll(resp.Body)
++		resp.Body.Close()
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++
++		for _, target := range []string{detailURL, shareURL} {
++			code, page := fetchWithHeadersAndCookies(t, authClient, target, map[string]string{"Accept-Language": "en"}, nil)
++			require.Equal(t, http.StatusOK, code)
++			require.Equal(t, "Afstand", extractWorkoutData(t, page)["distance"].Label, target)
++			lang, _ := extractWorkoutStatsLangAndTranslations(t, page)
++			require.Equal(t, "nl", lang, target)
++		}
++
++		// 3) Query param ?lang=fr overrides both profile language ("nl") and Accept-Language ("en").
++		for _, target := range []string{detailURL + "?lang=fr", shareURL + "?lang=fr"} {
++			code, page := fetchWithHeadersAndCookies(t, authClient, target, map[string]string{"Accept-Language": "en"}, nil)
++			require.Equal(t, http.StatusOK, code)
++			data := extractWorkoutData(t, page)
++			require.Equal(t, "Vitesse", data["speed"].Label, target)
++			require.Equal(t, "Temps", data["time"].Label, target)
++			require.Equal(t, "Durée", data["duration"].Label, target)
++			lang, tr := extractWorkoutStatsLangAndTranslations(t, page)
++			require.Equal(t, "fr", lang, target)
++			require.Equal(t, "Vitesse", tr["speed"], target)
++		}
++	})
++
++	t.Run("test_C14_profile_unit_and_language_updates_propagate_across_all_views", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		u, authClient := createAndSignInChartUser(t, a, srv.URL, "mutuser", "Mut User", "en", database.UserPreferredUnits{
++			DistanceRaw: "km", SpeedRaw: "km/h", ElevationRaw: "m",
++		}, "")
++		w := saveBreakdownChartWorkout(t, a, u)
++
++		detailURL := fmt.Sprintf("%s/workouts/%d", srv.URL, w.ID)
++		shareURL := srv.URL + "/share/" + w.PublicUUID.String()
++
++		// Initial state: metric + English on both views.
++		for _, target := range []string{detailURL, shareURL} {
++			page := fetchHTML(t, authClient, target)
++			units := extractScriptJSON[map[string]string](t, page, "workout-preferred-units")
++			require.Equal(t, "km", units["distance"])
++			require.Equal(t, "km/h", units["speed"])
++			require.Equal(t, "m", units["elevation"])
++			require.Equal(t, "Distance", extractWorkoutData(t, page)["distance"].Label)
++			cfg := extractMapConfig(t, page)
++			require.Equal(t, float64(200), cfg.MaxElevation)
++			require.Equal(t, float64(36), cfg.MaxSpeed)
++		}
++
++		// Update preferred units to imperial and language to Dutch via HTTP forms.
++		resp, err := authClient.PostForm(srv.URL+"/user/profile/preferred-units", url.Values{
++			"distance":  {"mi"},
++			"speed":     {"mph"},
++			"elevation": {"ft"},
++		})
++		require.NoError(t, err)
++		_, _ = io.ReadAll(resp.Body)
++		resp.Body.Close()
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++
++		resp2, err := authClient.PostForm(srv.URL+"/user/profile", url.Values{
++			"language":    {"nl"},
++			"theme":       {"browser"},
++			"totals_show": {"running"},
++		})
++		require.NoError(t, err)
++		_, _ = io.ReadAll(resp2.Body)
++		resp2.Body.Close()
++		require.Equal(t, http.StatusOK, resp2.StatusCode)
++
++		// Both /workouts/:id and /share/:uuid immediately reflect imperial + Dutch without re-login.
++		for _, target := range []string{detailURL, shareURL} {
++			page := fetchHTML(t, authClient, target)
++			units := extractScriptJSON[map[string]string](t, page, "workout-preferred-units")
++			require.Equal(t, "mi", units["distance"], target)
++			require.Equal(t, "mph", units["speed"], target)
++			require.Equal(t, "ft", units["elevation"], target)
++
++			data := extractWorkoutData(t, page)
++			require.Equal(t, "Afstand", data["distance"].Label, target)
++			require.Equal(t, []any{float64(0), float64(0.43), float64(0.87)}, data["distance"].Data, target)
++			require.Equal(t, []any{nil, float64(22.37), float64(22.37)}, data["speed"].Data, target)
++			require.Equal(t, []any{float64(328.08), float64(393.7), float64(656.17)}, data["elevation"].Data, target)
++
++			cfg := extractMapConfig(t, page)
++			require.Equal(t, float64(328.08), cfg.MinElevation, target)
++			require.Equal(t, float64(656.17), cfg.MaxElevation, target)
++			require.Equal(t, float64(22.37), cfg.MaxSpeed, target)
++			require.Equal(t, "Hoogte", cfg.ElevationName, target)
++
++			lang, _ := extractWorkoutStatsLangAndTranslations(t, page)
++			require.Equal(t, "nl", lang, target)
++		}
++
++		// Switch back to metric via form; both views immediately revert.
++		resp3, err := authClient.PostForm(srv.URL+"/user/profile/preferred-units", url.Values{
++			"distance":  {"km"},
++			"speed":     {"kph"},
++			"elevation": {"m"},
++		})
++		require.NoError(t, err)
++		_, _ = io.ReadAll(resp3.Body)
++		resp3.Body.Close()
++		require.Equal(t, http.StatusOK, resp3.StatusCode)
++
++		for _, target := range []string{detailURL, shareURL} {
++			page := fetchHTML(t, authClient, target)
++			units := extractScriptJSON[map[string]string](t, page, "workout-preferred-units")
++			require.Equal(t, "km", units["distance"], target)
++			require.Equal(t, "km/h", units["speed"], target)
++			require.Equal(t, "m", units["elevation"], target)
++			cfg := extractMapConfig(t, page)
++			require.Equal(t, float64(100), cfg.MinElevation, target)
++			require.Equal(t, float64(200), cfg.MaxElevation, target)
++			require.Equal(t, float64(36), cfg.MaxSpeed, target)
++		}
++	})
++
++	t.Run("test_C15_map_config_matches_viewer_units_on_detail_and_share_pages", func(t *testing.T) {
++		a, u, baseURL, authClient := createSignedInChartClientWithUnits(t, database.UserPreferredUnits{
++			DistanceRaw: "mi", SpeedRaw: "mph", ElevationRaw: "ft",
++		})
++		w := saveChartWorkout(t, a, u, func(w *database.Workout) {
++			w.Data.MinElevation = 50
++			w.Data.MaxElevation = 200
++			w.Data.MaxSpeed = 10 // 10 m/s = 36 km/h = 22.37 mph
++			w.Data.Details.Points[0].ExtraMetrics = database.ExtraMetrics{"elevation": 50}
++			w.Data.Details.Points[1].ExtraMetrics = database.ExtraMetrics{"elevation": 200, "speed": 10}
++			w.Data.UpdateExtraMetrics()
++		})
++
++		// Signed-in imperial viewer on /workouts/:id and /share/:uuid gets feet and mph in map-config.
++		for _, target := range []string{
++			fmt.Sprintf("%s/workouts/%d", baseURL, w.ID),
++			baseURL + "/share/" + w.PublicUUID.String(),
++		} {
++			page := fetchHTML(t, authClient, target)
++			cfg := extractMapConfig(t, page)
++			require.Equal(t, float64(164.04), cfg.MinElevation, target)
++			require.Equal(t, float64(656.17), cfg.MaxElevation, target)
++			require.Equal(t, float64(22.37), cfg.MaxSpeed, target)
++
++			// Parity with workout-data series values.
++			data := extractWorkoutData(t, page)
++			require.Equal(t, []any{float64(164.04), float64(656.17)}, data["elevation"].Data, target)
++			require.Equal(t, float64(22.37), data["speed"].Data[1], target)
++		}
++
++		// Anonymous metric viewer on /share/:uuid gets meters and km/h in map-config (NOT raw m/s).
++		anonPage := fetchHTML(t, http.DefaultClient, baseURL+"/share/"+w.PublicUUID.String())
++		anonCfg := extractMapConfig(t, anonPage)
++		require.Equal(t, float64(50), anonCfg.MinElevation)
++		require.Equal(t, float64(200), anonCfg.MaxElevation)
++		require.Equal(t, float64(36), anonCfg.MaxSpeed)
++	})
++
++	t.Run("test_C16_map_config_handles_mixed_units_and_zero_speed", func(t *testing.T) {
++		// Mixed preferences: miles for distance, meters for elevation, mph for speed.
++		a, u, baseURL, authClient := createSignedInChartClientWithUnits(t, database.UserPreferredUnits{
++			DistanceRaw: "mi", SpeedRaw: "mph", ElevationRaw: "m",
++		})
++		w := saveUniqueChartWorkout(t, a, u, func(w *database.Workout) {
++			w.Data.MinElevation = 50.126
++			w.Data.MaxElevation = 200.456
++			w.Data.MaxSpeed = 0
++		})
++
++		page := fetchHTML(t, authClient, fmt.Sprintf("%s/workouts/%d", baseURL, w.ID))
++		cfg := extractMapConfig(t, page)
++		require.Equal(t, float64(50.13), cfg.MinElevation)
++		require.Equal(t, float64(200.46), cfg.MaxElevation)
++		require.Equal(t, float64(0), cfg.MaxSpeed, "zero MaxSpeed must serialize as 0")
++
++		// Verify speed uses speed preference (mph), independent of elevation (m).
++		w2 := saveUniqueChartWorkout(t, a, u, func(w *database.Workout) {
++			w.Data.MinElevation = 50
++			w.Data.MaxElevation = 200
++			w.Data.MaxSpeed = 5 // 5 m/s = 11.18 mph
++		})
++		page2 := fetchHTML(t, authClient, fmt.Sprintf("%s/workouts/%d", baseURL, w2.ID))
++		cfg2 := extractMapConfig(t, page2)
++		require.Equal(t, float64(50), cfg2.MinElevation)
++		require.Equal(t, float64(200), cfg2.MaxElevation)
++		require.Equal(t, float64(11.18), cfg2.MaxSpeed)
++	})
++
++	t.Run("test_C17_map_component_handles_nil_and_non_finite_values_safely", func(t *testing.T) {
++		_ = configuredApp(t) // ensures translations are loaded
++
++		ctx, err := ctxi18n.WithLocale(context.Background(), "en")
++		require.NoError(t, err)
++
++		for _, tc := range []struct {
++			name string
++			w    *database.Workout
++		}{
++			{name: "nil_workout", w: nil},
++			{name: "nil_data", w: &database.Workout{Name: "no-data"}},
++			{
++				name: "non_finite_fields",
++				w: &database.Workout{
++					Name: "nan-map",
++					Type: database.WorkoutTypeRunning,
++					Data: &database.MapData{
++						Center: database.MapCenter{Lat: math.NaN(), Lng: math.Inf(-1)},
++					},
++				},
++			},
++		} {
++			if tc.name == "non_finite_fields" {
++				tc.w.Data.MinElevation = math.NaN()
++				tc.w.Data.MaxElevation = math.Inf(1)
++				tc.w.Data.MaxSpeed = math.Inf(1)
++			}
++
++			var buf bytes.Buffer
++			var renderErr error
++			require.NotPanics(t, func() {
++				renderErr = workouts.Map(tc.w).Render(ctx, &buf)
++			}, tc.name)
++			require.NoError(t, renderErr, tc.name)
++			cfg := extractMapConfig(t, buf.String())
++			require.Equal(t, float64(0), cfg.CenterLat, tc.name)
++			require.Equal(t, float64(0), cfg.CenterLng, tc.name)
++			require.Equal(t, float64(0), cfg.MinElevation, tc.name)
++			require.Equal(t, float64(0), cfg.MaxElevation, tc.name)
++			require.Equal(t, float64(0), cfg.MaxSpeed, tc.name)
++		}
++	})
++
++	t.Run("test_C18_breakdown_api_defaults_to_viewer_unit_and_localizes_mixed_units", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		// 1) Imperial user (mi, mph, ft) with both cookie and API key auth.
++		uImp, impClient := createAndSignInChartUser(t, a, srv.URL, "impapi", "Imp API", "en", database.UserPreferredUnits{
++			DistanceRaw: "mi", SpeedRaw: "mph", ElevationRaw: "ft",
++		}, "imp-api-key-123")
++		wImp := saveBreakdownChartWorkout(t, a, uImp)
++
++		bdURL := fmt.Sprintf("%s/api/v1/workouts/%d/breakdown", srv.URL, wImp.ID)
++
++		// Omitting ?unit defaults to viewer's preferred distance unit ("mi") -> 1 bucket for 1400m.
++		for _, authMode := range []struct {
++			name   string
++			client *http.Client
++			header string
++		}{
++			{name: "cookie", client: impClient, header: ""},
++			{name: "api_key", client: http.DefaultClient, header: "Bearer imp-api-key-123"},
++		} {
++			code, env := fetchBreakdownAPI(t, authMode.client, bdURL, authMode.header)
++			require.Equal(t, http.StatusOK, code, authMode.name)
++			require.Empty(t, env.Errors, authMode.name)
++			require.NotNil(t, env.Results, authMode.name)
++			require.Equal(t, "mi", env.Results.Unit, authMode.name)
++			require.Len(t, env.Results.Items, 1, authMode.name)
++
++			it := env.Results.Items[0]
++			require.Equal(t, "0.87", it.LocalDistance, authMode.name)
++			require.Equal(t, "0.87", it.LocalTotalDistance, authMode.name)
++			require.Equal(t, "22.37", it.LocalAverageSpeed, authMode.name)
++			require.Equal(t, "328.08", it.LocalElevation, authMode.name)
++			require.Equal(t, float64(140), it.TotalDurationSeconds, authMode.name)
++			require.Equal(t, "150", it.LocalHeartRate, authMode.name)
++			require.Equal(t, "80", it.LocalCadence, authMode.name)
++		}
++
++		// Explicit ?unit=km splits into 2 buckets while localized fields stay in viewer's preferred units.
++		code, envKm := fetchBreakdownAPI(t, impClient, bdURL+"?unit=km", "")
++		require.Equal(t, http.StatusOK, code)
++		require.NotNil(t, envKm.Results)
++		require.Equal(t, "km", envKm.Results.Unit)
++		require.Len(t, envKm.Results.Items, 2)
++		require.Equal(t, "0.43", envKm.Results.Items[0].LocalDistance)
++		require.Equal(t, "22.37", envKm.Results.Items[0].LocalAverageSpeed)
++		require.Equal(t, "328.08", envKm.Results.Items[0].LocalElevation)
++		require.Equal(t, "0.87", envKm.Results.Items[1].LocalTotalDistance)
++		require.Equal(t, "656.17", envKm.Results.Items[1].LocalElevation)
++
++		// 2) Mixed-unit user (distance=km, speed=mph, elevation=ft): catches speed-unit vs distance-unit bug!
++		uMix, mixClient := createAndSignInChartUser(t, a, srv.URL, "mixapi", "Mix API", "en", database.UserPreferredUnits{
++			DistanceRaw: "km", SpeedRaw: "mph", ElevationRaw: "ft",
++		}, "mix-api-key-456")
++		wMix := saveBreakdownChartWorkout(t, a, uMix)
++
++		codeMix, envMix := fetchBreakdownAPI(t, mixClient, fmt.Sprintf("%s/api/v1/workouts/%d/breakdown", srv.URL, wMix.ID), "")
++		require.Equal(t, http.StatusOK, codeMix)
++		require.NotNil(t, envMix.Results)
++		require.Equal(t, "km", envMix.Results.Unit)
++		require.Len(t, envMix.Results.Items, 2)
++		require.Equal(t, "0.7", envMix.Results.Items[0].LocalDistance)
++		require.Equal(t, "22.37", envMix.Results.Items[0].LocalAverageSpeed, "localAverageSpeed must follow speed preference (mph), not distance preference (km)")
++		require.Equal(t, "328.08", envMix.Results.Items[0].LocalElevation)
++	})
++
++	t.Run("test_C19_breakdown_api_updates_after_preferred_units_change", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		u, authClient := createAndSignInChartUser(t, a, srv.URL, "syncunits", "Sync Units", "en", database.UserPreferredUnits{
++			DistanceRaw: "km", SpeedRaw: "km/h", ElevationRaw: "m",
++		}, "")
++		w := saveBreakdownChartWorkout(t, a, u)
++
++		bdURL := fmt.Sprintf("%s/api/v1/workouts/%d/breakdown", srv.URL, w.ID)
++
++		// Before update: metric across breakdown API and web views.
++		code1, env1 := fetchBreakdownAPI(t, authClient, bdURL, "")
++		require.Equal(t, http.StatusOK, code1)
++		require.NotNil(t, env1.Results)
++		require.Equal(t, "km", env1.Results.Unit)
++		require.Len(t, env1.Results.Items, 2)
++		require.Equal(t, "0.7", env1.Results.Items[0].LocalDistance)
++		require.Equal(t, "36", env1.Results.Items[0].LocalAverageSpeed)
++		require.Equal(t, "100", env1.Results.Items[0].LocalElevation)
++
++		// Update preferred units via web form.
++		resp, err := authClient.PostForm(srv.URL+"/user/profile/preferred-units", url.Values{
++			"distance":  {"mi"},
++			"speed":     {"mph"},
++			"elevation": {"ft"},
++		})
++		require.NoError(t, err)
++		_, _ = io.ReadAll(resp.Body)
++		resp.Body.Close()
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++
++		// Immediately consistent across breakdown API, /workouts/:id, and /share/:uuid.
++		code2, env2 := fetchBreakdownAPI(t, authClient, bdURL, "")
++		require.Equal(t, http.StatusOK, code2)
++		require.NotNil(t, env2.Results)
++		require.Equal(t, "mi", env2.Results.Unit)
++		require.Len(t, env2.Results.Items, 1)
++		require.Equal(t, "0.87", env2.Results.Items[0].LocalDistance)
++		require.Equal(t, "22.37", env2.Results.Items[0].LocalAverageSpeed)
++		require.Equal(t, "328.08", env2.Results.Items[0].LocalElevation)
++
++		for _, pageURL := range []string{
++			fmt.Sprintf("%s/workouts/%d", srv.URL, w.ID),
++			srv.URL + "/share/" + w.PublicUUID.String(),
++		} {
++			page := fetchHTML(t, authClient, pageURL)
++			units := extractScriptJSON[map[string]string](t, page, "workout-preferred-units")
++			require.Equal(t, "mi", units["distance"], pageURL)
++			require.Equal(t, "mph", units["speed"], pageURL)
++			require.Equal(t, "ft", units["elevation"], pageURL)
++			cfg := extractMapConfig(t, page)
++			require.Equal(t, float64(328.08), cfg.MinElevation, pageURL)
++			require.Equal(t, float64(22.37), cfg.MaxSpeed, pageURL)
++		}
++	})
++
++	t.Run("test_C20_workout_api_enforces_ownership_and_validates_breakdown_params", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		alice, aliceClient := createAndSignInChartUser(t, a, srv.URL, "owner1", "Owner One", "en", database.UserPreferredUnits{}, "owner1-api-key")
++		_, bobClient := createAndSignInChartUser(t, a, srv.URL, "other2", "Other Two", "en", database.UserPreferredUnits{}, "other2-api-key")
++
++		w := saveBreakdownChartWorkout(t, a, alice)
++
++		// Bob cannot access Alice's workout via /api/v1/workouts/:id or /breakdown (cookie or API key) -> 404 + errors.
++		for _, tc := range []struct {
++			name   string
++			client *http.Client
++			header string
++			path   string
++		}{
++			{name: "other_user_breakdown_cookie", client: bobClient, path: fmt.Sprintf("/api/v1/workouts/%d/breakdown", w.ID)},
++			{name: "other_user_breakdown_apikey", client: http.DefaultClient, header: "Bearer other2-api-key", path: fmt.Sprintf("/api/v1/workouts/%d/breakdown", w.ID)},
++			{name: "other_user_workout_cookie", client: bobClient, path: fmt.Sprintf("/api/v1/workouts/%d", w.ID)},
++			{name: "other_user_workout_apikey", client: http.DefaultClient, header: "Bearer other2-api-key", path: fmt.Sprintf("/api/v1/workouts/%d", w.ID)},
++			{name: "missing_breakdown", client: aliceClient, path: "/api/v1/workouts/999999/breakdown"},
++			{name: "missing_workout", client: aliceClient, path: "/api/v1/workouts/999999"},
++		} {
++			headers := map[string]string{}
++			if tc.header != "" {
++				headers["Authorization"] = tc.header
++			}
++			code, body := fetchWithHeadersAndCookies(t, tc.client, srv.URL+tc.path, headers, nil)
++			require.Equal(t, http.StatusNotFound, code, "%s: body=%s", tc.name, body)
++
++			var env APIResponse
++			require.NoError(t, json.Unmarshal([]byte(body), &env), tc.name)
++			require.NotEmpty(t, env.Errors, tc.name)
++			require.Nil(t, env.Results, tc.name)
++		}
++
++		// Invalid breakdown parameters return HTTP 400 with non-empty errors.
++		for _, q := range []string{"?count=0", "?count=-2", "?unit=furlong"} {
++			code, body := fetchWithHeadersAndCookies(t, aliceClient, fmt.Sprintf("%s/api/v1/workouts/%d/breakdown%s", srv.URL, w.ID, q), nil, nil)
++			require.Equal(t, http.StatusBadRequest, code, "query=%s body=%s", q, body)
++
++			var env APIResponse
++			require.NoError(t, json.Unmarshal([]byte(body), &env), q)
++			require.NotEmpty(t, env.Errors, q)
++		}
++	})
++
++	t.Run("test_C21_deactivated_user_denied_api_access_with_existing_cookie_or_key", func(t *testing.T) {
++		a := configuredApp(t)
++		srv := httptest.NewServer(a.echo)
++		t.Cleanup(srv.Close)
++
++		u, authClient := createAndSignInChartUser(t, a, srv.URL, "deactapi", "Deact API", "en", database.UserPreferredUnits{
++			DistanceRaw: "mi", SpeedRaw: "mph", ElevationRaw: "ft",
++		}, "deact-api-key-789")
++		w := saveBreakdownChartWorkout(t, a, u)
++
++		bdURL := fmt.Sprintf("%s/api/v1/workouts/%d/breakdown", srv.URL, w.ID)
++		woURL := fmt.Sprintf("%s/api/v1/workouts/%d", srv.URL, w.ID)
++		whoamiURL := srv.URL + "/api/v1/whoami"
++
++		// Active user succeeds via cookie and API key.
++		code, _ := fetchBreakdownAPI(t, authClient, bdURL, "")
++		require.Equal(t, http.StatusOK, code)
++		codeKey, _ := fetchBreakdownAPI(t, http.DefaultClient, bdURL, "Bearer deact-api-key-789")
++		require.Equal(t, http.StatusOK, codeKey)
++
++		// Deactivate user in DB.
++		u.Active = false
++		require.NoError(t, u.Save(a.db))
++
++		// Both existing cookie and API key must now be denied (401 or 403, never 200 or 500).
++		for _, target := range []string{bdURL, woURL, whoamiURL} {
++			cookieCode, cookieBody := fetchWithHeadersAndCookies(t, authClient, target, nil, nil)
++			require.Contains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, cookieCode, "deactivated cookie on %s: body=%s", target, cookieBody)
++
++			keyCode, keyBody := fetchWithHeadersAndCookies(t, http.DefaultClient, target, map[string]string{"Authorization": "Bearer deact-api-key-789"}, nil)
++			require.Contains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, keyCode, "deactivated api-key on %s: body=%s", target, keyBody)
++		}
++	})
++}
++
++// TestBoolToHTML_PRVerify is a baseline visible-HTML no-regression check on
++// the same public share page. It never calls the internal BoolToHTML helper.
++func TestBoolToHTML_PRVerify(t *testing.T) {
++	baseURL, sharePath := sharedChartWorkoutHTTP(t)
++
++	resp, err := http.Get(baseURL + sharePath)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++
++	page := string(body)
++	require.Contains(t, page, `<script id="workout-data"`)
++	require.Contains(t, page, "chart-prverify")
++}

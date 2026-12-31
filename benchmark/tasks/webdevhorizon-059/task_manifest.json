@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-059",
+  "ordinal": 59,
+  "instance_id": "jovandeginste_workout-tracker_v2.6.0_t1",
+  "source_task_key": "t-e81bc7452aa394fca6e5",
+  "repository": "jovandeginste/workout-tracker",
+  "upstream_url": "https://github.com/jovandeginste/workout-tracker",
+  "upstream_license": "MIT",
+  "base_commit": "6137b2e6e4ce7922275de8828135364391ec57fb",
+  "release_tag": "v2.6.0",
+  "release_date": "2026-02-19",
+  "release_url": "https://github.com/jovandeginste/workout-tracker/releases/tag/v2.6.0",
+  "pr_urls": [
+    "https://github.com/jovandeginste/workout-tracker/pull/724"
+  ],
+  "domain": "Personal applications",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 523,
+  "reference_patch_files_nontest": 3,
+  "reference_patch_lines_nontest": 98,
+  "target_check_count": 6,
+  "regression_check_count": 3,
+  "log_parser": "gotest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

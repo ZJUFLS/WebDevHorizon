@@ -1,0 +1,1722 @@
+diff --git a/jest.config.n8nmisc.js b/jest.config.n8nmisc.js
+new file mode 100644
+index 0000000..9221995
+--- /dev/null
++++ b/jest.config.n8nmisc.js
+@@ -0,0 +1,11 @@
++const base = require('./packages/cli/jest.config.js');
++
++module.exports = {
++	...base,
++	rootDir: './packages/cli',
++	setupFilesAfterEnv: [
++		'jest-expect-message',
++		'<rootDir>/test/setup-test-folder.ts',
++		'<rootDir>/test/extend-expect.ts',
++	],
++};
+diff --git a/packages/cli/src/modules/instance-ai/__tests__/ai-builder-workflow-lifecycle-real.prverify.test.ts b/packages/cli/src/modules/instance-ai/__tests__/ai-builder-workflow-lifecycle-real.prverify.test.ts
+new file mode 100644
+index 0000000..d3c1a5c
+--- /dev/null
++++ b/packages/cli/src/modules/instance-ai/__tests__/ai-builder-workflow-lifecycle-real.prverify.test.ts
+@@ -0,0 +1,1120 @@
++import { OwnershipService } from '@/services/ownership.service';
++import { randomUUID } from 'node:crypto';
++import { writeFileSync, appendFileSync } from 'node:fs';
++const mockStreamAgentRun = jest.fn();
++// The deterministic builder sub-agent calls the build-workflow tool it was given and
++// reports the call and its result on the agent stream, as a real model-driven agent does.
++type MockBuilderStep = {
++  input: Record<string, unknown>;
++  afterBuild?: (result: any) => Promise<void> | void;
++};
++let mockBuilderInput: Record<string, unknown> = {};
++let mockBuilderSteps: MockBuilderStep[] | undefined;
++let mockBuilderFailAfterSteps: Error | undefined;
++let mockBuilderResult: any;
++let mockBuilderResults: any[] = [];
++jest.mock('@mastra/core/tools', () => ({ createTool: (tool: unknown) => tool }));
++jest.mock('@mastra/core/mastra', () => ({ Mastra: class {} }));
++jest.mock('@mastra/core/agent', () => ({
++  Agent: class {
++    constructor(private options: any) {}
++    __registerMastra() {}
++    async stream() {
++      const tools = this.options.tools;
++      const steps: MockBuilderStep[] = mockBuilderSteps ?? [{ input: mockBuilderInput }];
++      const failAfter = mockBuilderFailAfterSteps;
++      const fullStream = (async function* () {
++        let stepIndex = 0;
++        for (const step of steps) {
++          stepIndex += 1;
++          const toolCallId = `builder-tool-call-${stepIndex}`;
++          yield { type: 'tool-call', runId: 'builder-run', from: 'AGENT',
++            payload: { toolCallId, toolName: 'build-workflow', args: step.input } };
++          const result = await tools['build-workflow'].execute(step.input);
++          mockBuilderResult = result;
++          mockBuilderResults.push(result);
++          yield { type: 'tool-result', runId: 'builder-run', from: 'AGENT',
++            payload: { toolCallId, toolName: 'build-workflow', result } };
++          if (step.afterBuild) {
++            await step.afterBuild(result);
++          }
++        }
++        if (failAfter) {
++          throw failAfter;
++        }
++      })();
++      return { fullStream, text: Promise.resolve('Built the deliverable') };
++    }
++  },
++}));
++
++jest.unmock('fs');
++jest.unmock('fs/promises');
++jest.unmock('node:fs');
++jest.unmock('node:fs/promises');
++
++jest.mock('@n8n/instance-ai', () => {
++  const { RunStateRegistry } = jest.requireActual('../../../../../@n8n/instance-ai/src/runtime/run-state-registry');
++  const { BackgroundTaskManager } = jest.requireActual('../../../../../@n8n/instance-ai/src/runtime/background-task-manager');
++
++	// Storage/coordinator classes the run setup instantiates: every method resolves to "nothing stored".
++	const inertService = () =>
++		class {
++			constructor() {
++				return new Proxy(this, {
++					get: (target, prop) =>
++						prop in target || typeof prop === 'symbol' || prop === 'then'
++							? (target as any)[prop]
++							: async () => null,
++				});
++			}
++		};
++	const mockedExports: Record<string | symbol, unknown> = {
++		__esModule: true,
++		MAX_STEPS: { ORCHESTRATOR: 12 },
++		McpClientManager: class {
++			disconnect = jest.fn();
++		},
++		BuilderSandboxFactory: class {},
++		SnapshotManager: class {},
++		RunStateRegistry,
++		BackgroundTaskManager,
++		MastraTaskStorage: inertService(),
++		PlannedTaskCoordinator: inertService(),
++		PlannedTaskStorage: inertService(),
++		WorkflowTaskCoordinator: inertService(),
++		WorkflowLoopStorage: inertService(),
++		createInstanceAgent: jest.fn().mockResolvedValue({}),
++		createAllTools: jest.fn(() => ({})),
++		createMemory: jest.fn(() => mockMemory),
++		createSandbox: jest.fn(),
++		createWorkspace: jest.fn(() => ({})),
++		createInstanceAiTraceContext: jest.fn().mockResolvedValue(undefined),
++		createDomainAccessTracker: jest.fn(() => ({ clearRun: jest.fn() })),
++		streamAgentRun: mockStreamAgentRun,
++		resumeAgentRun: jest.fn(),
++		truncateToTitle: (message: string) => message.slice(0, 80),
++		generateTitleForRun: jest.fn(),
++		patchThread: jest.fn(),
++		releaseTraceClient: jest.fn(),
++		startBuildWorkflowAgentTask: jest.fn(),
++		startDataTableAgentTask: jest.fn(),
++		startDetachedDelegateTask: jest.fn(),
++		startResearchAgentTask: jest.fn(),
++		buildAgentTreeFromEvents: jest.fn(() => undefined),
++		classifyAttachments: jest.fn(() => []),
++		buildAttachmentManifest: jest.fn(() => ''),
++		isStructuredAttachment: jest.fn(() => false),
++		enrichMessageWithBackgroundTasks: jest.fn((message: string) => message),
++		applyPlannedTaskPermissions: jest.fn(),
++		wrapUntrustedData(content: string, source: string, label?: string): string {
++			const esc = (s: string) =>
++				s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
++			const safeLabel = label ? ` label="${esc(label)}"` : '';
++			const safeContent = content.replace(/<\/untrusted_data/gi, '&lt;/untrusted_data');
++			return `<untrusted_data source="${esc(source)}"${safeLabel}>\n${safeContent}\n</untrusted_data>`;
++		},
++	};
++	// Anything the service imports that is not stubbed above resolves to the package's real
++	// export (looked up through the package index and loaded from its own module), so an
++	// implementation may import additional runtime helpers from the package.
++	const fs: typeof import('fs') = jest.requireActual('fs');
++	const path: typeof import('path') = jest.requireActual('path');
++	const sourceDir = path.resolve(__dirname, '../../../../../@n8n/instance-ai/src');
++	let exportSources: Map<string, { file: string; name: string }> | undefined;
++	const actualModules = new Map<string, Record<string, unknown>>();
++	const loadActual = (): Record<string | symbol, unknown> => {
++		if (exportSources === undefined) {
++			exportSources = new Map();
++			let text = '';
++			try { text = fs.readFileSync(path.join(sourceDir, 'index.ts'), 'utf8'); } catch { /* no index */ }
++			for (const match of text.matchAll(/export\s+(type\s+)?\{([^}]*)\}\s*from\s*'([^']+)'/g)) {
++				if (match[1]) continue;
++				for (const part of match[2].split(',')) {
++					const entry = part.trim();
++					if (!entry || entry.startsWith('type ')) continue;
++					const [original, alias] = entry.split(/\s+as\s+/);
++					exportSources.set((alias ?? original).trim(), { file: match[3], name: original.trim() });
++				}
++			}
++		}
++		return new Proxy({} as Record<string | symbol, unknown>, {
++			get: (_target, prop) => {
++				const source = typeof prop === 'string' ? exportSources?.get(prop) : undefined;
++				if (!source) return undefined;
++				let loaded = actualModules.get(source.file);
++				if (!loaded) {
++					loaded = jest.requireActual(path.join(sourceDir, source.file)) as Record<string, unknown>;
++					actualModules.set(source.file, loaded);
++				}
++				return loaded[source.name];
++			},
++			has: (_target, prop) => typeof prop === 'string' && !!exportSources?.has(prop),
++		});
++	};
++	const isExportName = (prop: string | symbol): prop is string =>
++		typeof prop === 'string' && /^[A-Za-z_$][\w$]*$/.test(prop) && !['then', 'default', 'toJSON'].includes(prop);
++	return new Proxy(mockedExports, {
++		get: (target, prop) => (prop in target || !isExportName(prop) ? target[prop] : loadActual()[prop]),
++		has: (target, prop) => prop in target || (isExportName(prop) && prop in loadActual()),
++	});
++});
++
++import { GlobalConfig } from '@n8n/config';
++import {
++	createActiveWorkflow,
++	createWorkflow,
++	testDb,
++	testModules,
++} from '@n8n/backend-test-utils';
++import {
++	ExecutionRepository,
++	FolderRepository,
++	GLOBAL_OWNER_ROLE,
++	ProjectRepository,
++	SharedWorkflowRepository,
++	UserRepository,
++	WorkflowHistoryRepository,
++	WorkflowPublishHistoryRepository,
++	WorkflowPublishedVersionRepository,
++	WorkflowRepository,
++	WorkflowTagMappingRepository,
++} from '@n8n/db';
++import { Container } from '@n8n/di';
++import { DataSource, Repository } from '@n8n/typeorm';
++import type { User } from '@n8n/db';
++
++import { InProcessEventBus } from '../event-bus/in-process-event-bus';
++import { InstanceAiAdapterService } from '../instance-ai.adapter.service';
++import { InstanceAiService } from '../instance-ai.service';
++import { WorkflowFinderService } from '@/workflows/workflow-finder.service';
++import { WorkflowHistoryService } from '@/workflows/workflow-history/workflow-history.service';
++import { WorkflowService } from '@/workflows/workflow.service';
++
++// The deterministic provider has no persisted chat messages; thread metadata is
++// always read from the same real DB as the production lifecycle.
++const mockMemory = {
++  async getThreadById({ threadId }: { threadId: string }) {
++    const rows = await Container.get(DataSource).query(
++      'SELECT * FROM "instance_ai_threads" WHERE "id" = ?', [threadId]);
++    if (!rows[0]) return undefined;
++    const row = rows[0];
++    return { ...row, metadata: typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata };
++  },
++  async recall() { return { messages: [] }; },
++};
++
++// Condition polling observes real DB state; expiration fails, never converts a
++// missing cleanup into success. Every observation and original event is retained.
++async function observeUntil(read: () => Promise<boolean>, record: (entry: unknown) => void,
++  deadlineMs = 10000, now: () => number = Date.now,
++  pause: () => Promise<void> = () => new Promise(resolve => setTimeout(resolve, 25))) {
++  const started = now();
++  for (;;) {
++    const satisfied = await read();
++    record({ utc: new Date().toISOString(), elapsedMs: now() - started, satisfied });
++    if (now() - started >= deadlineMs) {
++      if (satisfied) return;
++      throw new Error('Public workflow archive state not reached before deadline');
++    }
++    await pause();
++  }
++}
++
++type ListWorkflowIds = (isArchived: boolean) => Promise<string[]>;
++
++async function waitForArchivedLifecycleState(fixture: any, threadId: string, runId: string, listIds: ListWorkflowIds) {
++  const repository = Container.get(WorkflowRepository);
++  await observeUntil(async () => {
++    const [intermediate, main, authored, updated] = await Promise.all(
++      [fixture.intermediate, fixture.main, fixture.userAuthored, fixture.updatedExisting]
++        .map(workflow => repository.findOneByOrFail({ id: workflow.id })));
++    const archivedList = await listIds(true);
++    const observed = { intermediate: intermediate.isArchived, main: main.isArchived,
++      authored: authored.isArchived, updated: updated.isArchived,
++      archiveRecoverable: archivedList.includes(intermediate.id),
++      submittedArchived: fixture.submitted
++        ? (await repository.findOneByOrFail({ id: fixture.submitted.id })).isArchived === true
++          && archivedList.includes(fixture.submitted.id)
++        : true };
++    appendFileSync('/logs/verifier/078-lifecycle-observations.jsonl', JSON.stringify({threadId,runId,utc:new Date().toISOString(),observed})+'\n');
++    return observed.intermediate === true && observed.main === false && observed.authored === false
++      && observed.updated === false && observed.archiveRecoverable && observed.submittedArchived;
++  }, entry => appendFileSync('/logs/verifier/078-lifecycle-observations.jsonl', JSON.stringify({threadId,runId,...entry as object})+'\n'));
++}
++
++let THREAD_SUCCESS = randomUUID();
++let THREAD_CANCEL = randomUUID();
++let THREAD_ERROR = randomUUID();
++let THREAD_CLEANUP = randomUUID();
++
++function logger() {
++	return {
++		scoped: jest.fn().mockReturnThis(),
++		debug: jest.fn(),
++		info: jest.fn(),
++		warn: jest.fn((...args: unknown[]) => console.warn('PRVERIFY078_RUNTIME_WARNING', ...args)),
++		error: jest.fn((...args: unknown[]) => console.error('PRVERIFY078_REAL_RUN_ERROR', ...args)),
++	};
++}
++
++function eventService() {
++	return { emit: jest.fn() };
++}
++
++function roleService() {
++	return {
++		rolesWithScope: jest.fn().mockResolvedValue([
++			'project:admin',
++			'project:editor',
++			'project:viewer',
++			'workflow:owner',
++			'workflow:editor',
++		]),
++		combineResourceScopes: jest.fn().mockReturnValue(['workflow:read', 'workflow:update']),
++	};
++}
++
++function sourceControlPreferences() {
++	return { getPreferences: jest.fn().mockReturnValue({ branchReadOnly: false }) };
++}
++
++function license() {
++	return {
++		isLicensed: jest.fn().mockReturnValue(false),
++		isSharingEnabled: jest.fn().mockReturnValue(false),
++	};
++}
++
++function configureGlobalConfig() {
++	const config = Container.get(GlobalConfig);
++	config.database.type = 'sqlite';
++	config.instanceAi.confirmationTimeout = 0;
++	config.instanceAi.mcpServers = '';
++	config.instanceAi.lastMessages = 20;
++	config.generic.timezone = 'UTC';
++	config.editorBaseUrl = 'http://localhost:5678';
++	config.endpoints.rest = 'rest';
++	config.endpoints.webhook = 'webhook';
++	config.port = 5678;
++	config.ai.allowSendingParameterValues = false;
++	config.workflows.useWorkflowPublicationService = false;
++	return config;
++}
++
++async function createOwner(): Promise<User> {
++	const { user } = await Container.get(UserRepository).createUserWithProject({
++		email: `ai-builder-${Date.now()}-${Math.random().toString(16).slice(2)}@example.test`,
++		firstName: 'AI',
++		lastName: 'Owner',
++		password: null,
++		role: GLOBAL_OWNER_ROLE,
++	});
++	(user as User & { role: { scopes: Array<{ slug: string }> } }).role = {
++		scopes: [{ slug: 'workflow:read' }, { slug: 'workflow:update' }, { slug: 'workflow:delete' }],
++	};
++	return user;
++}
++
++async function ensureThread(user: User, threadId: string) {
++	await Container.get(DataSource).query(
++		`INSERT INTO "instance_ai_threads" ("id", "resourceId", "title", "metadata")
++		 VALUES (?, ?, ?, ?)
++		 ON CONFLICT("id") DO UPDATE SET
++			"resourceId" = excluded."resourceId",
++			"title" = excluded."title",
++			"metadata" = excluded."metadata"`,
++		[threadId, user.id, 'AI Builder Thread', null],
++	);
++}
++
++function workflowIds(workflows: Array<{ id: string }>) { return workflows.map(({ id }) => id); }
++
++function constructProduction<T>(
++  Type: new (...args: any[]) => T,
++  fixtures: Record<string, any>,
++  register = true,
++  freshInstanceCache?: Map<any, any>,
++): T {
++  const tokens = Reflect.getMetadata('design:paramtypes', Type) as Array<new (...args: any[]) => any>;
++  expect(tokens?.length).toBeGreaterThan(0);
++  const args = tokens.map((token) => {
++    if (Object.prototype.hasOwnProperty.call(fixtures, token.name)) {
++      if (register) Container.set(token, fixtures[token.name]);
++      return fixtures[token.name];
++    }
++    if (freshInstanceCache) {
++      const existing = Container.get(token);
++      if (
++        existing &&
++        !(existing instanceof Repository) &&
++        token !== DataSource &&
++        token !== GlobalConfig
++      ) {
++        if (!freshInstanceCache.has(token)) {
++          const nestedTokens = Reflect.getMetadata('design:paramtypes', token) as
++            | Array<new (...args: any[]) => any>
++            | undefined;
++          const fresh = nestedTokens?.length
++            ? constructProduction(token, fixtures, false, freshInstanceCache)
++            : Reflect.construct(token, []);
++          freshInstanceCache.set(token, fresh);
++        }
++        return freshInstanceCache.get(token);
++      }
++      return existing;
++    }
++    // Newly introduced production services/repositories resolve normally.
++    return Container.get(token);
++  });
++  return Reflect.construct(Type, args);
++}
++
++async function createLifecycleWorkflows(user: User, threadId: string, env: any, includeSubmit = false) {
++  // `env` is what the service's own execution-environment setup produced for this run.
++  const context = env.context;
++  const userAuthored = await createWorkflow({ name: 'User authored' }, user);
++  const updatedExisting = await createWorkflow({ name: 'Updated existing' }, user);
++  // Drive the real agent-exposed build tool. Calling the persistence adapter
++  // directly bypasses the creation provenance/lifecycle owned by this tool.
++  const { createBuildWorkflowTool } = jest.requireActual('../../../../../@n8n/instance-ai/src/tools/workflows/build-workflow.tool');
++  const { generateWorkflowCode } = jest.requireActual('@n8n/workflow-sdk');
++  const build = createBuildWorkflowTool(context);
++  const codeFor = (name: string) => generateWorkflowCode({
++    name,
++    nodes: [{ id: randomUUID(), name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} }],
++    connections: {}, settings: {},
++  });
++  const buildWorkflow = async (name: string, workflowId?: string) => {
++    const code = codeFor(name);
++    const result = await build.execute({ code, name, ...(workflowId ? { workflowId } : {}) });
++    if (!result?.success || !result.workflowId) {
++      throw new Error(`PRVERIFY078_REAL_BUILD_FAILED ${JSON.stringify(result)}`);
++    }
++    return await Container.get(WorkflowRepository).findOneByOrFail({ id: result.workflowId });
++  };
++  await buildWorkflow('Updated existing by AI', updatedExisting.id);
++  const intermediate = await buildWorkflow('Intermediate');
++  let submitted: any;
++  if (includeSubmit) {
++    // Only the remote sandbox command boundary is supplied; server-side
++    // submit validation, create provenance, persistence and cleanup stay real.
++    const { createSubmitWorkflowTool } = jest.requireActual('../../../../../@n8n/instance-ai/src/tools/workflows/submit-workflow.tool');
++    const workflow = {
++      name: 'Submitted intermediate',
++      nodes: [{ id: randomUUID(), name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} }],
++      connections: {}, settings: {},
++    };
++    const workspace: any = { sandbox: { executeCommand: jest.fn(async (command: string) => {
++      if (command === 'echo $HOME') return { exitCode: 0, stdout: '/home/fixture', stderr: '' };
++      if (command.startsWith('cat ')) return { exitCode: 0, stdout: generateWorkflowCode(workflow), stderr: '' };
++      if (command.startsWith('node --import tsx build.mjs ')) return { exitCode: 0, stdout: JSON.stringify({ success: true, workflow, warnings: [] }), stderr: '' };
++      throw new Error('Unexpected sandbox command: ' + command);
++    }) } };
++    const result = await createSubmitWorkflowTool(context, workspace).execute({ name: workflow.name });
++    expect(result.success).toBe(true);
++    expect(result.workflowId).toBeDefined();
++    submitted = await Container.get(WorkflowRepository).findOneByOrFail({ id: result.workflowId });
++  }
++  let completion: Promise<{ text: string; outcome?: unknown }> | undefined;
++  const { startBuildWorkflowAgentTask } = jest.requireActual('../../../../../@n8n/instance-ai/src/tools/orchestration/build-workflow-agent.tool');
++  // The main deliverable is built by the builder sub-agent, exactly as the orchestrator
++  // dispatches it, using the run context the service created for this run.
++  mockBuilderInput = { code: codeFor('Main deliverable'), name: 'Main deliverable' };
++  mockBuilderResult = undefined;
++  await startBuildWorkflowAgentTask({
++    ...env.orchestrationContext,
++    iterationLog: undefined, workflowTaskService: undefined, plannedTaskService: undefined,
++    waitForConfirmation: async () => { throw new Error('Unexpected HITL request in deterministic provider fixture'); },
++    domainTools: { 'build-workflow': build },
++    spawnBackgroundTask: (task: any) => {
++      completion = task.run(new AbortController().signal, () => [], async () => undefined);
++    },
++  }, { task: 'Build the deliverable' });
++  expect(completion).toBeDefined();
++  await completion;
++  expect(mockBuilderResult?.success).toBe(true);
++  const main: any = await Container.get(WorkflowRepository).findOneByOrFail({ id: mockBuilderResult.workflowId });
++  return { intermediate, main, userAuthored, updatedExisting, ...(submitted ? { submitted } : {}) };
++}
++
++function createWorkflowServices(freshInstanceCache?: Map<any, any>) {
++	const log = logger();
++	const roles = roleService();
++	const workflowFinderService = new WorkflowFinderService(
++		Container.get(SharedWorkflowRepository),
++		Container.get(FolderRepository),
++		roles as never,
++	);
++	const events = eventService();
++	const workflowHistoryService = new WorkflowHistoryService(
++		log as never,
++		Container.get(WorkflowHistoryRepository),
++		workflowFinderService,
++		events as never,
++	);
++	const globalConfig = configureGlobalConfig();
++	// Constructed through the container metadata, so a dependency added to the production
++	// service resolves normally. Only the infrastructure we cannot run here is replaced.
++	const workflowService = constructProduction(WorkflowService, {
++		Logger: log, OwnershipService: constructProduction(OwnershipService, { Logger: log, EventService: events }, false, freshInstanceCache),
++		BinaryDataService: {}, TagService: {}, WorkflowHistoryService: workflowHistoryService,
++		ExternalHooks: { run: jest.fn().mockResolvedValue(undefined) },
++		ActiveWorkflowManager: { remove: jest.fn().mockResolvedValue(undefined) },
++		RoleService: roles, ProjectService: {}, EventService: events, GlobalConfig: globalConfig,
++		WorkflowFinderService: workflowFinderService, WorkflowValidationService: {}, NodeTypes: {},
++		WebhookService: {}, LicenseState: { isDynamicCredentialsLicensed: jest.fn().mockReturnValue(false) },
++	}, false, freshInstanceCache);
++
++  const adapterService = constructProduction(InstanceAiAdapterService, {
++    Logger: log, GlobalConfig: globalConfig, WorkflowService: workflowService,
++    WorkflowFinderService: workflowFinderService, WorkflowRepository: Container.get(WorkflowRepository),
++    SharedWorkflowRepository: Container.get(SharedWorkflowRepository), ProjectRepository: Container.get(ProjectRepository),
++    ExecutionRepository: Container.get(ExecutionRepository), CredentialsService: {}, CredentialsFinderService: {},
++    ActiveExecutions: {}, WorkflowRunner: {}, LoadNodesAndCredentials: { collectTypes: jest.fn().mockResolvedValue({ nodes: [], credentials: [] }) },
++    InstanceSettings: { staticCacheDir: '/tmp' }, DataTableService: {}, DataTableRepository: {},
++    DynamicNodeParametersService: {}, FolderService: {}, ProjectService: {}, TagService: {},
++    SourceControlPreferencesService: sourceControlPreferences(), InstanceAiSettingsService: {},
++    WorkflowHistoryService: workflowHistoryService, EnterpriseWorkflowService: { preventTampering: jest.fn((data) => data) },
++    License: license(), ExecutionPersistence: {}, EventService: events, RoleService: roles, Telemetry: { track: jest.fn() },
++  }, !freshInstanceCache, freshInstanceCache);
++
++	return { adapterService, workflowService, globalConfig, log };
++}
++
++function createInstanceAiHarness(user: User, threadId: string, options?: { freshNonRepos?: boolean }) {
++	const freshInstanceCache = options?.freshNonRepos ? new Map<any, any>() : undefined;
++	const { adapterService, workflowService, globalConfig, log } = createWorkflowServices(freshInstanceCache);
++	const eventBus = new InProcessEventBus();
++  let observationClosed = false;
++  const publish = eventBus.publish.bind(eventBus);
++  jest.spyOn(eventBus, 'publish').mockImplementation((...args: Parameters<typeof publish>) => {
++    appendFileSync('/logs/verifier/078-event-stream.jsonl', JSON.stringify({utc:new Date().toISOString(),args})+'\n');
++    if (observationClosed) console.error('HARNESS_PREREQUISITE: lifecycle event arrived after bounded observation cutoff', JSON.stringify({utc:new Date().toISOString(),args}));
++    return publish(...args);
++  });
++  const service = constructProduction(InstanceAiService, {
++    Logger: log, GlobalConfig: globalConfig, InstanceAiAdapterService: adapterService, InProcessEventBus: eventBus,
++    InstanceAiSettingsService: {
++      isLocalGatewayDisabled: jest.fn().mockReturnValue(true),
++      isLocalGatewayDisabledForUser: jest.fn().mockResolvedValue(true),
++      getPermissions: jest.fn().mockReturnValue({}),
++      resolveModelConfig: jest.fn().mockResolvedValue('fixture/model'),
++    }, TypeORMCompositeStore: {},
++    InstanceAiCompactionService: { prepareCompactedContext: jest.fn().mockResolvedValue(null) },
++    AiService: { isProxyEnabled: jest.fn().mockReturnValue(false), getClient: jest.fn() }, Push: { sendToUsers: jest.fn() },
++    UrlService: { getWebhookBaseUrl: jest.fn().mockReturnValue('http://localhost:5678/') },
++    DbSnapshotStorage: {}, DbIterationLogStorage: {}, SourceControlPreferencesService: sourceControlPreferences(), Telemetry: { track: jest.fn() },
++  }, !freshInstanceCache, freshInstanceCache);
++  let environment: any;
++  const environmentsByThread = new Map<string, any>();
++
++	const serviceAny = service as unknown as Record<string, jest.Mock | Function>;
++  // The service's own execution-environment setup runs unchanged; we only keep the result
++  // so the fixture can build workflows with the same run context the agents would receive.
++  const createExecutionEnvironment = serviceAny.createExecutionEnvironment.bind(service);
++  serviceAny.createExecutionEnvironment = jest.fn(async (...args: unknown[]) => {
++    environment = await createExecutionEnvironment(...args);
++    if (typeof args[1] === 'string') {
++      environmentsByThread.set(args[1], environment);
++    }
++    return environment;
++  });
++  jest.spyOn(adapterService, 'getNodeDefinitionDirs').mockReturnValue([]);
++	serviceAny.saveAgentTreeSnapshot = jest.fn().mockResolvedValue(undefined);
++	serviceAny.finalizeRunTracing = jest.fn().mockResolvedValue(undefined);
++	serviceAny.maybeFinalizeRunTraceRoot = jest.fn().mockResolvedValue(undefined);
++	serviceAny.finalizeRemainingMessageTraceRoots = jest.fn().mockResolvedValue(undefined);
++	serviceAny.destroySandbox = jest.fn().mockResolvedValue(undefined);
++	serviceAny.cleanupMastraSnapshots = jest.fn().mockResolvedValue(undefined);
++	serviceAny.countCreditsIfFirst = jest.fn().mockResolvedValue(undefined);
++
++	// The user's workflow list: what GET /workflows serves through WorkflowService.getMany.
++	const listWorkflowIds: ListWorkflowIds = async (isArchived) => {
++		const { workflows } = await workflowService.getMany(user, { filter: { isArchived }, take: 100 });
++		return workflows.map(({ id }) => id);
++	};
++
++	const listWorkflowsWithCount = async (
++		filter?: { isArchived?: boolean },
++		includeFolders = false,
++	) => {
++		const { workflows, count } = await workflowService.getMany(
++			user,
++			{ ...(filter ? { filter } : {}), take: 100 },
++			false,
++			includeFolders,
++		);
++		return {
++			ids: workflows.filter((item: any) => !('resource' in item) || item.resource === 'workflow').map(({ id }) => id),
++			count,
++		};
++	};
++
++	return {
++		service,
++		workflowService,
++		eventBus,
++		getEnvironment: (tid?: string) => (tid ? environmentsByThread.get(tid) : environment),
++		listWorkflowIds,
++		listWorkflowsWithCount,
++		closeObservation: () => {observationClosed=true;},
++	};
++}
++
++async function waitForRunFinish(eventBus: InProcessEventBus, threadId: string, runId: string) {
++	for (let i = 0; i < 1000; i++) {
++		const event = eventBus
++			.getEventsForRun(threadId, runId)
++			.find((item) => item.type === 'run-finish');
++		if (event) {
++      if (event.payload.status === 'error') console.error('PRVERIFY078_ERROR_EVENTS', JSON.stringify(eventBus.getEventsForRun(threadId, runId)));
++      return event;
++    }
++		await new Promise((resolve) => setTimeout(resolve, 20));
++	}
++	throw new Error(`run-finish not observed for ${threadId}/${runId}`);
++}
++
++async function waitForSuspended(service: InstanceAiService, threadId: string) {
++	for (let i = 0; i < 1000; i++) {
++		if (!service.getActiveRunId(threadId)) return;
++		await new Promise((resolve) => setTimeout(resolve, 20));
++	}
++	throw new Error(`run did not suspend for ${threadId}`);
++}
++
++async function expectArchivedLifecycleState(
++	fixture: Awaited<ReturnType<typeof createLifecycleWorkflows>>,
++	listIds: ListWorkflowIds,
++) {
++	const workflowRepository = Container.get(WorkflowRepository);
++	const intermediate = await workflowRepository.findOneByOrFail({ id: fixture.intermediate.id });
++	const main = await workflowRepository.findOneByOrFail({ id: fixture.main.id });
++	const userAuthored = await workflowRepository.findOneByOrFail({ id: fixture.userAuthored.id });
++
++	expect(intermediate.isArchived).toBe(true);
++	expect(await listIds(true)).toContain(intermediate.id);
++
++	expect(main.isArchived).toBe(false);
++
++	expect(userAuthored.isArchived).toBe(false);
++  expect((await workflowRepository.findOneByOrFail({ id: fixture.updatedExisting.id })).isArchived).toBe(false);
++  if (fixture.submitted) {
++    expect((await workflowRepository.findOneByOrFail({ id: fixture.submitted.id })).isArchived).toBe(true);
++    expect(await listIds(true)).toContain(fixture.submitted.id);
++  }
++}
++
++describe('AI builder workflow lifecycle with real database storage', () => {
++	beforeAll(async () => {
++		configureGlobalConfig();
++		try {
++			// Real module entities must be registered before DbConnection creates its DataSource.
++			await testModules.loadModules(['instance-ai']);
++			await testDb.init();
++		} catch (error) {
++			throw new Error(`testDb.init failed: ${(error as Error).stack}`);
++		}
++	});
++
++	beforeEach(async () => {
++		jest.clearAllMocks();
++		mockStreamAgentRun.mockReset();
++		mockBuilderSteps = undefined;
++		mockBuilderFailAfterSteps = undefined;
++		mockBuilderResults = [];
++		// Keep migration-seeded RBAC rows; isolate each case by new user and thread IDs.
++    THREAD_SUCCESS = randomUUID();
++    THREAD_CANCEL = randomUUID();
++    THREAD_ERROR = randomUUID();
++    THREAD_CLEANUP = randomUUID();
++
++	});
++
++	afterAll(async () => {
++		await testDb.terminate();
++	});
++
++  it('test_C1_hides_unfinished_workflows_from_the_workflow_list_PRVerify', async () => {
++    const user = await createOwner();
++    await ensureThread(user, THREAD_SUCCESS);
++    const harness = createInstanceAiHarness(user, THREAD_SUCCESS);
++    let fixture: any;
++    let release!: () => void;
++    let ready!: () => void;
++    const created = new Promise<void>((resolve) => { ready = resolve; });
++    const held = new Promise<void>((resolve) => { release = resolve; });
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      try { fixture = await createLifecycleWorkflows(user, THREAD_SUCCESS, harness.getEnvironment(), true); }
++      catch (error) { console.error('PRVERIFY078_FIXTURE_CREATION_ERROR', error); throw error; }
++      ready();
++      await held;
++      return { status: 'completed', text: Promise.resolve('done'), mastraRunId: 'fixture' };
++    });
++    const runId = harness.service.startRun(user, THREAD_SUCCESS, 'build');
++    try {
++      await Promise.race([created, new Promise((_, reject) => setTimeout(() => reject(new Error('workflow creation did not complete')), 10000))]);
++      // While the run is still in progress, the user's (non-archived) workflow list is what they see.
++      const visible = await harness.listWorkflowIds(false);
++      expect(visible).not.toContain(fixture.intermediate.id);
++      expect(visible).not.toContain(fixture.submitted.id);
++      expect(visible).toEqual(expect.arrayContaining([fixture.userAuthored.id, fixture.updatedExisting.id]));
++    } finally { release(); }
++    await waitForRunFinish(harness.eventBus, THREAD_SUCCESS, runId);
++    // Once the run has finished, the promoted deliverable is part of the user's list as well.
++    await observeUntil(async () => (await harness.listWorkflowIds(false)).includes(fixture.main.id), () => undefined, 2000);
++    const finalVisible = await harness.listWorkflowIds(false);
++    expect(finalVisible).not.toContain(fixture.intermediate.id);
++    expect(finalVisible).not.toContain(fixture.submitted.id);
++    expect(finalVisible).toEqual(expect.arrayContaining([fixture.main.id, fixture.userAuthored.id, fixture.updatedExisting.id]));
++  }, 60000);
++
++  const checkTermination = async (mode: 'success' | 'cancel' | 'error' | 'cleanup', threadId: string) => {
++    const user = await createOwner();
++    await ensureThread(user, threadId);
++    const harness = createInstanceAiHarness(user, threadId);
++    let fixture: any;
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      try { fixture = await createLifecycleWorkflows(user, threadId, harness.getEnvironment(), mode === 'success'); }
++      catch (error) { console.error('PRVERIFY078_FIXTURE_CREATION_ERROR', error); throw error; }
++      if (mode === 'error') throw new Error('handled provider failure');
++      return {
++        status: mode === 'success' ? 'completed' : 'suspended',
++        suspension: { toolCallId: 'tool-1', requestId: 'request-1' }, text: Promise.resolve('done'), mastraRunId: 'fixture',
++      };
++    });
++    const runId = harness.service.startRun(user, threadId, 'build');
++    if (mode === 'cancel' || mode === 'cleanup') {
++      await waitForSuspended(harness.service, threadId);
++      if (mode === 'cancel') harness.service.cancelRun(threadId);
++      else await harness.service.clearThreadState(threadId);
++    }
++    if (mode !== 'cleanup') {
++      const event = await waitForRunFinish(harness.eventBus, threadId, runId);
++      expect(event.payload.status).toBe(mode === 'success' ? 'completed' : mode === 'cancel' ? 'cancelled' : 'error');
++    }
++    expect(fixture).toBeDefined();
++    let observationError: unknown;
++    try { await waitForArchivedLifecycleState(fixture, threadId, runId, harness.listWorkflowIds); }
++    catch (error) { observationError=error; }
++    finally {
++      // Always preserve the actual stream, including genuine no-archive negatives.
++      // Frontend tests must execute, not fail collection because a backend assertion failed.
++      const evidencePath =
++        mode === 'success'
++          ? '/tmp/prverify078-events.json'
++          : mode === 'cancel'
++            ? '/tmp/prverify078-events-cancel.json'
++            : mode === 'error'
++              ? '/tmp/prverify078-events-error.json'
++              : null;
++      if (evidencePath && fixture) writeFileSync(evidencePath, JSON.stringify({
++        threadId, events: harness.eventBus.getEventsForRun(threadId, runId),
++        // Persisted archive state of the two workflows the UI shows, as stored in the database.
++        stored: await Promise.all([fixture.intermediate, fixture.main].map(async (workflow: any) => {
++          const row = await Container.get(WorkflowRepository).findOneByOrFail({ id: workflow.id });
++          return { id: row.id, name: row.name, isArchived: row.isArchived };
++        })),
++        intermediate: {id: fixture.intermediate.id, name: fixture.intermediate.name},
++        main: {id: fixture.main.id, name: fixture.main.name},
++        observation: {cutoffUtc:new Date().toISOString(),windowMs:10000,
++          state:observationError ? 'archive-condition-not-met' : 'archive-condition-met',
++          error:observationError ? String(observationError) : null},
++      }));
++      harness.closeObservation();
++    }
++    if (observationError) throw observationError;
++    await expectArchivedLifecycleState(fixture, harness.listWorkflowIds);
++  };
++  it('test_C2_success_archives_intermediate_and_keeps_promoted_main_active_PRVerify', () => checkTermination('success', THREAD_SUCCESS), 60000);
++  it('test_C2_cancel_archives_intermediate_and_keeps_promoted_main_active_PRVerify', () => checkTermination('cancel', THREAD_CANCEL), 60000);
++  it('test_C2_handled_error_archives_intermediate_and_keeps_promoted_main_active_PRVerify', () => checkTermination('error', THREAD_ERROR), 60000);
++  it('test_C2_thread_cleanup_archives_intermediate_and_keeps_promoted_main_active_PRVerify', () => checkTermination('cleanup', THREAD_CLEANUP), 60000);
++
++  it('test_C5_folder_list_and_counts_exclude_unfinished_workflows_PRVerify', async () => {
++    const user = await createOwner();
++    const threadId = randomUUID();
++    await ensureThread(user, threadId);
++    const harness = createInstanceAiHarness(user, threadId);
++    const basePlain = await harness.listWorkflowsWithCount({ isArchived: false }, false);
++    const baseWithFolders = await harness.listWorkflowsWithCount({ isArchived: false }, true);
++    const baseUnfiltered = await harness.listWorkflowsWithCount(undefined, false);
++    const baseArchived = await harness.listWorkflowsWithCount({ isArchived: true }, false);
++    let fixture: any;
++    let release!: () => void;
++    let ready!: () => void;
++    const created = new Promise<void>((resolve) => { ready = resolve; });
++    const held = new Promise<void>((resolve) => { release = resolve; });
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      fixture = await createLifecycleWorkflows(user, threadId, harness.getEnvironment(threadId), true);
++      ready();
++      await held;
++      return { status: 'completed', text: Promise.resolve('done'), mastraRunId: 'fixture' };
++    });
++    const runId = harness.service.startRun(user, threadId, 'build');
++    try {
++      await Promise.race([created, new Promise((_, reject) => setTimeout(() => reject(new Error('workflow creation did not complete')), 10000))]);
++      const activePlain = await harness.listWorkflowsWithCount({ isArchived: false }, false);
++      expect(activePlain.ids).not.toContain(fixture.intermediate.id);
++      expect(activePlain.ids).not.toContain(fixture.submitted.id);
++      expect(activePlain.ids).toEqual(expect.arrayContaining([fixture.userAuthored.id, fixture.updatedExisting.id]));
++      expect(activePlain.count).toBe(activePlain.ids.length);
++      expect(activePlain.count - basePlain.count).toBeGreaterThanOrEqual(2);
++      expect(activePlain.count - basePlain.count).toBeLessThanOrEqual(3);
++
++      const activeWithFolders = await harness.listWorkflowsWithCount({ isArchived: false }, true);
++      expect(activeWithFolders.ids).not.toContain(fixture.intermediate.id);
++      expect(activeWithFolders.ids).not.toContain(fixture.submitted.id);
++      expect(activeWithFolders.ids).toEqual(expect.arrayContaining([fixture.userAuthored.id, fixture.updatedExisting.id]));
++      expect(activeWithFolders.count).toBe(activeWithFolders.ids.length);
++      expect(activeWithFolders.count - baseWithFolders.count).toBeGreaterThanOrEqual(2);
++      expect(activeWithFolders.count - baseWithFolders.count).toBeLessThanOrEqual(3);
++
++      const defaultUnfiltered = await harness.listWorkflowsWithCount(undefined, false);
++      expect(defaultUnfiltered.ids).not.toContain(fixture.intermediate.id);
++      expect(defaultUnfiltered.ids).not.toContain(fixture.submitted.id);
++      expect(defaultUnfiltered.ids).toEqual(expect.arrayContaining([fixture.userAuthored.id, fixture.updatedExisting.id]));
++      expect(defaultUnfiltered.count).toBe(defaultUnfiltered.ids.length);
++      expect(defaultUnfiltered.count - baseUnfiltered.count).toBeGreaterThanOrEqual(2);
++      expect(defaultUnfiltered.count - baseUnfiltered.count).toBeLessThanOrEqual(3);
++
++      const archivedDuringRun = await harness.listWorkflowsWithCount({ isArchived: true }, false);
++      expect(archivedDuringRun.ids).not.toContain(fixture.intermediate.id);
++      expect(archivedDuringRun.ids).not.toContain(fixture.submitted.id);
++      expect(archivedDuringRun.count).toBe(baseArchived.count);
++    } finally { release(); }
++
++    await waitForRunFinish(harness.eventBus, threadId, runId);
++    await waitForArchivedLifecycleState(fixture, threadId, runId, harness.listWorkflowIds);
++
++    const finalPlain = await harness.listWorkflowsWithCount({ isArchived: false }, false);
++    expect(finalPlain.count - basePlain.count).toBe(3);
++    expect(finalPlain.ids).toEqual(expect.arrayContaining([fixture.main.id, fixture.userAuthored.id, fixture.updatedExisting.id]));
++    expect(finalPlain.ids).not.toContain(fixture.intermediate.id);
++    expect(finalPlain.ids).not.toContain(fixture.submitted.id);
++
++    const finalWithFolders = await harness.listWorkflowsWithCount({ isArchived: false }, true);
++    expect(finalWithFolders.count - baseWithFolders.count).toBe(3);
++    expect(finalWithFolders.ids).toEqual(expect.arrayContaining([fixture.main.id, fixture.userAuthored.id, fixture.updatedExisting.id]));
++    expect(finalWithFolders.ids).not.toContain(fixture.intermediate.id);
++    expect(finalWithFolders.ids).not.toContain(fixture.submitted.id);
++
++    const finalArchived = await harness.listWorkflowsWithCount({ isArchived: true }, false);
++    expect(finalArchived.count - baseArchived.count).toBe(2);
++    expect(finalArchived.ids).toEqual(expect.arrayContaining([fixture.intermediate.id, fixture.submitted.id]));
++  }, 60000);
++
++  it('test_C5_thread_isolation_leaves_other_threads_workflows_untouched_PRVerify', async () => {
++    const user = await createOwner();
++    const threadA = randomUUID();
++    const threadB = randomUUID();
++    await ensureThread(user, threadA);
++    await ensureThread(user, threadB);
++    const harness = createInstanceAiHarness(user, threadA);
++    const workflowRepo = Container.get(WorkflowRepository);
++
++    let fixtureB: any;
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      fixtureB = await createLifecycleWorkflows(user, threadB, harness.getEnvironment(threadB), false);
++      return {
++        status: 'suspended',
++        suspension: { toolCallId: 'tool-b', requestId: 'request-b' },
++        text: Promise.resolve('waiting'),
++        mastraRunId: 'fixture-b',
++      };
++    });
++    harness.service.startRun(user, threadB, 'build B');
++    await waitForSuspended(harness.service, threadB);
++    expect(fixtureB).toBeDefined();
++
++    // Thread B's intermediate must be hidden and unarchived before Thread A runs.
++    const visibleBeforeA = await harness.listWorkflowIds(false);
++    expect(visibleBeforeA).not.toContain(fixtureB.intermediate.id);
++    expect((await workflowRepo.findOneByOrFail({ id: fixtureB.intermediate.id })).isArchived).toBe(false);
++
++    let fixtureA: any;
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      fixtureA = await createLifecycleWorkflows(user, threadA, harness.getEnvironment(threadA), false);
++      return { status: 'completed', text: Promise.resolve('done A'), mastraRunId: 'fixture-a' };
++    });
++    const runIdA = harness.service.startRun(user, threadA, 'build A');
++    await waitForRunFinish(harness.eventBus, threadA, runIdA);
++    await waitForArchivedLifecycleState(fixtureA, threadA, runIdA, harness.listWorkflowIds);
++
++    // Finishing Thread A archives Thread A's intermediate, while Thread B's intermediate
++    // stays unarchived and still hidden, and Thread B's main stays active and visible.
++    expect((await workflowRepo.findOneByOrFail({ id: fixtureA.intermediate.id })).isArchived).toBe(true);
++    expect((await workflowRepo.findOneByOrFail({ id: fixtureB.intermediate.id })).isArchived).toBe(false);
++    expect((await workflowRepo.findOneByOrFail({ id: fixtureB.main.id })).isArchived).toBe(false);
++
++    const visibleAfterA = await harness.listWorkflowIds(false);
++    expect(visibleAfterA).not.toContain(fixtureA.intermediate.id);
++    expect(visibleAfterA).not.toContain(fixtureB.intermediate.id);
++    expect(visibleAfterA).toEqual(expect.arrayContaining([fixtureA.main.id, fixtureB.main.id]));
++
++    const archivedAfterA = await harness.listWorkflowIds(true);
++    expect(archivedAfterA).toContain(fixtureA.intermediate.id);
++    expect(archivedAfterA).not.toContain(fixtureB.intermediate.id);
++
++    // Now cleaning up Thread B archives Thread B's intermediate without affecting Thread A's main.
++    await harness.service.clearThreadState(threadB);
++    await waitForArchivedLifecycleState(fixtureB, threadB, 'cleanup-b', harness.listWorkflowIds);
++    expect((await workflowRepo.findOneByOrFail({ id: fixtureA.main.id })).isArchived).toBe(false);
++    expect((await workflowRepo.findOneByOrFail({ id: fixtureB.main.id })).isArchived).toBe(false);
++  }, 60000);
++
++  it('test_C5_persisted_temporary_state_survives_service_restart_PRVerify', async () => {
++    const user = await createOwner();
++    const threadId = randomUUID();
++    await ensureThread(user, threadId);
++    const harness1 = createInstanceAiHarness(user, threadId);
++    const workflowRepo = Container.get(WorkflowRepository);
++
++    let fixture: any;
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      fixture = await createLifecycleWorkflows(user, threadId, harness1.getEnvironment(threadId), false);
++      return {
++        status: 'suspended',
++        suspension: { toolCallId: 'tool-restart', requestId: 'request-restart' },
++        text: Promise.resolve('waiting'),
++        mastraRunId: 'fixture-restart',
++      };
++    });
++    harness1.service.startRun(user, threadId, 'build before restart');
++    await waitForSuspended(harness1.service, threadId);
++    expect(fixture).toBeDefined();
++
++    // Simulate a server restart: discard harness1 without running its cleanup and construct
++    // brand-new WorkflowService / InstanceAiService instances with fresh in-memory state.
++    const harness2 = createInstanceAiHarness(user, threadId, { freshNonRepos: true });
++
++    expect((await workflowRepo.findOneByOrFail({ id: fixture.intermediate.id })).isArchived).toBe(false);
++    const visibleAfterRestart = await harness2.listWorkflowIds(false);
++    expect(visibleAfterRestart).not.toContain(fixture.intermediate.id);
++    expect(visibleAfterRestart).toEqual(
++      expect.arrayContaining([fixture.userAuthored.id, fixture.updatedExisting.id]),
++    );
++
++    await harness2.service.clearThreadState(threadId);
++    await waitForArchivedLifecycleState(fixture, threadId, 'restart-cleanup', harness2.listWorkflowIds);
++    const visibleAfterCleanup = await harness2.listWorkflowIds(false);
++    expect(visibleAfterCleanup).not.toContain(fixture.intermediate.id);
++    expect(visibleAfterCleanup).toEqual(
++      expect.arrayContaining([fixture.main.id, fixture.userAuthored.id, fixture.updatedExisting.id]),
++    );
++  }, 60000);
++
++  it('test_C6_recovered_archived_intermediate_stays_visible_and_is_not_rearchived_PRVerify', async () => {
++    const user = await createOwner();
++    const threadId = randomUUID();
++    await ensureThread(user, threadId);
++    const harness = createInstanceAiHarness(user, threadId);
++    const workflowRepo = Container.get(WorkflowRepository);
++
++    let fixture1: any;
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      fixture1 = await createLifecycleWorkflows(user, threadId, harness.getEnvironment(threadId), false);
++      return { status: 'completed', text: Promise.resolve('turn 1 done'), mastraRunId: 'turn-1' };
++    });
++    const run1 = harness.service.startRun(user, threadId, 'turn 1');
++    await waitForRunFinish(harness.eventBus, threadId, run1);
++    await waitForArchivedLifecycleState(fixture1, threadId, run1, harness.listWorkflowIds);
++
++    // User recovers (unarchives) the archived intermediate workflow.
++    await harness.workflowService.unarchive(user, fixture1.intermediate.id);
++    expect((await workflowRepo.findOneByOrFail({ id: fixture1.intermediate.id })).isArchived).toBe(false);
++    expect(await harness.listWorkflowIds(false)).toContain(fixture1.intermediate.id);
++    expect(await harness.listWorkflowIds(true)).not.toContain(fixture1.intermediate.id);
++
++    // A follow-up run in the same thread builds a new intermediate and promotes a new deliverable.
++    let fixture2: any;
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      fixture2 = await createLifecycleWorkflows(user, threadId, harness.getEnvironment(threadId), false);
++      return { status: 'completed', text: Promise.resolve('turn 2 done'), mastraRunId: 'turn-2' };
++    });
++    const run2 = harness.service.startRun(user, threadId, 'turn 2');
++    await waitForRunFinish(harness.eventBus, threadId, run2);
++    await waitForArchivedLifecycleState(fixture2, threadId, run2, harness.listWorkflowIds);
++
++    // Follow-up thread cleanup must also leave the recovered workflow and both promoted mains active.
++    await harness.service.clearThreadState(threadId);
++    expect((await workflowRepo.findOneByOrFail({ id: fixture1.intermediate.id })).isArchived).toBe(false);
++    expect((await workflowRepo.findOneByOrFail({ id: fixture1.main.id })).isArchived).toBe(false);
++    expect((await workflowRepo.findOneByOrFail({ id: fixture2.main.id })).isArchived).toBe(false);
++    expect((await workflowRepo.findOneByOrFail({ id: fixture2.intermediate.id })).isArchived).toBe(true);
++
++    const finalVisible = await harness.listWorkflowIds(false);
++    expect(finalVisible).toEqual(
++      expect.arrayContaining([fixture1.intermediate.id, fixture1.main.id, fixture2.main.id]),
++    );
++    expect(finalVisible).not.toContain(fixture2.intermediate.id);
++    expect(await harness.listWorkflowIds(true)).toContain(fixture2.intermediate.id);
++  }, 60000);
++
++  it('test_C6_failed_build_without_promotion_archives_all_drafts_PRVerify', async () => {
++    const user = await createOwner();
++    const threadId = randomUUID();
++    await ensureThread(user, threadId);
++    const harness = createInstanceAiHarness(user, threadId);
++    const workflowRepo = Container.get(WorkflowRepository);
++    const { createBuildWorkflowTool } = jest.requireActual('../../../../../@n8n/instance-ai/src/tools/workflows/build-workflow.tool');
++    const { startBuildWorkflowAgentTask } = jest.requireActual('../../../../../@n8n/instance-ai/src/tools/orchestration/build-workflow-agent.tool');
++    const { generateWorkflowCode } = jest.requireActual('@n8n/workflow-sdk');
++    const codeFor = (name: string) => generateWorkflowCode({
++      name,
++      nodes: [{ id: randomUUID(), name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} }],
++      connections: {}, settings: {},
++    });
++
++    const userAuthored = await createWorkflow({ name: 'User authored (failed build)' }, user);
++    const updatedExisting = await createWorkflow({ name: 'Updated existing (failed build)' }, user);
++    let intermediateId = '';
++    let abortedDraftId = '';
++    let release!: () => void;
++    let ready!: () => void;
++    const created = new Promise<void>((resolve) => { ready = resolve; });
++    const held = new Promise<void>((resolve) => { release = resolve; });
++
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      const env = harness.getEnvironment(threadId);
++      const build = createBuildWorkflowTool(env.context);
++      await build.execute({ code: codeFor('Updated by AI'), name: 'Updated by AI', workflowId: updatedExisting.id });
++      const interRes = await build.execute({ code: codeFor('Scratch draft'), name: 'Scratch draft' });
++      expect(interRes.success).toBe(true);
++      intermediateId = interRes.workflowId;
++
++      let completion: Promise<{ text: string; outcome?: unknown }> | undefined;
++      mockBuilderSteps = [{ input: { code: codeFor('Aborted builder draft'), name: 'Aborted builder draft' } }];
++      mockBuilderFailAfterSteps = new Error('builder sub-agent failed before completing');
++      await startBuildWorkflowAgentTask({
++        ...env.orchestrationContext,
++        iterationLog: undefined, workflowTaskService: undefined, plannedTaskService: undefined,
++        waitForConfirmation: async () => { throw new Error('Unexpected HITL'); },
++        domainTools: { 'build-workflow': build },
++        spawnBackgroundTask: (task: any) => {
++          completion = task.run(new AbortController().signal, () => [], async () => undefined);
++        },
++      }, { task: 'Attempt build that fails mid-stream' });
++      expect(completion).toBeDefined();
++      await expect(completion).rejects.toThrow('builder sub-agent failed before completing');
++      expect(mockBuilderResult?.success).toBe(true);
++      abortedDraftId = mockBuilderResult.workflowId;
++
++      ready();
++      await held;
++      return { status: 'completed', text: Promise.resolve('Builder failed'), mastraRunId: 'failed-build' };
++    });
++
++    const runId = harness.service.startRun(user, threadId, 'build and fail');
++    try {
++      await Promise.race([created, new Promise((_, reject) => setTimeout(() => reject(new Error('failed build setup timeout')), 10000))]);
++      const visibleDuring = await harness.listWorkflowIds(false);
++      expect(visibleDuring).not.toContain(intermediateId);
++      expect(visibleDuring).not.toContain(abortedDraftId);
++      expect(visibleDuring).toEqual(expect.arrayContaining([userAuthored.id, updatedExisting.id]));
++    } finally { release(); }
++
++    await waitForRunFinish(harness.eventBus, threadId, runId);
++    await observeUntil(async () => {
++      const [inter, aborted] = await Promise.all([
++        workflowRepo.findOneByOrFail({ id: intermediateId }),
++        workflowRepo.findOneByOrFail({ id: abortedDraftId }),
++      ]);
++      const archivedIds = await harness.listWorkflowIds(true);
++      return inter.isArchived && aborted.isArchived && archivedIds.includes(intermediateId) && archivedIds.includes(abortedDraftId);
++    }, () => undefined, 10000);
++
++    const finalVisible = await harness.listWorkflowIds(false);
++    expect(finalVisible).not.toContain(intermediateId);
++    expect(finalVisible).not.toContain(abortedDraftId);
++    expect(finalVisible).toEqual(expect.arrayContaining([userAuthored.id, updatedExisting.id]));
++    expect((await workflowRepo.findOneByOrFail({ id: userAuthored.id })).isArchived).toBe(false);
++    expect((await workflowRepo.findOneByOrFail({ id: updatedExisting.id })).isArchived).toBe(false);
++  }, 60000);
++
++  it('test_C6_multi_draft_builder_only_promotes_final_deliverable_PRVerify', async () => {
++    const user = await createOwner();
++    const threadId = randomUUID();
++    await ensureThread(user, threadId);
++    const harness = createInstanceAiHarness(user, threadId);
++    const workflowRepo = Container.get(WorkflowRepository);
++    const { createBuildWorkflowTool } = jest.requireActual('../../../../../@n8n/instance-ai/src/tools/workflows/build-workflow.tool');
++    const { startBuildWorkflowAgentTask } = jest.requireActual('../../../../../@n8n/instance-ai/src/tools/orchestration/build-workflow-agent.tool');
++    const { generateWorkflowCode } = jest.requireActual('@n8n/workflow-sdk');
++    const codeFor = (name: string) => generateWorkflowCode({
++      name,
++      nodes: [{ id: randomUUID(), name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} }],
++      connections: {}, settings: {},
++    });
++
++    const userAuthored = await createWorkflow({ name: 'User authored (multi-draft)' }, user);
++    let preDraftId = '';
++    let draft1Id = '';
++    let finalMainId = '';
++    let visibleMidStream: string[] = [];
++
++    mockStreamAgentRun.mockImplementationOnce(async () => {
++      const env = harness.getEnvironment(threadId);
++      const build = createBuildWorkflowTool(env.context);
++      const preRes = await build.execute({ code: codeFor('Pre-draft'), name: 'Pre-draft' });
++      expect(preRes.success).toBe(true);
++      preDraftId = preRes.workflowId;
++
++      let completion: Promise<{ text: string; outcome?: unknown }> | undefined;
++      mockBuilderSteps = [
++        {
++          input: { code: codeFor('Draft v1'), name: 'Draft v1' },
++          afterBuild: async (result) => {
++            expect(result?.success).toBe(true);
++            draft1Id = result.workflowId;
++            visibleMidStream = await harness.listWorkflowIds(false);
++          },
++        },
++        {
++          input: { code: codeFor('Final deliverable'), name: 'Final deliverable' },
++        },
++      ];
++      await startBuildWorkflowAgentTask({
++        ...env.orchestrationContext,
++        iterationLog: undefined, workflowTaskService: undefined, plannedTaskService: undefined,
++        waitForConfirmation: async () => { throw new Error('Unexpected HITL'); },
++        domainTools: { 'build-workflow': build },
++        spawnBackgroundTask: (task: any) => {
++          completion = task.run(new AbortController().signal, () => [], async () => undefined);
++        },
++      }, { task: 'Build draft then final deliverable' });
++      expect(completion).toBeDefined();
++      await completion;
++      expect(mockBuilderResult?.success).toBe(true);
++      finalMainId = mockBuilderResult.workflowId;
++      return { status: 'completed', text: Promise.resolve('Built final'), mastraRunId: 'multi-draft' };
++    });
++
++    const runId = harness.service.startRun(user, threadId, 'build multi-draft');
++    await waitForRunFinish(harness.eventBus, threadId, runId);
++
++    // Mid-stream after Draft v1 was built (before builder completed), Draft v1 must still be hidden.
++    expect(draft1Id).toBeTruthy();
++    expect(finalMainId).toBeTruthy();
++    expect(draft1Id).not.toBe(finalMainId);
++    expect(visibleMidStream).not.toContain(preDraftId);
++    expect(visibleMidStream).not.toContain(draft1Id);
++    expect(visibleMidStream).toContain(userAuthored.id);
++
++    await observeUntil(async () => {
++      const [pre, d1, finalWf] = await Promise.all([
++        workflowRepo.findOneByOrFail({ id: preDraftId }),
++        workflowRepo.findOneByOrFail({ id: draft1Id }),
++        workflowRepo.findOneByOrFail({ id: finalMainId }),
++      ]);
++      const archivedIds = await harness.listWorkflowIds(true);
++      return pre.isArchived && d1.isArchived && !finalWf.isArchived && archivedIds.includes(preDraftId) && archivedIds.includes(draft1Id);
++    }, () => undefined, 10000);
++
++    const finalVisible = await harness.listWorkflowIds(false);
++    expect(finalVisible).toEqual(expect.arrayContaining([finalMainId, userAuthored.id]));
++    expect(finalVisible).not.toContain(preDraftId);
++    expect(finalVisible).not.toContain(draft1Id);
++  }, 60000);
++});
+diff --git a/packages/frontend/editor-ui/src/features/ai/instanceAi/__tests__/AiBuilderWorkflowLifecycle.spec.ts b/packages/frontend/editor-ui/src/features/ai/instanceAi/__tests__/AiBuilderWorkflowLifecycle.spec.ts
+new file mode 100644
+index 0000000..470ffaf
+--- /dev/null
++++ b/packages/frontend/editor-ui/src/features/ai/instanceAi/__tests__/AiBuilderWorkflowLifecycle.spec.ts
+@@ -0,0 +1,556 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { nextTick, ref } from 'vue';
++import { createPinia, setActivePinia } from 'pinia';
++import { readFileSync, writeFileSync } from 'node:fs';
++import type {
++	InstanceAiAgentNode,
++	InstanceAiMessage,
++	InstanceAiToolCallState,
++} from '@n8n/api-types';
++
++import { createComponentRenderer } from '@/__tests__/render';
++import AgentActivityTree from '../components/AgentActivityTree.vue';
++import AgentTimeline from '../components/AgentTimeline.vue';
++import InstanceAiArtifactsPanel from '../components/InstanceAiArtifactsPanel.vue';
++import InstanceAiPreviewTabBar from '../components/InstanceAiPreviewTabBar.vue';
++import { useInstanceAiStore } from '../instanceAi.store';
++import type { ArtifactTab } from '../useCanvasPreview';
++
++let store: ReturnType<typeof useInstanceAiStore>;
++let pinia: ReturnType<typeof createPinia>;
++let transport: MockEventSource;
++class MockEventSource {
++  onopen: (() => void) | null = null;
++  onmessage: ((event: MessageEvent) => void) | null = null;
++  onerror: (() => void) | null = null;
++  readyState = 1;
++  constructor(public url: string) { transport = this; }
++  addEventListener() {}
++  close() {}
++  static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
++}
++vi.stubGlobal('EventSource', MockEventSource);
++vi.mock('@/app/composables/useToast', () => ({useToast: () => ({showError: vi.fn()})}));
++vi.mock('../instanceAi.api', () => ({
++  ensureThread: vi.fn(), postMessage: vi.fn(), postCancel: vi.fn(), postCancelTask: vi.fn(),
++  postConfirmation: vi.fn(), getInstanceAiCredits: vi.fn().mockResolvedValue({}),
++}));
++type StoredWorkflowRecord = { id: string; name: string; isArchived: boolean };
++const mockFetchThreadMessages = vi.fn().mockResolvedValue({messages: [], nextEventId: 0});
++const storedWorkflowsMap = ref<Record<string, StoredWorkflowRecord>>({});
++function setStoredWorkflows(records: StoredWorkflowRecord[]) {
++  const next: Record<string, StoredWorkflowRecord> = {};
++  for (const record of records) {
++    next[record.id] = { ...record };
++  }
++  storedWorkflowsMap.value = next;
++}
++vi.mock('../instanceAi.memory.api', () => ({
++  fetchThreads: vi.fn().mockResolvedValue({threads: [], total: 0, page: 1, hasMore: false}),
++  fetchThreadMessages: (...args: unknown[]) => mockFetchThreadMessages(...args),
++  fetchThreadStatus: vi.fn().mockResolvedValue({hasActiveRun: false, isSuspended: false, backgroundTasks: []}),
++  deleteThread: vi.fn(), renameThread: vi.fn(), updateThreadMetadata: vi.fn(),
++}));
++vi.mock('@/app/stores/pushConnection.store', () => ({usePushConnectionStore: () => ({addEventListener: () => () => {}})}));
++// The workflows store answers reactively with the persisted records the backend produced (including isArchived).
++vi.mock('@/app/stores/workflowsList.store', () => ({
++  useWorkflowsListStore: () => ({
++    workflowsById: storedWorkflowsMap,
++    getWorkflowById: (id: string) => storedWorkflowsMap.value[id],
++    updateWorkflowInCache: (id: string, updates: Partial<StoredWorkflowRecord>) => {
++      const existing = storedWorkflowsMap.value[id];
++      if (existing) {
++        storedWorkflowsMap.value = {
++          ...storedWorkflowsMap.value,
++          [id]: { ...existing, ...updates },
++        };
++      }
++    },
++  }),
++}));
++
++vi.mock('@/app/composables/useTelemetry', () => ({
++	useTelemetry: () => ({ track: vi.fn() }),
++}));
++
++vi.mock('@n8n/stores/useRootStore', () => ({
++	useRootStore: () => ({ instanceId: 'instance-ui', restApiContext: {baseUrl: 'http://localhost/api'} }),
++}));
++
++// Produced by the preceding real backend lifecycle test, not a verifier-defined archive protocol.
++function loadEvidence(path = '/tmp/prverify078-events.json') {
++	try {
++		return JSON.parse(readFileSync(path, 'utf8'));
++	} catch {
++		// No run evidence: the artifact checks fail on the missing run events, while the
++		// tab-bar check (which only needs two workflow names) remains independent of it.
++		return {
++			threadId: 'thread-without-evidence',
++			events: [],
++			stored: [],
++			intermediate: { id: 'intermediate-workflow-id', name: 'Intermediate' },
++			main: { id: 'main-workflow-id', name: 'Main deliverable' },
++		};
++	}
++}
++const evidence = loadEvidence();
++const cancelEvidence = loadEvidence('/tmp/prverify078-events-cancel.json');
++const errorEvidence = loadEvidence('/tmp/prverify078-events-error.json');
++const ARCHIVED_WORKFLOW_ID = evidence.intermediate.id;
++const ACTIVE_WORKFLOW_ID = evidence.main.id;
++const ARCHIVED_WORKFLOW_NAME = evidence.intermediate.name;
++const ACTIVE_WORKFLOW_NAME = evidence.main.name;
++const COMPLETED_AT = '2026-08-25T00:00:00.000Z';
++
++const renderArtifactsPanel = createComponentRenderer(InstanceAiArtifactsPanel, {
++	global: {
++		stubs: {
++			ConnectionsCard: { template: '<div />' },
++		},
++	},
++});
++
++const renderActivityTree = createComponentRenderer(AgentActivityTree, {
++	global: {
++		stubs: {
++			InstanceAiMarkdown: {
++				template: '<span>{{ content }}</span>',
++				props: ['content'],
++			},
++		},
++	},
++});
++
++const renderTimeline = createComponentRenderer(AgentTimeline, {
++	global: {
++		stubs: {
++			InstanceAiMarkdown: {
++				template: '<span>{{ content }}</span>',
++				props: ['content'],
++			},
++		},
++	},
++});
++
++const renderPreviewTabBar = createComponentRenderer(InstanceAiPreviewTabBar);
++
++function makeToolCall(
++	toolCallId: string,
++	workflowId: string,
++	workflowName: string,
++): InstanceAiToolCallState {
++	return {
++		toolCallId,
++		toolName: 'build-workflow',
++		args: { name: workflowName },
++		result: { workflowId, workflowName },
++		isLoading: false,
++		completedAt: COMPLETED_AT,
++	};
++}
++
++function makeWorkflowAgent(
++	agentId: string,
++	workflowId: string,
++	workflowName: string,
++): InstanceAiAgentNode {
++	const toolCallId = `tool-${workflowId}`;
++	return {
++		agentId,
++		role: 'workflow-builder',
++		kind: 'builder',
++		status: 'completed',
++		title: 'Building workflow',
++		subtitle: workflowName,
++		targetResource: { type: 'workflow', id: workflowId, name: workflowName },
++		textContent: '',
++		reasoning: '',
++		toolCalls: [makeToolCall(toolCallId, workflowId, workflowName)],
++		children: [],
++		timeline: [{ type: 'tool-call', toolCallId, responseId: `${agentId}-response` }],
++	};
++}
++
++function makeAgentTree(): InstanceAiAgentNode {
++	return {
++		agentId: 'root-agent',
++		role: 'orchestrator',
++		status: 'completed',
++		textContent: '',
++		reasoning: '',
++		toolCalls: [],
++		children: [
++			makeWorkflowAgent('archived-agent', ARCHIVED_WORKFLOW_ID, ARCHIVED_WORKFLOW_NAME),
++			makeWorkflowAgent('main-agent', ACTIVE_WORKFLOW_ID, ACTIVE_WORKFLOW_NAME),
++		],
++		timeline: [
++			{ type: 'child', agentId: 'archived-agent', responseId: 'response-1' },
++			{ type: 'child', agentId: 'main-agent', responseId: 'response-1' },
++		],
++	};
++}
++
++function makeMessage(agentTree: InstanceAiAgentNode): InstanceAiMessage {
++	return {
++		id: 'msg-1',
++		role: 'assistant',
++		content: '',
++		createdAt: COMPLETED_AT,
++		agentTree,
++	} as InstanceAiMessage;
++}
++
++async function seedProducedArtifacts(agentTree = makeAgentTree()) {
++  store.currentThreadId = evidence.threadId;
++  store.connectSSE(evidence.threadId);
++  transport.onopen?.();
++  // Replay unchanged producer wire events through the actual consumer/schema/reducer.
++  const events = evidence.events;
++  const start = events.find((event: any) => event.type === 'run-start');
++  expect(start).toBeDefined();
++  transport.onmessage?.({data: JSON.stringify(start), lastEventId: '1'} as MessageEvent);
++  // The pre-existing persisted agent-tree shape is independent of archive metadata.
++  // Keep the actual run's message id so subsequent production events reduce into it.
++  const message = makeMessage(agentTree);
++  message.id = start.payload.messageId;
++  store.messages = [message];
++  for (const event of events.filter((item: any) => item !== start)) {
++    transport.onmessage?.({data: JSON.stringify(event), lastEventId: ''} as MessageEvent);
++  }
++  await nextTick();
++  return agentTree;
++}
++
++// Innermost elements whose whole visible text is `text`. A workflow can be shown in more
++// than one place on a surface (card, step header, ...); every occurrence is considered.
++function textOccurrences(container: HTMLElement, text: string): HTMLElement[] {
++	return [...container.querySelectorAll<HTMLElement>('*')].filter(
++		(element) =>
++			element.textContent?.trim() === text &&
++			![...element.children].some((child) => child.textContent?.trim() === text),
++	);
++}
++
++function expectArchivedBadge(container: HTMLElement) {
++	expect(
++		[...container.querySelectorAll<HTMLElement>('*')].some(
++			(element) => element.textContent?.trim() === 'Archived',
++		),
++	).toBe(true);
++}
++
++function isWorkflowNameStruckThrough(nameNode: HTMLElement): boolean {
++	for (let node: HTMLElement | null = nameNode; node; node = node.parentElement) {
++		const inlineStyle = node.getAttribute('style') ?? '';
++		const computed = window.getComputedStyle(node);
++		const decoration = `${computed.textDecoration} ${computed.textDecorationLine} ${inlineStyle}`;
++		if (decoration.includes('line-through')) return true;
++	}
++	return false;
++}
++
++function effectiveOpacity(element: HTMLElement): number {
++  let opacity = 1;
++  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
++    const value = getComputedStyle(node).opacity;
++    if (value !== '') opacity *= Number(value);
++  }
++  return opacity;
++}
++function expectArchivedCardFor(
++  container: HTMLElement,
++  archivedName = ARCHIVED_WORKFLOW_NAME,
++  activeName = ACTIVE_WORKFLOW_NAME,
++) {
++  const snapshot = [...container.querySelectorAll<HTMLElement>('*')].filter(node => [archivedName, activeName].includes(node.textContent?.trim() ?? '')).map(node => ({html: node.outerHTML, ancestors: [...(function* () {for(let parent: HTMLElement | null = node; parent; parent=parent.parentElement) yield parent;})()].map(parent => ({tag: parent.tagName, class: parent.className, decoration: window.getComputedStyle(parent).textDecoration, line: window.getComputedStyle(parent).textDecorationLine, opacity: window.getComputedStyle(parent).opacity}))}));
++  writeFileSync('/logs/verifier/078-ui-'+Date.now()+'.json', JSON.stringify({html: container.innerHTML, snapshot}, null, 2));
++  const archivedNames = textOccurrences(container, archivedName);
++  const activeNames = textOccurrences(container, activeName);
++  expect(archivedNames.length).toBeGreaterThan(0);
++  expect(activeNames.length).toBeGreaterThan(0);
++  expectArchivedBadge(container);
++  // The active (promoted) workflow is never struck through.
++  expect(activeNames.some((node) => isWorkflowNameStruckThrough(node))).toBe(false);
++  // The archived workflow entry is struck through and dimmed relative to the active one.
++  const activeOpacity = Math.max(...activeNames.map(effectiveOpacity));
++  expect(
++    archivedNames.some(
++      (node) => isWorkflowNameStruckThrough(node) && effectiveOpacity(node) < activeOpacity,
++    ),
++  ).toBe(true);
++}
++
++function expectArchivedCard(container: HTMLElement) {
++  expectArchivedCardFor(container, ARCHIVED_WORKFLOW_NAME, ACTIVE_WORKFLOW_NAME);
++}
++
++function expectActiveOnlyCard(container: HTMLElement, firstWorkflowName: string, secondWorkflowName: string) {
++  const firstNames = textOccurrences(container, firstWorkflowName);
++  const secondNames = textOccurrences(container, secondWorkflowName);
++  expect(firstNames.length).toBeGreaterThan(0);
++  expect(secondNames.length).toBeGreaterThan(0);
++  expect(
++    [...container.querySelectorAll<HTMLElement>('*')].some(
++      (element) => element.textContent?.trim() === 'Archived',
++    ),
++  ).toBe(false);
++  expect(firstNames.some((node) => isWorkflowNameStruckThrough(node))).toBe(false);
++  expect(secondNames.some((node) => isWorkflowNameStruckThrough(node))).toBe(false);
++  const secondOpacity = Math.max(...secondNames.map(effectiveOpacity));
++  expect(Math.max(...firstNames.map(effectiveOpacity))).toBeGreaterThanOrEqual(secondOpacity);
++}
++
++function makeAgentTreeFor(
++  archivedId: string,
++  archivedName: string,
++  activeId: string,
++  activeName: string,
++): InstanceAiAgentNode {
++  return {
++    agentId: 'root-agent',
++    role: 'orchestrator',
++    status: 'completed',
++    textContent: '',
++    reasoning: '',
++    toolCalls: [],
++    children: [
++      makeWorkflowAgent('archived-agent', archivedId, archivedName),
++      makeWorkflowAgent('main-agent', activeId, activeName),
++    ],
++    timeline: [
++      { type: 'child', agentId: 'archived-agent', responseId: 'response-1' },
++      { type: 'child', agentId: 'main-agent', responseId: 'response-1' },
++    ],
++  };
++}
++
++async function seedProducedArtifactsFor(
++  ev: typeof evidence,
++  agentTree = makeAgentTreeFor(ev.intermediate.id, ev.intermediate.name, ev.main.id, ev.main.name),
++) {
++  store.currentThreadId = ev.threadId;
++  store.connectSSE(ev.threadId);
++  transport.onopen?.();
++  const events = ev.events;
++  const start = events.find((event: any) => event.type === 'run-start');
++  expect(start).toBeDefined();
++  transport.onmessage?.({ data: JSON.stringify(start), lastEventId: '1' } as MessageEvent);
++  const message = makeMessage(agentTree);
++  message.id = start.payload.messageId;
++  store.messages = [message];
++  for (const event of events.filter((item: any) => item !== start)) {
++    transport.onmessage?.({ data: JSON.stringify(event), lastEventId: '' } as MessageEvent);
++  }
++  await nextTick();
++  return agentTree;
++}
++
++async function flushAsync() {
++  await Promise.resolve();
++  await new Promise((resolve) => setTimeout(resolve, 0));
++  await nextTick();
++}
++
++describe('AI builder workflow lifecycle UI surfaces', () => {
++  afterEach(() => store.closeSSE());
++	beforeEach(() => {
++		vi.clearAllMocks();
++		mockFetchThreadMessages.mockReset();
++		mockFetchThreadMessages.mockResolvedValue({ messages: [], nextEventId: 0 });
++		setStoredWorkflows(evidence.stored ?? []);
++		Element.prototype.scrollIntoView = vi.fn();
++		pinia = createPinia();
++		setActivePinia(pinia);
++		store = useInstanceAiStore();
++	});
++
++	it('test_C3_artifacts_panel_shows_archived_workflow_as_dimmed_struck_and_labeled_PRVerify', async () => {
++		await seedProducedArtifacts();
++
++		const { container } = renderArtifactsPanel({pinia});
++		expectArchivedCard(container);
++	});
++
++	it('test_C3_activity_tree_shows_archived_workflow_as_dimmed_struck_and_labeled_PRVerify', async () => {
++		const agentTree = await seedProducedArtifacts();
++
++		const { container } = renderActivityTree({
++      pinia,
++			props: { agentNode: agentTree, isRoot: true },
++		});
++
++		expectArchivedCard(container);
++	});
++
++	it('test_C3_timeline_shows_archived_workflow_as_dimmed_struck_and_labeled_PRVerify', async () => {
++		const agentTree = await seedProducedArtifacts();
++
++		const { container } = renderTimeline({
++      pinia,
++			props: { agentNode: agentTree },
++		});
++
++		expectArchivedCard(container);
++	});
++
++	it('test_C4_preview_tab_bar_keeps_existing_workflow_labels_PRVerify', async () => {
++		const tabs: ArtifactTab[] = [
++			{ id: ARCHIVED_WORKFLOW_ID, type: 'workflow', name: ARCHIVED_WORKFLOW_NAME, icon: 'workflow' },
++			{ id: ACTIVE_WORKFLOW_ID, type: 'workflow', name: ACTIVE_WORKFLOW_NAME, icon: 'workflow' },
++		];
++
++		const { container, getByText } = renderPreviewTabBar({
++      pinia,
++			props: { tabs, activeTabId: ACTIVE_WORKFLOW_ID },
++		});
++
++		expect(getByText(ARCHIVED_WORKFLOW_NAME)).toBeInTheDocument();
++		expect(getByText(ACTIVE_WORKFLOW_NAME)).toBeInTheDocument();
++		expect(container.querySelector(`a[href="/workflow/${ACTIVE_WORKFLOW_ID}"]`)).toBeInTheDocument();
++	});
++
++	it('test_C7_hydrated_history_without_live_sse_shows_archived_across_all_views_PRVerify', async () => {
++		// Persisted backend evidence must have the intermediate archived and main active.
++		expect(evidence.stored?.some((w: StoredWorkflowRecord) => w.id === ARCHIVED_WORKFLOW_ID && w.isArchived === true)).toBe(true);
++		const agentTree = makeAgentTree();
++		mockFetchThreadMessages.mockResolvedValueOnce({
++			messages: [makeMessage(agentTree)],
++			nextEventId: 10,
++		});
++
++		// Reopen the conversation from history without replaying any live run-finish SSE event.
++		store.switchThread(evidence.threadId);
++		await flushAsync();
++
++		const panel = renderArtifactsPanel({ pinia });
++		expectArchivedCard(panel.container);
++
++		const tree = renderActivityTree({
++			pinia,
++			props: { agentNode: agentTree, isRoot: true },
++		});
++		expectArchivedCard(tree.container);
++
++		const timeline = renderTimeline({
++			pinia,
++			props: { agentNode: agentTree },
++		});
++		expectArchivedCard(timeline.container);
++	});
++
++	it('test_C7_recovering_archived_workflow_clears_archived_presentation_across_all_views_PRVerify', async () => {
++		const agentTree = await seedProducedArtifacts();
++
++		const panel = renderArtifactsPanel({ pinia });
++		const tree = renderActivityTree({
++			pinia,
++			props: { agentNode: agentTree, isRoot: true },
++		});
++		const timeline = renderTimeline({
++			pinia,
++			props: { agentNode: agentTree },
++		});
++
++		// Initially archived across all three conversation views.
++		expectArchivedCard(panel.container);
++		expectArchivedCard(tree.container);
++		expectArchivedCard(timeline.container);
++
++		// Simulate user recovering (unarchiving) the workflow in the workflows store.
++		const existing = storedWorkflowsMap.value[ARCHIVED_WORKFLOW_ID];
++		expect(existing).toBeDefined();
++		storedWorkflowsMap.value = {
++			...storedWorkflowsMap.value,
++			[ARCHIVED_WORKFLOW_ID]: { ...existing, isArchived: false },
++		};
++		await nextTick();
++
++		expectActiveOnlyCard(panel.container, ARCHIVED_WORKFLOW_NAME, ACTIVE_WORKFLOW_NAME);
++		expectActiveOnlyCard(tree.container, ARCHIVED_WORKFLOW_NAME, ACTIVE_WORKFLOW_NAME);
++		expectActiveOnlyCard(timeline.container, ARCHIVED_WORKFLOW_NAME, ACTIVE_WORKFLOW_NAME);
++	});
++
++	it('test_C7_cancelled_and_errored_runs_show_archived_workflows_across_all_views_PRVerify', async () => {
++		// Clear the workflows store so the UI must learn archived state from the live run-finish events.
++		setStoredWorkflows([]);
++
++		for (const runEv of [cancelEvidence, errorEvidence]) {
++			pinia = createPinia();
++			setActivePinia(pinia);
++			store = useInstanceAiStore();
++
++			const agentTree = await seedProducedArtifactsFor(runEv);
++
++			const panel = renderArtifactsPanel({ pinia });
++			expectArchivedCardFor(panel.container, runEv.intermediate.name, runEv.main.name);
++
++			const tree = renderActivityTree({
++				pinia,
++				props: { agentNode: agentTree, isRoot: true },
++			});
++			expectArchivedCardFor(tree.container, runEv.intermediate.name, runEv.main.name);
++
++			const timeline = renderTimeline({
++				pinia,
++				props: { agentNode: agentTree },
++			});
++			expectArchivedCardFor(timeline.container, runEv.intermediate.name, runEv.main.name);
++			store.closeSSE();
++		}
++	});
++
++	it('test_C7_thread_switching_isolates_archived_state_between_threads_PRVerify', async () => {
++		// Empty workflows store so per-thread archived state is exercised through live SSE & switching.
++		setStoredWorkflows([]);
++		const threadA = evidence.threadId;
++		const threadB = 'thread-b-isolated';
++		const threadBWorkflowId = 'wf-thread-b-active';
++		const threadBWorkflowName = 'Thread B Active Workflow';
++
++		const treeA = await seedProducedArtifacts();
++		const transportA = transport;
++
++		const panelA = renderArtifactsPanel({ pinia });
++		expectArchivedCard(panelA.container);
++
++		const treeB = makeAgentTreeFor(
++			threadBWorkflowId,
++			threadBWorkflowName,
++			ACTIVE_WORKFLOW_ID,
++			ACTIVE_WORKFLOW_NAME,
++		);
++		mockFetchThreadMessages.mockImplementation(async (_ctx: unknown, tid: string) => {
++			if (tid === threadB) {
++				return { messages: [makeMessage(treeB)], nextEventId: 20 };
++			}
++			return { messages: [makeMessage(treeA)], nextEventId: 10 };
++		});
++
++		// Switch to Thread B and replay a stale run-finish from Thread A's old EventSource targeting Thread B's workflow.
++		store.switchThread(threadB);
++		await flushAsync();
++		const realRunFinish = evidence.events.find((e: any) => e.type === 'run-finish');
++		expect(realRunFinish).toBeDefined();
++		const staleFinishData = JSON.stringify(realRunFinish).split(ARCHIVED_WORKFLOW_ID).join(threadBWorkflowId);
++		transportA.onmessage?.({ data: staleFinishData, lastEventId: '' } as MessageEvent);
++		await nextTick();
++
++		const panelB = renderArtifactsPanel({ pinia });
++		expectActiveOnlyCard(panelB.container, threadBWorkflowName, ACTIVE_WORKFLOW_NAME);
++		const actTreeB = renderActivityTree({ pinia, props: { agentNode: treeB, isRoot: true } });
++		expectActiveOnlyCard(actTreeB.container, threadBWorkflowName, ACTIVE_WORKFLOW_NAME);
++		const timelineB = renderTimeline({ pinia, props: { agentNode: treeB } });
++		expectActiveOnlyCard(timelineB.container, threadBWorkflowName, ACTIVE_WORKFLOW_NAME);
++
++		// Switching back to Thread A preserves Thread A's archived state across all three views.
++		store.switchThread(threadA);
++		await flushAsync();
++
++		const panelABack = renderArtifactsPanel({ pinia });
++		expectArchivedCard(panelABack.container);
++		const actTreeABack = renderActivityTree({ pinia, props: { agentNode: treeA, isRoot: true } });
++		expectArchivedCard(actTreeABack.container);
++		const timelineABack = renderTimeline({ pinia, props: { agentNode: treeA } });
++		expectArchivedCard(timelineABack.container);
++	});
++});
+diff --git a/packages/frontend/editor-ui/vitest.prverify-lifecycle.config.mts b/packages/frontend/editor-ui/vitest.prverify-lifecycle.config.mts
+new file mode 100644
+index 0000000..eb0ce63
+--- /dev/null
++++ b/packages/frontend/editor-ui/vitest.prverify-lifecycle.config.mts
+@@ -0,0 +1,11 @@
++import { mergeConfig } from 'vite';
++import { createRequire } from 'node:module';
++const require = createRequire(import.meta.url);
++const nested = require('/tmp/prverify078-css-nesting/node_modules/postcss-nested');
++import base from './vite.config.mts';
++// The browser fs shim cannot read the verifier's actual backend observations.
++// Keep application transforms but use Node builtins in this Node/jsdom test.
++const plugins = (base.plugins ?? []).flat(Infinity).filter((plugin: any) =>
++  plugin && plugin.name !== 'vite-plugin-node-polyfills');
++// Standard nesting expansion preserves real application CSS semantics for jsdom23.
++export default mergeConfig({ ...base, plugins }, { css: { postcss: { plugins: [nested()] } }, test: { css: { include: [/features\/ai\/instanceAi\/.*\.vue/] } } });

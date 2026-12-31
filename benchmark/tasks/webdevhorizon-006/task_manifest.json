@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-006",
+  "ordinal": 6,
+  "instance_id": "calcom_cal.com_v6.1.10_t10",
+  "source_task_key": "t-4a1c343719451a29bfdd",
+  "repository": "calcom/cal.com",
+  "upstream_url": "https://github.com/calcom/cal.com",
+  "upstream_license": "AGPL-3.0 / Cal.com EE (source-available paths)",
+  "base_commit": "8c123ece252ce51d00e1ef6e8fbc997fbdb887ab",
+  "release_tag": "v6.1.10",
+  "release_date": "2026-02-02",
+  "release_url": "https://github.com/calcom/cal.diy/releases/tag/v6.1.10",
+  "pr_urls": [
+    "https://github.com/calcom/cal.com/pull/27186"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Configuration & operations",
+  "behavior_categories": "CESU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 324,
+  "reference_patch_files_nontest": 30,
+  "reference_patch_lines_nontest": 1634,
+  "target_check_count": 5,
+  "regression_check_count": 2,
+  "log_parser": "vitest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

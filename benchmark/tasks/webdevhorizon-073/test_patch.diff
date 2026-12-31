@@ -1,0 +1,438 @@
+diff --git a/src/main/webapp/app/shared/monaco-editor/model/actions/artemis-intelligence/artemis-intelligence.direct-response.spec.ts b/src/main/webapp/app/shared/monaco-editor/model/actions/artemis-intelligence/artemis-intelligence.direct-response.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/src/main/webapp/app/shared/monaco-editor/model/actions/artemis-intelligence/artemis-intelligence.direct-response.spec.ts
+@@ -0,0 +1,102 @@
++import { provideHttpClient } from '@angular/common/http';
++import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
++import { ComponentFixture, TestBed } from '@angular/core/testing';
++import { FontAwesomeModule } from '@fortawesome/angular-fontawesome';
++import { TranslateService } from '@ngx-translate/core';
++import { FaqConsistencyComponent } from 'app/communication/faq/faq-consistency.component';
++import { FaqUpdateComponent } from 'app/communication/faq/faq-update.component';
++import { FaqService } from 'app/communication/faq/faq.service';
++import { ProfileService } from 'app/core/layouts/profiles/shared/profile.service';
++import { AccountService } from 'app/core/auth/account.service';
++import { ActivatedRoute, Router } from '@angular/router';
++import { ArtemisNavigationUtilService } from 'app/shared/util/navigation.utils';
++import { MODULE_FEATURE_HYPERION } from 'app/app.constants';
++import { RewriteAction } from 'app/shared/monaco-editor/model/actions/artemis-intelligence/rewrite.action';
++import { ArtemisIntelligenceService } from 'app/shared/monaco-editor/model/actions/artemis-intelligence/artemis-intelligence.service';
++import RewritingVariant from 'app/shared/monaco-editor/model/actions/artemis-intelligence/rewriting-variant';
++import { TranslateDirective } from 'app/shared/language/translate.directive';
++import { AlertService } from 'app/shared/service/alert.service';
++import { WebsocketService } from 'app/shared/service/websocket.service';
++import { MockTranslateService } from 'test/helpers/mocks/service/mock-translate.service';
++import { Subject } from 'rxjs';
++import { readFileSync, writeFileSync } from 'node:fs';
++import { createHash } from 'node:crypto';
++
++const directory = process.env.PDC_FAQ_PROTOCOL_DIR!;
++const token = process.env.PDC_FAQ_PROTOCOL_TOKEN!;
++const originalText = 'exam take place monday';
++const sha = (text: string) => createHash('sha256').update(text).digest('hex');
++const capturePhase = process.env.PDC_FAQ_PHASE === 'capture';
++
++describe('FAQ rewrite direct response', () => {
++    let httpMock: HttpTestingController;
++    let service: ArtemisIntelligenceService;
++    const websocket = { subscribe: jest.fn(() => new Subject()) };
++    beforeEach(() => {
++        websocket.subscribe.mockClear();
++        TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(),
++            { provide: TranslateService, useClass: MockTranslateService },
++            { provide: AlertService, useValue: { success: jest.fn() } },
++            { provide: WebsocketService, useValue: websocket },
++            { provide: FaqService, useValue: {} },
++            { provide: ProfileService, useValue: { isModuleFeatureActive: (feature: string) => feature === MODULE_FEATURE_HYPERION } },
++            { provide: AccountService, useValue: {} },
++            { provide: ActivatedRoute, useValue: {} },
++            { provide: Router, useValue: {} },
++            { provide: ArtemisNavigationUtilService, useValue: {} }] });
++        httpMock = TestBed.inject(HttpTestingController);
++        service = TestBed.inject(ArtemisIntelligenceService);
++    });
++    afterEach(() => httpMock.verify());
++    if (capturePhase) {
++        it('capture_actual_faq_request_PRVerify', () => {
++            const courseId = Number(process.env.PDC_FAQ_COURSE_ID);
++            const subscription = service.rewrite(originalText, RewritingVariant.FAQ, courseId).subscribe();
++            const requests = httpMock.match(() => true);
++            expect(requests).toHaveLength(1);
++            const request = requests[0].request;
++            writeFileSync(`${directory}/request.json`, JSON.stringify({ token, courseId, originalText,
++                request: { method: request.method, url: request.urlWithParams, body: request.body } }));
++            subscription.unsubscribe();
++        });
++    } else {
++        it('test_C1_returns_faq_rewrite_directly_PRVerify', () => {
++            const requestText = readFileSync(`${directory}/request.json`, 'utf8');
++            const capture = JSON.parse(requestText);
++            // Exercise the real editor's feature gate: Hyperion is enabled,
++            // Iris is disabled. The existing response protocol below verifies
++            // the service consumed by this editor action.
++            const editor = TestBed.runInInjectionContext(() => new FaqUpdateComponent());
++            editor.courseId = capture.courseId;
++            expect(editor.artemisIntelligenceActions().some(action => action instanceof RewriteAction)).toBe(true);
++            const response = JSON.parse(readFileSync(`${directory}/response.json`, 'utf8'));
++            expect(capture.token).toBe(token);
++            expect(response.token).toBe(token);
++            expect(response.requestSha256).toBe(sha(requestText));
++            expect(response.responseSha256).toBe(sha(response.body));
++            let received: { result?: string } | undefined;
++            let error: unknown;
++            service.rewrite(capture.originalText, RewritingVariant.FAQ, capture.courseId).subscribe({ next: result => received = result, error: value => error = value });
++            const requests = httpMock.match(() => true);
++            expect(requests).toHaveLength(1);
++            const actual = requests[0];
++            expect({ method: actual.request.method, url: actual.request.urlWithParams, body: actual.request.body }).toEqual(capture.request);
++            actual.flush(response.body ? JSON.parse(response.body) : null, { status: response.status, statusText: response.statusText });
++            expect(error).toBeUndefined();
++            expect(received?.result).toBe(response.providerText);
++            expect(websocket.subscribe).not.toHaveBeenCalled();
++        });
++    }
++});
++
++if (!capturePhase) {
++    describe('FaqConsistencyComponent publication precedent', () => {
++        let fixture: ComponentFixture<FaqConsistencyComponent>;
++        beforeEach(() => {
++            TestBed.configureTestingModule({ imports: [FaqConsistencyComponent, TranslateDirective, FontAwesomeModule], providers: [{ provide: TranslateService, useClass: MockTranslateService }] }).compileComponents();
++            fixture = TestBed.createComponent(FaqConsistencyComponent);
++            fixture.detectChanges();
++        });
++        it('should create the component_PRVerify', () => expect(fixture.componentInstance).toBeTruthy());
++    });
++}
+diff --git a/src/test/java/de/tum/cit/aet/artemis/core/connector/IrisRequestMockProvider.java b/src/test/java/de/tum/cit/aet/artemis/core/connector/IrisRequestMockProvider.java
+--- a/src/test/java/de/tum/cit/aet/artemis/core/connector/IrisRequestMockProvider.java
++++ b/src/test/java/de/tum/cit/aet/artemis/core/connector/IrisRequestMockProvider.java
+@@ -43,6 +43,5 @@ import de.tum.cit.aet.artemis.iris.service.pyris.dto.competency.PyrisCompetency
+ import de.tum.cit.aet.artemis.iris.service.pyris.dto.faqingestionwebhook.PyrisWebhookFaqIngestionExecutionDTO;
+ import de.tum.cit.aet.artemis.iris.service.pyris.dto.lectureingestionwebhook.PyrisWebhookLectureIngestionExecutionDTO;
+-import de.tum.cit.aet.artemis.iris.service.pyris.dto.rewriting.PyrisRewritingPipelineExecutionDTO;
+ import de.tum.cit.aet.artemis.iris.service.pyris.dto.transcriptionIngestion.PyrisWebhookTranscriptionDeletionExecutionDTO;
+ import de.tum.cit.aet.artemis.iris.service.pyris.dto.transcriptionIngestion.PyrisWebhookTranscriptionIngestionExecutionDTO;
+ 
+@@ -161,8 +160,18 @@ public class IrisRequestMockProvider {
+         mockPostRequest("/competency-extraction/run", PyrisCompetencyExtractionPipelineExecutionDTO.class, responseConsumer);
+     }
+ 
+-    public void mockRewritingPipelineResponse(Consumer<PyrisRewritingPipelineExecutionDTO> responseConsumer) {
+-        mockPostRequest("/rewriting/run", PyrisRewritingPipelineExecutionDTO.class, responseConsumer);
++    public void mockRewritingPipelineResponse(Consumer<com.fasterxml.jackson.databind.JsonNode> responseConsumer) {
++        mockPostRequest("/rewriting/run", com.fasterxml.jackson.databind.JsonNode.class, responseConsumer);
+     }
+ 
++    public void mockRewritingPipelineResponse(com.fasterxml.jackson.databind.JsonNode responseBody,
++            Consumer<com.fasterxml.jackson.databind.JsonNode> responseConsumer) {
++        mockServer.expect(ExpectedCount.once(), requestTo(pipelinesApiURL + "/rewriting/run")).andExpect(method(HttpMethod.POST)).andRespond(request -> {
++            var mockRequest = (MockClientHttpRequest) request;
++            var dto = mapper.readTree(mockRequest.getBodyAsString());
++            responseConsumer.accept(dto);
++            return withSuccess(mapper.writeValueAsString(responseBody), MediaType.APPLICATION_JSON).createResponse(request);
++        });
++    }
++
+     public void mockIngestionWebhookRunResponse(Consumer<PyrisWebhookLectureIngestionExecutionDTO> responseConsumer) {
+diff --git a/src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqDirectResponsePRVerifyTest.java b/src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqDirectResponsePRVerifyTest.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqDirectResponsePRVerifyTest.java
+@@ -0,0 +1,110 @@
++package de.tum.cit.aet.artemis.hyperion.resource;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.when;
++import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.net.URI;
++import java.security.MessageDigest;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.UUID;
++import java.util.concurrent.TimeUnit;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.ai.chat.messages.AssistantMessage;
++import org.springframework.ai.chat.model.ChatResponse;
++import org.springframework.ai.chat.model.Generation;
++import org.springframework.ai.chat.prompt.Prompt;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.MediaType;
++import org.springframework.security.test.context.support.WithMockUser;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++
++import de.tum.cit.aet.artemis.iris.AbstractIrisIntegrationTest;
++
++class FaqDirectResponsePRVerifyTest extends AbstractIrisIntegrationTest {
++    private static final String PREFIX = "faqdirectprverify";
++    @Autowired private MockMvc mockMvc;
++    @Autowired private ObjectMapper mapper;
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C2_faq_http_response_contains_rewritten_text_PRVerify() throws Exception {
++        Path directory = Path.of("build", "pdc-faq-protocol").toAbsolutePath();
++        Files.createDirectories(directory);
++        String token = UUID.randomUUID().toString();
++        userUtilService.addUsers(PREFIX, 1, 1, 0, 1);
++        var course = courseUtilService.addEmptyCourse();
++        enableIrisFor(course);
++        String providerText = "The exam takes place on Monday. [" + token + "]";
++        when(azureOpenAiChatModel.call(any(Prompt.class))).thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(providerText)))));
++
++        runFrontend(directory, token, course.getId(), "capture", "capture.log", true);
++        String requestText = Files.readString(directory.resolve("request.json"));
++        JsonNode captured = mapper.readTree(requestText);
++        JsonNode actualRequest = captured.path("request");
++        String url = actualRequest.path("url").asText();
++        if (url.startsWith("http://") || url.startsWith("https://")) {
++            var uri = URI.create(url);
++            url = uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
++        }
++        else if (!url.startsWith("/")) url = "/" + url;
++        if (url.contains("/api/iris/")) {
++            var pyrisResponse = mapper.createObjectNode();
++            pyrisResponse.put("result", providerText);
++            pyrisResponse.putArray("tokens");
++            pyrisResponse.putArray("inconsistencies");
++            pyrisResponse.putArray("suggestions");
++            pyrisResponse.put("improvement", "");
++            irisRequestMockProvider.mockRewritingPipelineResponse(pyrisResponse, ignored -> { });
++        }
++        var builder = MockMvcRequestBuilders.request(HttpMethod.valueOf(actualRequest.path("method").asText()), url).contentType(MediaType.APPLICATION_JSON).with(csrf());
++        if (!actualRequest.path("body").isNull()) builder.content(mapper.writeValueAsString(actualRequest.path("body")));
++        var result = mockMvc.perform(builder).andReturn();
++        String body = result.getResponse().getContentAsString(StandardCharsets.UTF_8);
++        var response = mapper.createObjectNode();
++        response.put("token", token);
++        response.put("requestSha256", sha(requestText));
++        response.put("responseSha256", sha(body));
++        response.put("body", body);
++        response.put("status", result.getResponse().getStatus());
++        response.put("statusText", result.getResponse().getStatus() == 200 ? "OK" : "HTTP response");
++        response.put("providerText", providerText);
++        Files.writeString(directory.resolve("response.json"), mapper.writeValueAsString(response));
++        runFrontend(directory, token, course.getId(), "consume", "consume.log", false);
++        assertThat(result.getResponse().getStatus()).isBetween(200, 299);
++        assertThat(body).contains(providerText);
++    }
++
++    private static void runFrontend(Path directory, String token, long courseId, String phase, String logName, boolean requireSuccess) throws Exception {
++        Path log = directory.resolve(logName);
++        var process = new ProcessBuilder("node", "node_modules/@angular/cli/bin/ng.js", "test", "--test-path-patterns",
++                "artemis-intelligence.direct-response.spec", "--run-in-band", "--no-watch", "--verbose")
++                .directory(Path.of(".").toAbsolutePath().normalize().toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
++        process.environment().put("PDC_FAQ_PHASE", phase);
++        process.environment().put("PDC_FAQ_PROTOCOL_DIR", directory.toString());
++        process.environment().put("PDC_FAQ_PROTOCOL_TOKEN", token);
++        process.environment().put("PDC_FAQ_COURSE_ID", Long.toString(courseId));
++        var child = process.start();
++        boolean finished = child.waitFor(300, TimeUnit.SECONDS);
++        if (!finished) child.destroyForcibly();
++        Files.writeString(directory.resolve(phase + ".rc"), finished ? Integer.toString(child.exitValue()) : "124");
++        System.out.println(Files.readString(log));
++        assertThat(finished).as("frontend %s completed; see %s", phase, log).isTrue();
++        assertThat(!requireSuccess || child.exitValue() == 0).as("required frontend %s passed; see %s", phase, log).isTrue();
++    }
++
++    private static String sha(String value) throws Exception {
++        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
++    }
++}
+diff --git a/gradle/prverify-faq.init.gradle b/gradle/prverify-faq.init.gradle
+new file mode 100644
+--- /dev/null
++++ b/gradle/prverify-faq.init.gradle
+@@ -0,0 +1,14 @@
++gradle.projectsEvaluated {
++    rootProject.sourceSets.test.java.exclude('de/tum/cit/aet/artemis/iris/PyrisRewritingIntegrationTest.java')
++    rootProject.tasks.named('test', org.gradle.api.tasks.testing.Test) {
++        testLogging {
++            events 'passed', 'failed', 'skipped'
++            exceptionFormat 'full'
++            showStandardStreams = true
++        }
++        minHeapSize = '128m'
++        maxHeapSize = '1536m'
++        outputs.upToDateWhen { false }
++        outputs.cacheIf { false }
++    }
++}
+diff --git a/src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqRewriteContractPRVerifyTest.java b/src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqRewriteContractPRVerifyTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e0f1c2d3b4a5968778695a4b3c2d1e0f9a8b7c6
+--- /dev/null
++++ b/src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqRewriteContractPRVerifyTest.java
+@@ -0,0 +1,160 @@
++package de.tum.cit.aet.artemis.hyperion.resource;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
++
++import java.util.List;
++
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.ai.chat.messages.AssistantMessage;
++import org.springframework.ai.chat.model.ChatResponse;
++import org.springframework.ai.chat.model.Generation;
++import org.springframework.ai.chat.prompt.Prompt;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.http.MediaType;
++import org.springframework.mock.web.MockHttpServletResponse;
++import org.springframework.security.test.context.support.WithMockUser;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
++
++import com.fasterxml.jackson.databind.ObjectMapper;
++
++import de.tum.cit.aet.artemis.communication.FaqFactory;
++import de.tum.cit.aet.artemis.communication.domain.Faq;
++import de.tum.cit.aet.artemis.communication.domain.FaqState;
++import de.tum.cit.aet.artemis.communication.repository.FaqRepository;
++import de.tum.cit.aet.artemis.core.domain.Course;
++import de.tum.cit.aet.artemis.iris.AbstractIrisIntegrationTest;
++
++class FaqRewriteContractPRVerifyTest extends AbstractIrisIntegrationTest {
++
++    private static final String PREFIX = "faqrewritecontractprverify";
++
++    private static final String REWRITE_PATH = "/api/hyperion/courses/%d/faq/rewrite";
++
++    @Autowired
++    private MockMvc mockMvc;
++
++    @Autowired
++    private ObjectMapper mapper;
++
++    @Autowired
++    private FaqRepository faqRepository;
++
++    private Course course;
++
++    @BeforeEach
++    void init() {
++        userUtilService.addUsers(PREFIX, 1, 1, 0, 1);
++        course = courseUtilService.addEmptyCourse();
++        enableIrisFor(course);
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "student1", roles = "USER")
++    void test_C3_students_cannot_rewrite_faqs_PRVerify() throws Exception {
++        var response = rewrite(course.getId(), "How do I register for the exam?");
++        assertThat(response.getStatus()).isEqualTo(403);
++        verify(azureOpenAiChatModel, never()).call(any(Prompt.class));
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "outsider", roles = "USER")
++    void test_C4_users_outside_the_course_cannot_rewrite_faqs_PRVerify() throws Exception {
++        var response = rewrite(course.getId(), "How do I register for the exam?");
++        assertThat(response.getStatus()).isEqualTo(403);
++        verify(azureOpenAiChatModel, never()).call(any(Prompt.class));
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C5_course_staff_receive_the_rewritten_text_PRVerify() throws Exception {
++        stubProvider("Please register for the exam in the exam module.");
++        var response = rewrite(course.getId(), "Where do I register for the exam?");
++        assertThat(response.getStatus()).isEqualTo(200);
++        assertThat(mapper.readTree(response.getContentAsString()).path("rewrittenText").asText()).isEqualTo("Please register for the exam in the exam module.");
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C6_rewrite_keeps_the_stored_faq_unchanged_PRVerify() throws Exception {
++        Faq stored = faqRepository.save(FaqFactory.generateFaq(course, FaqState.ACCEPTED, "Where do I register?", "At the exam office."));
++        stubProvider("Register in the exam module.");
++        assertThat(rewrite(course.getId(), "Where do I register?").getStatus()).isEqualTo(200);
++        var reloaded = faqRepository.findById(stored.getId()).orElseThrow();
++        assertThat(reloaded.getQuestionTitle()).isEqualTo("Where do I register?");
++        assertThat(reloaded.getQuestionAnswer()).isEqualTo("At the exam office.");
++        assertThat(reloaded.getFaqState()).isEqualTo(FaqState.ACCEPTED);
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C7_repeated_rewrites_do_not_duplicate_or_modify_faqs_PRVerify() throws Exception {
++        faqRepository.save(FaqFactory.generateFaq(course, FaqState.ACCEPTED, "Where do I register?", "At the exam office."));
++        long before = faqRepository.countByCourseId(course.getId());
++        stubProvider("Register in the exam module.");
++        assertThat(rewrite(course.getId(), "Where do I register?").getStatus()).isEqualTo(200);
++        assertThat(rewrite(course.getId(), "Where do I register?").getStatus()).isEqualTo(200);
++        assertThat(faqRepository.countByCourseId(course.getId())).isEqualTo(before);
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C8_stored_faqs_read_back_unchanged_after_a_rewrite_PRVerify() throws Exception {
++        faqRepository.save(FaqFactory.generateFaq(course, FaqState.ACCEPTED, "Where do I register?", "At the exam office."));
++        stubProvider("Register in the exam module.");
++        assertThat(rewrite(course.getId(), "How do I find the exam room?").getStatus()).isEqualTo(200);
++
++        var listResponse = mockMvc.perform(MockMvcRequestBuilders.get("/api/communication/courses/" + course.getId() + "/faqs").with(csrf())).andReturn().getResponse();
++        assertThat(listResponse.getStatus()).isEqualTo(200);
++        var faqs = mapper.readTree(listResponse.getContentAsString());
++        assertThat(faqs.size()).isEqualTo(1);
++        assertThat(faqs.path(0).path("questionTitle").asText()).isEqualTo("Where do I register?");
++        assertThat(faqs.path(0).path("questionAnswer").asText()).isEqualTo("At the exam office.");
++        assertThat(faqs.path(0).path("faqState").asText()).isEqualTo("ACCEPTED");
++        assertThat(listResponse.getContentAsString()).doesNotContain("Register in the exam module.");
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C9_provider_failures_surface_as_server_errors_and_keep_faqs_PRVerify() throws Exception {
++        Faq stored = faqRepository.save(FaqFactory.generateFaq(course, FaqState.ACCEPTED, "Where do I register?", "At the exam office."));
++        when(azureOpenAiChatModel.call(any(Prompt.class))).thenThrow(new IllegalStateException("provider down"));
++        var response = rewrite(course.getId(), "Where do I register?");
++        assertThat(response.getStatus()).isBetween(500, 599);
++        var reloaded = faqRepository.findById(stored.getId()).orElseThrow();
++        assertThat(reloaded.getQuestionAnswer()).isEqualTo("At the exam office.");
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C10_blank_provider_output_is_not_returned_as_success_PRVerify() throws Exception {
++        faqRepository.save(FaqFactory.generateFaq(course, FaqState.ACCEPTED, "Where do I register?", "At the exam office."));
++        stubProvider("   ");
++        var response = rewrite(course.getId(), "Where do I register?");
++        assertThat(response.getStatus()).isBetween(500, 599);
++    }
++
++    @Test
++    @WithMockUser(username = PREFIX + "tutor1", roles = "TA")
++    void test_C11_blank_request_text_is_rejected_before_calling_the_provider_PRVerify() throws Exception {
++        var response = rewrite(course.getId(), "   ");
++        assertThat(response.getStatus()).isEqualTo(400);
++        verify(azureOpenAiChatModel, never()).call(any(Prompt.class));
++    }
++
++    private MockHttpServletResponse rewrite(long courseId, String faqText) throws Exception {
++        var payload = mapper.createObjectNode().put("faqText", faqText);
++        return mockMvc.perform(MockMvcRequestBuilders.post(REWRITE_PATH.formatted(courseId)).contentType(MediaType.APPLICATION_JSON).content(payload.toString()).with(csrf()))
++                .andReturn().getResponse();
++    }
++
++    private void stubProvider(String text) {
++        when(azureOpenAiChatModel.call(any(Prompt.class))).thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage(text)))));
++    }
++}

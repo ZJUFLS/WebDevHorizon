@@ -1,0 +1,891 @@
+diff --git a/internal/models/postgres_bool_args_test.go b/internal/models/postgres_bool_args_test.go
+index 57b717b16712a15885f45fb7b4f9cc085abf84f4..4e8be2596e1f70079d50040a7432c346246ae5e2 100644
+--- a/internal/models/postgres_bool_args_test.go
++++ b/internal/models/postgres_bool_args_test.go
+@@ -317,6 +317,7 @@ func TestBackupUpsertSettingsUsesIntegerBooleanArgs(t *testing.T) {
+ 			keep_monthly INTEGER NOT NULL DEFAULT 12,
+ 			include_categories INTEGER NOT NULL DEFAULT 1,
+ 			include_tags INTEGER NOT NULL DEFAULT 1,
++			include_save_paths INTEGER NOT NULL DEFAULT 1,
+ 			custom_path TEXT
+ 		)
+ 	`)
+@@ -347,13 +348,13 @@ func TestBackupUpsertSettingsUsesIntegerBooleanArgs(t *testing.T) {
+ 		KeepMonthly:       3,
+ 		IncludeCategories: true,
+ 		IncludeTags:       false,
+ 	}
+ 
+ 	err := store.UpsertSettings(context.Background(), settings)
+ 	require.NoError(t, err)
+-	require.Len(t, insertArgs, 13)
++	require.Len(t, insertArgs, 14)
+ 
+-	boolIndexes := []int{1, 2, 3, 4, 5, 10, 11}
++	boolIndexes := []int{1, 2, 3, 4, 5, 10, 11, 12}
+ 	for _, idx := range boolIndexes {
+ 		_, ok := insertArgs[idx].(int)
+ 		require.Truef(t, ok, "expected int arg at index %d, got %T", idx, insertArgs[idx])
+diff --git a/internal/backups/savepath_prverify_test.go b/internal/backups/savepath_prverify_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/backups/savepath_prverify_test.go
+@@ -0,0 +1,232 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package backups
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++
++	qbt "github.com/autobrr/go-qbittorrent"
++	"github.com/stretchr/testify/require"
++
++	"github.com/autobrr/qui/internal/models"
++	"github.com/autobrr/qui/internal/qbittorrent"
++)
++
++type prVerifyTorrentWriter struct {
++	stubBackupSyncManager
++	addOptions []map[string]string
++}
++
++func (w *prVerifyTorrentWriter) AddTorrent(_ context.Context, _ int, _ []byte, options map[string]string) (*qbt.TorrentAddResponse, error) {
++	captured := make(map[string]string, len(options))
++	for key, value := range options {
++		captured[key] = value
++	}
++	w.addOptions = append(w.addOptions, captured)
++	return nil, nil
++}
++
++func (w *prVerifyTorrentWriter) SetCategory(context.Context, int, []string, string) error {
++	return nil
++}
++
++func (w *prVerifyTorrentWriter) SetTags(context.Context, int, []string, string) error {
++	return nil
++}
++
++func (w *prVerifyTorrentWriter) ResumeWhenComplete(int, []string, qbittorrent.ResumeWhenCompleteOptions) {
++}
++
++func (w *prVerifyTorrentWriter) BulkAction(context.Context, int, []string, string) error {
++	return nil
++}
++
++func prVerifyBackupItem(t *testing.T, torrentPath, categoryPath string, includeSavePaths ...bool) map[string]any {
++	t.Helper()
++
++	db := setupTestBackupDB(t)
++	ctx := context.Background()
++	instanceID := insertTestInstance(t, db, fmt.Sprintf("savepath-prverify-%d", time.Now().UnixNano()))
++	store := models.NewBackupStore(db)
++
++	settings := models.DefaultBackupSettings(instanceID)
++	settings.Enabled = true
++	settings.HourlyEnabled = true
++	settings.KeepHourly = 1
++	include := true
++	if len(includeSavePaths) > 0 { include = includeSavePaths[0] }
++	payload, err := json.Marshal(map[string]any{"includeSavePaths": include})
++	require.NoError(t, err)
++	require.NoError(t, json.Unmarshal(payload, settings))
++	require.NoError(t, store.UpsertSettings(ctx, settings))
++
++	syncManager := &stubBackupSyncManager{
++		torrents: []qbt.Torrent{{
++			Hash:      "prverify-hash",
++			Name:      "PR Verify Torrent",
++			Category:  "movies",
++			SavePath:  torrentPath,
++			TotalSize: 100,
++		}},
++		categories: map[string]qbt.Category{
++			"movies": {Name: "movies", SavePath: categoryPath},
++		},
++		exportData:  []byte("torrent-bytes"),
++		exportName:  "PR Verify Torrent",
++		exportTrack: "tracker.example",
++	}
++
++	service := NewService(store, syncManager, nil, Config{WorkerCount: 1, DataDir: t.TempDir()}, nil)
++	service.now = func() time.Time { return time.Unix(0, 0).UTC() }
++
++	result, err := service.executeBackup(ctx, job{
++		runID:     1,
++		instanceID: instanceID,
++		kind:      models.BackupRunKindManual,
++	})
++	require.NoError(t, err)
++	require.Len(t, result.items, 1)
++
++	encoded, err := json.Marshal(result.items[0])
++	require.NoError(t, err)
++
++	var item map[string]any
++	require.NoError(t, json.Unmarshal(encoded, &item))
++	return item
++}
++
++func TestBackupSavePathClaims_PRVerify(t *testing.T) {
++	t.Run("test_C1_default_toggle_and_selective_capture_PRVerify", func(t *testing.T) {
++		defaults := models.DefaultBackupSettings(1)
++		encodedDefaults, err := json.Marshal(defaults)
++		require.NoError(t, err)
++
++		var visibleSettings map[string]any
++		require.NoError(t, json.Unmarshal(encodedDefaults, &visibleSettings))
++		require.Equal(t, true, visibleSettings["includeSavePaths"], "the Include save paths setting must be enabled by default")
++
++		divergent := prVerifyBackupItem(t, "/data/cross-seed/Show--abc12345", "/data/movies")
++		require.Equal(t, "/data/cross-seed/Show--abc12345", divergent["savePath"], "a path that cannot be reproduced by the category must be recorded")
++
++		categoryManaged := prVerifyBackupItem(t, "/data/movies", "/data/movies")
++		_, recorded := categoryManaged["savePath"]
++		require.False(t, recorded, "an ordinary category-managed torrent must not record a redundant path")
++		disabled := prVerifyBackupItem(t, "/data/custom", "/data/movies", false)
++		_, recorded = disabled["savePath"]
++		require.False(t, recorded, "disabled save-path capture must not record a path")
++	})
++
++	t.Run("test_C2_restore_pins_paths_and_warns_aggregate_PRVerify", func(t *testing.T) {
++		dataDir := t.TempDir()
++		manifests := make([]ManifestItem, 0, 2)
++
++		for index, path := range []string{
++			"/data/cross-seed/Show--abc12345",
++			"D:\\cross-seed\\Movie--def67890",
++		} {
++			blobRelative := filepath.ToSlash(filepath.Join("backups", "torrents", fmt.Sprintf("blob-%d.torrent", index)))
++			blobAbsolute := filepath.Join(dataDir, filepath.FromSlash(blobRelative))
++			require.NoError(t, os.MkdirAll(filepath.Dir(blobAbsolute), 0o755))
++			require.NoError(t, os.WriteFile(blobAbsolute, []byte("torrent-bytes"), 0o600))
++
++			payload, err := json.Marshal(map[string]any{
++				"hash":        fmt.Sprintf("hash-%d", index),
++				"name":        fmt.Sprintf("Pinned Torrent %d", index),
++				"torrentBlob": blobRelative,
++				"savePath":    path,
++			})
++			require.NoError(t, err)
++
++			var manifest ManifestItem
++			require.NoError(t, json.Unmarshal(payload, &manifest))
++			manifests = append(manifests, manifest)
++		}
++
++		writer := &prVerifyTorrentWriter{}
++		service := NewService(nil, writer, nil, Config{WorkerCount: 1, DataDir: dataDir}, nil)
++		plan := &RestorePlan{
++			Mode:       RestoreModeIncremental,
++			InstanceID: 1,
++			Torrents: TorrentPlan{Add: []TorrentSpec{
++				{Manifest: manifests[0]},
++				{Manifest: manifests[1]},
++			}},
++		}
++
++		applied := RestoreApplied{}
++		var restoreErrors []RestoreError
++		warnings, err := service.applyTorrentPlan(context.Background(), plan, &applied, &restoreErrors, nil, RestoreOptions{SkipHashCheck: true})
++		require.NoError(t, err)
++		require.Empty(t, restoreErrors)
++		require.Len(t, writer.addOptions, 2)
++
++		require.Equal(t, "false", writer.addOptions[0]["autoTMM"])
++		require.Equal(t, "/data/cross-seed/Show--abc12345", writer.addOptions[0]["savepath"])
++		require.Equal(t, "false", writer.addOptions[1]["autoTMM"])
++		require.Equal(t, "D:\\cross-seed\\Movie--def67890", writer.addOptions[1]["savepath"])
++		require.Len(t, warnings, 1, "saved-path placement must produce one aggregate warning")
++		require.Regexp(t, regexp.MustCompile(`(?i)\b(2|two)\b.*torrent|torrent.*\b(2|two)\b`), warnings[0])
++		require.Contains(t, strings.ToLower(warnings[0]), "path")
++	})
++
++	t.Run("test_C3_existing_torrent_save_path_diff_is_informational_PRVerify", func(t *testing.T) {
++		var snapshotTorrent SnapshotTorrent
++		require.NoError(t, json.Unmarshal([]byte(`{
++			"hash":"moved",
++			"name":"Moved",
++			"blobPath":"backups/torrents/moved.torrent",
++			"savePath":"/data/snapshot/Show--abc12345"
++		}`), &snapshotTorrent))
++
++		var liveTorrent LiveTorrent
++		require.NoError(t, json.Unmarshal([]byte(`{
++			"hash":"moved",
++			"name":"Moved",
++			"savePath":"/data/live/Show"
++		}`), &liveTorrent))
++
++		snapshot := &SnapshotState{
++			RunID:      1,
++			InstanceID: 2,
++			Categories: map[string]models.CategorySnapshot{},
++			Tags:       map[string]struct{}{},
++			Torrents:   map[string]SnapshotTorrent{"moved": snapshotTorrent},
++		}
++		live := &LiveState{
++			InstanceID: 2,
++			Categories: map[string]LiveCategory{},
++			Tags:       map[string]struct{}{},
++			Torrents:   map[string]LiveTorrent{"moved": liveTorrent},
++		}
++
++		plan, err := buildRestorePlan(snapshot, live, RestoreModeOverwrite)
++		require.NoError(t, err)
++		require.Empty(t, plan.Torrents.Add)
++
++		var visibleDifference *DiffChange
++		for _, update := range plan.Torrents.Update {
++			if update.Hash != "moved" {
++				continue
++			}
++			for index := range update.Changes {
++				if update.Changes[index].Field == "savePath" || update.Changes[index].Field == "save_path" {
++					visibleDifference = &update.Changes[index]
++				}
++			}
++		}
++
++		require.NotNil(t, visibleDifference, "the restore plan must surface the divergent save path")
++		require.False(t, visibleDifference.Supported, "the save-path difference must never be applied automatically")
++		require.Equal(t, "/data/live/Show", visibleDifference.Current)
++		require.Equal(t, "/data/snapshot/Show--abc12345", visibleDifference.Desired)
++	})
++}
+
+diff --git a/web/src/pages/InstanceBackups.prverify.test.tsx b/web/src/pages/InstanceBackups.prverify.test.tsx
+new file mode 100644
+index 00000000..10d1d58c
+--- /dev/null
++++ b/web/src/pages/InstanceBackups.prverify.test.tsx
+@@ -0,0 +1,174 @@
++/*
++ * Copyright (c) 2025-2026, s0up and the autobrr contributors.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
++import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
++import type { ReactNode } from "react"
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
++
++const fixtures = vi.hoisted(() => ({
++  settings: {
++    instanceId: 1,
++    enabled: false,
++    hourlyEnabled: false,
++    dailyEnabled: false,
++    weeklyEnabled: false,
++    monthlyEnabled: false,
++    keepHourly: 1,
++    keepDaily: 1,
++    keepWeekly: 1,
++    keepMonthly: 1,
++    includeCategories: true,
++    includeTags: true,
++    includeSavePaths: true,
++  },
++  updateSettings: vi.fn(async (settings: Record<string, unknown>) => settings),
++  capabilities: {
++    supportsTorrentCreation: true,
++    supportsTorrentExport: true,
++    supportsSetTags: true,
++    supportsSetComment: true,
++    supportsTrackerHealth: true,
++    supportsTrackerEditing: true,
++    supportsRenameTorrent: true,
++    supportsRenameFile: true,
++    supportsRenameFolder: true,
++    supportsFilePriority: true,
++    supportsSubcategories: true,
++    subcategoriesAlwaysEnabled: false,
++    supportsTorrentTmpPath: true,
++    supportsPathAutocomplete: true,
++    supportsFreeSpacePathSource: true,
++    supportsSetRSSFeedURL: true,
++    supportsShareLimitsAction: true,
++    webAPIVersion: "2.11.4",
++  },
++  getInstanceCapabilities: vi.fn(),
++}))
++
++fixtures.getInstanceCapabilities.mockImplementation(async () => fixtures.capabilities)
++
++vi.mock("react-i18next", () => ({
++  useTranslation: () => ({
++    t: (key: string) => ({
++      "backups.settings.includeSavePaths": "Include save paths",
++      "backups.settings.includeSavePathsDescription": "Store individual torrent save paths when category placement cannot reproduce them",
++      "backups.settings.includeCategories": "Include categories",
++      "backups.settings.actions.saveChanges": "Save changes",
++    } as Record<string, string>)[key] ?? key,
++  }),
++}))
++
++vi.mock("@tanstack/react-router", () => ({
++  Link: ({ children }: { children: ReactNode }) => <a href="#fixture">{children}</a>,
++}))
++
++vi.mock("sonner", () => ({
++  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
++}))
++
++vi.mock("@/hooks/useInstances", () => ({
++  useInstances: () => ({
++    instances: [{ id: 1, name: "Fixture instance", host: "http://qbittorrent.fixture", connected: true }],
++  }),
++}))
++
++vi.mock("@/hooks/usePersistedInstanceSelection", () => ({
++  usePersistedInstanceSelection: () => [1, vi.fn()] as const,
++}))
++
++vi.mock("@/hooks/useInstanceCapabilities", () => ({
++  useInstanceCapabilities: () => ({ data: fixtures.capabilities, isLoading: false }),
++}))
++
++vi.mock("@/hooks/useDateTimeFormatters", () => ({
++  useDateTimeFormatters: () => ({ formatDate: (value: unknown) => String(value) }),
++}))
++
++vi.mock("@/hooks/useInstanceBackups", () => {
++  const idleMutation = () => ({ isPending: false, mutateAsync: vi.fn(), reset: vi.fn() })
++
++  return {
++    useBackupManifest: () => ({ data: undefined, isLoading: false }),
++    useBackupRuns: () => ({ data: { runs: [], hasMore: false }, isLoading: false }),
++    useBackupSettings: () => ({ data: fixtures.settings, isLoading: false }),
++    useDeleteAllBackupRuns: idleMutation,
++    useDeleteBackupRun: idleMutation,
++    useExecuteRestore: idleMutation,
++    useImportBackupManifest: idleMutation,
++    usePreviewRestore: idleMutation,
++    useTriggerBackup: idleMutation,
++    useUpdateBackupSettings: () => ({ isPending: false, mutateAsync: fixtures.updateSettings }),
++  }
++})
++
++vi.mock("@/lib/api", () => ({
++  api: {
++    getInstanceCapabilities: fixtures.getInstanceCapabilities,
++    updateBackupSettings: vi.fn(),
++  },
++}))
++
++import { InstanceBackups } from "@/pages/InstanceBackups"
++
++function renderSettingsPage() {
++  const client = new QueryClient({
++    defaultOptions: { queries: { retry: false } },
++  })
++
++  return render(
++    <QueryClientProvider client={client}>
++      <InstanceBackups />
++    </QueryClientProvider>,
++  )
++}
++
++function toggleForLabel(label: string) {
++  const labelElement = screen.getByText(label)
++  const settingCard = labelElement.parentElement?.parentElement
++  expect(settingCard).not.toBeNull()
++  return within(settingCard as HTMLElement).getByRole("switch")
++}
++
++describe("Instance backup settings production component", () => {
++  beforeEach(() => {
++    fixtures.updateSettings.mockClear()
++    fixtures.getInstanceCapabilities.mockClear()
++  })
++
++  afterEach(() => {
++    cleanup()
++  })
++
++  it("test_C4_include_save_paths_toggle_is_visible_enabled_by_default_and_persists_user_choice_PRVerify", async () => {
++    renderSettingsPage()
++
++    await screen.findByText("Include save paths")
++    const savePathsToggle = toggleForLabel("Include save paths")
++    expect(savePathsToggle.getAttribute("data-state")).toBe("checked")
++
++    fireEvent.click(savePathsToggle)
++    await waitFor(() => expect(savePathsToggle.getAttribute("data-state")).toBe("unchecked"))
++    fireEvent.click(screen.getByRole("button", { name: "Save changes" }))
++
++    await waitFor(() => expect(fixtures.updateSettings).toHaveBeenCalledTimes(1))
++    expect(fixtures.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ includeSavePaths: false }))
++  })
++
++  it("test_P1_existing_include_categories_toggle_remains_interactive_PRVerify", async () => {
++    renderSettingsPage()
++
++    await screen.findByText("Include categories")
++    const categoriesToggle = toggleForLabel("Include categories")
++    expect(categoriesToggle.getAttribute("data-state")).toBe("checked")
++
++    fireEvent.click(categoriesToggle)
++    await waitFor(() => expect(categoriesToggle.getAttribute("data-state")).toBe("unchecked"))
++    fireEvent.click(screen.getByRole("button", { name: "Save changes" }))
++
++    await waitFor(() => expect(fixtures.updateSettings).toHaveBeenCalledTimes(1))
++    expect(fixtures.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ includeCategories: false }))
++  })
++})
+
+diff --git a/internal/api/handlers/backup_savepaths_settings_prverify_test.go b/internal/api/handlers/backup_savepaths_settings_prverify_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/api/handlers/backup_savepaths_settings_prverify_test.go
+@@ -0,0 +1,73 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package handlers
++
++import (
++    "bytes"
++    "context"
++    "encoding/json"
++    "fmt"
++    "net/http"
++    "net/http/httptest"
++    "testing"
++
++    "github.com/go-chi/chi/v5"
++    "github.com/stretchr/testify/require"
++    "github.com/autobrr/qui/internal/models"
++)
++
++func TestBackupSavePathSettingsHTTP_PRVerify(t *testing.T) {
++    t.Run("test_C5_include_save_paths_http_setting_persists_false_then_true_PRVerify", func(t *testing.T) {
++        // Reuse the base repository's migrated SQLite and real service setup.
++        // Authentication is outside this test; JSON decoding, handler mapping,
++        // service normalization, database writes and reads remain production code.
++        handler, db, _ := setupTestBackupHandler(t)
++        ctx := context.Background()
++        result, err := db.ExecContext(ctx, "INSERT INTO instances (name_id, host_id, username_id, password_encrypted) VALUES (1, 1, 1, 'pass')")
++        require.NoError(t, err)
++        instanceID, err := result.LastInsertId()
++        require.NoError(t, err)
++        router := chi.NewRouter()
++        router.Put("/api/instances/{instanceID}/backups/settings", handler.UpdateSettings)
++        router.Get("/api/instances/{instanceID}/backups/settings", handler.GetSettings)
++        endpoint := fmt.Sprintf("/api/instances/%d/backups/settings", instanceID)
++        checkValue := func(body []byte, want bool, boundary string) {
++            t.Helper()
++            var settings map[string]any
++            require.NoError(t, json.Unmarshal(body, &settings), boundary)
++            value, present := settings["includeSavePaths"]
++            require.True(t, present, "%s must expose includeSavePaths", boundary)
++            require.Equal(t, want, value, boundary)
++        }
++        // False alone would not catch a lost mapping (Go's zero value is false).
++        // Re-enable using the same database to exercise actual user persistence.
++        for _, want := range []bool{false, true} {
++            body, err := json.Marshal(map[string]any{
++                "enabled": false, "hourlyEnabled": false, "dailyEnabled": false,
++                "weeklyEnabled": false, "monthlyEnabled": false,
++                "keepHourly": 1, "keepDaily": 1, "keepWeekly": 1, "keepMonthly": 1,
++                "includeCategories": true, "includeTags": true, "includeSavePaths": want,
++            })
++            require.NoError(t, err)
++            request := httptest.NewRequest(http.MethodPut, endpoint, bytes.NewReader(body))
++            request.Header.Set("Content-Type", "application/json")
++            response := httptest.NewRecorder()
++            router.ServeHTTP(response, request)
++            require.Equal(t, http.StatusOK, response.Code, response.Body.String())
++            checkValue(response.Body.Bytes(), want, "PUT response")
++
++            // A separate store read rules out a handler that merely echoes input.
++            stored, err := models.NewBackupStore(db).GetSettings(ctx, int(instanceID))
++            require.NoError(t, err)
++            storedJSON, err := json.Marshal(stored)
++            require.NoError(t, err)
++            checkValue(storedJSON, want, "persisted store value")
++
++            fetched := httptest.NewRecorder()
++            router.ServeHTTP(fetched, httptest.NewRequest(http.MethodGet, endpoint, nil))
++            require.Equal(t, http.StatusOK, fetched.Code, fetched.Body.String())
++            checkValue(fetched.Body.Bytes(), want, "subsequent GET response")
++        }
++    })
++}
+diff --git a/internal/backups/savepath_edges_prverify_test.go b/internal/backups/savepath_edges_prverify_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/backups/savepath_edges_prverify_test.go
+@@ -0,0 +1,324 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package backups
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	qbt "github.com/autobrr/go-qbittorrent"
++	"github.com/stretchr/testify/require"
++
++	"github.com/autobrr/qui/internal/models"
++	"github.com/autobrr/qui/internal/qbittorrent"
++)
++
++type edgeVerifyWriter struct {
++	stubBackupSyncManager
++	addOptions []map[string]string
++	categories []string
++}
++
++func (w *edgeVerifyWriter) AddTorrent(_ context.Context, _ int, _ []byte, options map[string]string) (*qbt.TorrentAddResponse, error) {
++	captured := make(map[string]string, len(options))
++	for key, value := range options {
++		captured[key] = value
++	}
++	w.addOptions = append(w.addOptions, captured)
++	return nil, nil
++}
++
++func (w *edgeVerifyWriter) SetCategory(_ context.Context, _ int, hashes []string, category string) error {
++	w.categories = append(w.categories, category+":"+strings.Join(hashes, ","))
++	return nil
++}
++
++func (w *edgeVerifyWriter) SetTags(context.Context, int, []string, string) error { return nil }
++
++func (w *edgeVerifyWriter) ResumeWhenComplete(int, []string, qbittorrent.ResumeWhenCompleteOptions) {
++}
++
++func (w *edgeVerifyWriter) BulkAction(context.Context, int, []string, string) error { return nil }
++
++func edgeCaptureItems(t *testing.T, includeCategories bool, torrents []qbt.Torrent, categories map[string]qbt.Category) map[string]map[string]any {
++	t.Helper()
++
++	db := setupTestBackupDB(t)
++	ctx := context.Background()
++	instanceID := insertTestInstance(t, db, fmt.Sprintf("savepath-edges-%d", time.Now().UnixNano()))
++	store := models.NewBackupStore(db)
++
++	settings := models.DefaultBackupSettings(instanceID)
++	settings.Enabled = true
++	settings.HourlyEnabled = true
++	settings.KeepHourly = 1
++	payload, err := json.Marshal(map[string]any{
++		"includeSavePaths":  true,
++		"includeCategories": includeCategories,
++	})
++	require.NoError(t, err)
++	require.NoError(t, json.Unmarshal(payload, settings))
++	require.NoError(t, store.UpsertSettings(ctx, settings))
++
++	service := NewService(store, &stubBackupSyncManager{
++		torrents:    torrents,
++		categories:  categories,
++		exportData:  []byte("torrent-bytes"),
++		exportName:  "Edge Torrent",
++		exportTrack: "tracker.example",
++	}, nil, Config{WorkerCount: 1, DataDir: t.TempDir()}, nil)
++	service.now = func() time.Time { return time.Unix(0, 0).UTC() }
++
++	result, err := service.executeBackup(ctx, job{
++		runID:      1,
++		instanceID: instanceID,
++		kind:       models.BackupRunKindManual,
++	})
++	require.NoError(t, err)
++
++	items := make(map[string]map[string]any, len(result.items))
++	for _, item := range result.items {
++		encoded, err := json.Marshal(item)
++		require.NoError(t, err)
++		var decoded map[string]any
++		require.NoError(t, json.Unmarshal(encoded, &decoded))
++		hash, _ := decoded["torrentHash"].(string)
++		if hash == "" {
++			hash, _ = decoded["hash"].(string)
++		}
++		items[hash] = decoded
++	}
++	return items
++}
++
++func edgeRequirePath(t *testing.T, items map[string]map[string]any, hash, want string) {
++	t.Helper()
++	item, ok := items[hash]
++	require.Truef(t, ok, "backup item %s missing", hash)
++	require.Equalf(t, want, item["savePath"], "backup item %s savePath", hash)
++}
++
++func edgeRequireNoPath(t *testing.T, items map[string]map[string]any, hash string) {
++	t.Helper()
++	item, ok := items[hash]
++	require.Truef(t, ok, "backup item %s missing", hash)
++	_, recorded := item["savePath"]
++	require.Falsef(t, recorded, "backup item %s must not record a save path, got %#v", hash, item["savePath"])
++}
++
++func edgeStates(t *testing.T, snapshotJSON, liveJSON string) (*SnapshotState, *LiveState) {
++	t.Helper()
++	var snapshot SnapshotState
++	var live LiveState
++	require.NoError(t, json.Unmarshal([]byte(snapshotJSON), &snapshot))
++	require.NoError(t, json.Unmarshal([]byte(liveJSON), &live))
++	return &snapshot, &live
++}
++
++func edgeSavePathChange(t *testing.T, plan *RestorePlan, hash string) *DiffChange {
++	t.Helper()
++	for _, update := range plan.Torrents.Update {
++		if update.Hash != hash {
++			continue
++		}
++		for index := range update.Changes {
++			change := &update.Changes[index]
++			if change.Field == "savePath" || change.Field == "save_path" {
++				return change
++			}
++		}
++	}
++	return nil
++}
++
++func TestBackupSavePathEdges_PRVerify(t *testing.T) {
++	t.Run("test_C6_opaque_path_capture_ignores_cleaning_and_auto_tmm_PRVerify", func(t *testing.T) {
++		categories := map[string]qbt.Category{
++			"movies": {Name: "movies", SavePath: "/data/movies"},
++			"win":    {Name: "win", SavePath: "D:/cross-seed/Movie"},
++			"case":   {Name: "case", SavePath: `D:\Movies`},
++			"empty":  {Name: "empty", SavePath: ""},
++		}
++		items := edgeCaptureItems(t, true, []qbt.Torrent{
++			{Hash: "dotdot", Name: "Dotdot", Category: "movies", SavePath: "/data/movies/../custom", TotalSize: 1},
++			{Hash: "slashes", Name: "Slashes", Category: "win", SavePath: `D:\cross-seed\Movie`, TotalSize: 1},
++			{Hash: "casefold", Name: "Case", Category: "case", SavePath: `d:\movies`, AutoManaged: true, TotalSize: 1},
++			{Hash: "manual", Name: "Manual", Category: "movies", SavePath: "/data/movies", AutoManaged: false, TotalSize: 1},
++			{Hash: "blank", Name: "Blank", Category: "movies", SavePath: " \t ", TotalSize: 1},
++			{Hash: "trail", Name: "Trail", Category: "movies", SavePath: "/data/movies/", TotalSize: 1},
++			{Hash: "emptypath", Name: "Empty category path", Category: "empty", SavePath: "  /data/loose  ", TotalSize: 1},
++		}, categories)
++
++		edgeRequirePath(t, items, "dotdot", "/data/movies/../custom")
++		edgeRequirePath(t, items, "slashes", `D:\cross-seed\Movie`)
++		edgeRequirePath(t, items, "casefold", `d:\movies`)
++		edgeRequireNoPath(t, items, "manual")
++		edgeRequireNoPath(t, items, "blank")
++		edgeRequireNoPath(t, items, "trail")
++		edgeRequirePath(t, items, "emptypath", "/data/loose")
++
++		withoutCategories := edgeCaptureItems(t, false, []qbt.Torrent{
++			{Hash: "catsoff", Name: "Categories off", Category: "movies", SavePath: "/data/movies", AutoManaged: true, TotalSize: 1},
++		}, categories)
++		edgeRequirePath(t, withoutCategories, "catsoff", "/data/movies")
++	})
++
++	t.Run("test_C7_every_mode_reports_save_path_and_restore_does_not_apply_it_PRVerify", func(t *testing.T) {
++		snapshot, live := edgeStates(t, `{
++			"runId": 1,
++			"instanceId": 2,
++			"categories": {},
++			"tags": {},
++			"torrents": {
++				"moved": {"hash":"moved","name":"Moved","savePath":"  /data/snapshot/Show  ","category":"shows"},
++				"slashmatch": {"hash":"slashmatch","name":"Slash","savePath":"/data/live/","category":"shows"},
++				"blank": {"hash":"blank","name":"Blank","savePath":"   ","category":"shows"},
++				"catpath": {"hash":"catpath","name":"Both","savePath":"/data/custom","category":"shows"}
++			}
++		}`, `{
++			"instanceId": 2,
++			"categories": {},
++			"tags": {},
++			"torrents": {
++				"moved": {"hash":"moved","name":"Moved","savePath":"  /data/live/Show  ","category":"shows"},
++				"slashmatch": {"hash":"slashmatch","name":"Slash","savePath":"/data/live","category":"shows"},
++				"blank": {"hash":"blank","name":"Blank","savePath":"/data/live","category":"shows"},
++				"catpath": {"hash":"catpath","name":"Both","savePath":"/data/live","category":"tv"}
++			}
++		}`)
++
++		incremental, err := buildRestorePlan(snapshot, live, RestoreModeIncremental)
++		require.NoError(t, err)
++		require.Empty(t, incremental.Torrents.Add)
++
++		moved := edgeSavePathChange(t, incremental, "moved")
++		require.NotNil(t, moved, "incremental restore must surface the divergent save path")
++		require.False(t, moved.Supported)
++		require.Equal(t, "/data/live/Show", moved.Current)
++		require.Equal(t, "/data/snapshot/Show", moved.Desired)
++		require.Nil(t, edgeSavePathChange(t, incremental, "slashmatch"))
++		require.Nil(t, edgeSavePathChange(t, incremental, "blank"))
++		for _, update := range incremental.Torrents.Update {
++			require.NotContains(t, []string{"slashmatch", "blank"}, update.Hash)
++			if update.Hash == "catpath" {
++				require.Len(t, update.Changes, 1)
++				require.Equal(t, "savePath", update.Changes[0].Field)
++				require.False(t, update.Changes[0].Supported)
++			}
++		}
++
++		overwrite, err := buildRestorePlan(snapshot, live, RestoreModeOverwrite)
++		require.NoError(t, err)
++		overwriteChange := edgeSavePathChange(t, overwrite, "catpath")
++		require.NotNil(t, overwriteChange)
++		require.False(t, overwriteChange.Supported)
++		foundCategory := false
++		for _, update := range overwrite.Torrents.Update {
++			if update.Hash != "catpath" {
++				continue
++			}
++			for _, change := range update.Changes {
++				if change.Field == "category" {
++					foundCategory = true
++					require.True(t, change.Supported)
++				}
++			}
++		}
++		require.True(t, foundCategory, "overwrite restore still reports the category change")
++
++		writer := &edgeVerifyWriter{}
++		service := NewService(nil, writer, nil, Config{WorkerCount: 1, DataDir: t.TempDir()}, nil)
++		applied := RestoreApplied{}
++		var restoreErrors []RestoreError
++		_, err = service.applyTorrentPlan(context.Background(), incremental, &applied, &restoreErrors, nil, RestoreOptions{})
++		require.NoError(t, err)
++		require.Empty(t, writer.addOptions, "an existing torrent must not be re-added to change its save path")
++		require.Empty(t, writer.categories, "incremental restore must not apply the category change")
++		require.NotContains(t, applied.Torrents.Updated, "catpath")
++
++		writer = &edgeVerifyWriter{}
++		service = NewService(nil, writer, nil, Config{WorkerCount: 1, DataDir: t.TempDir()}, nil)
++		applied = RestoreApplied{}
++		restoreErrors = nil
++		_, err = service.applyTorrentPlan(context.Background(), overwrite, &applied, &restoreErrors, nil, RestoreOptions{})
++		require.NoError(t, err)
++		require.Empty(t, writer.addOptions)
++		require.Equal(t, []string{"shows:catpath"}, writer.categories)
++		for _, options := range writer.addOptions {
++			_, hasSavePath := options["savepath"]
++			_, hasAutoTMM := options["autoTMM"]
++			require.False(t, hasSavePath)
++			require.False(t, hasAutoTMM)
++		}
++	})
++
++	t.Run("test_C8_manifest_import_round_trips_recorded_save_path_PRVerify", func(t *testing.T) {
++		db := setupTestBackupDB(t)
++		ctx := context.Background()
++		instanceID := insertTestInstance(t, db, fmt.Sprintf("savepath-import-%d", time.Now().UnixNano()))
++		store := models.NewBackupStore(db)
++		service := NewService(store, &stubBackupSyncManager{}, nil, Config{WorkerCount: 1, DataDir: t.TempDir()}, nil)
++
++		manifestData, err := json.Marshal(map[string]any{
++			"instanceId":  instanceID,
++			"kind":        "manual",
++			"generatedAt": time.Unix(0, 0).UTC(),
++			"items": []map[string]any{
++				{"hash": "kept", "name": "Kept", "savePath": "  /data/movies/../custom  "},
++				{"hash": "windows", "name": "Windows", "savePath": `D:\cross-seed\Movie`},
++				{"hash": "blank", "name": "Blank", "savePath": "  \t "},
++			},
++		})
++		require.NoError(t, err)
++
++		run, err := service.ImportManifestFromDir(ctx, instanceID, manifestData, "edge", nil)
++		require.NoError(t, err)
++
++		stored, err := store.ListItems(ctx, run.ID)
++		require.NoError(t, err)
++		storedPaths := map[string]string{}
++		for _, item := range stored {
++			if item == nil {
++				continue
++			}
++			encoded, err := json.Marshal(item)
++			require.NoError(t, err)
++			var decoded map[string]any
++			require.NoError(t, json.Unmarshal(encoded, &decoded))
++			hash, _ := decoded["torrentHash"].(string)
++			if hash == "" {
++				hash, _ = decoded["hash"].(string)
++			}
++			if path, ok := decoded["savePath"].(string); ok {
++				storedPaths[hash] = path
++			}
++		}
++		require.Equal(t, "/data/movies/../custom", storedPaths["kept"])
++		require.Equal(t, `D:\cross-seed\Movie`, storedPaths["windows"])
++		_, blankStored := storedPaths["blank"]
++		require.False(t, blankStored)
++
++		loaded, err := service.LoadManifest(ctx, run.ID)
++		require.NoError(t, err)
++		loadedPaths := map[string]string{}
++		for _, item := range loaded.Items {
++			encoded, err := json.Marshal(item)
++			require.NoError(t, err)
++			var decoded map[string]any
++			require.NoError(t, json.Unmarshal(encoded, &decoded))
++			hash, _ := decoded["hash"].(string)
++			if path, ok := decoded["savePath"].(string); ok {
++				loadedPaths[hash] = path
++			}
++		}
++		require.Equal(t, "/data/movies/../custom", loadedPaths["kept"])
++		require.Equal(t, `D:\cross-seed\Movie`, loadedPaths["windows"])
++		_, blankLoaded := loadedPaths["blank"]
++		require.False(t, blankLoaded)
++	})
++}
+diff --git a/internal/models/backups_retention_query_prverify_test.go b/internal/models/backups_retention_query_prverify_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/models/backups_retention_query_prverify_test.go
+@@ -0,0 +1,32 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package models
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestDeleteRunsOlderThanQuery_PostgresUsesOffsetOnly_PRVerify(t *testing.T) {
++	t.Parallel()
++
++	query := deleteRunsOlderThanQuery("postgres")
++
++	if !strings.Contains(query, "OFFSET ?") {
++		t.Fatalf("expected postgres query to contain OFFSET clause, got:\n%s", query)
++	}
++	if strings.Contains(query, "LIMIT -1 OFFSET ?") {
++		t.Fatalf("expected postgres query to avoid sqlite LIMIT -1 syntax, got:\n%s", query)
++	}
++}
++
++func TestDeleteRunsOlderThanQuery_SQLiteUsesLimitMinusOne_PRVerify(t *testing.T) {
++	t.Parallel()
++
++	query := deleteRunsOlderThanQuery("sqlite")
++
++	if !strings.Contains(query, "LIMIT -1 OFFSET ?") {
++		t.Fatalf("expected sqlite query to include LIMIT -1 OFFSET syntax, got:\n%s", query)
++	}
++}

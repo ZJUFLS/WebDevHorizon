@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_keeps_remaining_history_entries_when_one_entry_fails_PRVerify",
+    "test_C2_exposes_warning_message_and_expandable_metadata_for_problem_entry_PRVerify",
+    "test_C3_renders_problem_warning_and_expandable_metadata_PRVerify",
+    "test_C4_problem_entry_details_keep_impersonator_PRVerify",
+    "test_C5_problem_entry_actor_is_resolved_like_a_normal_entry_PRVerify",
+    "test_C6_unreadable_rescheduled_from_entry_is_shown_as_problem_entry_PRVerify",
+    "test_C7_summary_counts_entries_that_could_not_be_loaded_PRVerify",
+    "test_C8_api_response_reports_problem_entries_without_partial_details_PRVerify"
+  ],
+  "instance_id": "t-90614099732af33efd25",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "test_P2P_returns_empty_history_when_no_audit_logs_exist_PRVerify",
+    "should include rescheduled from log when booking was created from reschedule_PRVerify",
+    "should enrich impersonatedBy when user exists_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/features/booking-audit/lib/service/__tests__/BookingAuditViewerService.test.ts",
+    "packages/features/booking-audit/lib/service/BookingAuditViewerService.resilience.spec.ts",
+    "packages/features/booking-audit/client/components/BookingHistory.resilience.test.tsx"
+  ]
+}

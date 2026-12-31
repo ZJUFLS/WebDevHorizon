@@ -1,0 +1,1170 @@
+diff --git a/tests/admin/test_email_search.py b/tests/admin/test_email_search.py
+index 93903ba..450bfac 100644
+--- a/tests/admin/test_email_search.py
++++ b/tests/admin/test_email_search.py
+@@ -103,8 +103,8 @@ def test_email_search_user_by_id(flask_client):
+     assert test_user.email.encode() in r.data
+ 
+ 
+-def test_email_search_user_by_regex(flask_client):
+-    """Test searching for users by regex pattern."""
++def test_email_search_no_regex_fallback(flask_client):
++    """Test that email search does NOT perform regex search, only exact matches."""
+     login_admin(flask_client)
+ 
+     # Create test users with similar emails
+@@ -113,12 +113,17 @@ def test_email_search_user_by_regex(flask_client):
+     create_new_user(email=f"regextest_{unique_id}_002@example.com")
+     Session.commit()
+ 
++    # Regex pattern should NOT match in email search (exact match only)
+     r = flask_client.get(
+         url_for("admin.email_search.index"),
+-        query_string={"query": "regextest_.*@example.com", "search_type": "email"},
++        query_string={
++            "query": f"regextest_{unique_id}_.*@example.com",
++            "search_type": "email",
++        },
+     )
+     assert r.status_code == 200
+-    assert b"Regex Match" in r.data
++    # Should show no results since email search only does exact matches
++    assert b"No results found" in r.data
+ 
+ 
+ def test_email_search_mailbox(flask_client):
+@@ -648,3 +653,167 @@ def test_email_search_shows_domain_alias_counts(flask_client):
+     # Should show the aliases column in the custom domains table
+     assert b"Aliases" in r.data
+     assert b"Deleted" in r.data
++
++
++# ============================================================================
++# Regex Search Tests
++# ============================================================================
++
++
++def test_regex_search_does_not_search_aliases(flask_client):
++    """Test that regex search does NOT search aliases."""
++    login_admin(flask_client)
++
++    # Create test aliases with similar patterns
++    test_user = create_new_user()
++    unique_id = random_token(8)
++    Alias.create(
++        user_id=test_user.id,
++        email=f"regextest_{unique_id}_001@sl.lan",
++        mailbox_id=test_user.default_mailbox_id,
++        flush=True,
++    )
++    Alias.create(
++        user_id=test_user.id,
++        email=f"regextest_{unique_id}_002@sl.lan",
++        mailbox_id=test_user.default_mailbox_id,
++        flush=True,
++    )
++    Session.commit()
++
++    # Regex search should NOT find aliases
++    r = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": f"regextest_{unique_id}_.*@sl.lan",
++            "search_type": "regex",
++        },
++    )
++    assert r.status_code == 200
++    # Should not find aliases in regex search
++    assert b"No results found" in r.data
++
++
++def test_regex_search_users(flask_client):
++    """Test regex search for users."""
++    login_admin(flask_client)
++
++    # Create test users with similar emails
++    unique_id = random_token(8)
++    create_new_user(email=f"regexuser_{unique_id}_001@example.com")
++    create_new_user(email=f"regexuser_{unique_id}_002@example.com")
++    Session.commit()
++
++    r = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": f"regexuser_{unique_id}_.*@example.com",
++            "search_type": "regex",
++        },
++    )
++    assert r.status_code == 200
++    assert f"regexuser_{unique_id}_001@example.com".encode() in r.data
++    assert f"regexuser_{unique_id}_002@example.com".encode() in r.data
++
++
++def test_regex_search_mailboxes(flask_client):
++    """Test regex search for mailboxes."""
++    login_admin(flask_client)
++
++    # Create test mailboxes with similar emails
++    test_user = create_new_user()
++    unique_id = random_token(8)
++    Mailbox.create(
++        user_id=test_user.id,
++        email=f"regexmailbox_{unique_id}_001@example.com",
++        verified=True,
++        flush=True,
++    )
++    Mailbox.create(
++        user_id=test_user.id,
++        email=f"regexmailbox_{unique_id}_002@example.com",
++        verified=True,
++        flush=True,
++    )
++    Session.commit()
++
++    r = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": f"regexmailbox_{unique_id}_.*@example.com",
++            "search_type": "regex",
++        },
++    )
++    assert r.status_code == 200
++    assert f"regexmailbox_{unique_id}_001@example.com".encode() in r.data
++    assert f"regexmailbox_{unique_id}_002@example.com".encode() in r.data
++
++
++def test_regex_search_across_multiple_tables(flask_client):
++    """Test that regex search returns results from user and mailbox tables."""
++    login_admin(flask_client)
++
++    # Create test data across different tables
++    unique_id = random_token(8)
++
++    # Create user
++    test_user = create_new_user(email=f"alltest_{unique_id}@example.com")
++
++    # Create mailbox
++    Mailbox.create(
++        user_id=test_user.id,
++        email=f"alltest_{unique_id}_mailbox@example.com",
++        verified=True,
++        flush=True,
++    )
++    Session.commit()
++
++    r = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": f"alltest_{unique_id}.*",
++            "search_type": "regex",
++        },
++    )
++    assert r.status_code == 200
++    # Should show results from user and mailbox tables
++    assert f"alltest_{unique_id}@example.com".encode() in r.data
++    assert f"alltest_{unique_id}_mailbox@example.com".encode() in r.data
++
++
++def test_regex_search_radio_button_present(flask_client):
++    """Test that the regex radio button is present on the page."""
++    login_admin(flask_client)
++
++    r = flask_client.get(url_for("admin.email_search.index"))
++    assert r.status_code == 200
++    assert b'value="regex"' in r.data
++    assert b"Regex" in r.data
++
++
++def test_regex_search_type_preserved(flask_client):
++    """Test that regex search type is preserved in the form."""
++    login_admin(flask_client)
++
++    r = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": "test.*", "search_type": "regex"},
++    )
++    assert r.status_code == 200
++    # Check that regex option is checked (radio button)
++    assert b'value="regex" checked' in r.data
++
++
++def test_regex_search_no_results(flask_client):
++    """Test that regex search with no matches shows no results message."""
++    login_admin(flask_client)
++
++    r = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": "nonexistent_regex_pattern_.*",
++            "search_type": "regex",
++        },
++    )
++    assert r.status_code == 200
++    assert b"No results found" in r.data
+diff --git a/tests/admin/test_email_search_prverify.py b/tests/admin/test_email_search_prverify.py
+new file mode 100644
+index 0000000..0b95fe5
+--- /dev/null
++++ b/tests/admin/test_email_search_prverify.py
+@@ -0,0 +1,961 @@
++"""HTTP verification tests for the admin email search page."""
++
++import csv
++import io
++import re
++from html.parser import HTMLParser
++from urllib.parse import parse_qs, urlparse
++
++from flask import url_for
++
++from app.db import Session
++from app.models import Mailbox, PartnerUser, User, UserAuditLog
++from app.proton.proton_partner import get_proton_partner
++from tests.utils import create_new_user, random_token
++
++
++class _Node:
++    def __init__(self, tag="document", attrs=None, parent=None):
++        self.tag = tag
++        self.attrs = dict(attrs or [])
++        self.parent = parent
++        self.children = []
++
++    def text(self):
++        return " ".join(
++            part.strip()
++            for child in self.children
++            for part in ([child] if isinstance(child, str) else [child.text()])
++            if part.strip()
++        )
++
++    def descendants(self, tag=None):
++        found = []
++        for child in self.children:
++            if isinstance(child, str):
++                continue
++            if tag is None or child.tag == tag:
++                found.append(child)
++            found.extend(child.descendants(tag))
++        return found
++
++    def is_visible(self):
++        node = self
++        while node is not None:
++            if node.tag in {"script", "style", "template"}:
++                return False
++            if "hidden" in node.attrs:
++                return False
++            style = (node.attrs.get("style") or "").replace(" ", "").lower()
++            if "display:none" in style or "visibility:hidden" in style:
++                return False
++            node = node.parent
++        return True
++
++
++class _DocumentParser(HTMLParser):
++    _VOID_TAGS = {
++        "area",
++        "base",
++        "br",
++        "col",
++        "embed",
++        "hr",
++        "img",
++        "input",
++        "link",
++        "meta",
++        "param",
++        "source",
++        "track",
++        "wbr",
++    }
++
++    def __init__(self):
++        super().__init__(convert_charrefs=True)
++        self.root = _Node()
++        self.stack = [self.root]
++
++    def handle_starttag(self, tag, attrs):
++        node = _Node(tag, attrs, self.stack[-1])
++        self.stack[-1].children.append(node)
++        if tag not in self._VOID_TAGS:
++            self.stack.append(node)
++
++    def handle_startendtag(self, tag, attrs):
++        self.stack[-1].children.append(_Node(tag, attrs, self.stack[-1]))
++
++    def handle_endtag(self, tag):
++        for index in range(len(self.stack) - 1, 0, -1):
++            if self.stack[index].tag == tag:
++                del self.stack[index:]
++                return
++
++    def handle_data(self, data):
++        self.stack[-1].children.append(data)
++
++
++def _document(response):
++    parser = _DocumentParser()
++    parser.feed(response.get_data(as_text=True))
++    return parser.root
++
++
++def _normalized(text):
++    return " ".join(text.split()).strip().lower()
++
++def _visible_rows(document):
++    return [node for node in document.descendants("tr") if node.is_visible()]
++
++
++def _row_contains(document, value):
++    expected = value.lower()
++    return any(expected in _normalized(row.text()) for row in _visible_rows(document))
++
++
++def _matching_row_values(document, values):
++    row_texts = [_normalized(row.text()) for row in _visible_rows(document)]
++    return {
++        value
++        for value in values
++        if any(value.lower() in row_text for row_text in row_texts)
++    }
++
++
++def _visible_text(node):
++    if not node.is_visible():
++        return ""
++    parts = []
++    for child in node.children:
++        parts.append(child if isinstance(child, str) else _visible_text(child))
++    return " ".join(part.strip() for part in parts if part.strip())
++
++
++def _regex_choices(document):
++    """Visible, enabled search-type choices whose visible label says "Regex".
++
++    Returns (node, submitted_value) pairs. The search-type control is a group of
++    radio inputs named search_type (templates/admin/email_search.html); a select
++    with options is accepted too.
++    """
++    labels = document.descendants("label")
++    choices = []
++    for node in document.descendants("input"):
++        if node.attrs.get("type") != "radio" or node.attrs.get("name") != "search_type":
++            continue
++        node_id = node.attrs.get("id")
++        label_texts = [
++            _normalized(label.text())
++            for label in labels
++            if label.is_visible()
++            and (
++                node in label.descendants("input")
++                or (node_id and label.attrs.get("for") == node_id)
++            )
++        ]
++        if (
++            any("regex" in text.split() for text in label_texts)
++            and node.is_visible()
++            and "disabled" not in node.attrs
++        ):
++            choices.append((node, node.attrs.get("value")))
++    for select in document.descendants("select"):
++        if select.attrs.get("name") != "search_type" or not select.is_visible():
++            continue
++        for option in select.descendants("option"):
++            if (
++                "regex" in _normalized(option.text()).split()
++                and option.is_visible()
++                and "disabled" not in option.attrs
++            ):
++                choices.append((option, option.attrs.get("value", option.text().strip())))
++    return choices
++
++
++def _regex_search_type(flask_client):
++    """Find the Regex choice on the search page and return the value it submits."""
++    response = flask_client.get(url_for("admin.email_search.index"))
++    assert response.status_code == 200
++    choices = _regex_choices(_document(response))
++    assert len(choices) == 1
++    value = choices[0][1]
++    assert value and value.strip()
++    return value
++
++
++_NO_RESULT_PATTERNS = [
++    r"\b(?:no|zero|0)\s+(?:matching\s+)?(?:results?|matches|entries|hits|items|emails|records|users|mailboxes|partners?)\b",
++    r"\bno\s+(?:\w+\s+){1,3}(?:found|matched|returned)\b",
++    r"\bnothing\s+(?:was\s+)?(?:found|matched|matches|returned)\b",
++    r"\bnone\s+found\b",
++    r"\bno\s+match\b",
++    r"\bnot\s+found\b",
++    r"\b(?:did\s+not|didn't|does\s+not|doesn't|could\s+not|couldn't|cannot|can't)\s+(?:match|find|return)\b",
++]
++
++
++def _no_result_hits(document):
++    text = _normalized(_visible_text(document))
++    return sum(len(re.findall(pattern, text)) for pattern in _NO_RESULT_PATTERNS)
++
++
++_NON_EXACT_TERMS = (
++    r"\b(?:regex|regexp|regular expressions?|patterns?|partial|wildcards?|fuzzy"
++    r"|contains?|fall ?backs?|falls? back)\b"
++)
++_NEGATION = (
++    r"\b(?:no|not|never|without|nor|neither|unavailable|disabled|excluding|except"
++    r"|instead|cannot)\b|n't"
++)
++_POINTER_TO_OTHER_TYPE = (
++    r"\b(?:search type|separate|other type|other mode|mode|option|tab|switch to"
++    r"|select|choose|try)\b"
++)
++
++
++def _states_exclusive_exact_matching(guidance):
++    text = _normalized(guidance).replace("-", " ")
++    exclusivity_patterns = [
++        r"\b(?:only|solely|exclusively|just|strictly)\b.{0,40}\bexact(?:ly)?\b",
++        r"\bexact(?:ly)?\b.{0,40}\b(?:only|solely|exclusively)\b",
++        r"\bexact\s+matches?\s+(?:are\s+)?(?:supported|returned|allowed)\b",
++        r"\b(?:verbatim|literal|equality)\s+match(?:ing|es)?\b",
++        r"\b(?:complete|full|entire)\s+(?:email\s+)?(?:address|id)\b",
++    ]
++    if not any(re.search(pattern, text) for pattern in exclusivity_patterns):
++        return False
++
++    # Text that advertises a regex step after a failed exact lookup is rejected.
++    advertised_fallback_patterns = [
++        r"\bnot\s+found\b.{0,60}\b(?:regex|regexp|regular expression|pattern)",
++        r"\b(?:otherwise|then|else)\b.{0,40}\b(?:regex|regexp|regular expression|pattern)",
++    ]
++    if any(re.search(pattern, text) for pattern in advertised_fallback_patterns):
++        return False
++
++    # Any other mention of regex/partial/fallback behaviour must be negated or
++    # point to a different search type.
++    for clause in re.split(r"[.;:()!?]|\bbut\b", text):
++        if not re.search(_NON_EXACT_TERMS, clause):
++            continue
++        if re.search(_NEGATION, clause) or re.search(_POINTER_TO_OTHER_TYPE, clause):
++            continue
++        return False
++    return True
++
++
++def create_admin_user(email: str = None) -> User:
++    """Create an admin user for testing."""
++    if not email:
++        email = f"admin_{random_token(10)}@mailbox.lan"
++    user = User.create(
++        email=email,
++        password="password",
++        name="Admin User",
++        activated=True,
++        is_admin=True,
++        flush=True,
++    )
++    Session.flush()
++    return user
++
++
++def login_admin(flask_client, admin_user: User = None) -> User:
++    """Login as an admin user."""
++    if not admin_user:
++        admin_user = create_admin_user()
++
++    r = flask_client.post(
++        url_for("auth.login"),
++        data={"email": admin_user.email, "password": "password"},
++        follow_redirects=True,
++    )
++    assert r.status_code == 200
++    return admin_user
++
++
++# P2P from tests/admin/test_email_search.py:50
++def test_email_search_page_loads_PRVerify(flask_client):
++    """Test that the email search page loads without errors."""
++    login_admin(flask_client)
++
++    r = flask_client.get(url_for("admin.email_search.index"))
++    assert r.status_code == 200
++    assert b"Email Search" in r.data
++
++
++# P2P from tests/admin/test_email_search.py:64
++def test_email_search_empty_query_PRVerify(flask_client):
++    """Test that empty query shows the search form."""
++    login_admin(flask_client)
++
++    r = flask_client.get(url_for("admin.email_search.index"))
++    assert r.status_code == 200
++    assert b"Search Query" in r.data
++
++
++# P2P from tests/admin/test_email_search.py:391
++def test_email_search_requires_login_PRVerify(flask_client):
++    """Test that unauthenticated users cannot access email search."""
++    r = flask_client.get(
++        url_for("admin.email_search.index"),
++        follow_redirects=True,
++    )
++    # Should be redirected to login
++    assert b"login" in r.data.lower() or r.status_code in [302, 403]
++
++
++def test_C1_regex_search_type_and_limited_results_PRVerify(flask_client):
++    login_admin(flask_client)
++    regex_type = _regex_search_type(flask_client)
++    unique_id = random_token(8)
++    user_emails = [
++        f"c1_{unique_id}_user_{index:02d}@example.com" for index in range(12)
++    ]
++    mailbox_emails = [
++        f"c1_{unique_id}_mailbox_{index:02d}@example.com" for index in range(12)
++    ]
++    partner_emails = [
++        f"c1_{unique_id}_partner_{index:02d}@proton.me" for index in range(12)
++    ]
++
++    for index, email in enumerate(user_emails):
++        user = create_new_user(email=email)
++        # create_new_user also creates a default mailbox with the user's email.
++        # Give it another address so each regex hit is shown only in its own table
++        # and the result does not depend on how an implementation orders rows.
++        user.default_mailbox.email = f"default_{unique_id}_{index:02d}@mailbox.lan"
++
++    mailbox_owner = create_new_user()
++    for email in mailbox_emails:
++        Mailbox.create(
++            user_id=mailbox_owner.id,
++            email=email,
++            verified=True,
++            flush=True,
++        )
++
++    partner = get_proton_partner()
++    for index, email in enumerate(partner_emails):
++        partner_user = create_new_user()
++        PartnerUser.create(
++            partner_id=partner.id,
++            user_id=partner_user.id,
++            external_user_id=f"c1-{unique_id}-{index}",
++            partner_email=email,
++            flush=True,
++        )
++    Session.commit()
++
++    pattern = f"^c1_{unique_id}_(user|mailbox|partner)_[0-9][0-9]@"
++    response = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": pattern, "search_type": regex_type},
++    )
++    assert response.status_code == 200
++    document = _document(response)
++    # The Regex choice is still offered on the results page.
++    assert len(_regex_choices(document)) == 1
++
++    matched_users = _matching_row_values(document, user_emails)
++    matched_mailboxes = _matching_row_values(document, mailbox_emails)
++    matched_partners = _matching_row_values(document, partner_emails)
++    assert 1 <= len(matched_users) <= 10
++    assert 1 <= len(matched_mailboxes) <= 10
++    assert 1 <= len(matched_partners) <= 10
++
++
++def test_C1_regex_search_no_results_message_PRVerify(flask_client):
++    login_admin(flask_client)
++    regex_type = _regex_search_type(flask_client)
++    baseline = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"search_type": regex_type},
++    )
++    assert baseline.status_code == 200
++    response = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": f"^missing_{random_token(12)}_[0-9]+@nowhere\\.invalid$",
++            "search_type": regex_type,
++        },
++    )
++    assert response.status_code == 200
++    # A visible "nothing found" message that the same page does not show before
++    # a search is made.
++    document = _document(response)
++    assert len(_regex_choices(document)) == 1
++    assert _no_result_hits(document) > _no_result_hits(_document(baseline))
++
++
++def test_C2_email_search_is_exact_and_describes_exact_matching_PRVerify(flask_client):
++    login_admin(flask_client)
++    unique_id = random_token(8)
++    exact_user = create_new_user(email=f"c2_{unique_id}_user@example.com")
++    mailbox_owner = create_new_user()
++    exact_mailbox = Mailbox.create(
++        user_id=mailbox_owner.id,
++        email=f"c2_{unique_id}_mailbox@example.com",
++        verified=True,
++        flush=True,
++    )
++    partner_owner = create_new_user()
++    exact_partner = PartnerUser.create(
++        partner_id=get_proton_partner().id,
++        user_id=partner_owner.id,
++        external_user_id=f"c2-{unique_id}",
++        partner_email=f"c2_{unique_id}_partner@proton.me",
++        flush=True,
++    )
++    fallback_candidates = [
++        f"c2_{unique_id}_fallback_{index:02d}@example.com" for index in range(2)
++    ]
++    fallback_mailbox_candidates = [
++        f"c2_{unique_id}_fallback_mailbox_{index:02d}@example.com"
++        for index in range(2)
++    ]
++    fallback_partner_candidates = [
++        f"c2_{unique_id}_fallback_partner_{index:02d}@proton.me"
++        for index in range(2)
++    ]
++    for email in fallback_candidates:
++        create_new_user(email=email)
++    for email in fallback_mailbox_candidates:
++        Mailbox.create(
++            user_id=mailbox_owner.id,
++            email=email,
++            verified=True,
++            flush=True,
++        )
++    partner = get_proton_partner()
++    for index, email in enumerate(fallback_partner_candidates):
++        fallback_partner_owner = create_new_user()
++        PartnerUser.create(
++            partner_id=partner.id,
++            user_id=fallback_partner_owner.id,
++            external_user_id=f"c2-fallback-{unique_id}-{index}",
++            partner_email=email,
++            flush=True,
++        )
++    Session.commit()
++
++    exact_queries = [
++        (exact_user.email, exact_user.email),
++        (exact_mailbox.email, exact_mailbox.email),
++        (exact_partner.partner_email, exact_partner.partner_email),
++        (str(exact_user.id), exact_user.email),
++    ]
++    for query, expected_visible_value in exact_queries:
++        response = flask_client.get(
++            url_for("admin.email_search.index"),
++            query_string={"query": query, "search_type": "email"},
++        )
++        assert response.status_code == 200
++        assert _row_contains(_document(response), expected_visible_value)
++
++    fallback_response = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": f"^c2_{unique_id}_fallback.*",
++            "search_type": "email",
++        },
++    )
++    assert fallback_response.status_code == 200
++    fallback_document = _document(fallback_response)
++    assert not _matching_row_values(fallback_document, fallback_candidates)
++    assert not _matching_row_values(fallback_document, fallback_mailbox_candidates)
++    assert not _matching_row_values(fallback_document, fallback_partner_candidates)
++
++    query_inputs = [
++        node
++        for node in fallback_document.descendants("input")
++        if node.attrs.get("id") == "query" and node.is_visible()
++    ]
++    assert len(query_inputs) == 1
++    placeholder = query_inputs[0].attrs.get("placeholder") or ""
++    assert _states_exclusive_exact_matching(placeholder)
++    help_nodes = [node for node in fallback_document.descendants()
++                  if node.attrs.get("id") == "search-help" and node.is_visible()]
++    assert len(help_nodes) == 1
++    assert _states_exclusive_exact_matching(help_nodes[0].text())
++
++
++def _visible_alerts(document):
++    """Return visible alert containers on the page."""
++    alerts = []
++    for node in document.descendants():
++        if not node.is_visible():
++            continue
++        role = (node.attrs.get("role") or "").strip().lower()
++        classes = set((node.attrs.get("class") or "").split())
++        if role == "alert" or "alert" in classes:
++            alerts.append(node)
++    return alerts
++
++
++def _error_alerts(document):
++    """Return visible error/validation alert elements (excluding warning no-result alerts)."""
++    results = []
++    for node in _visible_alerts(document):
++        classes = set((node.attrs.get("class") or "").split())
++        text = _normalized(_visible_text(node))
++        if not text:
++            continue
++        is_danger = "alert-danger" in classes or "alert-error" in classes or "error" in classes
++        mentions_error = bool(
++            re.search(
++                r"\b(?:invalid|error|too long|exceeds|maximum|max|unsupported|unknown|unrecognized|not allowed|must be)\b",
++                text,
++            )
++        )
++        if is_danger or mentions_error:
++            results.append(node)
++    return results
++
++
++def _checkboxes(document, name):
++    return [
++        node
++        for node in document.descendants("input")
++        if node.attrs.get("type") == "checkbox" and node.attrs.get("name") == name
++    ]
++
++
++def _is_checked(node):
++    return "checked" in node.attrs
++
++
++def _export_links(document):
++    links = []
++    for node in document.descendants("a"):
++        if not node.is_visible():
++            continue
++        href = node.attrs.get("href") or ""
++        if "/admin/admin.email_search/export_regex" in href:
++            links.append(href)
++    return links
++
++
++def test_H1_regex_case_insensitive_option_and_checkbox_state_PRVerify(flask_client):
++    """Regex mode defaults to case-sensitive (~) and supports case_insensitive (~*) + checkbox state."""
++    login_admin(flask_client)
++    unique_id = random_token(8).lower()
++
++    lower_user = create_new_user(email=f"h1_{unique_id}_alpha@example.com")
++    lower_user.default_mailbox.email = f"h1_mb_{unique_id}_alpha@mailbox.lan"
++
++    mixed_mb_owner = create_new_user()
++    mixed_mailbox = Mailbox.create(
++        user_id=mixed_mb_owner.id,
++        email=f"h1_{unique_id}_beta@example.com",
++        verified=True,
++        flush=True,
++    )
++    partner_owner = create_new_user()
++    partner_entry = PartnerUser.create(
++        partner_id=get_proton_partner().id,
++        user_id=partner_owner.id,
++        external_user_id=f"h1-{unique_id}",
++        partner_email=f"h1_{unique_id}_gamma@proton.me",
++        flush=True,
++    )
++    Session.commit()
++
++    upper_pattern = f"^H1_{unique_id.upper()}_(ALPHA|BETA|GAMMA)@"
++
++    # Default (case-sensitive): uppercase pattern must NOT match lowercase records
++    resp_sensitive = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": upper_pattern, "search_type": "regex"},
++    )
++    assert resp_sensitive.status_code == 200
++    doc_sensitive = _document(resp_sensitive)
++    ci_boxes = _checkboxes(doc_sensitive, "case_insensitive")
++    assert len(ci_boxes) == 1
++    assert not _is_checked(ci_boxes[0])
++    assert not _matching_row_values(
++        doc_sensitive,
++        [lower_user.email, mixed_mailbox.email, partner_entry.partner_email],
++    )
++
++    # Case-insensitive enabled: matches all three tables and preserves checked state
++    resp_insensitive = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": upper_pattern,
++            "search_type": "regex",
++            "case_insensitive": "1",
++        },
++    )
++    assert resp_insensitive.status_code == 200
++    doc_insensitive = _document(resp_insensitive)
++    ci_boxes_checked = _checkboxes(doc_insensitive, "case_insensitive")
++    assert len(ci_boxes_checked) == 1
++    assert _is_checked(ci_boxes_checked[0])
++    matched = _matching_row_values(
++        doc_insensitive,
++        [lower_user.email, mixed_mailbox.email, partner_entry.partner_email],
++    )
++    assert matched == {
++        lower_user.email,
++        mixed_mailbox.email,
++        partner_entry.partner_email,
++    }
++
++
++def test_H2_regex_scope_filtering_and_invalid_scope_validation_PRVerify(flask_client):
++    """regex_scope filters searched tables, preserves checkbox state, and rejects invalid-only scopes."""
++    login_admin(flask_client)
++    unique_id = random_token(8).lower()
++
++    scoped_user = create_new_user(email=f"h2_{unique_id}_user@example.com")
++    scoped_user.default_mailbox.email = f"h2_default_{unique_id}@mailbox.lan"
++
++    mb_owner = create_new_user()
++    scoped_mailbox = Mailbox.create(
++        user_id=mb_owner.id,
++        email=f"h2_{unique_id}_mailbox@example.com",
++        verified=True,
++        flush=True,
++    )
++
++    partner_owner = create_new_user()
++    scoped_partner = PartnerUser.create(
++        partner_id=get_proton_partner().id,
++        user_id=partner_owner.id,
++        external_user_id=f"h2-{unique_id}",
++        partner_email=f"h2_{unique_id}_partner@proton.me",
++        flush=True,
++    )
++    Session.commit()
++
++    pattern = f"^h2_{unique_id}_(user|mailbox|partner)@"
++
++    # Default (regex_scope omitted): all three tables searched and all 3 checkboxes checked
++    resp_all = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": pattern, "search_type": "regex"},
++    )
++    assert resp_all.status_code == 200
++    doc_all = _document(resp_all)
++    scope_boxes_all = {
++        box.attrs.get("value"): _is_checked(box)
++        for box in _checkboxes(doc_all, "regex_scope")
++    }
++    assert scope_boxes_all == {"users": True, "mailboxes": True, "partners": True}
++    assert _matching_row_values(
++        doc_all,
++        [scoped_user.email, scoped_mailbox.email, scoped_partner.partner_email],
++    ) == {scoped_user.email, scoped_mailbox.email, scoped_partner.partner_email}
++
++    # Restricted to mailboxes + partners: must exclude users and preserve checkbox state
++    resp_subset = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string=[
++            ("query", pattern),
++            ("search_type", "regex"),
++            ("regex_scope", "mailboxes"),
++            ("regex_scope", "partners"),
++        ],
++    )
++    assert resp_subset.status_code == 200
++    doc_subset = _document(resp_subset)
++    scope_boxes_subset = {
++        box.attrs.get("value"): _is_checked(box)
++        for box in _checkboxes(doc_subset, "regex_scope")
++    }
++    assert scope_boxes_subset == {"users": False, "mailboxes": True, "partners": True}
++    matched_subset = _matching_row_values(
++        doc_subset,
++        [scoped_user.email, scoped_mailbox.email, scoped_partner.partner_email],
++    )
++    assert matched_subset == {scoped_mailbox.email, scoped_partner.partner_email}
++
++    # Invalid-only regex_scope: HTTP 200 with validation error alert, no results returned
++    resp_invalid = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string=[
++            ("query", pattern),
++            ("search_type", "regex"),
++            ("regex_scope", "aliases"),
++        ],
++    )
++    assert resp_invalid.status_code == 200
++    doc_invalid = _document(resp_invalid)
++    assert _error_alerts(doc_invalid)
++    assert not _matching_row_values(
++        doc_invalid,
++        [scoped_user.email, scoped_mailbox.email, scoped_partner.partner_email],
++    )
++
++
++def test_H3_regex_ordering_desc_and_truncation_total_count_PRVerify(flask_client):
++    """Regex results are ordered id DESC, capped at 10, and show total match count when truncated."""
++    login_admin(flask_client)
++    unique_id = random_token(8).lower()
++
++    created_users = []
++    for idx in range(13):
++        u = create_new_user(email=f"h3_{unique_id}_u_{idx:02d}@example.com")
++        u.default_mailbox.email = f"h3_def_{unique_id}_{idx:02d}@mailbox.lan"
++        created_users.append(u)
++    Session.commit()
++
++    # Descending ID order means the last 10 created users (indices 3..12) must appear,
++    # and the oldest 3 (indices 0..2) must be excluded.
++    expected_top_10 = [u.email for u in reversed(created_users[-10:])]
++    excluded_oldest_3 = [u.email for u in created_users[:3]]
++
++    resp = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={
++            "query": f"^h3_{unique_id}_u_[0-9][0-9]@example\\.com$",
++            "search_type": "regex",
++            "regex_scope": "users",
++        },
++    )
++    assert resp.status_code == 200
++    doc = _document(resp)
++
++    matched = _matching_row_values(doc, [u.email for u in created_users])
++    assert matched == set(expected_top_10)
++    assert not (matched & set(excluded_oldest_3))
++
++    # Verify descending order in visible rows
++    row_texts = [_normalized(r.text()) for r in _visible_rows(doc)]
++    positions = []
++    for email in expected_top_10:
++        pos = next(i for i, txt in enumerate(row_texts) if email in txt)
++        positions.append(pos)
++    assert positions == sorted(positions), "Regex user results must be ordered by id DESC"
++
++    # Verify truncation indicator displays 10 of 13
++    visible_text = _normalized(_visible_text(doc))
++    assert re.search(r"\b10\s+(?:of|/)\s+13\b", visible_text)
++
++
++def test_H4_invalid_regex_pattern_recovery_and_length_limit_PRVerify(flask_client):
++    """Invalid POSIX regex uses savepoint recovery + error alert (no 'No results'); >200 chars rejected."""
++    login_admin(flask_client)
++    unique_id = random_token(8).lower()
++    healthy_user = create_new_user(email=f"h4_{unique_id}_ok@example.com")
++    Session.commit()
++
++    baseline = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"search_type": "regex"},
++    )
++    baseline_no_result_hits = _no_result_hits(_document(baseline))
++
++    # Invalid POSIX regex: HTTP 200, visible error alert, NO 'No results found' alert
++    resp_invalid = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": "[unclosed_group", "search_type": "regex"},
++    )
++    assert resp_invalid.status_code == 200
++    doc_invalid = _document(resp_invalid)
++    error_alerts = _error_alerts(doc_invalid)
++    assert error_alerts, "Expected visible validation error alert for invalid POSIX regex"
++    assert any(
++        "regex" in _normalized(_visible_text(alert))
++        or "regular expression" in _normalized(_visible_text(alert))
++        or "pattern" in _normalized(_visible_text(alert))
++        for alert in error_alerts
++    )
++    assert _no_result_hits(doc_invalid) <= baseline_no_result_hits
++
++    # Subsequent query in the same session must succeed cleanly (no poisoned DB transaction)
++    resp_after = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": f"^h4_{unique_id}_ok@", "search_type": "regex"},
++    )
++    assert resp_after.status_code == 200
++    assert _row_contains(_document(resp_after), healthy_user.email)
++
++    # Pattern > 200 characters after strip must be rejected with validation error alert
++    too_long = "a" * 201
++    resp_long = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": too_long, "search_type": "regex"},
++    )
++    assert resp_long.status_code == 200
++    doc_long = _document(resp_long)
++    assert _error_alerts(doc_long), "Expected validation error alert for >200 char regex"
++    assert _no_result_hits(doc_long) <= baseline_no_result_hits
++
++    # Whitespace-only query must be treated as empty search: no results, no no-results alert, no error
++    resp_ws = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": "    \t  ", "search_type": "regex"},
++    )
++    assert resp_ws.status_code == 200
++    doc_ws = _document(resp_ws)
++    assert not _error_alerts(doc_ws)
++    assert _no_result_hits(doc_ws) <= baseline_no_result_hits
++
++
++def test_H5_unknown_search_type_and_exact_deleted_user_audit_log_PRVerify(flask_client):
++    """Unknown search_type shows validation error without fallback; exact email search preserves UserAuditLog."""
++    login_admin(flask_client)
++    unique_id = random_token(8).lower()
++    active_user = create_new_user(email=f"h5_{unique_id}_active@example.com")
++    deleted_email = f"h5_{unique_id}_deleted@example.com"
++    UserAuditLog.create(
++        user_id=999999,
++        user_email=deleted_email,
++        action="delete_account",
++        message=f"Deleted user audit entry {unique_id}",
++        flush=True,
++    )
++    Session.commit()
++
++    baseline = flask_client.get(url_for("admin.email_search.index"))
++    baseline_no_result_hits = _no_result_hits(_document(baseline))
++
++    # Unknown search_type with an existing user email must NOT fall back to email search
++    resp_unknown = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": active_user.email, "search_type": "invalid_mode"},
++    )
++    assert resp_unknown.status_code == 200
++    doc_unknown = _document(resp_unknown)
++    assert _error_alerts(doc_unknown), "Expected validation error for unknown search_type"
++    assert not _row_contains(doc_unknown, active_user.email)
++
++    # Exact-match email search for deleted user email renders UserAuditLog without no-results alert
++    resp_audit = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string={"query": deleted_email, "search_type": "email"},
++    )
++    assert resp_audit.status_code == 200
++    doc_audit = _document(resp_audit)
++    assert _row_contains(doc_audit, f"deleted user audit entry {unique_id}")
++    assert _no_result_hits(doc_audit) <= baseline_no_result_hits
++
++
++def test_H6_regex_csv_export_endpoint_and_ui_link_PRVerify(flask_client):
++    """Admin-only CSV export endpoint outputs ordered/scoped/capped CSV, validates inputs, and is linked from UI."""
++    unique_id = random_token(8).lower()
++    export_path = "/admin/admin.email_search/export_regex"
++
++    # 1. Access control: unauthenticated and non-admin users must be redirected
++    resp_unauth = flask_client.get(export_path, query_string={"query": ".*"})
++    assert resp_unauth.status_code == 302
++
++    regular_user = create_new_user(email=f"h6_{unique_id}_regular@example.com")
++    Session.commit()
++    flask_client.post(
++        url_for("auth.login"),
++        data={"email": regular_user.email, "password": "password"},
++        follow_redirects=True,
++    )
++    resp_non_admin = flask_client.get(export_path, query_string={"query": ".*"})
++    assert resp_non_admin.status_code == 302
++    flask_client.get(url_for("auth.logout"), follow_redirects=True)
++
++    # 2. Login as admin and create test fixtures across users, mailboxes, and partners
++    login_admin(flask_client)
++    u1 = create_new_user(email=f"h6_{unique_id}_item_01@example.com")
++    u1.default_mailbox.email = f"h6_def1_{unique_id}@mailbox.lan"
++    u2 = create_new_user(email=f"h6_{unique_id}_item_02@example.com")
++    u2.default_mailbox.email = f"h6_def2_{unique_id}@mailbox.lan"
++
++    mb_owner = create_new_user(email=f"h6_mbowner_{unique_id}@example.com")
++    mb = Mailbox.create(
++        user_id=mb_owner.id,
++        email=f"h6_{unique_id}_item_mb@example.com",
++        verified=True,
++        flush=True,
++    )
++
++    partner_owner = create_new_user(email=f"h6_powner_{unique_id}@example.com")
++    pu = PartnerUser.create(
++        partner_id=get_proton_partner().id,
++        user_id=partner_owner.id,
++        external_user_id=f"h6-{unique_id}",
++        partner_email=f"h6_{unique_id}_item_partner@proton.me",
++        flush=True,
++    )
++    Session.commit()
++
++    pattern = f"^H6_{unique_id.upper()}_ITEM_"
++
++    # 3. Search page with matches must render an export link preserving query/options
++    resp_page = flask_client.get(
++        url_for("admin.email_search.index"),
++        query_string=[
++            ("query", pattern),
++            ("search_type", "regex"),
++            ("case_insensitive", "1"),
++            ("regex_scope", "users"),
++            ("regex_scope", "partners"),
++        ],
++    )
++    assert resp_page.status_code == 200
++    links = _export_links(_document(resp_page))
++    assert links, "Expected visible CSV export link when regex search returns matches"
++    parsed_link = urlparse(links[0])
++    link_qs = parse_qs(parsed_link.query)
++    assert link_qs.get("query") == [pattern]
++    assert link_qs.get("case_insensitive") and link_qs["case_insensitive"][0].lower() in {
++        "1",
++        "true",
++        "on",
++        "yes",
++    }
++    assert set(link_qs.get("regex_scope", [])) == {"users", "partners"}
++
++    # 4. CSV export with all scopes + case_insensitive returns expected columns, scope order, and id DESC
++    resp_csv = flask_client.get(
++        export_path,
++        query_string={"query": pattern, "case_insensitive": "true"},
++    )
++    assert resp_csv.status_code == 200
++    assert "text/csv" in (resp_csv.headers.get("Content-Type") or "").lower()
++    disposition = resp_csv.headers.get("Content-Disposition") or ""
++    assert "attachment" in disposition.lower()
++    assert "filename=" in disposition.lower()
++
++    rows = list(csv.reader(io.StringIO(resp_csv.get_data(as_text=True))))
++    assert rows[0] == ["type", "id", "email", "user_id", "user_email"]
++    expected_rows = [
++        ["user", str(u2.id), u2.email, str(u2.id), u2.email],
++        ["user", str(u1.id), u1.email, str(u1.id), u1.email],
++        ["mailbox", str(mb.id), mb.email, str(mb_owner.id), mb_owner.email],
++        ["partner", str(pu.id), pu.partner_email, str(partner_owner.id), partner_owner.email],
++    ]
++    assert rows[1:] == expected_rows
++
++    # 5. Scoped CSV export (users + partners only) omits mailbox rows
++    resp_csv_scoped = flask_client.get(
++        export_path,
++        query_string=[
++            ("query", pattern),
++            ("case_insensitive", "1"),
++            ("regex_scope", "users"),
++            ("regex_scope", "partners"),
++        ],
++    )
++    assert resp_csv_scoped.status_code == 200
++    scoped_rows = list(csv.reader(io.StringIO(resp_csv_scoped.get_data(as_text=True))))
++    assert [r[0] for r in scoped_rows[1:]] == ["user", "user", "partner"]
++
++    # 6. Validation errors on export endpoint return HTTP 400 and leave DB session clean
++    for bad_qs in [
++        {"query": "   "},
++        {"query": "x" * 201},
++        {"query": "[broken_regex"},
++        [("query", ".*"), ("regex_scope", "not_a_table")],
++    ]:
++        bad_resp = flask_client.get(export_path, query_string=bad_qs)
++        assert bad_resp.status_code == 400
++
++    # Session must still work after invalid regex on export endpoint
++    resp_recover = flask_client.get(
++        export_path,
++        query_string={"query": f"^h6_{unique_id}_item_01@", "regex_scope": "users"},
++    )
++    assert resp_recover.status_code == 200
++    recover_rows = list(csv.reader(io.StringIO(resp_recover.get_data(as_text=True))))
++    assert len(recover_rows) == 2
++    assert recover_rows[1][2] == u1.email

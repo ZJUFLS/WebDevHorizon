@@ -1,0 +1,14 @@
+{
+  "fail_to_pass": [
+    "Admin option type pagination test_C1_paginates_option_values_and_preserves_small_lists_PRVerify",
+    "Admin option type pagination test_C2_saves_only_values_rendered_on_current_page_PRVerify"
+  ],
+  "instance_id": "t-1c005580c5d4f7df253c",
+  "log_parser": "rspec",
+  "pass_to_pass": [
+    "Admin option type pagination renders 404 template for code 404_PRVerify"
+  ],
+  "scoped_test_files": [
+    "spree/admin/spec/requests/spree/admin/option_types_pagination_spec.rb"
+  ]
+}

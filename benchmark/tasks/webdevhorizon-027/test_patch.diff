@@ -1,0 +1,594 @@
+diff --git a/packages/app-tests/e2e/api/v1/international-email-validation.spec.ts b/packages/app-tests/e2e/api/v1/international-email-validation.spec.ts
+new file mode 100644
+index 00000000..3d7fe28a
+--- /dev/null
++++ b/packages/app-tests/e2e/api/v1/international-email-validation.spec.ts
+@@ -0,0 +1,588 @@
++import { expect, test } from '@playwright/test';
++import type Konva from 'konva';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { getTeamSettings } from '@documenso/lib/server-only/team/get-team-settings';
++import { FIELD_EMAIL_META_DEFAULT_VALUES } from '@documenso/lib/types/field-meta';
++import { mapSecondaryIdToDocumentId } from '@documenso/lib/utils/envelope';
++import { formatDirectTemplatePath } from '@documenso/lib/utils/templates';
++import { prisma } from '@documenso/prisma';
++import { FieldType, Prisma } from '@documenso/prisma/client';
++import { seedBlankDocument, seedDraftDocument } from '@documenso/prisma/seed/documents';
++import { seedDirectTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin, apiSignout } from '../../fixtures/authentication';
++import { signSignaturePad } from '../../fixtures/signature';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++const setupApiDocument = async (tokenName: string) => {
++  const { user, team } = await seedUser();
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName,
++    expiresIn: null,
++  });
++
++  const document = await seedBlankDocument(user, team.id);
++  const recipientsUrl = `${WEBAPP_BASE_URL}/api/v1/documents/${mapSecondaryIdToDocumentId(document.secondaryId)}/recipients`;
++
++  return { user, team, token, document, recipientsUrl };
++};
++
++test.describe('Document recipient email validation API V1', () => {
++  test('test_C1_accepts_international_recipient_emails_PRVerify', async ({ request }) => {
++    const { user, team } = await seedUser();
++    const { token } = await createApiToken({
++      userId: user.id,
++      teamId: team.id,
++      tokenName: 'international-email-test',
++      expiresIn: null,
++    });
++
++    const document = await seedBlankDocument(user, team.id);
++    const emails = ['søren@gmail.com', 'user@dömain.com'];
++
++    for (const email of emails) {
++      const response = await request.post(
++        `${WEBAPP_BASE_URL}/api/v1/documents/${mapSecondaryIdToDocumentId(document.secondaryId)}/recipients`,
++        {
++          headers: { Authorization: `Bearer ${token}` },
++          data: { name: 'International Recipient', email },
++        },
++      );
++
++      expect(response.status(), `Expected the public recipient API to accept ${email}`).toBe(200);
++
++      const responseBody = await response.json().catch(() => null);
++      expect(responseBody).not.toBeNull();
++      expect(responseBody?.email).toBe(email);
++    }
++  });
++
++  test('test_C2_unicode_email_is_accepted_across_production_surfaces_PRVerify', async ({
++    page,
++    request,
++  }) => {
++    const unique = Date.now();
++    const signupEmail = `søren-signup-${unique}@gmail.com`;
++    const authEmail = `søren-auth-${unique}@gmail.com`;
++    const inviteEmail = `invite@dömain-${unique}.com`;
++    const replyToEmail = `reply@dömain-${unique}.com`;
++    const signerEmail = `signer@dömain-${unique}.com`;
++    const signingFieldEmail = `field@dömain-${unique}.com`;
++    const apiDocumentEmail = `document@dömain-${unique}.com`;
++
++    await page.goto('/signup');
++    await page.getByLabel('Name').fill('Søren Signup');
++    await page.getByLabel('Email').fill(signupEmail);
++    await page.getByLabel('Password', { exact: true }).fill('Password123#');
++    await signSignaturePad(page);
++    await page.getByRole('button', { name: 'Create account', exact: true }).click();
++    await page.waitForURL('/unverified-account');
++
++    await page.getByLabel('Email address').fill(signupEmail);
++    await page.getByRole('button', { name: 'Send confirmation email' }).click();
++    await expect(page.getByText('Confirmation email sent').first()).toBeVisible();
++
++    const { team: authTeam } = await seedUser({
++      email: authEmail,
++      password: 'Password123#',
++    });
++
++    await apiSignout({ page });
++    await page.getByLabel('Email').fill(authEmail);
++    await page.getByLabel('Password', { exact: true }).fill('Password123#');
++    await page.getByRole('button', { name: 'Sign In' }).click();
++    await page.waitForURL(`/t/${authTeam.url}/documents`);
++
++    await apiSignout({ page });
++    await page.getByRole('link', { name: 'Forgot your password?' }).click();
++    await expect(page).toHaveURL('/forgot-password');
++    await page.getByRole('textbox', { name: 'Email' }).fill(authEmail);
++    await page.getByRole('button', { name: 'Reset Password' }).click();
++    await expect(page.getByText('Reset email sent').first()).toBeVisible();
++
++    const { user, organisation, team } = await seedUser({
++      isPersonalOrganisation: false,
++    });
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/o/${organisation.url}/settings/members`,
++    });
++    await page.getByRole('button', { name: 'Invite member' }).click();
++    await page.getByRole('textbox', { name: 'Email address *' }).fill(inviteEmail);
++    await page.getByRole('button', { name: 'Invite' }).click();
++    await page.getByRole('tab', { name: 'Pending' }).click();
++    await expect(page.getByText(inviteEmail)).toBeVisible();
++
++    await page.goto(`/o/${organisation.url}/settings/email`);
++    await page.getByRole('textbox', { name: 'Reply to email' }).fill(replyToEmail);
++    await page.getByRole('button', { name: 'Update' }).first().click();
++    await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++    await expect.poll(async () => (await getTeamSettings({ teamId: team.id })).emailReplyTo).toBe(
++      replyToEmail,
++    );
++
++    const document = await seedBlankDocument(user, team.id);
++    await page.goto(`/t/${team.url}/documents/${document.id}/edit`);
++    await page.getByRole('button', { name: 'Continue' }).click();
++    await expect(page.getByRole('heading', { name: 'Add Signers' })).toBeVisible();
++    await page.getByPlaceholder('Email').fill(signerEmail);
++    await page.getByPlaceholder('Name').fill('Unicode Signer');
++    await page.getByRole('button', { name: 'Continue' }).click();
++    await expect(page.getByRole('heading', { name: 'Add Fields' })).toBeVisible();
++    await expect
++      .poll(() =>
++        prisma.recipient.count({
++          where: { envelopeId: document.id, email: signerEmail },
++        }),
++      )
++      .toBe(1);
++
++    const directTemplate = await seedDirectTemplate({
++      title: 'Unicode email field signing',
++      userId: user.id,
++      teamId: team.id,
++      internalVersion: 2,
++    });
++    const directRecipient = directTemplate.recipients[0];
++
++    if (!directRecipient) {
++      throw new Error('Direct template recipient was not created');
++    }
++
++    const directItem = await prisma.envelopeItem.findFirstOrThrow({
++      where: { envelopeId: directTemplate.id },
++    });
++    const emailField = await prisma.field.create({
++      data: {
++        page: 1,
++        type: FieldType.EMAIL,
++        inserted: false,
++        customText: '',
++        positionX: new Prisma.Decimal(10),
++        positionY: new Prisma.Decimal(10),
++        width: new Prisma.Decimal(20),
++        height: new Prisma.Decimal(10),
++        fieldMeta: FIELD_EMAIL_META_DEFAULT_VALUES,
++        envelopeId: directTemplate.id,
++        envelopeItemId: directItem.id,
++        recipientId: directRecipient.id,
++      },
++    });
++
++    await apiSignout({ page });
++    await page.goto(formatDirectTemplatePath(directTemplate.directLink?.token || ''));
++    const canvas = page.locator('.konva-container canvas').first();
++    await expect(canvas).toBeVisible();
++    const canvasBox = await canvas.boundingBox();
++    if (!canvasBox) {
++      throw new Error('Signing canvas has no bounding box');
++    }
++
++    await canvas.click({
++      position: {
++        x: canvasBox.width * 0.2,
++        y: canvasBox.height * 0.15,
++      },
++    });
++    const emailDialog = page.getByRole('dialog', { name: 'Enter Email' });
++    await expect(emailDialog).toBeVisible();
++    await emailDialog.locator('input').fill(signingFieldEmail);
++    await emailDialog.getByRole('button', { name: 'Enter' }).click();
++    await expect
++      .poll(async () =>
++        page.evaluate(
++          ({ fieldId }) => {
++            const konva = (window as unknown as { Konva: typeof Konva }).Konva;
++            const pageOne = konva.stages.find((stage) => stage.attrs.id === 'page-1');
++
++            return pageOne?.findOne(`#${fieldId}-text`)?.getAttr('text') ?? null;
++          },
++          { fieldId: emailField.id },
++        ),
++      )
++      .toBe(signingFieldEmail);
++
++    const { token } = await createApiToken({
++      userId: user.id,
++      teamId: team.id,
++      tokenName: 'international-document-create-test',
++      expiresIn: null,
++    });
++    const createDocumentResponse = await request.post(`${WEBAPP_BASE_URL}/api/v1/documents`, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: {
++        title: 'Unicode recipient document',
++        recipients: [
++          {
++            name: 'Unicode API Recipient',
++            email: apiDocumentEmail,
++            role: 'SIGNER',
++          },
++        ],
++      },
++    });
++    expect(createDocumentResponse.status()).toBe(200);
++  });
++
++  // P2P from packages/app-tests/e2e/api/v1/test-unauthorized-api-access.spec.ts:383
++  test('should allow authorized access to document recipients endpoint_PRVerify', async ({ request }) => {
++      const { user: userA, team: teamA } = await seedUser();
++      const { token: tokenA } = await createApiToken({
++        userId: userA.id,
++        teamId: teamA.id,
++        tokenName: 'userA',
++        expiresIn: null,
++      });
++
++      const documentA = await seedBlankDocument(userA, teamA.id);
++
++      const resA = await request.post(
++        `${WEBAPP_BASE_URL}/api/v1/documents/${mapSecondaryIdToDocumentId(documentA.secondaryId)}/recipients`,
++        {
++          headers: { Authorization: `Bearer ${tokenA}` },
++          data: { name: 'Test', email: 'test@example.com' },
++        },
++      );
++
++      expect(resA.ok()).toBeTruthy();
++      expect(resA.status()).toBe(200);
++    });
++
++  // P2P from packages/app-tests/e2e/api/v1/test-unauthorized-api-access.spec.ts:322
++    test('should block unauthorized access to document recipients endpoint_PRVerify', async ({
++      request,
++    }) => {
++      const { user: userA, team: teamA } = await seedUser();
++
++      const { user: userB, team: teamB } = await seedUser();
++      const { token: tokenB } = await createApiToken({
++        userId: userB.id,
++        teamId: teamB.id,
++        tokenName: 'userB',
++        expiresIn: null,
++      });
++
++      const documentA = await seedBlankDocument(userA, teamA.id);
++
++      const resB = await request.post(
++        `${WEBAPP_BASE_URL}/api/v1/documents/${mapSecondaryIdToDocumentId(documentA.secondaryId)}/recipients`,
++        {
++          headers: { Authorization: `Bearer ${tokenB}` },
++          data: { name: 'Test', email: 'test@example.com' },
++        },
++      );
++
++      expect(resB.ok()).toBeFalsy();
++      expect(resB.status()).toBe(401);
++    });
++
++  // P2P from packages/app-tests/e2e/api/v1/test-unauthorized-api-access.spec.ts:419
++    test('should allow authorized access to PATCH on recipients endpoint_PRVerify', async ({ request }) => {
++      const { user: userA, team: teamA } = await seedUser();
++      const { token: tokenA } = await createApiToken({
++        userId: userA.id,
++        teamId: teamA.id,
++        tokenName: 'userA',
++        expiresIn: null,
++      });
++
++      const { user: userRecipient } = await seedUser();
++
++      const documentA = await seedDraftDocument(userA, teamA.id, [userRecipient.email]);
++
++      const recipient = await prisma.recipient.findFirst({
++        where: {
++          envelopeId: documentA.id,
++          email: userRecipient.email,
++        },
++      });
++
++      const patchRes = await request.patch(
++        `${WEBAPP_BASE_URL}/api/v1/documents/${mapSecondaryIdToDocumentId(documentA.secondaryId)}/recipients/${recipient!.id}`,
++        {
++          headers: { Authorization: `Bearer ${tokenA}` },
++          data: {
++            name: 'New Name',
++            email: 'new@example.com',
++            role: 'SIGNER',
++            signingOrder: null,
++            authOptions: {
++              accessAuth: [],
++              actionAuth: [],
++            },
++          },
++        },
++      );
++
++      expect(patchRes.ok()).toBeTruthy();
++      expect(patchRes.status()).toBe(200);
++    });
++
++  test('test_C3_api_saves_and_returns_lowercase_email_PRVerify', async ({ request }) => {
++    const { token, document, recipientsUrl } = await setupApiDocument('lowercase-email-test');
++    const unique = Date.now();
++    const mixedCaseEmail = `Søren.Case@DÖmain-${unique}.com`;
++    const lowerCaseEmail = `søren.case@dömain-${unique}.com`;
++
++    const response = await request.post(recipientsUrl, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: { name: 'Mixed Case Recipient', email: mixedCaseEmail },
++    });
++
++    expect(response.status(), `Expected ${mixedCaseEmail} to be accepted`).toBe(200);
++    const body = await response.json();
++    expect(body.email).toBe(lowerCaseEmail);
++    expect(
++      await prisma.recipient.count({ where: { envelopeId: document.id, email: lowerCaseEmail } }),
++    ).toBe(1);
++
++    const updatedMixedCaseEmail = `Åse.Updated@DÖmain-${unique}.com`;
++    const updatedLowerCaseEmail = `åse.updated@dömain-${unique}.com`;
++    const patchResponse = await request.patch(`${recipientsUrl}/${body.id}`, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: {
++        name: 'Mixed Case Recipient',
++        email: updatedMixedCaseEmail,
++        role: 'SIGNER',
++        signingOrder: null,
++        authOptions: {
++          accessAuth: [],
++          actionAuth: [],
++        },
++      },
++    });
++
++    expect(patchResponse.status(), `Expected ${updatedMixedCaseEmail} to be accepted`).toBe(200);
++    const patchBody = await patchResponse.json();
++    expect(patchBody.email).toBe(updatedLowerCaseEmail);
++  });
++
++  test('test_C4_api_trims_surrounding_whitespace_PRVerify', async ({ request }) => {
++    const { token, recipientsUrl } = await setupApiDocument('trim-email-test');
++    const unique = Date.now();
++
++    const response = await request.post(recipientsUrl, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: { name: 'Padded Recipient', email: `  søren.trim@dömain-${unique}.com\t` },
++    });
++
++    expect(response.status(), 'Expected a whitespace padded address to be accepted').toBe(200);
++    const body = await response.json();
++    expect(body.email).toBe(`søren.trim@dömain-${unique}.com`);
++
++    const createDocumentResponse = await request.post(`${WEBAPP_BASE_URL}/api/v1/documents`, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: {
++        title: 'Padded recipient document',
++        recipients: [
++          {
++            name: 'Padded API Recipient',
++            email: ` Anna.Doc@Dömain-${unique}.com `,
++            role: 'SIGNER',
++          },
++        ],
++      },
++    });
++
++    expect(createDocumentResponse.status()).toBe(200);
++    const createDocumentBody = await createDocumentResponse.json();
++    expect(createDocumentBody.recipients?.[0]?.email).toBe(`anna.doc@dömain-${unique}.com`);
++  });
++
++  test('test_C5_api_saves_decomposed_unicode_in_composed_form_PRVerify', async ({ request }) => {
++    const { token, document, recipientsUrl } = await setupApiDocument('nfc-email-test');
++    const unique = Date.now();
++    const decomposedEmail = `jo\u0308rg@do\u0308main-${unique}.com`;
++    const composedEmail = `j\u00f6rg@d\u00f6main-${unique}.com`;
++
++    const response = await request.post(recipientsUrl, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: { name: 'Decomposed Recipient', email: decomposedEmail },
++    });
++
++    expect(response.status(), 'Expected a decomposed unicode address to be accepted').toBe(200);
++    const body = await response.json();
++    expect(body.email).toBe(composedEmail);
++    expect(
++      await prisma.recipient.count({ where: { envelopeId: document.id, email: composedEmail } }),
++    ).toBe(1);
++    expect(
++      await prisma.recipient.count({ where: { envelopeId: document.id, email: decomposedEmail } }),
++    ).toBe(0);
++  });
++
++  test('test_C6_api_rejects_recipient_equal_after_normalization_PRVerify', async ({ request }) => {
++    const { token, document, recipientsUrl } = await setupApiDocument('duplicate-email-test');
++    const unique = Date.now();
++    const email = `jörg.dup@dömain-${unique}.com`;
++
++    const firstResponse = await request.post(recipientsUrl, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: { name: 'Original Recipient', email },
++    });
++    expect(firstResponse.status(), `Expected ${email} to be accepted`).toBe(200);
++
++    const equivalentEmails = [
++      `JÖRG.DUP@DÖMAIN-${unique}.COM`,
++      `jo\u0308rg.dup@do\u0308main-${unique}.com`,
++      `  jörg.dup@dömain-${unique}.com `,
++    ];
++
++    for (const equivalentEmail of equivalentEmails) {
++      const response = await request.post(recipientsUrl, {
++        headers: { Authorization: `Bearer ${token}` },
++        data: { name: 'Duplicate Recipient', email: equivalentEmail },
++      });
++
++      expect(
++        response.status(),
++        `Expected ${JSON.stringify(equivalentEmail)} to be rejected as an existing recipient`,
++      ).toBe(400);
++    }
++
++    expect(await prisma.recipient.count({ where: { envelopeId: document.id } })).toBe(1);
++  });
++
++  test('test_C7_api_still_rejects_malformed_addresses_PRVerify', async ({ request }) => {
++    const { token, document, recipientsUrl } = await setupApiDocument('malformed-email-test');
++    const unique = Date.now();
++    const validEmail = `o'brien+tag_x@sub.dömain-${unique}.co`;
++
++    const validResponse = await request.post(recipientsUrl, {
++      headers: { Authorization: `Bearer ${token}` },
++      data: { name: 'Valid Recipient', email: validEmail },
++    });
++    expect(validResponse.status(), `Expected ${validEmail} to be accepted`).toBe(200);
++
++    const malformedEmails = [
++      'søren',
++      'søren@',
++      '@dömain.com',
++      'søren@@dömain.com',
++      'sø@ren@dömain.com',
++      '.søren@dömain.com',
++      'søren.@dömain.com',
++      'sø..ren@dömain.com',
++      'søren@dömain',
++      'søren@dömain..com',
++      'søren@dömain.com.',
++      'søren@-dömain.com',
++      'søren@dömain-.com',
++      'sø ren@dömain.com',
++      'sø\u00a0ren@dömain.com',
++      'søren\u200b@dömain.com',
++      'sø\ufeffren@dömain.com',
++      'søren@dö\u200bmain.com',
++    ];
++
++    for (const malformedEmail of malformedEmails) {
++      const response = await request.post(recipientsUrl, {
++        headers: { Authorization: `Bearer ${token}` },
++        data: { name: 'Malformed Recipient', email: malformedEmail },
++      });
++
++      expect(response.status(), `Expected ${JSON.stringify(malformedEmail)} to be rejected`).toBe(
++        400,
++      );
++    }
++
++    expect(await prisma.recipient.count({ where: { envelopeId: document.id } })).toBe(1);
++  });
++
++  test('test_C8_api_enforces_email_length_limits_PRVerify', async ({ request }) => {
++    const { token, document, recipientsUrl } = await setupApiDocument('length-email-test');
++    const unique = String(Date.now());
++
++    const localPart64 = `${unique}${'a'.repeat(64 - unique.length)}`;
++    const localPart65 = `${unique}${'a'.repeat(65 - unique.length)}`;
++    const label63 = 'b'.repeat(63);
++    const label64 = 'b'.repeat(64);
++    const longDomain = (lastLabelLength: number) =>
++      `${'c'.repeat(63)}.${'d'.repeat(63)}.${'e'.repeat(lastLabelLength)}.com`;
++
++    const acceptedEmails = [
++      `${localPart64}@example.com`,
++      `${unique}@${label63}.com`,
++      // 64 + 1 + 189 = 254 characters
++      `${localPart64}@${longDomain(57)}`,
++    ];
++    const rejectedEmails = [
++      `${localPart65}@example.com`,
++      `${unique}@${label64}.com`,
++      // 64 + 1 + 190 = 255 characters
++      `${localPart64.slice(0, 63)}x@${longDomain(58)}`,
++    ];
++
++    expect(acceptedEmails[2]).toHaveLength(254);
++    expect(rejectedEmails[2]).toHaveLength(255);
++
++    for (const email of acceptedEmails) {
++      const response = await request.post(recipientsUrl, {
++        headers: { Authorization: `Bearer ${token}` },
++        data: { name: 'Long Recipient', email },
++      });
++
++      expect(response.status(), `Expected ${email} (${email.length} chars) to be accepted`).toBe(
++        200,
++      );
++    }
++
++    for (const email of rejectedEmails) {
++      const response = await request.post(recipientsUrl, {
++        headers: { Authorization: `Bearer ${token}` },
++        data: { name: 'Too Long Recipient', email },
++      });
++
++      expect(response.status(), `Expected ${email} (${email.length} chars) to be rejected`).toBe(
++        400,
++      );
++    }
++
++    expect(await prisma.recipient.count({ where: { envelopeId: document.id } })).toBe(
++      acceptedEmails.length,
++    );
++  });
++
++  test('test_C9_signin_matches_account_after_normalization_PRVerify', async ({ page }) => {
++    const unique = Date.now();
++    const accountEmail = `jörg-signin-${unique}@dömain-${unique}.com`;
++    const typedEmail = `  JO\u0308RG-SIGNIN-${unique}@DO\u0308MAIN-${unique}.COM `;
++
++    const { team } = await seedUser({
++      email: accountEmail,
++      password: 'Password123#',
++    });
++
++    await page.goto('/signin');
++    await page.getByLabel('Email').fill(typedEmail);
++    await page.getByLabel('Password', { exact: true }).fill('Password123#');
++    await page.getByRole('button', { name: 'Sign In' }).click();
++    await page.waitForURL(`/t/${team.url}/documents`);
++  });
++
++  test('test_C10_signup_saves_normalized_account_email_PRVerify', async ({ page }) => {
++    const unique = Date.now();
++    const typedEmail = ` Ånne-Signup-${unique}@Do\u0308main-${unique}.com  `;
++    const savedEmail = `ånne-signup-${unique}@dömain-${unique}.com`;
++
++    await page.goto('/signup');
++    await page.getByLabel('Name').fill('Anne Signup');
++    await page.getByLabel('Email').fill(typedEmail);
++    await page.getByLabel('Password', { exact: true }).fill('Password123#');
++    await signSignaturePad(page);
++    await page.getByRole('button', { name: 'Create account', exact: true }).click();
++    await page.waitForURL('/unverified-account');
++
++    await expect
++      .poll(() => prisma.user.count({ where: { email: savedEmail } }))
++      .toBe(1);
++  });
++});

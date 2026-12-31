@@ -1,0 +1,28 @@
+{
+  "fail_to_pass": [
+    "test_C1_configures_session_cookie_and_preserves_default_PRVerify",
+    "test_C2_trims_valid_name_and_warns_before_invalid_fallback_PRVerify",
+    "test_C3_renames_non_http_only_session_cookie_without_overwriting_collision_PRVerify",
+    "test_C4_normalizes_whitespace_and_rejects_invalid_cookie_name_PRVerify",
+    "test_C5_sso_handoff_reads_renamed_cookie_PRVerify",
+    "test_H1_refresh_cookie_name_configured_across_auth_flows_PRVerify",
+    "test_H2_refresh_cookie_name_trims_and_warns_on_invalid_PRVerify",
+    "test_H3_access_and_refresh_cookie_collision_resolution_PRVerify",
+    "test_H4_cookie_prefix_validation_enforces_host_and_secure_rules_PRVerify",
+    "test_H5_sso_handoff_applies_domain_samesite_and_access_path_PRVerify",
+    "test_H6_browser_session_cookie_scoping_refresh_and_logout_PRVerify"
+  ],
+  "instance_id": "t-a8b64d0cbd310e332e83",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should set a cookie with the correct value_PRVerify",
+    "should set a session cookie when no expiration is given_PRVerify",
+    "should return the correct cookie value_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/core/admin/admin/src/tests/reducer.test.ts",
+    "packages/core/admin/admin/src/utils/tests/cookies.test.ts",
+    "packages/core/admin/ee/admin/src/pages/tests/AuthResponse.test.tsx",
+    "packages/core/admin/admin/src/tests/auth-cookie-configuration.test.tsx"
+  ]
+}

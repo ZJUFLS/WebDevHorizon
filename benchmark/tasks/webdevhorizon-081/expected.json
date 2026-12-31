@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_admin_sets_all_email_visibility_choices_PRVerify",
+    "test_C2_email_exposure_follows_visibility_and_exceptions_PRVerify",
+    "test_C3_security_renders_default_email_visibility_choices_and_admin_saves_PRVerify",
+    "test_C4_preference_update_authorization_and_validation_PRVerify",
+    "test_C5_cross_endpoint_email_exposure_consistency_PRVerify",
+    "test_C6_users_list_and_mention_prevent_email_enumeration_PRVerify",
+    "test_C7_notification_reply_to_respects_email_visibility_PRVerify",
+    "test_C8_invite_and_reminder_emails_respect_email_visibility_PRVerify"
+  ],
+  "instance_id": "t-06ba05a43635ee30c207",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should update team details_PRVerify",
+    "should add avatar_PRVerify",
+    "should remove avatar_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/routes/api/teams/emailVisibility.test.ts",
+    "app/scenes/Settings/Security.emailVisibility.prverify.test.tsx"
+  ]
+}

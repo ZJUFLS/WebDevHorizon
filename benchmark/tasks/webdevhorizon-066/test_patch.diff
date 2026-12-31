@@ -1,0 +1,682 @@
+diff --git a/resources/assets/js/__tests__/factory/radioStationFactory.ts b/resources/assets/js/__tests__/factory/radioStationFactory.ts
+index 81053af..810d430 100644
+--- a/resources/assets/js/__tests__/factory/radioStationFactory.ts
++++ b/resources/assets/js/__tests__/factory/radioStationFactory.ts
+@@ -12,5 +12,9 @@ export default (): RadioStation => {
+     is_public: faker.datatype.boolean(),
+     favorite: faker.datatype.boolean(),
+     playback_state: 'Stopped',
++    permissions: {
++      edit: faker.datatype.boolean(),
++      delete: faker.datatype.boolean(),
++    },
+   }
+ }
+diff --git a/resources/assets/js/components/radio/RadioStationContextMenu.PRVerify.spec.ts b/resources/assets/js/components/radio/RadioStationContextMenu.PRVerify.spec.ts
+new file mode 100644
+index 0000000..19cce07
+--- /dev/null
++++ b/resources/assets/js/components/radio/RadioStationContextMenu.PRVerify.spec.ts
+@@ -0,0 +1,208 @@
++import { describe, expect, it } from 'vite-plus/test'
++import { screen } from '@testing-library/vue'
++import { createHarness } from '@/__tests__/TestHarness'
++import { usePolicies } from '@/composables/usePolicies'
++import { playbackService } from '@/services/RadioPlaybackService'
++import { acl } from '@/services/acl'
++import Component from './RadioStationContextMenu.vue'
++
++describe('radioStationContextMenu permissions PR verification', () => {
++  const h = createHarness({
++    beforeEach: () => {
++      h.actingAsUser()
++      window.IS_DEMO = false
++    },
++    afterEach: () => {
++      window.IS_DEMO = false
++    },
++  })
++
++  const renderComponent = async (permissions?: { edit: boolean; delete: boolean }) => {
++    const permissionMock = h.mock(acl, 'checkResourcePermission').mockReturnValue(false)
++
++    const station = {
++      ...h.factory('radio-station', { favorite: false }),
++      ...(permissions === undefined ? { permissions: undefined } : { permissions }),
++    } as unknown as RadioStation
++
++    const rendered = h.render(Component, {
++      props: {
++        station,
++      },
++    })
++
++    return {
++      ...rendered,
++      station,
++      permissionMock,
++    }
++  }
++
++  const getListItems = (container: HTMLElement) => Array.from(container.querySelectorAll('ul > li'))
++
++  const getSeparatorCount = (container: HTMLElement) =>
++    getListItems(container).filter(li => li.textContent?.trim() === '').length
++
++  it('test_C2_immediately_shows_only_edit_from_response_PRVerify', async () => {
++    const { permissionMock } = await renderComponent({ edit: true, delete: false })
++
++    screen.getByText('Edit…')
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(permissionMock).not.toHaveBeenCalled()
++  })
++
++  it('test_C2_immediately_shows_only_delete_from_response_PRVerify', async () => {
++    const { permissionMock } = await renderComponent({ edit: false, delete: true })
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    screen.getByText('Delete')
++    expect(permissionMock).not.toHaveBeenCalled()
++  })
++
++  it('test_H5_omits_trailing_separator_when_neither_edit_nor_delete_permitted_PRVerify', async () => {
++    const { container, permissionMock } = await renderComponent({ edit: false, delete: false })
++
++    screen.getByText('Play')
++    screen.getByText('Favorite')
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(getSeparatorCount(container)).toBe(1)
++    expect(getListItems(container).at(-1)?.textContent?.trim()).toBe('Favorite')
++    expect(permissionMock).not.toHaveBeenCalled()
++  })
++
++  it('test_H6_handles_missing_permissions_safely_without_trailing_separator_PRVerify', async () => {
++    const permissionMock = h.mock(acl, 'checkResourcePermission').mockReturnValue(false)
++    const { currentUserCan } = usePolicies()
++    const stationWithoutPermissions = {
++      ...h.factory('radio-station', { favorite: false }),
++      permissions: undefined,
++    } as unknown as RadioStation
++
++    expect(currentUserCan.editRadioStation(stationWithoutPermissions)).toBe(false)
++    expect(currentUserCan.deleteRadioStation(stationWithoutPermissions)).toBe(false)
++
++    const { container } = h.render(Component, {
++      props: {
++        station: stationWithoutPermissions,
++      },
++    })
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(getSeparatorCount(container)).toBe(1)
++    expect(getListItems(container).at(-1)?.textContent?.trim()).toBe('Favorite')
++    expect(permissionMock).not.toHaveBeenCalled()
++  })
++
++  it('test_H7_demo_mode_enforces_admin_only_management_in_policies_and_menu_PRVerify', async () => {
++    const permissionMock = h.mock(acl, 'checkResourcePermission').mockReturnValue(false)
++    const station = {
++      ...h.factory('radio-station', { favorite: false }),
++      permissions: { edit: true, delete: true },
++    } as RadioStation
++    const readonlyStation = {
++      ...h.factory('radio-station', { favorite: false }),
++      permissions: { edit: false, delete: false },
++    } as RadioStation
++
++    await h.withDemoMode(async () => {
++      // Regular user in demo mode
++      h.actingAsUser()
++      const { currentUserCan } = usePolicies()
++      expect(currentUserCan.editRadioStation(station)).toBe(false)
++      expect(currentUserCan.deleteRadioStation(station)).toBe(false)
++
++      const userMenu = h.render(Component, { props: { station } })
++      expect(screen.queryByText('Edit…')).toBeNull()
++      expect(screen.queryByText('Delete')).toBeNull()
++      expect(getSeparatorCount(userMenu.container)).toBe(1)
++      expect(getListItems(userMenu.container).at(-1)?.textContent?.trim()).toBe('Favorite')
++      userMenu.unmount()
++
++      // Manager in demo mode
++      h.actingAsUser(
++        h.factory.states('current', 'manager')('user', {
++          permissions: ['manage radio stations'],
++        }) as CurrentUser,
++      )
++      expect(currentUserCan.editRadioStation(station)).toBe(false)
++      expect(currentUserCan.deleteRadioStation(station)).toBe(false)
++
++      const managerMenu = h.render(Component, { props: { station } })
++      expect(screen.queryByText('Edit…')).toBeNull()
++      expect(screen.queryByText('Delete')).toBeNull()
++      expect(getSeparatorCount(managerMenu.container)).toBe(1)
++      managerMenu.unmount()
++
++      // Admin in demo mode
++      h.actingAsAdmin()
++      expect(currentUserCan.editRadioStation(station)).toBe(true)
++      expect(currentUserCan.deleteRadioStation(station)).toBe(true)
++      expect(currentUserCan.editRadioStation(readonlyStation)).toBe(false)
++      expect(currentUserCan.deleteRadioStation(readonlyStation)).toBe(false)
++
++      const adminMenu = h.render(Component, { props: { station } })
++      screen.getByText('Edit…')
++      screen.getByText('Delete')
++      expect(getSeparatorCount(adminMenu.container)).toBe(2)
++      adminMenu.unmount()
++    })
++
++    expect(permissionMock).not.toHaveBeenCalled()
++  })
++
++  it('test_H8_reacts_to_station_permission_prop_updates_including_separator_PRVerify', async () => {
++    const { container, rerender, station, permissionMock } = await renderComponent({ edit: false, delete: false })
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(getSeparatorCount(container)).toBe(1)
++
++    await rerender({
++      station: {
++        ...station,
++        permissions: { edit: true, delete: false },
++      } as RadioStation,
++    })
++
++    screen.getByText('Edit…')
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(getSeparatorCount(container)).toBe(2)
++
++    await rerender({
++      station: {
++        ...station,
++        permissions: { edit: false, delete: true },
++      } as RadioStation,
++    })
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    screen.getByText('Delete')
++    expect(getSeparatorCount(container)).toBe(2)
++
++    await rerender({
++      station: {
++        ...station,
++        permissions: { edit: false, delete: false },
++      } as RadioStation,
++    })
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(screen.queryByText('Delete')).toBeNull()
++    expect(getSeparatorCount(container)).toBe(1)
++    expect(permissionMock).not.toHaveBeenCalled()
++  })
++
++  // P2P from resources/assets/js/components/radio/RadioStationContextMenu.spec.ts:67
++  it('plays_PRVerify', async () => {
++    h.createAudioPlayer()
++
++    const playMock = h.mock(playbackService, 'play')
++
++    const { station } = await renderComponent({ edit: true, delete: true })
++    await h.user.click(screen.getByText('Play'))
++
++    expect(playMock).toHaveBeenCalledWith(station)
++  })
++})
+diff --git a/resources/assets/js/components/radio/RadioStationContextMenu.spec.ts b/resources/assets/js/components/radio/RadioStationContextMenu.spec.ts
+index ba4b71f..f8d4984 100644
+--- a/resources/assets/js/components/radio/RadioStationContextMenu.spec.ts
++++ b/resources/assets/js/components/radio/RadioStationContextMenu.spec.ts
+@@ -3,7 +3,6 @@ import { screen } from '@testing-library/vue'
+ import { createHarness } from '@/__tests__/TestHarness'
+ import { assertOpenModal } from '@/__tests__/assertions'
+ import { playbackService } from '@/services/RadioPlaybackService'
+-import { acl } from '@/services/acl'
+ import { radioStationStore } from '@/stores/radioStationStore'
+ import EditRadioStationForm from '@/components/radio/EditRadioStationForm.vue'
+ 
+@@ -23,12 +22,11 @@ describe('radioStationContextMenu.vue', () => {
+   })
+ 
+   const renderComponent = async (station?: RadioStation, manageable = true) => {
+-    h.mock(acl, 'checkResourcePermission').mockReturnValue(manageable)
+-
+     station =
+       station ||
+       h.factory('radio-station', {
+         favorite: false,
++        permissions: { edit: manageable, delete: manageable },
+       })
+ 
+     const rendered = h.render(Component, {
+@@ -37,9 +35,6 @@ describe('radioStationContextMenu.vue', () => {
+       },
+     })
+ 
+-    // For all menu items (including Delete and Edit, which require permission checks) to be rendered
+-    await h.tick(7)
+-
+     return {
+       ...rendered,
+       station,
+@@ -64,6 +59,20 @@ describe('radioStationContextMenu.vue', () => {
+     screen.getByText('Favorite')
+   })
+ 
++  it('hides Edit when only delete is permitted', async () => {
++    await renderComponent(h.factory('radio-station', { permissions: { edit: false, delete: true } }))
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    screen.getByText('Delete')
++  })
++
++  it('hides Delete when only edit is permitted', async () => {
++    await renderComponent(h.factory('radio-station', { permissions: { edit: true, delete: false } }))
++
++    expect(screen.queryByText('Delete')).toBeNull()
++    screen.getByText('Edit…')
++  })
++
+   it('plays', async () => {
+     h.createAudioPlayer()
+ 
+diff --git a/resources/assets/js/composables/usePolicies.spec.ts b/resources/assets/js/composables/usePolicies.spec.ts
+index 0d4df9f..7d0b5ee 100644
+--- a/resources/assets/js/composables/usePolicies.spec.ts
++++ b/resources/assets/js/composables/usePolicies.spec.ts
+@@ -129,4 +129,22 @@ describe('usePolicies', () => {
+     const { currentUserCan } = usePolicies()
+     expect(currentUserCan.uploadSongs()).toBe(true)
+   })
++
++  it('reads the edit permission embedded in the radio station', () => {
++    const { currentUserCan } = usePolicies()
++    const editable = h.factory('radio-station', { permissions: { edit: true, delete: false } })
++    const readonly = h.factory('radio-station', { permissions: { edit: false, delete: false } })
++
++    expect(currentUserCan.editRadioStation(editable)).toBe(true)
++    expect(currentUserCan.editRadioStation(readonly)).toBe(false)
++  })
++
++  it('reads the delete permission embedded in the radio station', () => {
++    const { currentUserCan } = usePolicies()
++    const deletable = h.factory('radio-station', { permissions: { edit: false, delete: true } })
++    const readonly = h.factory('radio-station', { permissions: { edit: false, delete: false } })
++
++    expect(currentUserCan.deleteRadioStation(deletable)).toBe(true)
++    expect(currentUserCan.deleteRadioStation(readonly)).toBe(false)
++  })
+ })
+diff --git a/tests/Feature/RadioStationPermissionsPRVerifyTest.php b/tests/Feature/RadioStationPermissionsPRVerifyTest.php
+new file mode 100644
+index 0000000..9f6cd60
+--- /dev/null
++++ b/tests/Feature/RadioStationPermissionsPRVerifyTest.php
+@@ -0,0 +1,318 @@
++<?php
++
++namespace Tests\Feature;
++
++use App\Http\Resources\RadioStationResource;
++use App\Models\Favorite;
++use App\Models\Organization;
++use App\Models\RadioStation;
++use Illuminate\Routing\Route;
++use Illuminate\Support\Facades\Http;
++use PHPUnit\Framework\Attributes\Test;
++use Tests\TestCase;
++
++use function Tests\create_admin;
++use function Tests\create_manager;
++use function Tests\create_user;
++
++class RadioStationPermissionsPRVerifyTest extends TestCase
++{
++    private function resetAuthAndControllers(): void
++    {
++        app('auth')->forgetGuards();
++
++        foreach (app('router')->getRoutes()->getRoutes() as $route) {
++            if ($route instanceof Route) {
++                $route->flushController();
++            }
++        }
++    }
++
++    #[Test]
++    public function test_C1_listing_exposes_role_appropriate_station_permissions_PRVerify(): void
++    {
++        $owner = create_user();
++        $station = RadioStation::factory()->for($owner)->createOne(['is_public' => true]);
++
++        $this->resetAuthAndControllers();
++        $ownerResponse = $this->getAs('/api/radio/stations', $owner)->assertOk();
++        $ownerStation = collect($ownerResponse->json())->firstWhere('id', $station->id);
++        self::assertNotNull($ownerStation);
++        self::assertSame(true, data_get($ownerStation, 'permissions.edit'));
++        self::assertSame(true, data_get($ownerStation, 'permissions.delete'));
++
++        $this->resetAuthAndControllers();
++        $adminResponse = $this->getAs('/api/radio/stations', create_admin())->assertOk();
++        $adminStation = collect($adminResponse->json())->firstWhere('id', $station->id);
++        self::assertNotNull($adminStation);
++        self::assertSame(true, data_get($adminStation, 'permissions.edit'));
++        self::assertSame(true, data_get($adminStation, 'permissions.delete'));
++
++        $this->resetAuthAndControllers();
++        $unrelatedUserResponse = $this->getAs('/api/radio/stations', create_user())->assertOk();
++        $unrelatedUserStation = collect($unrelatedUserResponse->json())->firstWhere('id', $station->id);
++        self::assertNotNull($unrelatedUserStation);
++        self::assertSame(false, data_get($unrelatedUserStation, 'permissions.edit'));
++        self::assertSame(false, data_get($unrelatedUserStation, 'permissions.delete'));
++    }
++
++    #[Test]
++    public function test_H1_demo_mode_restricts_station_permissions_and_acl_to_same_org_admins_PRVerify(): void
++    {
++        $owner = create_user();
++        $station = RadioStation::factory()->for($owner)->createOne(['is_public' => true]);
++        $sameOrgManager = create_manager();
++        $sameOrgAdmin = create_admin();
++        $otherOrgAdmin = create_admin(['organization_id' => Organization::factory()]);
++
++        config(['koel.misc.demo' => true]);
++
++        try {
++            $this->resetAuthAndControllers();
++            $ownerListing = $this->getAs('/api/radio/stations', $owner)->assertOk();
++            $ownerStation = collect($ownerListing->json())->firstWhere('id', $station->id);
++            self::assertNotNull($ownerStation);
++            self::assertSame(false, data_get($ownerStation, 'permissions.edit'));
++            self::assertSame(false, data_get($ownerStation, 'permissions.delete'));
++
++            $this->resetAuthAndControllers();
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/edit", $owner)
++                ->assertOk()
++                ->assertJsonPath('allowed', false);
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/delete", $owner)
++                ->assertOk()
++                ->assertJsonPath('allowed', false);
++
++            $this->resetAuthAndControllers();
++            $managerListing = $this->getAs('/api/radio/stations', $sameOrgManager)->assertOk();
++            $managerStation = collect($managerListing->json())->firstWhere('id', $station->id);
++            self::assertNotNull($managerStation);
++            self::assertSame(false, data_get($managerStation, 'permissions.edit'));
++            self::assertSame(false, data_get($managerStation, 'permissions.delete'));
++
++            $this->resetAuthAndControllers();
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/edit", $sameOrgManager)
++                ->assertOk()
++                ->assertJsonPath('allowed', false);
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/delete", $sameOrgManager)
++                ->assertOk()
++                ->assertJsonPath('allowed', false);
++
++            $this->resetAuthAndControllers();
++            $adminListing = $this->getAs('/api/radio/stations', $sameOrgAdmin)->assertOk();
++            $adminStation = collect($adminListing->json())->firstWhere('id', $station->id);
++            self::assertNotNull($adminStation);
++            self::assertSame(true, data_get($adminStation, 'permissions.edit'));
++            self::assertSame(true, data_get($adminStation, 'permissions.delete'));
++
++            $this->resetAuthAndControllers();
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/edit", $sameOrgAdmin)
++                ->assertOk()
++                ->assertJsonPath('allowed', true);
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/delete", $sameOrgAdmin)
++                ->assertOk()
++                ->assertJsonPath('allowed', true);
++
++            $this->resetAuthAndControllers();
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/edit", $otherOrgAdmin)
++                ->assertOk()
++                ->assertJsonPath('allowed', false);
++            $this
++                ->getAs("/api/acl/permissions/radio-station/{$station->id}/delete", $otherOrgAdmin)
++                ->assertOk()
++                ->assertJsonPath('allowed', false);
++        } finally {
++            config(['koel.misc.demo' => false]);
++        }
++    }
++
++    #[Test]
++    public function test_H2_show_endpoint_returns_user_context_and_role_permissions_PRVerify(): void
++    {
++        $owner = create_user();
++        $station = RadioStation::factory()->for($owner)->createOne(['is_public' => true]);
++        $sameOrgManager = create_manager();
++        $sameOrgUser = create_user();
++
++        Favorite::factory()->for($sameOrgUser)->createOne([
++            'favoriteable_type' => 'radio-station',
++            'favoriteable_id' => $station->id,
++        ]);
++
++        $this->resetAuthAndControllers();
++        $this
++            ->getAs("/api/radio/stations/{$station->id}", $owner)
++            ->assertOk()
++            ->assertJsonStructure(RadioStationResource::JSON_STRUCTURE)
++            ->assertJsonPath('id', $station->id)
++            ->assertJsonPath('favorite', false)
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true);
++
++        $this->resetAuthAndControllers();
++        $this
++            ->getAs("/api/radio/stations/{$station->id}", $sameOrgManager)
++            ->assertOk()
++            ->assertJsonPath('id', $station->id)
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true);
++
++        $this->resetAuthAndControllers();
++        $this
++            ->getAs("/api/radio/stations/{$station->id}", $sameOrgUser)
++            ->assertOk()
++            ->assertJsonPath('id', $station->id)
++            ->assertJsonPath('favorite', true)
++            ->assertJsonPath('permissions.edit', false)
++            ->assertJsonPath('permissions.delete', false);
++
++        config(['koel.misc.demo' => true]);
++
++        try {
++            $this->resetAuthAndControllers();
++            $this
++                ->getAs("/api/radio/stations/{$station->id}", $owner)
++                ->assertOk()
++                ->assertJsonPath('permissions.edit', false)
++                ->assertJsonPath('permissions.delete', false);
++        } finally {
++            config(['koel.misc.demo' => false]);
++        }
++    }
++
++    #[Test]
++    public function test_H3_access_policy_forbids_private_and_cross_org_stations_PRVerify(): void
++    {
++        $owner = create_user();
++        $privateStation = RadioStation::factory()->for($owner)->createOne(['is_public' => false]);
++        $publicStation = RadioStation::factory()->for($owner)->createOne(['is_public' => true]);
++
++        $sameOrgOtherUser = create_user();
++        $otherOrgUser = create_user(['organization_id' => Organization::factory()]);
++        $otherOrgAdmin = create_admin(['organization_id' => Organization::factory()]);
++
++        $this->resetAuthAndControllers();
++        $this->getAs("/api/radio/stations/{$privateStation->id}", $sameOrgOtherUser)->assertForbidden();
++
++        $this->resetAuthAndControllers();
++        $this->getAs("/api/radio/stations/{$publicStation->id}", $otherOrgUser)->assertForbidden();
++
++        $this->resetAuthAndControllers();
++        $this->getAs("/api/radio/stations/{$publicStation->id}", $otherOrgAdmin)->assertForbidden();
++
++        $this->resetAuthAndControllers();
++        $this->getAs("/api/radio/stations/{$publicStation->id}/now-playing", $otherOrgUser)->assertForbidden();
++
++        $this->resetAuthAndControllers();
++        $this->getAs("/api/radio/stations/{$publicStation->id}/now-playing", $otherOrgAdmin)->assertForbidden();
++    }
++
++    #[Test]
++    public function test_H4_store_update_and_search_responses_include_accurate_permissions_PRVerify(): void
++    {
++        Http::fake(['*' => Http::response('', 200, ['Content-Type' => 'audio/mpeg'])]);
++
++        $owner = create_user();
++        $sameOrgManager = create_manager();
++        $sameOrgOtherUser = create_user();
++
++        $this->resetAuthAndControllers();
++        $created = $this
++            ->postAs(
++                '/api/radio/stations',
++                [
++                    'url' => 'https://8.8.8.8/hardened-stream',
++                    'name' => 'Hardened Jazz Radio',
++                    'description' => 'Smooth jazz',
++                    'is_public' => true,
++                ],
++                $owner,
++            )
++            ->assertCreated()
++            ->assertJsonStructure(RadioStationResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true);
++
++        $stationId = $created->json('id');
++
++        $this->resetAuthAndControllers();
++        $this
++            ->putAs(
++                "/api/radio/stations/{$stationId}",
++                [
++                    'url' => 'https://1.1.1.1/hardened-stream-2',
++                    'name' => 'Hardened Jazz FM',
++                    'description' => 'Updated smooth jazz',
++                    'is_public' => true,
++                ],
++                $sameOrgManager,
++            )
++            ->assertOk()
++            ->assertJsonStructure(RadioStationResource::JSON_STRUCTURE)
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true);
++
++        config()->set('scout.driver', 'collection');
++
++        try {
++            $this->resetAuthAndControllers();
++            $otherUserSearch = $this->getAs('/api/search?q=Hardened', $sameOrgOtherUser)->assertOk();
++            $foundForOther = collect($otherUserSearch->json('radio_stations'))->firstWhere('id', $stationId);
++            self::assertNotNull($foundForOther);
++            self::assertSame(false, data_get($foundForOther, 'permissions.edit'));
++            self::assertSame(false, data_get($foundForOther, 'permissions.delete'));
++
++            $this->resetAuthAndControllers();
++            $managerSearch = $this->getAs('/api/search?q=Hardened', $sameOrgManager)->assertOk();
++            $foundForManager = collect($managerSearch->json('radio_stations'))->firstWhere('id', $stationId);
++            self::assertNotNull($foundForManager);
++            self::assertSame(true, data_get($foundForManager, 'permissions.edit'));
++            self::assertSame(true, data_get($foundForManager, 'permissions.delete'));
++
++            config(['koel.misc.demo' => true]);
++
++            $this->resetAuthAndControllers();
++            $demoOwnerSearch = $this->getAs('/api/search?q=Hardened', $owner)->assertOk();
++            $foundInDemo = collect($demoOwnerSearch->json('radio_stations'))->firstWhere('id', $stationId);
++            self::assertNotNull($foundInDemo);
++            self::assertSame(false, data_get($foundInDemo, 'permissions.edit'));
++            self::assertSame(false, data_get($foundInDemo, 'permissions.delete'));
++        } finally {
++            config(['koel.misc.demo' => false]);
++            config()->set('scout.driver', null);
++        }
++    }
++
++    // P2P from tests/Feature/RadioStationTest.php:182
++    #[Test]
++    public function listAll_PRVerify(): void
++    {
++        $user = create_user();
++        $ownStation = RadioStation::factory()->for($user)->createOne();
++        $publicStation = RadioStation::factory()->createOne(['is_public' => true]);
++
++        // Non-public station should not be included
++        RadioStation::factory()->count(2)->create(['is_public' => false]);
++
++        // Public station but in another organization should not be included
++        RadioStation::factory()->createOne([
++            'is_public' => true,
++            'user_id' => create_user(['organization_id' => Organization::factory()])->id,
++        ]);
++
++        $this
++            ->getAs('/api/radio/stations', $user)
++            ->assertOk()
++            ->assertJsonStructure(['*' => RadioStationResource::JSON_STRUCTURE])
++            ->assertJsonCount(2, '*')
++            ->assertJsonFragment(['id' => $ownStation->id])
++            ->assertJsonFragment(['id' => $publicStation->id]);
++    }
++}
+diff --git a/tests/Feature/RadioStationTest.php b/tests/Feature/RadioStationTest.php
+index 49ad709..f1f4f55 100644
+--- a/tests/Feature/RadioStationTest.php
++++ b/tests/Feature/RadioStationTest.php
+@@ -240,4 +240,41 @@ class RadioStationTest extends TestCase
+ 
+         $this->assertModelMissing($station);
+     }
++
++    #[Test]
++    public function listingIncludesEditAndDeletePermissionsForOwner(): void
++    {
++        $user = create_user();
++        RadioStation::factory()->for($user)->createOne();
++
++        $this
++            ->getAs('/api/radio/stations', $user)
++            ->assertJsonCount(1, '*')
++            ->assertJsonPath('0.permissions.edit', true)
++            ->assertJsonPath('0.permissions.delete', true);
++    }
++
++    #[Test]
++    public function listingIncludesEditAndDeletePermissionsForAdminInSameOrg(): void
++    {
++        RadioStation::factory()->createOne(['is_public' => true]);
++
++        $this
++            ->getAs('/api/radio/stations', create_admin())
++            ->assertJsonCount(1, '*')
++            ->assertJsonPath('0.permissions.edit', true)
++            ->assertJsonPath('0.permissions.delete', true);
++    }
++
++    #[Test]
++    public function listingIncludesEditAndDeletePermissionsForRegularUser(): void
++    {
++        RadioStation::factory()->createOne(['is_public' => true]);
++
++        $this
++            ->getAs('/api/radio/stations', create_user())
++            ->assertJsonCount(1, '*')
++            ->assertJsonPath('0.permissions.edit', true)
++            ->assertJsonPath('0.permissions.delete', true);
++    }
+ }

@@ -1,0 +1,1322 @@
+diff --git a/frontend/src/views/user/statistics.prverify.test.mjs b/frontend/src/views/user/statistics.prverify.test.mjs
+new file mode 100644
+index 0000000..f0425d4
+--- /dev/null
++++ b/frontend/src/views/user/statistics.prverify.test.mjs
+@@ -0,0 +1,279 @@
++import assert from "assert";
++import { promises as fs } from "fs";
++import vm from "vm";
++
++const productionModule = new URL("./statistics.js", import.meta.url);
++
++// A small DOM that implements the parts of the element API a custom element
++// reasonably uses while it connects: attributes, children, and the
++// connectedCallback of elements appended to the document body.
++function productionDOM() {
++  const registry = new Map();
++
++  class Element {
++    constructor(tagName = "") {
++      this.tagName = tagName;
++      this.attributes = new Map();
++      this.children = [];
++      this.style = {};
++      this.dataset = {};
++      this.innerHTML = "";
++      this.textContent = "";
++      this.classList = {
++        add() {},
++        remove() {},
++        toggle() {},
++        contains: () => false,
++      };
++    }
++
++    setAttribute(name, value) {
++      this.attributes.set(name, String(value));
++    }
++
++    getAttribute(name) {
++      return this.attributes.has(name) ? this.attributes.get(name) : null;
++    }
++
++    hasAttribute(name) {
++      return this.attributes.has(name);
++    }
++
++    removeAttribute(name) {
++      this.attributes.delete(name);
++    }
++
++    appendChild(child) {
++      this.children.push(child);
++      child.parentNode = this;
++      if (this === document.body && typeof child.connectedCallback === "function") {
++        child.connectedCallback();
++      }
++      return child;
++    }
++
++    append(...children) {
++      children.forEach((child) => this.appendChild(child));
++    }
++
++    querySelector() {
++      return null;
++    }
++
++    querySelectorAll() {
++      return [];
++    }
++
++    addEventListener() {}
++
++    removeEventListener() {}
++  }
++
++  class HTMLElement extends Element {}
++
++  const customElements = {
++    define(name, constructor) {
++      registry.set(name, constructor);
++    },
++    get(name) {
++      return registry.get(name);
++    },
++  };
++
++  const document = {
++    body: null,
++    createElement(name) {
++      const Constructor = customElements.get(name);
++      return Constructor ? new Constructor() : new Element(name);
++    },
++    querySelector() {
++      return null;
++    },
++    querySelectorAll() {
++      return [];
++    },
++    addEventListener() {},
++  };
++  document.body = new Element("body");
++
++  return { customElements, document, HTMLElement };
++}
++
++// Loads the production statistics module and every relative module it imports
++// from the working tree. Only the chart library is replaced by a recorder.
++async function loadProductionStatistic() {
++  const dom = productionDOM();
++  const context = vm.createContext({
++    ...dom,
++    __charts: [],
++    console,
++    setTimeout,
++    clearTimeout,
++    window: {
++      matchMedia: () => ({ matches: false, addEventListener() {} }),
++      addEventListener() {},
++    },
++  });
++  const apexcharts = new vm.SourceTextModule(
++    `export default class ApexCharts {
++      constructor(element, options) {
++        globalThis.__charts.push({ element, options });
++      }
++      render() { return Promise.resolve(); }
++      updateOptions() { return Promise.resolve(); }
++      updateSeries() { return Promise.resolve(); }
++      destroy() {}
++    }`,
++    { context, identifier: "prverify:apexcharts" },
++  );
++
++  const modules = new Map();
++  async function load(url) {
++    if (modules.has(url.href)) return modules.get(url.href);
++    const source = await fs.readFile(url, "utf8");
++    const module = new vm.SourceTextModule(source, {
++      context,
++      identifier: url.href,
++    });
++    modules.set(url.href, module);
++    await module.link(async (specifier) => {
++      if (specifier === "apexcharts") return apexcharts;
++      if (specifier.startsWith("./") || specifier.startsWith("../")) {
++        return load(new URL(specifier, url));
++      }
++      throw new Error(`unexpected production import: ${specifier}`);
++    });
++    return module;
++  }
++
++  const main = await load(productionModule);
++  await main.evaluate();
++
++  return context;
++}
++
++// The statistics payload is produced by the application itself (the Go check
++// in views/workouts stores user statistics for a user with running and
++// sailing workouts, as the statistics page serializes them).
++let statsFixture;
++const preferredUnits = {
++  distance: "mi",
++  speed: "mph",
++  tempo: "min/mi",
++  elevation: "ft",
++};
++
++function appendMixedStatistic(context, type, unit) {
++  const element = context.document.createElement("wt-stat");
++  element.setAttribute("type", type);
++  element.setAttribute("unit", unit);
++  element.setAttribute("filter-no-duration", "");
++  element.setAttribute("preferred-units", JSON.stringify(preferredUnits));
++  element.setAttribute("stats", JSON.stringify(statsFixture));
++
++  context.document.body.appendChild(element);
++  return context.__charts[context.__charts.length - 1].options;
++}
++
++// A formatter that throws produces no visible label, so errors propagate.
++function callFormatter(fn, ...args) {
++  if (typeof fn !== "function") return undefined;
++  return fn(...args);
++}
++
++async function verifyMixedStatistics() {
++  statsFixture = JSON.parse(
++    await fs.readFile("/logs/verifier/prverify-real-statistics.json", "utf8"),
++  );
++  const context = await loadProductionStatistic();
++  assert.strictEqual(typeof context.customElements.get("wt-stat"), "function");
++
++  for (const scenario of [
++    { type: "localDistance", unit: "distance", standard: "mi", nautical: "nm" },
++    { type: "localAverageSpeed", unit: "speed", standard: "mph", nautical: "kn" },
++  ]) {
++    const options = appendMixedStatistic(context, scenario.type, scenario.unit);
++    assert.ok(
++      Array.isArray(options.series) && options.series.length === 2,
++      "two actual series required",
++    );
++    const axes = Array.isArray(options.yaxis) ? options.yaxis : [options.yaxis];
++    const hasUnit = (text, unit) =>
++      new RegExp("(?:^|[^a-z])" + unit + "(?:$|[^a-z])", "i").test(String(text ?? ""));
++    const chartValues = options.series.map((s) => (s.data || []).map((d) => d?.y));
++    const apexWindow = {
++      config: options,
++      globals: {
++        seriesNames: options.series.map((s) => s.name),
++        initialSeries: options.series,
++        series: chartValues,
++      },
++    };
++    const usedAxes = [];
++    for (const [label, unit] of [
++      ["running", scenario.standard],
++      ["sailing", scenario.nautical],
++    ]) {
++      const index = options.series.findIndex((series) =>
++        String(series.name).toLowerCase().includes(label),
++      );
++      assert.ok(index >= 0, `missing ${label} series`);
++      const series = options.series[index];
++
++      // ApexCharts binds named axes through seriesName, otherwise positional axes.
++      const named = axes.findIndex(
++        (axis) =>
++          axis?.seriesName === series.name ||
++          (Array.isArray(axis?.seriesName) && axis.seriesName.includes(series.name)),
++      );
++      const axisIndex = named >= 0 ? named : axes.length === 1 ? 0 : index;
++      const axis = axes[axisIndex];
++      assert.ok(axis, `${label} has no bound axis`);
++
++      const formatterOptions = {
++        series: chartValues,
++        seriesIndex: index,
++        dataPointIndex: 0,
++        w: apexWindow,
++      };
++      const tooltip = Array.isArray(options.tooltip?.y)
++        ? (options.tooltip.y[index] ?? options.tooltip.y[0])
++        : options.tooltip?.y;
++      // The series' own unit must be visible in the series name, its legend
++      // entry or its tooltip value (not only on an axis).
++      const visible = [
++        series.name,
++        callFormatter(options.legend?.formatter, series.name, formatterOptions),
++        callFormatter(tooltip?.formatter, 1, formatterOptions),
++      ];
++      assert.ok(
++        visible.some((text) => hasUnit(text, unit)),
++        `${label} has no visible ${unit} series label/tooltip`,
++      );
++
++      assert.strictEqual(axis.opposite === true, label === "sailing");
++      usedAxes.push(axisIndex);
++    }
++    assert.notStrictEqual(
++      usedAxes[0],
++      usedAxes[1],
++      "nautical and standard series need separate axes",
++    );
++  }
++}
++
++const leaf =
++  "test_C5_mixed_statistics_series_use_own_units_and_opposite_axis_PRVerify";
++console.log("TAP version 13");
++verifyMixedStatistics().then(
++  () => {
++    console.log(`ok 1 - ${leaf}`);
++    console.log("1..1");
++  },
++  (error) => {
++    console.log(`not ok 1 - ${leaf}`);
++    console.error(error);
++    console.log("1..1");
++    process.exitCode = 1;
++  },
++);
+diff --git a/pkg/app/nautical_input_prverify_test.go b/pkg/app/nautical_input_prverify_test.go
+new file mode 100644
+index 0000000..4e315bd
+--- /dev/null
++++ b/pkg/app/nautical_input_prverify_test.go
+@@ -0,0 +1,35 @@
++package app
++
++import (
++    "math"
++    "net/http"
++    "net/http/httptest"
++    "net/url"
++    "strings"
++    "testing"
++
++    "github.com/jovandeginste/workout-tracker/v2/pkg/database"
++    "github.com/labstack/echo/v4"
++)
++
++// Exercise the same form binder and ManualWorkout.Update consumer used by
++// addWorkout, rather than merely calling the unit-conversion helper.
++func TestNauticalManualInput_PRVerify(t *testing.T) {
++    for _, fixture := range []struct{ activity string; meters float64 }{
++        {"sailing", 1852}, {"running", 1000},
++    } {
++        form := url.Values{"type": {fixture.activity}, "distance": {"1"}}
++        request := httptest.NewRequest(http.MethodPost, "/workouts", strings.NewReader(form.Encode()))
++        request.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
++        ctx := echo.New().NewContext(request, httptest.NewRecorder())
++        input := &ManualWorkout{units: &database.UserPreferredUnits{DistanceRaw: "km"}}
++        if err := ctx.Bind(input); err != nil { t.Fatalf("bind %s: %v", fixture.activity, err) }
++        workout := &database.Workout{}
++        input.Update(workout)
++        if string(workout.Type) != fixture.activity { t.Fatalf("bound type = %v, want %s", workout.Type, fixture.activity) }
++        if workout.Data == nil { t.Fatal("manual input produced no workout data") }
++        if math.Abs(workout.Data.TotalDistance-fixture.meters) > 0.01 {
++            t.Errorf("%s form distance 1 with km preference stored %v meters, want %v", fixture.activity, workout.Data.TotalDistance, fixture.meters)
++        }
++    }
++}
+diff --git a/pkg/database/gorm_prverify_test.go b/pkg/database/gorm_prverify_test.go
+new file mode 100644
+index 0000000..90d292d
+--- /dev/null
++++ b/pkg/database/gorm_prverify_test.go
+@@ -0,0 +1,20 @@
++package database
++
++import (
++	"log/slog"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// P2P mirror of pkg/database/gorm_test.go (passes in both legs).
++func TestGorm_Connect_PRVerify(t *testing.T) {
++	db, err := Connect("memory", "", false, slog.Default())
++	require.NoError(t, err)
++	assert.NotNil(t, db)
++
++	db, err = Connect("invalid-driver", "some-dsn", false, slog.Default())
++	require.Error(t, err)
++	assert.Nil(t, db)
++}
+diff --git a/pkg/database/sailing_type_prverify_test.go b/pkg/database/sailing_type_prverify_test.go
+new file mode 100644
+index 0000000..fe43d3f
+--- /dev/null
++++ b/pkg/database/sailing_type_prverify_test.go
+@@ -0,0 +1,64 @@
++package database
++
++import (
++	"strings"
++	"testing"
++)
++
++// C2: sailing must become a distance-capable workout type once the fix adds
++// its configuration.  WorkoutType is a string type and IsDistance() /
++// DistanceWorkoutTypes() exist at base, so this file compiles in BOTH legs.
++// At base the "sailing" key is absent from the config map, so IsDistance()
++// returns false and sailing is missing from DistanceWorkoutTypes(); after the
++// fix WorkoutTypeSailing is added with Distance:true and both assertions pass.
++func TestWorkoutTypeSailing_PRVerify(t *testing.T) {
++	t.Run("test_C2_workout_type_sailing_nautical_PRVerify", func(t *testing.T) {
++		if !WorkoutType("sailing").IsDistance() {
++			t.Errorf("expected WorkoutType(sailing).IsDistance() to be true after the fix")
++		}
++		found := false
++		for _, wt := range DistanceWorkoutTypes() {
++			if wt == WorkoutType("sailing") {
++				found = true
++				break
++			}
++		}
++		if !found {
++			t.Errorf("expected WorkoutType(sailing) to be present in DistanceWorkoutTypes() after the fix")
++		}
++	})
++}
++
++func TestWorkoutTypeSailingImport_PRVerify(t *testing.T) {
++	t.Run("test_C3_sailing_import_aliases_and_type_metadata_PRVerify", func(t *testing.T) {
++		for _, activity := range []string{"sailing", "sail"} {
++			gpx := strings.Replace(
++				GpxSample1,
++				"<name>Some name</name>",
++				"<name>Some name</name><type>"+activity+"</type>",
++				1,
++			)
++			workouts, err := NewWorkout(
++				&User{},
++				WorkoutTypeAutoDetect,
++				"",
++				activity+".gpx",
++				[]byte(gpx),
++			)
++			if err != nil {
++				t.Fatalf("import %q: %v", activity, err)
++			}
++			if len(workouts) != 1 {
++				t.Fatalf("import %q produced %d workouts, want 1", activity, len(workouts))
++			}
++			if got := workouts[0].Type; got != WorkoutType("sailing") {
++				t.Errorf("import %q type = %q, want sailing", activity, got)
++			}
++		}
++
++		sailing := WorkoutType("sailing")
++		if !sailing.IsLocation() || !sailing.IsDistance() {
++			t.Errorf("sailing capabilities: location=%v distance=%v, want both true", sailing.IsLocation(), sailing.IsDistance())
++		}
++	})
++}
+diff --git a/pkg/database/workouts_statistics_nautical_prverify_test.go b/pkg/database/workouts_statistics_nautical_prverify_test.go
+new file mode 100644
+index 0000000..67d5f36
+--- /dev/null
++++ b/pkg/database/workouts_statistics_nautical_prverify_test.go
+@@ -0,0 +1,93 @@
++package database
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++)
++
++// The breakdown checks read the sample workout from the test GPX files; load
++// them up front so the checks do not depend on which test ran first.
++func init() {
++	populateGPXFS()
++}
++
++// TestNauticalBreakdown_PRVerify checks the per-workout breakdown in nautical
++// miles. sample1.gpx covers about 3120 m, so splitting it per nautical mile
++// gives one full nautical mile and one partial one; splitting it per half a
++// nautical mile gives four parts.
++func TestNauticalBreakdown_PRVerify(t *testing.T) {
++	t.Run("test_H7_breakdown_per_nautical_mile_PRVerify", func(t *testing.T) {
++		w := defaultWorkout(t)
++
++		stats, err := w.StatisticsPer(1, "nm")
++		if err != nil {
++			t.Fatalf("breakdown per nm: %v", err)
++		}
++		if stats.Unit != "nm" {
++			t.Errorf("breakdown unit: got %q, want %q", stats.Unit, "nm")
++		}
++		if len(stats.Items) != 2 {
++			t.Fatalf("breakdown per nm: want 2 items, got %d", len(stats.Items))
++		}
++		assert.InDelta(t, 1852, stats.Items[0].TotalDistance, 20)
++		assert.InDelta(t, 3120, stats.Items[1].TotalDistance, 20)
++
++		half, err := w.StatisticsPer(0.5, "nm")
++		if err != nil {
++			t.Fatalf("breakdown per 0.5 nm: %v", err)
++		}
++		if len(half.Items) != 4 {
++			t.Fatalf("breakdown per 0.5 nm: want 4 items, got %d", len(half.Items))
++		}
++		assert.InDelta(t, 926, half.Items[0].TotalDistance, 20)
++		assert.InDelta(t, 1852, half.Items[1].TotalDistance, 20)
++		assert.InDelta(t, 2778, half.Items[2].TotalDistance, 20)
++	})
++
++	t.Run("test_H8_breakdown_unknown_unit_still_rejected_PRVerify", func(t *testing.T) {
++		w := defaultWorkout(t)
++
++		for _, unit := range []string{"knots", "NM", "nmi"} {
++			if _, err := w.StatisticsPer(1, unit); err == nil {
++				t.Errorf("breakdown unit %q: want an error, got none", unit)
++			}
++		}
++	})
++}
++
++// P2P from pkg/database/workouts_statistics_test.go:10
++func TestStatisticsItem_CalcultateSpeed_PRVerify(t *testing.T) {
++	si := &BreakdownItem{
++		Distance: 1000,
++		Duration: 60 * time.Second,
++	}
++
++	assert.Zero(t, si.Speed)
++	si.CalcultateSpeed()
++
++	assert.InDelta(t, 16.67, si.Speed, 0.01)
++}
++
++// P2P from pkg/database/workouts_statistics_test.go:34
++func TestStatisticsItem_StatisticsPerKilometer_PRVerify(t *testing.T) {
++	w := defaultWorkout(t)
++	assert.NotNil(t, w)
++
++	stats, err := w.StatisticsPer(1, "km")
++	assert.NoError(t, err)
++	assert.Len(t, stats.Items, 4)
++
++	assert.Equal(t, 1, stats.Items[0].Counter)
++	assert.Equal(t, 2, stats.Items[1].Counter)
++	assert.Equal(t, 4, stats.Items[3].Counter)
++
++	assert.InDelta(t, 1000, stats.Items[0].TotalDistance, 20)
++	assert.InDelta(t, 2000, stats.Items[1].TotalDistance, 20)
++	assert.InDelta(t, 3120, stats.Items[3].TotalDistance, 20)
++
++	assert.Equal(t, 242*time.Second, stats.Items[0].Duration)
++	assert.Equal(t, 331*time.Second, stats.Items[1].Duration)
++	assert.Equal(t, 45*time.Second, stats.Items[3].Duration)
++}
+diff --git a/pkg/templatehelpers/nautical_prverify_test.go b/pkg/templatehelpers/nautical_prverify_test.go
+new file mode 100644
+index 0000000..20f63ba
+--- /dev/null
++++ b/pkg/templatehelpers/nautical_prverify_test.go
+@@ -0,0 +1,29 @@
++package templatehelpers
++
++import (
++	"testing"
++)
++
++// C1: nautical units must convert consistently once the fix wires the
++// nautical humanizers into the dispatch functions.  All symbols referenced
++// here (HumanDistanceFor, HumanSpeedFor, HumanTempoFor, DistanceToDatabase)
++// exist at base, so this file compiles in BOTH legs.  At base the "nm" /
++// "kn" / "min/nm" units fall through to the metric/imperial defaults and the
++// assertions fail; after the fix they select HumanDistanceNM / HumanSpeedKnots
++// / HumanTempoNM and the assertions pass.
++func TestNauticalUnitsConvert_PRVerify(t *testing.T) {
++	t.Run("test_C1_nautical_units_convert_consistently_PRVerify", func(t *testing.T) {
++		if got := HumanDistanceFor("nm")(1852); got != "1" {
++			t.Errorf("HumanDistanceFor(nm)(1852) = %q, want %q", got, "1")
++		}
++		if got := HumanSpeedFor("kn")(5.14444); got != "10" {
++			t.Errorf("HumanSpeedFor(kn)(5.14444) = %q, want %q", got, "10")
++		}
++		if got := HumanTempoFor("min/nm")(5.0); got != "6:10" {
++			t.Errorf("HumanTempoFor(min/nm)(5.0) = %q, want %q", got, "6:10")
++		}
++		if got := DistanceToDatabase(1.0, "nm"); got != 1852 {
++			t.Errorf("DistanceToDatabase(1.0, nm) = %v, want %v", got, 1852)
++		}
++	})
++}
+diff --git a/views/workouts/nautical_surfaces_prverify_test.go b/views/workouts/nautical_surfaces_prverify_test.go
+new file mode 100644
+index 0000000..7b75f88
+--- /dev/null
++++ b/views/workouts/nautical_surfaces_prverify_test.go
+@@ -0,0 +1,254 @@
++package workouts_test
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"html"
++	"log/slog"
++	"os"
++	"reflect"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/a-h/templ"
++	"github.com/invopop/ctxi18n"
++	"github.com/invopop/ctxi18n/i18n"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/converters"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	"github.com/jovandeginste/workout-tracker/v2/views/helpers"
++	userView "github.com/jovandeginste/workout-tracker/v2/views/user"
++	"github.com/jovandeginste/workout-tracker/v2/views/workouts"
++	"github.com/labstack/echo/v4"
++	"gorm.io/gorm"
++)
++
++func renderSurface(t *testing.T, ctx context.Context, component templ.Component) string {
++	t.Helper()
++	var buf bytes.Buffer
++	if err := component.Render(ctx, &buf); err != nil {
++		t.Fatalf("render component: %v", err)
++	}
++	return buf.String()
++}
++
++func surfaceContext(t *testing.T, locale string, currentUser *database.User) context.Context {
++	t.Helper()
++	ctx, err := ctxi18n.WithLocale(context.Background(), locale)
++	if err != nil {
++		t.Fatalf("select locale %q: %v", locale, err)
++	}
++
++	// Route names are the ones the application already registers at base.
++	e := echo.New()
++	e.POST("/lookup-address", func(echo.Context) error { return nil }).Name = "lookup-address"
++	e.GET("/workouts/:id", func(echo.Context) error { return nil }).Name = "workout-show"
++	e.GET("/users/:id", func(echo.Context) error { return nil }).Name = "user-show"
++	e.GET("/route-segments/:id", func(echo.Context) error { return nil }).Name = "route-segment-show"
++
++	ctx = context.WithValue(ctx, "echo", e)
++	return context.WithValue(ctx, "user_info", currentUser)
++}
++
++func surfaceWorkout(workoutType database.WorkoutType, owner *database.User) *database.Workout {
++	return &database.Workout{
++		Model: database.Model{ID: 11},
++		Date:  time.Date(2026, time.August, 26, 8, 0, 0, 0, time.UTC),
++		Name:  "Harbor course",
++		Type:  workoutType,
++		User:  owner,
++		Data: &database.MapData{
++			WorkoutData: converters.WorkoutData{
++				TotalDistance:       1852,
++				AverageSpeed:        5.14444,
++				AverageSpeedNoPause: 5.14444,
++				TotalDuration:       370 * time.Second,
++			},
++			AddressString: "Harbor",
++		},
++	}
++}
++
++// persistSurfaceWorkout stores one finished workout of the given type for the
++// owner, the way an imported or manually added workout would be stored.
++func persistSurfaceWorkout(t *testing.T, db *gorm.DB, owner *database.User, workoutType database.WorkoutType, date time.Time) {
++	t.Helper()
++	w := surfaceWorkout(workoutType, nil)
++	w.ID = 0
++	w.Date = date
++	w.UserID = owner.ID
++	if err := w.Save(db); err != nil {
++		t.Fatalf("store %s workout: %v", workoutType, err)
++	}
++}
++
++// newSurfaceUser returns a stored user who prefers miles and mph and who has
++// one sailing and one running workout, together with its localized context.
++func newSurfaceUser(t *testing.T) (*database.User, context.Context) {
++	t.Helper()
++	db, err := database.Connect("memory", "", false, slog.Default())
++	if err != nil {
++		t.Fatalf("connect memory database: %v", err)
++	}
++
++	currentUser := &database.User{
++		UserData:    database.UserData{Model: database.Model{ID: 1}, Username: "skipper", Name: "Skipper"},
++		UserSecrets: database.UserSecrets{Password: "skipper-secret"},
++		Profile: database.Profile{
++			TotalsShow: database.WorkoutType("sailing"),
++			Timezone:   "UTC",
++			PreferredUnits: database.UserPreferredUnits{
++				DistanceRaw: "mi",
++				SpeedRaw:    "mph",
++			},
++		},
++	}
++	if err := currentUser.Create(db); err != nil {
++		t.Fatalf("store user: %v", err)
++	}
++	currentUser.SetDB(db)
++
++	now := time.Now().UTC()
++	persistSurfaceWorkout(t, db, currentUser, database.WorkoutType("sailing"), now.AddDate(0, 0, -3))
++	persistSurfaceWorkout(t, db, currentUser, database.WorkoutTypeRunning, now.AddDate(0, 0, -2))
++
++	ctx := surfaceContext(t, "en", currentUser)
++	currentUser.SetContext(ctx)
++
++	return currentUser, ctx
++}
++
++// TestRealStatisticsPayloadPRVerify produces the statistics payload the way
++// the statistics page does (user.GetStatistics for the past year per month,
++// serialized to JSON) for a user with running and sailing workouts. The Node
++// check for the statistics chart reads this file.
++func TestRealStatisticsPayloadPRVerify(t *testing.T) {
++	currentUser, _ := newSurfaceUser(t)
++
++	stats, err := currentUser.GetStatistics(database.StatConfig{Since: "1 year", Per: "month"})
++	if err != nil {
++		t.Fatalf("statistics: %v", err)
++	}
++	encoded, err := json.Marshal(stats)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile("/logs/verifier/prverify-real-statistics.json", encoded, 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// routeSegmentsComponent renders the workout's route segment matches through
++// workouts.RouteSegments. The component takes the workout, its matches, or its
++// type depending on the implementation, so every parameter is bound by type.
++func routeSegmentsComponent(t *testing.T, w *database.Workout) templ.Component {
++	t.Helper()
++	routeSegments := reflect.ValueOf(workouts.RouteSegments)
++	values := []reflect.Value{
++		reflect.ValueOf(w.RouteSegmentMatches),
++		reflect.ValueOf(w),
++		reflect.ValueOf(w.Type),
++	}
++	args := make([]reflect.Value, routeSegments.Type().NumIn())
++	for i := range args {
++		found := false
++		for _, value := range values {
++			if value.Type() == routeSegments.Type().In(i) {
++				args[i] = value
++				found = true
++				break
++			}
++		}
++		if !found {
++			t.Fatalf("unsupported RouteSegments input type %v; fixture review required", routeSegments.Type().In(i))
++		}
++	}
++	component, ok := routeSegments.Call(args)[0].Interface().(templ.Component)
++	if !ok {
++		t.Fatal("workouts.RouteSegments did not return a templ component")
++	}
++	return component
++}
++
++func renderSurfaceSet(t *testing.T, ctx context.Context, w *database.Workout, dashboardUser *database.User) map[string]string {
++	t.Helper()
++	// The workout carries its own route segment matches, as it does when it is
++	// loaded for the workout page.
++	w.RouteSegmentMatches = []*database.RouteSegmentMatch{{
++		RouteSegment: &database.RouteSegment{Model: database.Model{ID: 7}, Name: "Channel"},
++		Workout:      w,
++		Distance:     1852,
++		Duration:     370 * time.Second,
++	}}
++
++	return map[string]string{
++		"form":      renderSurface(t, ctx, workouts.Form(w)),
++		"list":      renderSurface(t, ctx, workouts.ListDetails(w)),
++		"route":     renderSurface(t, ctx, routeSegmentsComponent(t, w)),
++		"social":    renderSurface(t, ctx, workouts.Social(w)),
++		"dashboard": renderSurface(t, ctx, userView.StatsRecordsTotal(dashboardUser)),
++		"recent":    renderSurface(t, ctx, workouts.Item(w)),
++	}
++}
++
++func TestSailingProductionSurfaces_PRVerify(t *testing.T) {
++	t.Run("test_C4_sailing_production_surfaces_use_nautical_units_PRVerify", func(t *testing.T) {
++		currentUser, ctx := newSurfaceUser(t)
++
++		sailing := surfaceWorkout(database.WorkoutType("sailing"), currentUser)
++		surfaces := renderSurfaceSet(t, ctx, sailing, currentUser)
++		for surface, wants := range map[string][]string{
++			"form":      {"nm"},
++			"list":      {"nm", "kn"},
++			"route":     {"nm", "kn", "min/nm"},
++			"social":    {"nm", "kn"},
++			"dashboard": {"nm"},
++			"recent":    {"nm", "kn"},
++		} {
++			for _, want := range wants {
++				if !strings.Contains(surfaces[surface], want) {
++					t.Errorf("%s surface missing %q; rendered:\n%s", surface, want, surfaces[surface])
++				}
++			}
++		}
++
++		// Sailing has its own icon: it is not the generic fallback icon that the
++		// application renders for an unknown name.
++		sailingIcon := renderSurface(t, ctx, helpers.IconFor("sailing"))
++		fallbackIcon := renderSurface(t, ctx, helpers.IconFor("no-such-workout-type"))
++		if sailingIcon == "" || sailingIcon == fallbackIcon {
++			t.Errorf("sailing has no icon of its own; rendered: %q, fallback: %q", sailingIcon, fallbackIcon)
++		}
++
++		// Sailing has a localized name: Dutch differs from the default (English)
++		// name, and the Dutch sailing views show it.
++		nameKey := database.WorkoutType("sailing").StringT()
++		nlCtx := surfaceContext(t, "nl", currentUser)
++		enName := i18n.T(ctx, nameKey)
++		nlName := i18n.T(nlCtx, nameKey)
++		if nlName == "" || strings.Contains(nlName, "MISSING") || strings.EqualFold(nlName, enName) {
++			t.Errorf("sailing has no Dutch name: nl %q, en %q", nlName, enName)
++		}
++		nlSocial := renderSurface(t, nlCtx, workouts.Social(sailing))
++		if !strings.Contains(nlSocial, html.EscapeString(nlName)) {
++			t.Errorf("Dutch sailing social view missing localized name %q; rendered: %s", nlName, nlSocial)
++		}
++
++		currentUser.Profile.TotalsShow = database.WorkoutTypeRunning
++		running := surfaceWorkout(database.WorkoutTypeRunning, currentUser)
++		runningSurfaces := renderSurfaceSet(t, ctx, running, currentUser)
++		for surface, rendered := range runningSurfaces {
++			if strings.Contains(rendered, "min/nm") || strings.Contains(rendered, ">nm<") || strings.Contains(rendered, ">kn<") {
++				t.Errorf("running %s surface leaked nautical units; rendered:\n%s", surface, rendered)
++			}
++		}
++		for surface, want := range map[string]string{
++			"form": "mi", "list": "mph", "route": "min/mi", "social": "mph", "dashboard": "mi", "recent": "mph",
++		} {
++			if !strings.Contains(runningSurfaces[surface], want) {
++				t.Errorf("running %s surface missing preferred unit %q; rendered:\n%s", surface, want, runningSurfaces[surface])
++			}
++		}
++	})
++}
+diff --git a/views/workouts/nautical_ui_prverify_test.go b/views/workouts/nautical_ui_prverify_test.go
+new file mode 100644
+index 0000000..0f7786e
+--- /dev/null
++++ b/views/workouts/nautical_ui_prverify_test.go
+@@ -0,0 +1,115 @@
++package workouts
++
++// Audit supplement (lane 3, P1 #52): the original oracle tests only exercise
++// the nautical unit-conversion helpers (pkg/templatehelpers) and the
++// workout-type capability methods (pkg/database).  Nothing renders the UI
++// layer.  This file adds that layer: it renders the workout detail view and
++// the workout JSON data script for a SAILING workout and asserts the nautical
++// units the user sees (nm / kn), and that a non-nautical (running) workout
++// keeps the user's standard units (km / km/h / min/km).
++//
++// The file compiles in BOTH legs (it only references symbols that exist at
++// base: Workout, MapData, converters.WorkoutData, DataJson, Details).  At
++// base the "sailing" type is not nautical-aware, so the rendered output keeps
++// the user units (or omits the distance/speed/tempo rows entirely) and the
++// assertions fail; after the fix the templates dispatch through the
++// workout-aware humanizers and the nautical units appear.
++
++import (
++	"bytes"
++	"context"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/a-h/templ"
++	"github.com/invopop/ctxi18n"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/converters"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	apptranslations "github.com/jovandeginste/workout-tracker/v2/translations"
++)
++
++// TestMain loads the embedded translations so that helpers.RelativeDate /
++// helpers.Language (reached by partials.SnippetDate inside the workout
++// Details view) have a locale to query instead of nil-dereferencing.
++func TestMain(m *testing.M) {
++	if err := ctxi18n.LoadWithDefault(apptranslations.FS(), "en"); err != nil {
++		panic("load translations: " + err.Error())
++	}
++	os.Exit(m.Run())
++}
++
++func renderNauticalComponent(t *testing.T, component templ.Component) string {
++	t.Helper()
++	var buf bytes.Buffer
++	if err := component.Render(context.Background(), &buf); err != nil {
++		t.Fatalf("render error: %v", err)
++	}
++	return buf.String()
++}
++
++func nauticalWorkoutFixture() *database.Workout {
++	return &database.Workout{
++		Type: database.WorkoutType("sailing"),
++		Data: &database.MapData{
++			WorkoutData: converters.WorkoutData{
++				TotalDistance: 1852,              // 1 NM
++				AverageSpeed:  5.14444,           // ~10 kn
++				TotalDuration: 370 * time.Second, // 6:10 min/nm pace
++			},
++		},
++	}
++}
++
++func runningWorkoutFixture() *database.Workout {
++	return &database.Workout{
++		Type: database.WorkoutTypeRunning,
++		Data: &database.MapData{
++			WorkoutData: converters.WorkoutData{
++				TotalDistance: 5000,
++				AverageSpeed:  2.77777,
++				TotalDuration: 30 * time.Minute,
++			},
++		},
++	}
++}
++
++func TestNauticalUIVisibility_PRVerify(t *testing.T) {
++	t.Run("test_C1_sailing_workout_datajson_shows_nautical_units_PRVerify", func(t *testing.T) {
++		rendered := renderNauticalComponent(t, DataJson(nauticalWorkoutFixture()))
++		for _, want := range []string{`"distance":"nm"`, `"speed":"kn"`, `"tempo":"min/nm"`} {
++			if !strings.Contains(rendered, want) {
++				t.Errorf("sailing DataJson missing %s; rendered:\n%s", want, rendered)
++			}
++		}
++	})
++
++	t.Run("test_C1_running_workout_datajson_keeps_user_units_PRVerify", func(t *testing.T) {
++		rendered := renderNauticalComponent(t, DataJson(runningWorkoutFixture()))
++		if !strings.Contains(rendered, `"distance":"km"`) {
++			t.Errorf("running DataJson should keep km units; rendered:\n%s", rendered)
++		}
++		if strings.Contains(rendered, `"distance":"nm"`) {
++			t.Errorf("running DataJson must not advertise nautical units; rendered:\n%s", rendered)
++		}
++	})
++}
++
++func TestNauticalUIDetails_PRVerify(t *testing.T) {
++	t.Run("test_C2_sailing_workout_details_show_nautical_units_PRVerify", func(t *testing.T) {
++		rendered := renderNauticalComponent(t, Details(nauticalWorkoutFixture()))
++		for _, want := range []string{"nm", "kn"} {
++			if !strings.Contains(rendered, want) {
++				t.Errorf("sailing workout Details missing %s; rendered:\n%s", want, rendered)
++			}
++		}
++	})
++
++	t.Run("test_C2_running_workout_details_keep_user_units_PRVerify", func(t *testing.T) {
++		rendered := renderNauticalComponent(t, Details(runningWorkoutFixture()))
++		if strings.Contains(rendered, "nm") {
++			t.Errorf("running workout Details must not show nautical units; rendered:\n%s", rendered)
++		}
++	})
++}
+diff --git a/views/workouts/nautical_units_more_prverify_test.go b/views/workouts/nautical_units_more_prverify_test.go
+new file mode 100644
+index 0000000..0db80d4
+--- /dev/null
++++ b/views/workouts/nautical_units_more_prverify_test.go
+@@ -0,0 +1,379 @@
++package workouts_test
++
++import (
++	"context"
++	"encoding/json"
++	"html"
++	"log/slog"
++	"math"
++	"regexp"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/alexedwards/scs/v2"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/converters"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	appversion "github.com/jovandeginste/workout-tracker/v2/pkg/version"
++	equipmentView "github.com/jovandeginste/workout-tracker/v2/views/equipment"
++	"github.com/jovandeginste/workout-tracker/v2/views/route_segments"
++	"gorm.io/gorm"
++)
++
++const (
++	metersPerNauticalMile = 1852.0
++	metersPerMile         = 1609.344
++)
++
++// knots and mph convert a speed to meters per second.
++func knots(v float64) float64 { return v * metersPerNauticalMile / 3600 }
++func mph(v float64) float64   { return v * metersPerMile / 3600 }
++
++func parseShownNumber(t *testing.T, what, shown string) float64 {
++	t.Helper()
++	v, err := strconv.ParseFloat(strings.TrimSpace(shown), 64)
++	if err != nil {
++		t.Fatalf("%s: %q is not a number", what, shown)
++	}
++	return v
++}
++
++func assertShownNumber(t *testing.T, what, shown string, want float64) {
++	t.Helper()
++	v, err := strconv.ParseFloat(strings.TrimSpace(shown), 64)
++	if err != nil {
++		t.Errorf("%s: %q is not a number, want %.2f", what, shown, want)
++		return
++	}
++	if math.Abs(v-want) > 0.02 {
++		t.Errorf("%s: shown %q, want %.2f", what, shown, want)
++	}
++}
++
++// newUnitsUser stores a user with the given preferred units in a fresh memory
++// database and returns it with that database.
++func newUnitsUser(t *testing.T, distanceUnit, speedUnit string) (*database.User, *gorm.DB) {
++	t.Helper()
++	db, err := database.Connect("memory", "", false, slog.Default())
++	if err != nil {
++		t.Fatalf("connect memory database: %v", err)
++	}
++
++	u := &database.User{
++		UserData:    database.UserData{Model: database.Model{ID: 1}, Username: "navigator", Name: "Navigator"},
++		UserSecrets: database.UserSecrets{Password: "navigator-secret"},
++		Profile: database.Profile{
++			Timezone: "UTC",
++			PreferredUnits: database.UserPreferredUnits{
++				DistanceRaw: distanceUnit,
++				SpeedRaw:    speedUnit,
++			},
++		},
++	}
++	if err := u.Create(db); err != nil {
++		t.Fatalf("store user: %v", err)
++	}
++	u.SetDB(db)
++	u.SetContext(surfaceContext(t, "en", u))
++
++	return u, db
++}
++
++// storeWorkout stores one finished workout for the user.
++func storeWorkout(t *testing.T, u *database.User, db *gorm.DB, wt database.WorkoutType, distance float64, duration time.Duration, maxSpeed float64, daysAgo int) {
++	t.Helper()
++	avg := distance / duration.Seconds()
++	w := &database.Workout{
++		Date:   time.Now().UTC().AddDate(0, 0, -daysAgo),
++		Name:   "Stored " + wt.String(),
++		Type:   wt,
++		UserID: u.ID,
++		Data: &database.MapData{
++			WorkoutData: converters.WorkoutData{
++				TotalDistance:       distance,
++				TotalDuration:       duration,
++				AverageSpeed:        avg,
++				AverageSpeedNoPause: avg,
++				MaxSpeed:            maxSpeed,
++			},
++		},
++	}
++	if err := w.Save(db); err != nil {
++		t.Fatalf("store %s workout: %v", wt, err)
++	}
++}
++
++// typeTotals returns the single statistics bucket of the given workout type.
++func typeTotals(t *testing.T, stats *database.Statistics, wt database.WorkoutType) database.Bucket {
++	t.Helper()
++	series, ok := stats.Buckets[wt]
++	if !ok {
++		t.Fatalf("statistics have no %s series; got %v", wt, stats.Buckets)
++	}
++	if len(series.Buckets) != 1 {
++		t.Fatalf("%s series: want 1 bucket, got %d", wt, len(series.Buckets))
++	}
++	for _, b := range series.Buckets {
++		return b
++	}
++	return database.Bucket{}
++}
++
++func TestNauticalStatisticsValues_PRVerify(t *testing.T) {
++	t.Run("test_H1_sailing_statistics_values_in_nautical_units_PRVerify", func(t *testing.T) {
++		u, db := newUnitsUser(t, "mi", "mph")
++		// 5 nm in one hour (5 kn average), top speed 8 kn.
++		storeWorkout(t, u, db, database.WorkoutType("sailing"), 5*metersPerNauticalMile, time.Hour, knots(8), 2)
++		storeWorkout(t, u, db, database.WorkoutTypeRunning, 5*metersPerMile, 40*time.Minute, mph(10), 3)
++
++		stats, err := u.GetStatistics(database.StatConfig{Since: "1 year", Per: "month"})
++		if err != nil {
++			t.Fatalf("statistics: %v", err)
++		}
++		b := typeTotals(t, stats, database.WorkoutType("sailing"))
++		assertShownNumber(t, "sailing localDistance (nm)", b.LocalDistance, 5)
++		assertShownNumber(t, "sailing localAverageSpeed (kn)", b.LocalAverageSpeed, 5)
++		assertShownNumber(t, "sailing localAverageSpeedNoPause (kn)", b.LocalAverageSpeedNoPause, 5)
++		assertShownNumber(t, "sailing localMaxSpeed (kn)", b.LocalMaxSpeed, 8)
++	})
++
++	t.Run("test_H2_other_statistics_speeds_in_preferred_speed_unit_PRVerify", func(t *testing.T) {
++		u, db := newUnitsUser(t, "mi", "mph")
++		// 5 mi in 40 minutes (7.5 mph average), top speed 10 mph.
++		storeWorkout(t, u, db, database.WorkoutTypeRunning, 5*metersPerMile, 40*time.Minute, mph(10), 3)
++		storeWorkout(t, u, db, database.WorkoutType("sailing"), 5*metersPerNauticalMile, time.Hour, knots(8), 2)
++
++		stats, err := u.GetStatistics(database.StatConfig{Since: "1 year", Per: "month"})
++		if err != nil {
++			t.Fatalf("statistics: %v", err)
++		}
++		b := typeTotals(t, stats, database.WorkoutTypeRunning)
++		assertShownNumber(t, "running localDistance (mi)", b.LocalDistance, 5)
++		assertShownNumber(t, "running localAverageSpeed (mph)", b.LocalAverageSpeed, 7.5)
++		assertShownNumber(t, "running localAverageSpeedNoPause (mph)", b.LocalAverageSpeedNoPause, 7.5)
++		assertShownNumber(t, "running localMaxSpeed (mph)", b.LocalMaxSpeed, 10)
++
++		// A metric user keeps km and km/h for the same kind of workout.
++		metric, metricDB := newUnitsUser(t, "km", "km/h")
++		storeWorkout(t, metric, metricDB, database.WorkoutTypeCycling, 30000, time.Hour, 50/3.6, 1)
++		stats, err = metric.GetStatistics(database.StatConfig{Since: "1 year", Per: "month"})
++		if err != nil {
++			t.Fatalf("statistics: %v", err)
++		}
++		c := typeTotals(t, stats, database.WorkoutTypeCycling)
++		assertShownNumber(t, "cycling localDistance (km)", c.LocalDistance, 30)
++		assertShownNumber(t, "cycling localAverageSpeed (km/h)", c.LocalAverageSpeed, 30)
++		assertShownNumber(t, "cycling localMaxSpeed (km/h)", c.LocalMaxSpeed, 50)
++	})
++}
++
++var (
++	trendDataAttr         = regexp.MustCompile(`<route-segment-stats[^>]*\sdata="([^"]*)"`)
++	trendTranslationsAttr = regexp.MustCompile(`<route-segment-stats[^>]*\stranslations="([^"]*)"`)
++)
++
++type trendPoint struct {
++	Date  string `json:"date"`
++	Speed any    `json:"speed"`
++}
++
++// renderTrend renders the personal speed trend of a route segment for the
++// viewer and returns its data points (in match order) and its speed unit.
++func renderTrend(t *testing.T, viewer *database.User, segment *database.RouteSegment) ([]trendPoint, string) {
++	t.Helper()
++	ctx := surfaceContext(t, "en", viewer)
++	rendered := renderSurface(t, ctx, route_segments.ShowStats(segment))
++
++	dataMatch := trendDataAttr.FindStringSubmatch(rendered)
++	translationsMatch := trendTranslationsAttr.FindStringSubmatch(rendered)
++	if dataMatch == nil || translationsMatch == nil {
++		t.Fatalf("no <route-segment-stats> data/translations in:\n%s", rendered)
++	}
++
++	var points []trendPoint
++	if err := json.Unmarshal([]byte(html.UnescapeString(dataMatch[1])), &points); err != nil {
++		t.Fatalf("trend data is not JSON: %v\n%s", err, rendered)
++	}
++	var translations map[string]any
++	if err := json.Unmarshal([]byte(html.UnescapeString(translationsMatch[1])), &translations); err != nil {
++		t.Fatalf("trend translations are not JSON: %v\n%s", err, rendered)
++	}
++	unit, _ := translations["speedUnit"].(string)
++
++	return points, unit
++}
++
++func trendSpeed(t *testing.T, p trendPoint) string {
++	t.Helper()
++	switch v := p.Speed.(type) {
++	case string:
++		return v
++	case float64:
++		return strconv.FormatFloat(v, 'f', -1, 64)
++	default:
++		t.Fatalf("trend point speed %v has unexpected type %T", p.Speed, p.Speed)
++		return ""
++	}
++}
++
++// segmentWithMatches returns a route segment matched by one workout per given
++// type, all of the viewer, each covering 1852 m; durations give the speeds.
++func segmentWithMatches(viewer *database.User, matches []struct {
++	wt       database.WorkoutType
++	duration time.Duration
++},
++) *database.RouteSegment {
++	s := &database.RouteSegment{Model: database.Model{ID: 7}, Name: "Channel"}
++	for i, m := range matches {
++		w := &database.Workout{
++			Model:  database.Model{ID: uint64(20 + i)},
++			Date:   time.Date(2026, time.June, 1+i, 9, 0, 0, 0, time.UTC),
++			Name:   "Leg",
++			Type:   m.wt,
++			UserID: viewer.ID,
++		}
++		s.RouteSegmentMatches = append(s.RouteSegmentMatches, &database.RouteSegmentMatch{
++			Workout:      w,
++			RouteSegment: s,
++			WorkoutID:    w.ID,
++			Distance:     metersPerNauticalMile,
++			Duration:     m.duration,
++		})
++	}
++	return s
++}
++
++func TestRouteSegmentTrendUnit_PRVerify(t *testing.T) {
++	type match = struct {
++		wt       database.WorkoutType
++		duration time.Duration
++	}
++
++	t.Run("test_H3_route_segment_trend_all_nautical_in_knots_PRVerify", func(t *testing.T) {
++		viewer, _ := newUnitsUser(t, "mi", "mph")
++		// 1 nm in 12 minutes is 5 kn, in 6 minutes 10 kn.
++		segment := segmentWithMatches(viewer, []match{
++			{database.WorkoutType("sailing"), 12 * time.Minute},
++			{database.WorkoutType("sailing"), 6 * time.Minute},
++		})
++
++		points, unit := renderTrend(t, viewer, segment)
++		if unit != "kn" {
++			t.Errorf("trend speedUnit for sailing-only matches: got %q, want %q", unit, "kn")
++		}
++		if len(points) != 2 {
++			t.Fatalf("want 2 trend points, got %d: %v", len(points), points)
++		}
++		assertShownNumber(t, "first sailing trend speed (kn)", trendSpeed(t, points[0]), 5)
++		assertShownNumber(t, "second sailing trend speed (kn)", trendSpeed(t, points[1]), 10)
++	})
++
++	t.Run("test_H4_route_segment_trend_mixed_types_single_preferred_unit_PRVerify", func(t *testing.T) {
++		viewer, _ := newUnitsUser(t, "mi", "mph")
++		segment := segmentWithMatches(viewer, []match{
++			{database.WorkoutType("sailing"), 12 * time.Minute},
++			{database.WorkoutTypeRunning, 6 * time.Minute},
++		})
++
++		points, unit := renderTrend(t, viewer, segment)
++		if unit != "mph" {
++			t.Errorf("trend speedUnit for mixed matches: got %q, want %q", unit, "mph")
++		}
++		if len(points) != 2 {
++			t.Fatalf("want 2 trend points, got %d: %v", len(points), points)
++		}
++		// 1852 m in 12 minutes is 5.75 mph, in 6 minutes 11.51 mph.
++		assertShownNumber(t, "sailing trend speed (mph)", trendSpeed(t, points[0]), 5*metersPerNauticalMile/metersPerMile)
++		assertShownNumber(t, "running trend speed (mph)", trendSpeed(t, points[1]), 10*metersPerNauticalMile/metersPerMile)
++	})
++}
++
++var equipmentDistanceCell = regexp.MustCompile(`(?s)Total distance</th>\s*<td>(.*?)</td>`)
++
++// equipmentTotalDistance renders the equipment page for its owner and returns
++// the shown total distance value and unit.
++func equipmentTotalDistance(t *testing.T, owner *database.User, e *database.Equipment) (float64, string) {
++	t.Helper()
++	// The equipment page is a full page: it also needs the session the
++	// application loads for every request.
++	sessions := scs.New()
++	ctx, err := sessions.Load(surfaceContext(t, "en", owner), "")
++	if err != nil {
++		t.Fatalf("load session: %v", err)
++	}
++	ctx = context.WithValue(ctx, "sessionManager", sessions)
++	ctx = context.WithValue(ctx, "config", &database.Config{})
++	ctx = context.WithValue(ctx, "version", &appversion.Version{})
++	rendered := renderSurface(t, ctx, equipmentView.Show(e))
++
++	m := equipmentDistanceCell.FindStringSubmatch(rendered)
++	if m == nil {
++		t.Fatalf("no total distance on the equipment page:\n%s", rendered)
++	}
++	fields := strings.Fields(html.UnescapeString(m[1]))
++	if len(fields) != 2 {
++		t.Fatalf("total distance cell %q is not \"<value> <unit>\"", m[1])
++	}
++	return parseShownNumber(t, "equipment total distance", fields[0]), fields[1]
++}
++
++func equipmentWith(owner *database.User, workouts ...database.Workout) *database.Equipment {
++	return &database.Equipment{
++		Model:    database.Model{ID: 5},
++		Name:     "Dinghy",
++		Active:   true,
++		User:     *owner,
++		UserID:   owner.ID,
++		Workouts: workouts,
++	}
++}
++
++func workoutWithDistance(id uint64, wt database.WorkoutType, distance float64) database.Workout {
++	return database.Workout{
++		Model: database.Model{ID: id},
++		Date:  time.Date(2026, time.July, 4, 10, 0, 0, 0, time.UTC),
++		Name:  "Equipment use",
++		Type:  wt,
++		Data: &database.MapData{
++			WorkoutData: converters.WorkoutData{
++				TotalDistance: distance,
++				TotalDuration: time.Hour,
++			},
++		},
++	}
++}
++
++func TestEquipmentTotalsUnit_PRVerify(t *testing.T) {
++	t.Run("test_H5_equipment_nautical_only_totals_in_nm_PRVerify", func(t *testing.T) {
++		owner, _ := newUnitsUser(t, "mi", "mph")
++		e := equipmentWith(owner,
++			workoutWithDistance(31, database.WorkoutType("sailing"), 3*metersPerNauticalMile),
++			workoutWithDistance(32, database.WorkoutType("sailing"), 4.5*metersPerNauticalMile),
++		)
++
++		value, unit := equipmentTotalDistance(t, owner, e)
++		if unit != "nm" {
++			t.Errorf("sailing-only equipment total distance unit: got %q, want %q", unit, "nm")
++		}
++		if math.Abs(value-7.5) > 0.02 {
++			t.Errorf("sailing-only equipment total distance: got %v, want 7.5 (nm)", value)
++		}
++	})
++
++	t.Run("test_H6_equipment_mixed_totals_keep_preferred_unit_PRVerify", func(t *testing.T) {
++		owner, _ := newUnitsUser(t, "mi", "mph")
++		e := equipmentWith(owner,
++			workoutWithDistance(41, database.WorkoutType("sailing"), 2*metersPerMile),
++			workoutWithDistance(42, database.WorkoutTypeRunning, 3*metersPerMile),
++		)
++
++		value, unit := equipmentTotalDistance(t, owner, e)
++		if unit != "mi" {
++			t.Errorf("mixed equipment total distance unit: got %q, want %q", unit, "mi")
++		}
++		if math.Abs(value-5) > 0.02 {
++			t.Errorf("mixed equipment total distance: got %v, want 5 (mi)", value)
++		}
++	})
++}

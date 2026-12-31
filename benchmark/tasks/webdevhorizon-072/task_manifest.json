@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-072",
+  "ordinal": 72,
+  "instance_id": "ls1intum_Artemis_8.8.0_t18",
+  "source_task_key": "t-df480e6e81e46991a384",
+  "repository": "ls1intum/Artemis",
+  "upstream_url": "https://github.com/ls1intum/Artemis",
+  "upstream_license": "MIT",
+  "base_commit": "7d4873c75320c9613c9120a53383b0339436fcfe",
+  "release_tag": "8.8.0",
+  "release_date": "2026-02-06",
+  "release_url": "https://github.com/ls1intum/Artemis/releases/tag/8.8.0",
+  "pr_urls": [
+    "https://github.com/ls1intum/Artemis/pull/12037"
+  ],
+  "domain": "Education",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACEU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": false,
+  "request_words": 472,
+  "reference_patch_files_nontest": 19,
+  "reference_patch_lines_nontest": 431,
+  "target_check_count": 9,
+  "regression_check_count": 6,
+  "log_parser": "composite_jest_gradle_v1",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

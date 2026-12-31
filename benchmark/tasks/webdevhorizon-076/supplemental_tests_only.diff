@@ -1,0 +1,752 @@
+diff --git a/packages/cli/jest.quality25.config.cjs b/packages/cli/jest.quality25.config.cjs
+new file mode 100644
+index 0000000..d5143df
+--- /dev/null
++++ b/packages/cli/jest.quality25.config.cjs
+@@ -0,0 +1,9 @@
++const base = require('./jest.config.js');
++
++module.exports = {
++	...base,
++	moduleNameMapper: {
++		...(base.moduleNameMapper || {}),
++		'^@/(.*)$': '<rootDir>/src/$1',
++	},
++};
+diff --git a/packages/cli/src/modules/sso-oidc/__tests__/oidc.callback.PRVerify.test.ts b/packages/cli/src/modules/sso-oidc/__tests__/oidc.callback.PRVerify.test.ts
+new file mode 100644
+index 0000000..15c9159
+--- /dev/null
++++ b/packages/cli/src/modules/sso-oidc/__tests__/oidc.callback.PRVerify.test.ts
+@@ -0,0 +1,415 @@
++// Remote identity provider SDK boundary (same module-level mock approach as
++// test/integration/oidc/oidc.service.ee.test.ts). Everything else stays production.
++const mockDiscovery = jest.fn();
++const mockBuildAuthorizationUrl = jest.fn();
++const mockAuthorizationCodeGrant = jest.fn();
++const mockFetchUserInfo = jest.fn();
++
++jest.mock('openid-client', () => ({
++	...jest.requireActual('openid-client'),
++	discovery: mockDiscovery,
++	buildAuthorizationUrl: mockBuildAuthorizationUrl,
++	authorizationCodeGrant: mockAuthorizationCodeGrant,
++	fetchUserInfo: mockFetchUserInfo,
++}));
++
++import type { Logger } from '@n8n/backend-common';
++import { GlobalConfig } from '@n8n/config';
++import { ControllerRegistryMetadata } from '@n8n/decorators';
++import { Container } from '@n8n/di';
++import { testDb } from '@n8n/backend-test-utils';
++import { DataSource } from '@n8n/typeorm';
++import express from 'express';
++import cookieParser from 'cookie-parser';
++import supertest from 'supertest';
++import { Time } from '@n8n/constants';
++import { GLOBAL_MEMBER_ROLE, GLOBAL_OWNER_ROLE, UserRepository, AuthIdentityRepository, ProjectRepository, type User } from '@n8n/db';
++import { type Request, type Response } from 'express';
++import { mock } from 'jest-mock-extended';
++
++import { AuthService } from '@/auth/auth.service';
++import { AUTH_COOKIE_NAME, OIDC_NONCE_COOKIE_NAME, OIDC_STATE_COOKIE_NAME, TEMPLATES_DIR } from '@/constants';
++import type { AuthlessRequest } from '@/requests';
++import { send } from '@/response-helper';
++import { UrlService } from '@/services/url.service';
++import { createHandlebarsEngine } from '@/utils/handlebars.util';
++
++import { OidcController } from '../oidc.controller.ee';
++import { OidcService } from '../oidc.service.ee';
++import { ProvisioningService } from '@/modules/provisioning.ee/provisioning.service.ee';
++jest.unmock('node:fs');
++jest.unmock('node:fs/promises');
++
++const authService = mock<AuthService>();
++const oidcService = mock<OidcService>();
++const urlService = mock<UrlService>();
++const globalConfig = mock<GlobalConfig>();
++const logger = mock<Logger>();
++const controller = new OidcController(oidcService, authService, urlService, globalConfig, logger);
++
++const user = mock<User>({
++	id: '456',
++	email: 'oidc-user@example.com',
++	firstName: 'OIDC',
++	lastName: 'User',
++	password: 'password',
++	authIdentities: [],
++	role: GLOBAL_MEMBER_ROLE,
++});
++
++const fs: typeof import('node:fs') = jest.requireActual('node:fs');
++
++// An HTTP adapter mounts the candidate controller's real route metadata (method, path,
++// usesTemplates, skipAuth, argument decorators) like the production ControllerRegistry does,
++// on an Express app set up like AbstractServer (handlebars view engine + templates directory).
++// Repositories, transactions, JWT signing, auth middleware and provisioning remain production.
++// Only the remote identity provider's SDK boundary is supplied by the fixture.
++const visiblePageText = (html: string) => {
++  const { JSDOM } = require(require.resolve('jsdom', { paths: [process.cwd() + '/../frontend/editor-ui'] }));
++  const dom = new JSDOM(html);
++  const win = dom.window;
++  const visit = (node: any): string => {
++    if (node.nodeType === 3) return node.textContent ?? '';
++    if (node.nodeType !== 1) return '';
++    if (['SCRIPT', 'STYLE', 'TEMPLATE', 'HEAD', 'NOSCRIPT'].includes(node.tagName)) return '';
++    const css = win.getComputedStyle(node);
++    if (node.hidden || css.display === 'none' || css.visibility === 'hidden' || css.visibility === 'collapse' || css.opacity === '0') return '';
++    return Array.from(node.childNodes).map(visit).join(' ');
++  };
++  const text = visit(win.document.body).replace(/\s+/g, ' ').trim();
++  dom.window.close();
++  return text;
++};
++
++type FlowExtra = {
++  // The provider answers the authorization request with an OAuth error instead of a code.
++  providerError?: { error: string; error_description: string };
++  // Identity values returned by the provider (defaults to the standard fixture identity).
++  identity?: Record<string, string>;
++  // Runs after the test authorization URL was obtained, before the browser returns to the callback.
++  afterStart?: (ctx: { client: any; authorization: URL; service: any }) => Promise<void>;
++  capture?: { html?: string };
++};
++
++const callbackFlow = async (failExchange: boolean, identityMode: 'new' | 'email' | 'linked', extra: FlowExtra = {}) => {
++  const config = Container.get(GlobalConfig);
++  const db = Container.get(DataSource);
++  const users = Container.get(UserRepository);
++  const identities = Container.get(AuthIdentityRepository);
++  // Clean only this isolated test database before constructing each scenario.
++  await testDb.truncate(['AuthIdentity', 'ProjectRelation', 'Project', 'User']);
++  const { user: owner } = await users.createUserWithProject({
++    email: 'owner@fixture.example', firstName: 'Fixture', lastName: 'Owner', role: GLOBAL_OWNER_ROLE,
++  });
++  if (identityMode !== 'new') {
++    const { user: existing } = await users.createUserWithProject({
++      email: 'returned@example.com', firstName: 'Existing', lastName: 'Person', role: GLOBAL_MEMBER_ROLE,
++    });
++    if (identityMode === 'linked') await identities.save(identities.create({
++      providerId: 'returned-subject', providerType: 'oidc', userId: existing.id,
++    }));
++  }
++  config.auth.cookie = { samesite: 'lax', secure: false };
++  config.endpoints.rest = 'rest';
++  const realAuth = Container.get(AuthService);
++  const issueCookie = jest.spyOn(realAuth, 'issueCookie');
++  const service: any = Container.get(OidcService);
++  const realUrl = Container.get(UrlService);
++  const controller: any = Container.get(OidcController);
++  const projects = Container.get(ProjectRepository);
++  const team = await projects.save(projects.create({ name: 'OIDC fixture team', type: 'team' }));
++  Object.assign(config.sso.provisioning, { scopesProvisionInstanceRole: true, scopesProvisionProjectRoles: true, scopesInstanceRoleClaimName: 'fixture_role', scopesProjectsRolesClaimName: 'fixture_projects' });
++  await Container.get(ProvisioningService).init();
++  mockDiscovery.mockReset().mockResolvedValue({});
++  mockBuildAuthorizationUrl.mockReset().mockImplementation((_config: unknown, params: Record<string, string>) => {
++    const url = new URL('https://provider.example/authorize');
++    Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, value));
++    return url;
++  });
++  // The provider returns the same identity in the ID token claims and at the userinfo endpoint.
++  const identity = extra.identity ?? { sub: 'returned-subject', email: 'returned@example.com', given_name: 'Returned', family_name: 'Administrator' };
++  const grant = mockAuthorizationCodeGrant.mockReset().mockImplementation(async (_configuration: unknown, currentUrl: URL) => {
++    // Same as the real client library: an error authorization response is rejected without a token request.
++    let params = new URLSearchParams();
++    try { params = new URL(currentUrl instanceof URL ? currentUrl.href : (currentUrl as any)?.url ?? String(currentUrl)).searchParams; } catch {}
++    if (params.get('error')) throw new (jest.requireActual('openid-client').AuthorizationResponseError)('authorization response from the server is an error', { cause: params });
++    if (failExchange) throw new Error('Authorization exchange failed');
++    return { access_token: 'provider-access-token', claims: () => ({ ...identity, fixture_role: 'global:admin', fixture_projects: [team.id + ':editor'] }) };
++  });
++  mockFetchUserInfo.mockReset().mockResolvedValue({ ...identity });
++  // Persist the OIDC settings through the service's public configuration entry point.
++  await service.updateConfig({
++    discoveryEndpoint: 'https://provider.example/.well-known/openid-configuration', clientId: 'test-client',
++    clientSecret: 'test-secret', loginEnabled: false, prompt: 'consent', authenticationContextClassReference: ['mfa', 'pwd'],
++  });
++  const app = express();
++  app.use(express.json());
++  app.use(cookieParser());
++  const requests: any[] = [];
++  const cookieWrites: string[] = [];
++  app.use((req, res, next) => {
++    requests.push({ method: req.method, path: req.originalUrl, cookieNames: Object.keys(req.cookies ?? {}) });
++    // Observe the real header boundary, including writes later overwritten.
++    const setHeader = res.setHeader.bind(res);
++    res.setHeader = ((name: string, value: any) => {
++      if (name.toLowerCase() === 'set-cookie') cookieWrites.push(...(Array.isArray(value) ? value : [value]).map(String));
++      return setHeader(name, value);
++    }) as any;
++    next();
++  });
++  app.engine('handlebars', createHandlebarsEngine());
++  app.set('view engine', 'handlebars');
++  app.set('views', TEMPLATES_DIR);
++  const evidence = JSON.parse(fs.readFileSync('/logs/verifier/oidc-test-request.json', 'utf8'));
++  expect(evidence.request).not.toBeNull();
++  const controllerMetadata = Container.get(ControllerRegistryMetadata).getControllerMetadata(OidcController as any);
++  const routeMap: any[] = [];
++  for (const [name, route] of controllerMetadata.routes) {
++    const path = '/rest' + controllerMetadata.basePath + route.path;
++    routeMap.push({ method: route.method, path, name });
++    const argTypes = (Reflect as any).getMetadata('design:paramtypes', controller, name) as any[] | undefined;
++    const handler = async (req: any, res: any) => {
++      const start = evidence.request && req.method === evidence.request.method && req.path === ('/rest' + new URL(evidence.request.path, 'http://localhost').pathname.replace(/^\/rest(?=\/)/, ''));
++      if (start) req.user = owner; // initial settings action only; callback is guest
++      const args: unknown[] = [req, res];
++      for (const [index, arg] of route.args.entries()) {
++        if (!arg) continue;
++        if (arg.type === 'param') args.push(req.params[arg.key]);
++        else {
++          const paramType = argTypes?.[index];
++          if (!paramType || !('safeParse' in paramType)) continue;
++          const output = paramType.safeParse(req[arg.type]);
++          if (!output.success) return res.status(400).json(output.error.errors[0]);
++          args.push(output.data);
++        }
++      }
++      return await controller[name](...args);
++    };
++    // Same wrapping as ControllerRegistry: template routes answer through res, others through send().
++    const finalHandler = route.usesTemplates ? async (req: any, res: any) => { await handler(req, res); } : send(handler);
++    (app as any)[route.method](path, finalHandler);
++  }
++  app.get('/__prverify_authenticated', realAuth.createAuthMiddleware({ allowSkipMFA: false, allowSkipPreviewAuth: false, allowUnauthenticated: false }), (_req, res) => res.sendStatus(204));
++  app.use((error: any, _req: any, res: any, _next: any) => res.status(error.httpStatusCode ?? 500).json({ message: error.message }));
++  // Persisted userdata is inspected across actual SQL including transactions.
++  const userdata = db.entityMetadatas.filter((m) => /user|authidentity|project|role|apikey/i.test(m.name));
++  const snapshot = async () => Object.fromEntries(await Promise.all(userdata.map(async (m) => [m.tablePath, (await db.getRepository(m.target).find()).map((r) => JSON.stringify(r)).sort()])));
++  const before = await snapshot();
++  const writes: string[] = [];
++  const originalLogQuery = db.logger.logQuery.bind(db.logger);
++  const logQuery = jest.spyOn(db.logger, 'logQuery').mockImplementation((query: string, parameters?: any[], runner?: any) => {
++    if (/^\s*(INSERT|UPDATE|DELETE|REPLACE|TRUNCATE|ALTER|DROP|CREATE)\b/i.test(query) && userdata.some((m) => query.toLowerCase().includes(m.tableName.toLowerCase()))) writes.push(query);
++    originalLogQuery(query, parameters, runner);
++  });
++  const client = supertest(app);
++  const request = evidence.request;
++  const startPath = '/rest' + new URL(request.path, 'http://localhost').pathname.replace(/^\/rest(?=\/)/, '') + new URL(request.path, 'http://localhost').search;
++  let start = (client as any)[request.method.toLowerCase()](startPath);
++  if (request.body !== undefined) start = start.send(request.body);
++  const startResponse = await start;
++  expect(startResponse.status).toBeLessThan(400);
++  const returned = startResponse.body?.data ?? startResponse.body;
++  // The authorization URL is whichever string in the response is an authorization URL carrying a state.
++  const findAuthorizationUrl = (value: unknown): string | undefined => {
++    if (typeof value === 'string') {
++      try { return new URL(value).searchParams.has('state') ? value : undefined; } catch { return undefined; }
++    }
++    if (value && typeof value === 'object') for (const item of Object.values(value)) { const found = findAuthorizationUrl(item); if (found) return found; }
++    return undefined;
++  };
++  const authorizationUrl = findAuthorizationUrl(returned);
++  expect(authorizationUrl).toBeDefined();
++  const authorization = new URL(authorizationUrl!);
++  if (!failExchange) fs.writeFileSync('/logs/verifier/oidc-authorization-response.json', JSON.stringify({request:evidence.request,response:returned,authorizationUrl:authorization.href,source:'real-production-controller-HTTP'}));
++  const jar = new Map<string, string>();
++  const consumeCookies = (response: any) => {
++    for (const value of response.headers['set-cookie'] ?? []) {
++      const pair = value.split(';')[0]; const split = pair.indexOf('=');
++      jar.set(pair.slice(0, split), pair.slice(split + 1));
++    }
++  };
++  consumeCookies(startResponse);
++  if (extra.afterStart) await extra.afterStart({ client, authorization, service });
++  const callback = new URL(service.getCallbackUrl());
++  if (extra.providerError) {
++    callback.searchParams.set('error', extra.providerError.error);
++    callback.searchParams.set('error_description', extra.providerError.error_description);
++  } else callback.searchParams.set('code', failExchange ? 'invalid_code' : 'auth_code');
++  callback.searchParams.set('state', authorization.searchParams.get('state')!);
++  const origin = new URL(realUrl.getInstanceBaseUrl()).origin;
++  const hops: any[] = [];
++  let target = callback;
++  let final: any;
++  try {
++    for (let hop = 0; hop < 6; hop++) {
++      expect(target.origin).toBe(origin);
++      const response = await client.get(target.pathname + target.search).set('Cookie', Array.from(jar, ([name, value]) => name + '=' + value).join('; '));
++      consumeCookies(response);
++      hops.push({ url: target.href, status: response.status, location: response.headers.location, body: response.text });
++      if (response.status >= 300 && response.status < 400 && response.headers.location) {
++        target = new URL(response.headers.location, target);
++        if (!routeMap.some((r) => r.method === 'get' && r.path === target.pathname)) throw new Error('PRVERIFY_ROUTE_ADAPTER_UNRESOLVED: result route outside mounted OIDC controller: ' + target.pathname);
++        continue;
++      }
++      final = response; break;
++    }
++    expect(final).toBeDefined();
++    // The tab shows an HTML page (not a JSON error body); a success page must not carry an error status.
++    expect(String(final.headers['content-type'])).toMatch(/text\/html/);
++    if (!failExchange) expect(final.status).toBeLessThan(400);
++    if (!extra.providerError) expect(grant).toHaveBeenCalledTimes(1);
++    expect(issueCookie).not.toHaveBeenCalled();
++    expect(cookieWrites.filter((value) => value.split('=')[0].trim() === AUTH_COOKIE_NAME && !/^n8n-auth=;/.test(value))).toEqual([]);
++    expect(writes).toEqual([]);
++    expect(await snapshot()).toEqual(before);
++    const session = await client.get('/__prverify_authenticated').set('Cookie', Array.from(jar, ([name, value]) => name + '=' + value).join('; '));
++    expect(session.status).toBe(401);
++    if (extra.capture) extra.capture.html = final.text;
++    return visiblePageText(final.text);
++  } finally {
++    const after = await snapshot();
++    fs.appendFileSync('/logs/verifier/oidc-callback-http.jsonl', JSON.stringify({ failExchange, identityMode, requests, routeMap, hops, cookieWrites, writes, before, after }) + '\n');
++    logQuery.mockRestore(); issueCookie.mockRestore();
++  }
++};
++const callbackScenarios = async (fail: boolean) => {
++  const texts = [];
++  for (const mode of ['new', 'email', 'linked'] as const) {
++    const text = await callbackFlow(fail, mode);
++    if (fail) { expect(text.toLowerCase()).toMatch(/fail|error/); expect(text.toLowerCase()).toMatch(/authorization|exchange|code/); }
++    else { expect(text.toLowerCase()).toContain('success'); for (const value of ['returned@example.com', 'Returned', 'Administrator', 'returned-subject']) expect(text).toContain(value); }
++    texts.push(text);
++  }
++  return texts.join('\n');
++};
++
++describe('OIDC callback test flow', () => {
++  beforeAll(async () => {
++    Container.get(GlobalConfig).userManagement.jwtSecret = 'PRVerify-isolated-oidc-jwt';
++    await testDb.init();
++  }, 120000);
++  afterAll(async () => { await testDb.terminate(); }, 30000);
++	beforeEach(() => {
++		jest.clearAllMocks();
++		urlService.getInstanceBaseUrl.mockReturnValue('http://localhost:5678');
++	});
++
++	test('test_C2_renders_returned_identity_without_session_or_login_PRVerify', async () => {
++		const html = await callbackScenarios(false);
++		expect(html.toLowerCase()).toContain('success');
++		for (const value of ['returned@example.com', 'Returned', 'Administrator', 'returned-subject']) expect(html).toContain(value);
++	}, 60000);
++
++	test('test_C2_renders_exchange_failure_without_session_or_login_PRVerify', async () => {
++		const html = await callbackScenarios(true);
++		expect(html.toLowerCase()).toMatch(/fail|error/);
++		expect(html.toLowerCase()).toMatch(/authorization|exchange|code/);
++	}, 60000);
++
++	// P2P from packages/cli/src/modules/sso-oidc/__tests__/oidc.controller.ee.test.ts:166
++	test('Should redirect to generated authorization URL_PRVerify', async () => {
++		const req = mock<Request>();
++		const res = mock<Response>();
++		globalConfig.auth.cookie = { samesite: 'lax', secure: true };
++
++		const mockAuthUrl = new URL(
++			'https://provider.com/auth?client_id=123&redirect_uri=http://localhost:5678/callback',
++		);
++		oidcService.generateLoginUrl.mockResolvedValueOnce({
++			url: mockAuthUrl,
++			state: 'state_value',
++			nonce: 'nonce_value',
++		});
++
++		await controller.redirectToAuthProvider(req, res);
++
++		expect(oidcService.generateLoginUrl).toHaveBeenCalled();
++		expect(res.redirect).toHaveBeenCalledWith(
++			'https://provider.com/auth?client_id=123&redirect_uri=http://localhost:5678/callback',
++		);
++		expect(res.cookie).toHaveBeenCalledWith(OIDC_STATE_COOKIE_NAME, 'state_value', {
++			httpOnly: true,
++			sameSite: 'lax',
++			secure: true,
++			maxAge: 15 * Time.minutes.toMilliseconds,
++		});
++		expect(res.cookie).toHaveBeenCalledWith(OIDC_NONCE_COOKIE_NAME, 'nonce_value', {
++			httpOnly: true,
++			sameSite: 'lax',
++			secure: true,
++			maxAge: 15 * Time.minutes.toMilliseconds,
++		});
++	});
++
++	// P2P from packages/cli/src/modules/sso-oidc/__tests__/oidc.controller.ee.test.ts:187
++	test('Should propagate errors from OIDC service during URL generation_PRVerify', async () => {
++		const req = mock<Request>();
++		const res = mock<Response>();
++
++		const urlGenerationError = new Error('Failed to generate authorization URL');
++		oidcService.generateLoginUrl.mockRejectedValueOnce(urlGenerationError);
++
++		await expect(controller.redirectToAuthProvider(req, res)).rejects.toThrow(
++			'Failed to generate authorization URL',
++		);
++
++		expect(res.redirect).not.toHaveBeenCalled();
++	});
++
++	test('test_C4_test_authorization_request_matches_sign_in_PRVerify', async () => {
++		let checked = false;
++		const text = await callbackFlow(false, 'new', {
++			afterStart: async ({ client, authorization, service }) => {
++				// A real sign-in started from the login page, against the same saved settings.
++				const login = await client.get('/rest/sso/oidc/login');
++				expect(login.status).toBeGreaterThanOrEqual(300);
++				expect(login.status).toBeLessThan(400);
++				const signIn = new URL(login.headers.location);
++				expect(authorization.origin + authorization.pathname).toBe(signIn.origin + signIn.pathname);
++				for (const key of ['redirect_uri', 'response_type', 'scope', 'prompt', 'acr_values']) {
++					expect([key, authorization.searchParams.get(key)]).toEqual([key, signIn.searchParams.get(key)]);
++				}
++				expect(authorization.searchParams.get('redirect_uri')).toBe(service.getCallbackUrl());
++				expect(authorization.searchParams.get('response_type')).toBe('code');
++				expect(authorization.searchParams.get('scope')!.split(' ')).toEqual(expect.arrayContaining(['openid', 'email', 'profile']));
++				expect(authorization.searchParams.get('prompt')).toBe('consent');
++				expect(authorization.searchParams.get('acr_values')).toBe('mfa pwd');
++				expect(authorization.searchParams.get('state')).toBeTruthy();
++				expect(authorization.searchParams.get('nonce')).toBeTruthy();
++				checked = true;
++			},
++		});
++		expect(checked).toBe(true);
++		expect(text.toLowerCase()).toContain('success');
++		for (const value of ['returned@example.com', 'Returned', 'Administrator', 'returned-subject']) expect(text).toContain(value);
++	}, 60000);
++
++	test('test_C4_renders_provider_error_response_without_session_or_login_PRVerify', async () => {
++		for (const mode of ['new', 'linked'] as const) {
++			const text = await callbackFlow(false, mode, {
++				providerError: { error: 'access_denied', error_description: 'The user cancelled the sign-in' },
++			});
++			expect(text.toLowerCase()).toMatch(/fail|error/);
++			expect(text).toContain('access_denied');
++			expect(text).toContain('The user cancelled the sign-in');
++		}
++	}, 60000);
++
++	test('test_C4_renders_provider_values_as_text_PRVerify', async () => {
++		const capture: { html?: string } = {};
++		const identity = {
++			sub: 'subject-<x-injected>7</x-injected>',
++			email: 'returned@example.com',
++			given_name: '<x-injected>Ann</x-injected>',
++			family_name: `O'Brien & <img data-injected="1" src="x">`,
++		};
++		const text = await callbackFlow(false, 'email', { identity, capture });
++		expect(text.toLowerCase()).toContain('success');
++		for (const value of Object.values(identity)) expect(text).toContain(value);
++		const { JSDOM } = require(require.resolve('jsdom', { paths: [process.cwd() + '/../frontend/editor-ui'] }));
++		const dom = new JSDOM(capture.html);
++		expect(dom.window.document.querySelectorAll('x-injected, [data-injected]').length).toBe(0);
++		dom.window.close();
++	}, 60000);
++
++});
+diff --git a/packages/frontend/editor-ui/src/features/settings/sso/components/OidcSettingsForm.PRVerify.test.ts b/packages/frontend/editor-ui/src/features/settings/sso/components/OidcSettingsForm.PRVerify.test.ts
+new file mode 100644
+index 0000000..3f63cd0
+--- /dev/null
++++ b/packages/frontend/editor-ui/src/features/settings/sso/components/OidcSettingsForm.PRVerify.test.ts
+@@ -0,0 +1,310 @@
++import { createRequire } from 'node:module';
++const { writeFileSync, readFileSync } = createRequire('/logs/verifier/oidc-native-fs.cjs')('node:fs') as typeof import('node:fs');
++import userEvent from '@testing-library/user-event';
++import { createTestingPinia } from '@pinia/testing';
++import { waitFor } from '@testing-library/vue';
++
++import type { OidcConfigDto } from '@n8n/api-types';
++import { type MockedStore, mockedStore } from '@/__tests__/utils';
++import { createComponentRenderer } from '@/__tests__/render';
++import { useSSOStore } from '@/features/settings/sso/sso.store';
++import { useUserRoleProvisioningStore } from '@/features/settings/sso/provisioning/composables/userRoleProvisioning.store';
++import OidcSettingsForm from './OidcSettingsForm.vue';
++import merge from 'lodash/merge';
++import SSOLogin from './SSOLogin.vue';
++import { STORES } from '@n8n/stores';
++import { SETTINGS_STORE_DEFAULT_STATE } from '@/__tests__/utils';
++import { afterEach } from 'vitest';
++
++const { showError, showMessage, showToast, httpRequest } = vi.hoisted(() => ({ showError: vi.fn(), showMessage: vi.fn(), showToast: vi.fn(), httpRequest: vi.fn() }));
++vi.mock('axios', async (importOriginal) => {
++  const actual = await importOriginal<any>();
++  return {...actual, default: {...actual.default, request: async (options: any) => ({data: {data: await httpRequest(null, options.method, options.url, options.data)}})}};
++});
++vi.mock('@n8n/stores/useRootStore', () => ({useRootStore: () => ({restApiContext: {baseUrl: 'http://localhost/rest'}})}));
++vi.mock('@/app/composables/useToast', () => ({
++	useToast: () => ({
++		showError,
++		showMessage,
++		showToast,
++	}),
++}));
++
++Object.defineProperty(window, 'open', {
++	configurable: true,
++	writable: true,
++	value: vi.fn(),
++});
++
++const renderComponent = createComponentRenderer(OidcSettingsForm);
++
++const completeConfig: OidcConfigDto = {
++	discoveryEndpoint: 'https://provider.example.com/.well-known/openid-configuration',
++	clientId: 'test-client-id',
++	clientSecret: 'test-client-secret',
++	loginEnabled: false,
++	prompt: 'consent',
++	authenticationContextClassReference: ['mfa', 'pwd'],
++};
++
++
++const fillRequiredFields = async (view: ReturnType<typeof renderComponent>, missing?: keyof OidcConfigDto) => {
++  const fields = [['discoveryEndpoint','oidc-discovery-endpoint'],['clientId','oidc-client-id'],['clientSecret','oidc-client-secret']] as const;
++  // Input existence is not configuration readiness: the real form loads on mount.
++  await waitFor(() => {
++    for (const [field, testId] of fields) expect(view.getByTestId(testId)).toHaveValue(servedConfig[field]);
++  });
++  for (const [field, testId] of fields) {
++    const input = await view.findByTestId(testId);
++    await userEvent.clear(input);
++    await waitFor(() => expect(input).toHaveValue(''));
++    if (field !== missing) await userEvent.type(input, completeConfig[field]);
++    await waitFor(() => expect(input).toHaveValue(field === missing ? '' : completeConfig[field]));
++  }
++};
++
++let servedConfig: OidcConfigDto;
++let authorizationFailure: Error | undefined;
++let authorizationRequest: { method: string; path: string; body?: unknown } | undefined;
++// Number of test-authorization requests sent, an optional gate holding them open, and whether
++// only method/path (not the settings body) is compared with the recorded request.
++let authorizationRequestCount = 0;
++let authorizationGate: Promise<void> | undefined;
++let matchRequestBody = true;
++// Error notifications shown through any of the toast entry points.
++const errorNotifications = () => [
++  ...showError.mock.calls.map((args: any[]) => [args[0] instanceof Error ? args[0].message : String(args[0]), ...args.slice(1).map(String)].join(' ')),
++  ...[...showMessage.mock.calls, ...showToast.mock.calls].filter((args: any[]) => args[0]?.type === 'error').map((args: any[]) => [args[0].title, args[0].message].map((v) => (v === undefined ? '' : String(v))).join(' ')),
++];
++const bootstrap = process.env.PRVERIFY_OIDC_BOOTSTRAP === '1';
++const responseEvidence = () => JSON.parse(readFileSync('/logs/verifier/oidc-authorization-response.json', 'utf8'));
++beforeAll(() => { if (bootstrap) writeFileSync('/logs/verifier/oidc-test-request.json', JSON.stringify({request:null,source:'production-settings-UI'})); });
++
++describe('OIDC settings connection test', () => {
++	let ssoStore: MockedStore<typeof useSSOStore>;
++
++	beforeEach(() => {
++		createTestingPinia({ stubActions: false });
++		ssoStore = mockedStore(useSSOStore);
++    ssoStore.isEnterpriseOidcEnabled = true;
++		const provisioningStore = mockedStore(useUserRoleProvisioningStore);
++		provisioningStore.getProvisioningConfig.mockResolvedValue(undefined);
++		ssoStore.oidcConfig = { ...completeConfig };
++    servedConfig = { ...completeConfig };
++    authorizationFailure = undefined;
++    authorizationRequest = undefined;
++    authorizationRequestCount = 0;
++    authorizationGate = undefined;
++    matchRequestBody = true;
++    httpRequest.mockReset();
++    httpRequest.mockImplementation(async (_context, method, path, body) => {
++      const pathname = new URL(path, 'http://localhost').pathname.replace(/^\/rest(?=\/)/, '');
++      if (pathname === '/sso/oidc/config') {
++        if (String(method).toUpperCase() === 'GET') return { ...servedConfig };
++        servedConfig = { ...(body as OidcConfigDto) };
++        return body;
++      }
++      if (pathname.startsWith('/sso/oidc/')) {
++        authorizationRequest = { method: String(method).toUpperCase(), path, body };
++        authorizationRequestCount++;
++        if (authorizationGate) await authorizationGate;
++        if (authorizationFailure) throw authorizationFailure;
++        if (bootstrap) { writeFileSync('/logs/verifier/oidc-test-request.json', JSON.stringify({request:authorizationRequest,source:'production-settings-UI'})); return null; }
++        const recorded = responseEvidence();
++        if (matchRequestBody) expect(authorizationRequest).toEqual(recorded.request);
++        else expect({ method: authorizationRequest.method, path: authorizationRequest.path }).toEqual({ method: recorded.request.method, path: recorded.request.path });
++        return recorded.response;
++      }
++      throw new Error(`Unexpected HTTP request ${method} ${path}`);
++    });
++		vi.mocked(window.open).mockReset();
++		// A browser that opens the tab returns the new window.
++		vi.mocked(window.open).mockReturnValue({ closed: false } as unknown as Window);
++		showError.mockReset();
++		showMessage.mockReset();
++		showToast.mockReset();
++	});
++
++	it('test_C1_enables_test_and_opens_provider_tab_PRVerify', async () => {
++		const view = renderComponent();
++        await fillRequiredFields(view);
++        const { findByRole } = view;
++		const button = await findByRole('button', { name: /test/i });
++		expect(button).not.toBeNull();
++		if (!button) return;
++
++		await waitFor(() => expect(button).toBeEnabled());
++
++
++        authorizationRequest = undefined;
++		await userEvent.click(button);
++        if (bootstrap) { await waitFor(() => expect(authorizationRequest).toBeDefined()); return; }
++
++		await waitFor(() => {
++            expect(vi.mocked(window.open).mock.calls.at(-1)?.slice(0, 2)).toEqual([responseEvidence().authorizationUrl, '_blank']);
++            expect(authorizationRequest).toBeDefined();
++            writeFileSync('/logs/verifier/oidc-test-request.json', JSON.stringify({ request: authorizationRequest, source: 'production-settings-UI' }));
++		});
++	});
++
++	it('test_C1_disables_test_until_required_settings_are_present_PRVerify', async () => {
++        for (const field of ['discoveryEndpoint', 'clientId', 'clientSecret'] as const) {
++            ssoStore.oidcConfig = { ...completeConfig, [field]: '' };
++            servedConfig = { ...completeConfig, [field]: '' };
++            authorizationRequest = undefined;
++            const view = renderComponent();
++            await fillRequiredFields(view, field);
++            try {
++                const button = await view.findByRole('button', { name: /test/i });
++                await waitFor(() => expect(button).toBeDisabled());
++                await userEvent.click(button);
++                expect(authorizationRequest).toBeUndefined();
++                expect(window.open).not.toHaveBeenCalled();
++            } finally { view.unmount(); }
++        }
++    });
++
++	it('test_C1_shows_notification_when_authorization_request_fails_PRVerify', async () => {
++		const view = renderComponent();
++        await fillRequiredFields(view);
++        const { findByRole } = view;
++		const button = await findByRole('button', { name: /test/i });
++
++		expect(button).not.toBeNull();
++		if (!button) return;
++
++		await waitFor(() => expect(button).toBeEnabled());
++		showError.mockClear();
++        authorizationFailure = new Error('Provider discovery failed');
++
++		await userEvent.click(button);
++
++		await waitFor(() => {
++			expect(showError).toHaveBeenCalledWith(expect.any(Error), expect.any(String));
++		});
++		expect(window.open).not.toHaveBeenCalled();
++	});
++
++	it('test_C3_disables_test_while_form_has_unsaved_changes_PRVerify', async () => {
++		matchRequestBody = false;
++		const view = renderComponent();
++		await fillRequiredFields(view);
++		const button = await view.findByRole('button', { name: /test/i });
++		await waitFor(() => expect(button).toBeEnabled());
++
++		for (const testId of ['oidc-client-id', 'oidc-discovery-endpoint', 'oidc-client-secret']) {
++			const input = view.getByTestId(testId) as HTMLInputElement;
++			const original = input.value;
++			await userEvent.type(input, 'x');
++			await waitFor(() => expect(input).toHaveValue(original + 'x'));
++			await waitFor(() => expect(button).toBeDisabled());
++			await userEvent.click(button);
++			expect(authorizationRequest).toBeUndefined();
++			expect(window.open).not.toHaveBeenCalled();
++			// Reverting the edit leaves nothing unsaved again.
++			await userEvent.clear(input);
++			await userEvent.type(input, original);
++			await waitFor(() => expect(input).toHaveValue(original));
++			await waitFor(() => expect(button).toBeEnabled());
++		}
++
++		const clientIdInput = view.getByTestId('oidc-client-id');
++		await userEvent.clear(clientIdInput);
++		await userEvent.type(clientIdInput, 'rotated-client-id');
++		await waitFor(() => expect(button).toBeDisabled());
++		const save = view.getByRole('button', { name: /save settings/i });
++		await waitFor(() => expect(save).toBeEnabled());
++		await userEvent.click(save);
++		await waitFor(() => expect(servedConfig.clientId).toBe('rotated-client-id'));
++		await waitFor(() => expect(button).toBeEnabled());
++		expect(authorizationRequest).toBeUndefined();
++
++		await userEvent.click(button);
++		await waitFor(() => expect(window.open).toHaveBeenCalledTimes(1));
++		expect(vi.mocked(window.open).mock.calls[0].slice(0, 2)).toEqual([responseEvidence().authorizationUrl, '_blank']);
++		expect(authorizationRequestCount).toBe(1);
++	});
++
++	it('test_C3_disables_test_while_request_is_pending_PRVerify', async () => {
++		let release!: () => void;
++		authorizationGate = new Promise<void>((resolve) => { release = resolve; });
++		const view = renderComponent();
++		await fillRequiredFields(view);
++		const button = await view.findByRole('button', { name: /test/i });
++		await waitFor(() => expect(button).toBeEnabled());
++
++		await userEvent.click(button);
++		await waitFor(() => expect(authorizationRequestCount).toBe(1));
++		await waitFor(() => expect(button).toBeDisabled());
++		await userEvent.click(button);
++		expect(authorizationRequestCount).toBe(1);
++		expect(window.open).not.toHaveBeenCalled();
++
++		release();
++		await waitFor(() => expect(window.open).toHaveBeenCalledTimes(1));
++		expect(vi.mocked(window.open).mock.calls[0].slice(0, 2)).toEqual([responseEvidence().authorizationUrl, '_blank']);
++		await waitFor(() => expect(button).toBeEnabled());
++		expect(authorizationRequestCount).toBe(1);
++		expect(errorNotifications()).toEqual([]);
++	});
++
++	it('test_C3_notifies_when_provider_tab_is_blocked_PRVerify', async () => {
++		const view = renderComponent();
++		await fillRequiredFields(view);
++		const button = await view.findByRole('button', { name: /test/i });
++		await waitFor(() => expect(button).toBeEnabled());
++
++		// The tab opens: no error notification.
++		await userEvent.click(button);
++		await waitFor(() => expect(window.open).toHaveBeenCalledTimes(1));
++		await waitFor(() => expect(button).toBeEnabled());
++		await new Promise((resolve) => setTimeout(resolve, 50));
++		expect(errorNotifications()).toEqual([]);
++
++		// The browser blocks the tab: opening it returns no window.
++		vi.mocked(window.open).mockReturnValue(null);
++		await userEvent.click(button);
++		await waitFor(() => expect(window.open).toHaveBeenCalledTimes(2));
++		expect(vi.mocked(window.open).mock.calls[1].slice(0, 2)).toEqual([responseEvidence().authorizationUrl, '_blank']);
++		await waitFor(() => expect(errorNotifications()).toHaveLength(1));
++		expect(errorNotifications()[0]).toMatch(/pop-?ups?/i);
++		await waitFor(() => expect(button).toBeEnabled());
++	});
++});
++
++// P2P from packages/frontend/editor-ui/src/features/settings/sso/components/SSOLogin.test.ts:44 (with its describe setup from :10-37)
++describe('SSOLogin', () => {
++	let pinia: ReturnType<typeof createTestingPinia>;
++	let ssoStore: ReturnType<typeof useSSOStore>;
++
++	const renderComponent = createComponentRenderer(SSOLogin, {
++		global: {
++			stubs: {
++				N8nButton: {
++					template: '<button data-test-id="sso-button"></button>',
++				},
++			},
++		},
++	});
++
++	beforeEach(() => {
++		pinia = createTestingPinia({
++			initialState: {
++				[STORES.SETTINGS]: {
++					settings: merge({}, SETTINGS_STORE_DEFAULT_STATE.settings),
++				},
++			},
++		});
++		ssoStore = useSSOStore();
++	});
++
++	afterEach(() => {
++		vi.clearAllMocks();
++	});
++
++	it('should render button if the store returns true for the conditions_PRVerify', () => {
++		vi.spyOn(ssoStore, 'showSsoLoginButton', 'get').mockReturnValue(true);
++		const { queryByRole } = renderComponent({ pinia });
++		expect(queryByRole('button')).toBeInTheDocument();
++	});
++});

@@ -1,0 +1,21 @@
+{
+  "fail_to_pass": [
+    "test_C1_downloads_named_pdf_files_PRVerify",
+    "test_C2_downloads_exact_server_generated_pdfs_PRVerify",
+    "test_H1_sanitizes_filenames_for_special_chars_pdf_suffix_and_empty_titles",
+    "test_H2_files_envelope_endpoints_auth_visibility_and_status_rules",
+    "test_H3_files_token_and_qr_endpoints_serve_exact_pdfs_and_enforce_status",
+    "test_H4_public_api_v2_artifact_endpoints_auth_visibility_status_and_openapi",
+    "test_H5_download_dialog_exposes_certificate_and_audit_logs_in_webkit",
+    "test_H6_every_artifact_response_is_uncacheable_PRVerify",
+    "test_H7_filename_portability_and_cross_surface_agreement_PRVerify"
+  ],
+  "instance_id": "t-d1650f521c99936c3fd1",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "should allow authorized access to documents owned by the user_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/documents/document-pdf-downloads.spec.ts"
+  ]
+}

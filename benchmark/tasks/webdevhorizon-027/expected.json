@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_accepts_international_recipient_emails_PRVerify",
+    "test_C2_unicode_email_is_accepted_across_production_surfaces_PRVerify",
+    "test_C3_api_saves_and_returns_lowercase_email_PRVerify",
+    "test_C4_api_trims_surrounding_whitespace_PRVerify",
+    "test_C5_api_saves_decomposed_unicode_in_composed_form_PRVerify",
+    "test_C6_api_rejects_recipient_equal_after_normalization_PRVerify",
+    "test_C7_api_still_rejects_malformed_addresses_PRVerify",
+    "test_C8_api_enforces_email_length_limits_PRVerify",
+    "test_C9_signin_matches_account_after_normalization_PRVerify",
+    "test_C10_signup_saves_normalized_account_email_PRVerify"
+  ],
+  "instance_id": "t-44baa9e2401a5677411a",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "should allow authorized access to document recipients endpoint_PRVerify",
+    "should block unauthorized access to document recipients endpoint_PRVerify",
+    "should allow authorized access to PATCH on recipients endpoint_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/api/v1/international-email-validation.spec.ts"
+  ]
+}

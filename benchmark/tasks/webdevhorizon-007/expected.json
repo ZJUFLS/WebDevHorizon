@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "test_C1_displays_complete_invoice_rows_PRVerify",
+    "test_C2_filters_nonempty_range_and_resets_pagination_PRVerify",
+    "test_C3_returns_invoice_page_with_pagination_PRVerify",
+    "test_C3_rejects_user_without_billing_permission_PRVerify",
+    "test_C3_returns_empty_page_without_team_subscription_PRVerify",
+    "test_C4_organization_invoice_http_flow_uses_organization_permission_PRVerify",
+    "test_C5_falls_back_to_first_line_item_description_PRVerify",
+    "test_C6_formats_zero_decimal_currency_amounts_PRVerify",
+    "test_C7_rejects_reversed_date_range_PRVerify",
+    "test_C8_provider_failure_is_a_generic_server_error_PRVerify",
+    "test_C9_shows_load_error_with_retry_PRVerify"
+  ],
+  "instance_id": "t-a70c96c06402f3d0af0b",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should cancel a subscription_PRVerify",
+    "should update a subscription_PRVerify",
+    "should return true if checkout session is paid_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/modules/settings/billing/billing-view.prverify.test.tsx",
+    "packages/features/ee/billing/service/billingProvider/StripeBillingService.prverify.test.ts"
+  ]
+}

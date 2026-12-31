@@ -1,0 +1,1365 @@
+diff --git a/apps/web/core/hooks/organizations/teams/team-switching.spec.tsx b/apps/web/core/hooks/organizations/teams/team-switching.spec.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/core/hooks/organizations/teams/team-switching.spec.tsx
+@@ -0,0 +1,856 @@
++const mockCookieStore: Record<string, string> = {};
++
++jest.mock('next/server', () => {
++	class MockNextResponse {
++		status: number;
++		headers: Map<string, string>;
++		private _body: unknown;
++
++		constructor(body?: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			this._body = body;
++			this.status = init?.status ?? 200;
++			this.headers = new Map(Object.entries(init?.headers || {}));
++		}
++
++		async json() {
++			return this._body;
++		}
++
++		async text() {
++			return typeof this._body === 'string' ? this._body : JSON.stringify(this._body);
++		}
++
++		static json(data: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			return new MockNextResponse(data, init);
++		}
++	}
++
++	return {
++		NextResponse: MockNextResponse,
++		NextRequest: class MockNextRequest {}
++	};
++});
++
++jest.mock('cookies-next', () => ({
++	getCookie: jest.fn((name: string) => {
++		if (name.includes('totalChunks')) return undefined;
++		return mockCookieStore[name];
++	}),
++	setCookie: jest.fn((name: string, value: unknown) => {
++		mockCookieStore[name] = value === undefined || value === null ? '' : String(value);
++	}),
++	deleteCookie: jest.fn((name: string) => {
++		delete mockCookieStore[name];
++	})
++}));
++
++jest.mock('../../common', () => {
++	const React = require('react');
++	return {
++		useSyncRef: (value: unknown) => {
++			const ref = React.useRef(value);
++			ref.current = value;
++			return ref;
++		}
++	};
++});
++
++import '@testing-library/jest-dom';
++import React from 'react';
++import { cleanup, fireEvent, render, screen } from '@testing-library/react';
++import { Provider, createStore, useAtomValue } from 'jotai';
++import {
++	activeTeamIdState,
++	activeTeamTaskId,
++	activeTeamTaskState,
++	detailedTaskState,
++	organizationTeamsState,
++	publicState,
++	tasksByTeamState,
++	teamTasksState
++} from '@/core/stores';
++import {
++	getActiveProjectIdCookie,
++	getActiveTaskIdCookie,
++	getActiveTeamIdCookie,
++	getActiveUserTaskCookie,
++	setActiveProjectIdCookie,
++	setActiveTaskIdCookie,
++	setActiveUserTaskCookie
++} from '@/core/lib/helpers/cookies';
++import { useCreateOrganizationTeam } from './use-create-organization-team';
++import { useActiveTeamTask } from '../../../tasks/use-active-team-task';
++import { getGeneralApiProblem } from '../../../../../mobile/app/services/api/apiProblem';
++import { ApiErrorResponse } from 'apisauce';
++import { GET as getTeamTasksRoute, POST as postTeamTasksRoute } from '@/app/api/tasks/team/route';
++import { GET as getTaskByIdRoute, PUT as putTaskByIdRoute } from '@/app/api/tasks/[id]/route';
++import { PUT as putEmployeeActiveTaskRoute } from '@/app/api/organization-team-employee/[id]/active-task/route';
++
++jest.mock('../../auth', () => ({
++	useAuthenticateUser: () => ({
++		user: null,
++		userLoading: false,
++		refreshToken: jest.fn()
++	})
++}));
++
++jest.mock('../../users', () => ({
++	useSettings: () => ({
++		updateAvatar: jest.fn()
++	})
++}));
++
++jest.mock('@/core/hooks/queries/user-user.query', () => ({
++	useUserQuery: () => ({
++		data: null
++	})
++}));
++
++jest.mock('@tanstack/react-query', () => ({
++	useMutation: () => ({
++		mutateAsync: jest.fn(),
++		isPending: false
++	}),
++	useQuery: () => ({
++		data: undefined,
++		isPending: false,
++		isLoading: false,
++		isFetching: false
++	}),
++	useQueryClient: () => ({
++		invalidateQueries: jest.fn(),
++		fetchQuery: jest.fn(),
++		getQueryData: jest.fn()
++	})
++}));
++
++jest.mock('@/core/services/client/api', () => ({
++	taskService: {
++		getTaskById: jest.fn()
++	}
++}));
++
++jest.mock('@/core/services/client/api/organizations/teams', () => ({
++	organizationTeamService: {
++		createOrganizationTeam: jest.fn()
++	}
++}));
++
++const originalFetch = global.fetch;
++
++beforeEach(() => {
++	for (const key of Object.keys(mockCookieStore)) {
++		delete mockCookieStore[key];
++	}
++	mockCookieStore['auth-token'] = 'test-token';
++	mockCookieStore['auth-tenant-id'] = 'tenant-1';
++	mockCookieStore['auth-organization-id'] = 'org-1';
++	mockCookieStore['auth-active-team'] = 'team-a';
++	mockCookieStore['auth-active-project'] = 'proj-1';
++});
++
++afterEach(() => {
++	cleanup();
++	jest.clearAllMocks();
++	global.fetch = originalFetch;
++});
++
++function makeRequest(url: string, method: string, body?: unknown, rawInvalidJson = false): Request {
++	const headerMap = new Map<string, string>([['content-type', 'application/json']]);
++	return {
++		url,
++		method,
++		headers: {
++			get: (key: string) => headerMap.get(key.toLowerCase()) ?? null,
++			has: (key: string) => headerMap.has(key.toLowerCase())
++		},
++		json: async () => {
++			if (rawInvalidJson) {
++				throw new SyntaxError('Unexpected token in JSON');
++			}
++			return body;
++		}
++	} as unknown as Request;
++}
++
++function makeFetchResponse(data: unknown, status = 200): Response {
++	return {
++		ok: status >= 200 && status < 300,
++		status,
++		statusText: status >= 400 ? 'Error' : 'OK',
++		json: async () => data,
++		text: async () => (typeof data === 'string' ? data : JSON.stringify(data))
++	} as unknown as Response;
++}
++
++function createDeferred<T>() {
++	let resolve!: (value: T) => void;
++	let reject!: (reason?: unknown) => void;
++	const promise = new Promise<T>((res, rej) => {
++		resolve = res;
++		reject = rej;
++	});
++	return { promise, resolve, reject };
++}
++
++async function invokeRoute<T>(call: () => Promise<T>): Promise<T> {
++	try {
++		return await call();
++	} catch (err: any) {
++		if (err && typeof err.catch === 'function') {
++			err.catch(() => undefined);
++		}
++		throw err;
++	}
++}
++
++const oldTeam = {
++	id: 'old-team',
++	organizationId: 'organization-1',
++	name: 'Old team',
++	projects: [{ id: 'old-project' }]
++};
++
++const newTeam = {
++	id: 'new-team',
++	organizationId: 'organization-1',
++	name: 'New team',
++	projects: []
++};
++
++const teamWithProject = {
++	id: 'team-with-project',
++	organizationId: 'organization-1',
++	name: 'Team with project',
++	projects: [{ id: 'proj-3' }]
++};
++
++const oldTask = {
++	id: 'old-task',
++	title: 'Old team task',
++	createdAt: '2026-01-01T00:00:00.000Z',
++	teams: [{ id: 'old-team' }],
++	members: []
++};
++
++const newTask = {
++	id: 'new-task',
++	title: 'New team task',
++	createdAt: '2026-01-02T00:00:00.000Z',
++	teams: [{ id: 'new-team' }],
++	members: []
++};
++
++function TeamSwitchHarness({ targetTeam = newTeam }: { targetTeam?: any }) {
++	const { setActiveTeam } = useCreateOrganizationTeam();
++	const tasks = useAtomValue(teamTasksState);
++	const activeTask = useAtomValue(activeTeamTaskState);
++
++	return (
++		<div>
++			<button type="button" onClick={() => setActiveTeam(targetTeam as any)}>
++				Switch to new team
++			</button>
++			<button type="button" onClick={() => setActiveTeam(oldTeam as any)}>
++				Select old team
++			</button>
++			<button type="button" onClick={() => setActiveTeam(teamWithProject as any)}>
++				Switch to project team
++			</button>
++			<div aria-label="team tasks">{tasks.map((task) => task.title).join(', ') || 'No team tasks'}</div>
++			<div aria-label="active task">{activeTask?.title || 'No active task'}</div>
++		</div>
++	);
++}
++
++function ActiveTaskHarness() {
++	const result = useActiveTeamTask();
++	return <div aria-label="restored active task">{result.activeTask?.title || 'No active task'}</div>;
++}
++
++test('test_C1_clears_previous_team_tasks_on_switch_PRVerify', () => {
++	const store = createStore();
++	store.set(organizationTeamsState, [oldTeam, newTeam] as any);
++	store.set(activeTeamIdState, oldTeam.id);
++	store.set(teamTasksState, [oldTask] as any);
++	store.set(activeTeamTaskState, oldTask as any);
++
++	render(
++		<Provider store={store}>
++			<TeamSwitchHarness />
++		</Provider>
++	);
++
++	expect(screen.getByLabelText('team tasks')).toHaveTextContent('Old team task');
++	expect(screen.getByLabelText('active task')).toHaveTextContent('Old team task');
++
++	fireEvent.click(screen.getByRole('button', { name: 'Switch to new team' }));
++
++	expect(screen.getByLabelText('team tasks')).toHaveTextContent('No team tasks');
++	expect(screen.getByLabelText('active task')).toHaveTextContent('No active task');
++	expect(screen.queryByText('Old team task')).not.toBeInTheDocument();
++});
++
++test('test_C1_ignores_cached_active_task_from_another_team_PRVerify', () => {
++	const store = createStore();
++	store.set(organizationTeamsState, [oldTeam, newTeam] as any);
++	store.set(activeTeamIdState, newTeam.id);
++	store.set(teamTasksState, [oldTask] as any);
++	store.set(activeTeamTaskState, oldTask as any);
++
++	render(
++		<Provider store={store}>
++			<ActiveTaskHarness />
++		</Provider>
++	);
++
++	expect(screen.getByLabelText('restored active task')).toHaveTextContent('No active task');
++	expect(screen.queryByText('Old team task')).not.toBeInTheDocument();
++});
++
++// P2P from apps/mobile/app/services/api/apiProblem.test.ts:4
++test('handles connection errors_PRVerify', () => {
++	expect(getGeneralApiProblem({ problem: 'CONNECTION_ERROR' } as ApiErrorResponse<null>)).toEqual({
++		kind: 'cannot-connect',
++		temporary: true
++	});
++});
++
++test('test_R5_api_team_tasks_and_task_detail_enforce_team_scoping_PRVerify', async () => {
++	const taskA = { id: 'task-a', title: 'Team A Task', teams: [{ id: 'team-a' }] };
++	const taskB = { id: 'task-b', title: 'Team B Task', teams: [{ id: 'team-b' }] };
++	const sharedTask = { id: 'task-shared', title: 'Shared Task', teams: [{ id: 'team-a' }, { id: 'team-b' }] };
++
++	let authenticated = true;
++	let capturedPostBody: Record<string, any> | null = null;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			if (!authenticated) {
++				return makeFetchResponse({ statusCode: 401, message: 'Unauthorized' }, 200);
++			}
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } });
++		}
++		if (urlStr.includes('/tasks/team') && init?.method === 'GET') {
++			return makeFetchResponse({ items: [taskA, taskB, sharedTask], total: 3 });
++		}
++		if (urlStr.includes('/tasks/task-a') && init?.method === 'GET') {
++			return makeFetchResponse(taskA);
++		}
++		if (urlStr.includes('/tasks/task-b') && init?.method === 'GET') {
++			return makeFetchResponse(taskB);
++		}
++		if (urlStr.endsWith('/tasks') && init?.method === 'POST') {
++			capturedPostBody = JSON.parse(String(init.body || '{}'));
++			return makeFetchResponse({ id: 'created-task-b' }, 201);
++		}
++		throw new Error(`Unexpected fetch: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	// 1) GET /api/tasks/team filters out other-team tasks and updates total
++	const teamRes = await getTeamTasksRoute(makeRequest('http://localhost/api/tasks/team?where[teams][0]=team-b', 'GET'));
++	expect(teamRes.status).toBe(200);
++	const teamBody = await teamRes.json();
++	expect(teamBody.items.map((t: any) => t.id)).toEqual(['task-b', 'task-shared']);
++	expect(teamBody.total).toBe(2);
++
++	// 2) GET /api/tasks/[id]?teamId=team-b rejects task belonging only to team-a with 404
++	const crossTeamDetailRes = await getTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-a?teamId=team-b', 'GET'),
++		{ params: Promise.resolve({ id: 'task-a' }) }
++	);
++	expect(crossTeamDetailRes.status).toBe(404);
++	expect((await crossTeamDetailRes.json()).error).toBeTruthy();
++
++	// 3) GET /api/tasks/[id]?teamId=team-b returns matching team-b task
++	const matchingDetailRes = await getTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-b?teamId=team-b', 'GET'),
++		{ params: Promise.resolve({ id: 'task-b' }) }
++	);
++	expect(matchingDetailRes.status).toBe(200);
++	expect((await matchingDetailRes.json()).id).toBe('task-b');
++
++	// 4) POST /api/tasks/team scopes created task & follow-up list to explicit target team
++	mockCookieStore['auth-active-team'] = 'team-a';
++	const postRes = await postTeamTasksRoute(
++		makeRequest('http://localhost/api/tasks/team', 'POST', {
++			title: 'Scoped Team B Task',
++			teams: [{ id: 'team-b' }]
++		})
++	);
++	expect(postRes.status).toBe(200);
++	expect(capturedPostBody?.teams).toEqual([{ id: 'team-b' }]);
++	const postBody = await postRes.json();
++	expect(postBody.items.map((t: any) => t.id)).toEqual(['task-b', 'task-shared']);
++	expect(postBody.total).toBe(2);
++
++	// 5) Unauthenticated requests return HTTP 401 with { error }
++	authenticated = false;
++	const unauthList = await getTeamTasksRoute(makeRequest('http://localhost/api/tasks/team?teamId=team-b', 'GET'));
++	expect(unauthList.status).toBe(401);
++	expect((await unauthList.json()).error).toBeTruthy();
++
++	const unauthDetail = await getTaskByIdRoute(makeRequest('http://localhost/api/tasks/task-b', 'GET'), {
++		params: Promise.resolve({ id: 'task-b' })
++	});
++	expect(unauthDetail.status).toBe(401);
++	expect((await unauthDetail.json()).error).toBeTruthy();
++
++	const unauthActiveTask = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++			activeTaskId: 'task-b',
++			organizationTeamId: 'team-b'
++		}),
++		{ params: Promise.resolve({ id: 'te-1' }) }
++	);
++	expect(unauthActiveTask.status).toBe(401);
++	expect((await unauthActiveTask.json()).error).toBeTruthy();
++});
++
++test('test_R5_api_active_task_route_rejects_cross_team_task_and_allows_clear_PRVerify', async () => {
++	const taskA = { id: 'task-from-team-a', title: 'Team A Task', teams: [{ id: 'team-a' }] };
++	const taskB = { id: 'task-in-team-b', title: 'Team B Task', teams: [{ id: 'team-b' }] };
++
++	const upstreamCalls: Array<{ method: string; url: string; body?: any }> = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } });
++		}
++		upstreamCalls.push({
++			method: init?.method || 'GET',
++			url: urlStr,
++			body: init?.body ? JSON.parse(String(init.body)) : undefined
++		});
++		if (urlStr.includes('/tasks/task-from-team-a') && init?.method === 'GET') {
++			return makeFetchResponse(taskA);
++		}
++		if (urlStr.includes('/tasks/task-in-team-b') && init?.method === 'GET') {
++			return makeFetchResponse(taskB);
++		}
++		if (urlStr.includes('/organization-team-employee/te-1/active-task') && init?.method === 'PUT') {
++			return makeFetchResponse({ affected: 1, generatedMaps: [], raw: [] });
++		}
++		throw new Error(`Unexpected fetch: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	// 1) Assigning a team-a task onto a team-b member is rejected with 400 before writing upstream
++	const crossTeamRes = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++			activeTaskId: 'task-from-team-a',
++			organizationTeamId: 'team-b'
++		}),
++		{ params: Promise.resolve({ id: 'te-1' }) }
++	);
++	expect(crossTeamRes.status).toBe(400);
++	expect((await crossTeamRes.json()).error).toBeTruthy();
++	expect(upstreamCalls.filter((c) => c.method === 'PUT')).toHaveLength(0);
++
++	// 2) Assigning a valid team-b task verifies ownership and writes upstream
++	upstreamCalls.length = 0;
++	const validRes = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++			activeTaskId: 'task-in-team-b',
++			organizationTeamId: 'team-b'
++		}),
++		{ params: Promise.resolve({ id: 'te-1' }) }
++	);
++	expect(validRes.status).toBe(200);
++	expect(upstreamCalls.some((c) => c.method === 'GET' && c.url.includes('/tasks/task-in-team-b'))).toBe(true);
++	expect(upstreamCalls.filter((c) => c.method === 'PUT')).toHaveLength(1);
++	expect(upstreamCalls.find((c) => c.method === 'PUT')?.body?.activeTaskId).toBe('task-in-team-b');
++
++	// 3) Clearing activeTaskId (null) does not perform a task lookup and writes upstream directly
++	upstreamCalls.length = 0;
++	const clearRes = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++			activeTaskId: null,
++			organizationTeamId: 'team-b'
++		}),
++		{ params: Promise.resolve({ id: 'te-1' }) }
++	);
++	expect(clearRes.status).toBe(200);
++	expect(upstreamCalls.filter((c) => c.method === 'GET')).toHaveLength(0);
++	expect(upstreamCalls.filter((c) => c.method === 'PUT')).toHaveLength(1);
++	expect(upstreamCalls.find((c) => c.method === 'PUT')?.body?.activeTaskId).toBeNull();
++});
++
++test('test_R5_api_rejects_malformed_requests_before_upstream_PRVerify', async () => {
++	const upstreamTaskOrActiveCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } });
++		}
++		upstreamTaskOrActiveCalls.push(`${init?.method || 'GET'} ${urlStr}`);
++		throw new Error(`Should not have called upstream: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const blankTaskGet = await getTaskByIdRoute(makeRequest('http://localhost/api/tasks/%20%20', 'GET'), {
++		params: Promise.resolve({ id: '   ' })
++	});
++	expect(blankTaskGet.status).toBe(400);
++	expect((await blankTaskGet.json()).error).toBeTruthy();
++
++	const blankTaskPut = await putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/%20%20', 'PUT', { title: 'X' }),
++		{ params: Promise.resolve({ id: '  ' }) }
++	);
++	expect(blankTaskPut.status).toBe(400);
++	expect((await blankTaskPut.json()).error).toBeTruthy();
++
++	const blankEmpPut = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/%20%20/active-task', 'PUT', {
++			activeTaskId: 'task-1',
++			organizationTeamId: 'team-1'
++		}),
++		{ params: Promise.resolve({ id: '   ' }) }
++	);
++	expect(blankEmpPut.status).toBe(400);
++	expect((await blankEmpPut.json()).error).toBeTruthy();
++
++	const badJsonActive = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', undefined, true),
++		{ params: Promise.resolve({ id: 'te-1' }) }
++	);
++	expect(badJsonActive.status).toBe(400);
++	expect((await badJsonActive.json()).error).toBeTruthy();
++
++	const arrayBodyPost = await postTeamTasksRoute(
++		makeRequest('http://localhost/api/tasks/team', 'POST', ['not-an-object'])
++	);
++	expect(arrayBodyPost.status).toBe(400);
++	expect((await arrayBodyPost.json()).error).toBeTruthy();
++
++	const badJsonTaskPut = await putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-1', 'PUT', undefined, true),
++		{ params: Promise.resolve({ id: 'task-1' }) }
++	);
++	expect(badJsonTaskPut.status).toBe(400);
++	expect((await badJsonTaskPut.json()).error).toBeTruthy();
++
++	const nonStringTaskId = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++			activeTaskId: 12345,
++			organizationTeamId: 'team-1'
++		}),
++		{ params: Promise.resolve({ id: 'te-1' }) }
++	);
++	expect(nonStringTaskId.status).toBe(400);
++	expect((await nonStringTaskId.json()).error).toBeTruthy();
++
++	// Missing target team ID (neither body.organizationTeamId nor active-team cookie)
++	delete mockCookieStore['auth-active-team'];
++	const missingTeamId = await putEmployeeActiveTaskRoute(
++		makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++			activeTaskId: 'task-1'
++		}),
++		{ params: Promise.resolve({ id: 'te-1' }) }
++	);
++	expect(missingTeamId.status).toBe(400);
++	expect((await missingTeamId.json()).error).toBeTruthy();
++
++	expect(upstreamTaskOrActiveCalls).toHaveLength(0);
++});
++
++test('test_R5_api_propagates_upstream_errors_without_followup_writes_or_refetch_PRVerify', async () => {
++	const upstreamCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } });
++		}
++		upstreamCalls.push(`${init?.method || 'GET'} ${urlStr}`);
++		if (urlStr.includes('/tasks/missing-task') && init?.method === 'GET') {
++			return makeFetchResponse({ statusCode: 404, message: 'Task not found' }, 404);
++		}
++		if (urlStr.includes('/tasks/task-conflict') && init?.method === 'GET') {
++			return makeFetchResponse({ id: 'task-conflict', teams: [{ id: 'team-b' }] });
++		}
++		if (urlStr.includes('/organization-team-employee/te-1/active-task') && init?.method === 'PUT') {
++			return makeFetchResponse({ statusCode: 409, message: 'Active task conflict' }, 409);
++		}
++		if (urlStr.endsWith('/tasks') && init?.method === 'POST') {
++			return makeFetchResponse({ statusCode: 503, message: 'Upstream unavailable' }, 503);
++		}
++		if (urlStr.includes('/tasks/task-unprocessable') && init?.method === 'PUT') {
++			return makeFetchResponse({ statusCode: 422, message: 'Invalid task payload' }, 422);
++		}
++		throw new Error(`Unexpected follow-up fetch: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	// 1) Task lookup 404 propagates 404 and never issues PUT .../active-task
++	const lookup404 = await invokeRoute(() =>
++		putEmployeeActiveTaskRoute(
++			makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++				activeTaskId: 'missing-task',
++				organizationTeamId: 'team-b'
++			}),
++			{ params: Promise.resolve({ id: 'te-1' }) }
++		)
++	);
++	expect(lookup404.status).toBe(404);
++	expect((await lookup404.json()).error).toContain('Task not found');
++	expect(upstreamCalls.some((c) => c.includes('/active-task'))).toBe(false);
++
++	// 2) Active-task upstream 409 propagates 409
++	upstreamCalls.length = 0;
++	const write409 = await invokeRoute(() =>
++		putEmployeeActiveTaskRoute(
++			makeRequest('http://localhost/api/organization-team-employee/te-1/active-task', 'PUT', {
++				activeTaskId: 'task-conflict',
++				organizationTeamId: 'team-b'
++			}),
++			{ params: Promise.resolve({ id: 'te-1' }) }
++		)
++	);
++	expect(write409.status).toBe(409);
++	expect((await write409.json()).error).toContain('Active task conflict');
++
++	// 3) POST /api/tasks/team upstream 503 propagates 503 without refetching /tasks/team
++	upstreamCalls.length = 0;
++	const create503 = await invokeRoute(() =>
++		postTeamTasksRoute(makeRequest('http://localhost/api/tasks/team', 'POST', { title: 'Failing task' }))
++	);
++	expect(create503.status).toBe(503);
++	expect((await create503.json()).error).toContain('Upstream unavailable');
++	expect(upstreamCalls.some((c) => c.includes('/tasks/team'))).toBe(false);
++
++	// 4) PUT /api/tasks/[id] upstream 422 propagates 422 without refetching /tasks/team
++	upstreamCalls.length = 0;
++	const update422 = await invokeRoute(() =>
++		putTaskByIdRoute(
++			makeRequest('http://localhost/api/tasks/task-unprocessable', 'PUT', { title: 'Updated' }),
++			{ params: Promise.resolve({ id: 'task-unprocessable' }) }
++		)
++	);
++	expect(update422.status).toBe(422);
++	expect((await update422.json()).error).toContain('Invalid task payload');
++	expect(upstreamCalls.some((c) => c.includes('/tasks/team'))).toBe(false);
++});
++
++test('test_R5_api_active_task_serializes_same_member_writes_and_recovers_after_failure_PRVerify', async () => {
++	const firstWriteGate = createDeferred<Response>();
++	const otherMemberStarted = createDeferred<void>();
++	const events: string[] = [];
++	let sameMemberPutCount = 0;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'emp-1' } });
++		}
++		if (urlStr.includes('/organization-team-employee/te-same/active-task') && init?.method === 'PUT') {
++			sameMemberPutCount += 1;
++			const seq = sameMemberPutCount;
++			events.push(`same-start-${seq}`);
++			if (seq === 1) {
++				const resp = await firstWriteGate.promise;
++				events.push('same-end-1');
++				return resp;
++			}
++			events.push('same-end-2');
++			return makeFetchResponse({ affected: 1, generatedMaps: [], raw: [] }, 200);
++		}
++		if (urlStr.includes('/organization-team-employee/te-other/active-task') && init?.method === 'PUT') {
++			events.push('other-start');
++			otherMemberStarted.resolve();
++			return makeFetchResponse({ affected: 1, generatedMaps: [], raw: [] }, 200);
++		}
++		throw new Error(`Unexpected fetch: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const p1 = invokeRoute(() =>
++		putEmployeeActiveTaskRoute(
++			makeRequest('http://localhost/api/organization-team-employee/te-same/active-task', 'PUT', {
++				activeTaskId: null,
++				organizationTeamId: 'team-b'
++			}),
++			{ params: Promise.resolve({ id: 'te-same' }) }
++		)
++	);
++	const p2 = invokeRoute(() =>
++		putEmployeeActiveTaskRoute(
++			makeRequest('http://localhost/api/organization-team-employee/te-same/active-task', 'PUT', {
++				activeTaskId: null,
++				organizationTeamId: 'team-b'
++			}),
++			{ params: Promise.resolve({ id: 'te-same' }) }
++		)
++	);
++	const pOther = invokeRoute(() =>
++		putEmployeeActiveTaskRoute(
++			makeRequest('http://localhost/api/organization-team-employee/te-other/active-task', 'PUT', {
++				activeTaskId: null,
++				organizationTeamId: 'team-b'
++			}),
++			{ params: Promise.resolve({ id: 'te-other' }) }
++		)
++	);
++
++	try {
++		// Different member proceeds concurrently while te-same's first write is blocked
++		await otherMemberStarted.promise;
++		const otherRes = await pOther;
++		expect(otherRes.status).toBe(200);
++
++		// Second write for te-same must NOT have started yet while first write is in flight
++		expect(events).toContain('same-start-1');
++		expect(events).not.toContain('same-start-2');
++
++		// Fail first write with 500 -> lock must release so second write executes and succeeds
++		firstWriteGate.resolve(makeFetchResponse({ statusCode: 500, message: 'Write failure' }, 500));
++
++		const [res1, res2] = await Promise.all([p1, p2]);
++		expect(res1.status).toBe(500);
++		expect((await res1.json()).error).toContain('Write failure');
++		expect(res2.status).toBe(200);
++		expect(events.indexOf('same-end-1')).toBeLessThan(events.indexOf('same-start-2'));
++	} finally {
++		firstWriteGate.resolve(makeFetchResponse({ affected: 1, generatedMaps: [], raw: [] }, 200));
++		await Promise.allSettled([p1, p2, pOther]);
++	}
++});
++
++test('test_R5_team_switch_clears_all_stale_task_state_and_cookies_PRVerify', () => {
++	const store = createStore();
++	store.set(organizationTeamsState, [oldTeam, newTeam, teamWithProject] as any);
++	store.set(activeTeamIdState, oldTeam.id);
++	store.set(teamTasksState, [oldTask] as any);
++	store.set(activeTeamTaskState, oldTask as any);
++	store.set(activeTeamTaskId, { id: oldTask.id });
++	store.set(detailedTaskState, oldTask as any);
++	setActiveTaskIdCookie(oldTask.id);
++	setActiveUserTaskCookie({ taskId: oldTask.id, userId: 'user-1' });
++	setActiveProjectIdCookie('old-project');
++
++	render(
++		<Provider store={store}>
++			<TeamSwitchHarness />
++		</Provider>
++	);
++
++	// Switch from oldTeam (has project) to newTeam (no projects)
++	fireEvent.click(screen.getByRole('button', { name: 'Switch to new team' }));
++
++	expect(store.get(activeTeamIdState)).toBe(newTeam.id);
++	expect(store.get(teamTasksState)).toEqual([]);
++	expect(store.get(activeTeamTaskState)).toBeNull();
++	expect(store.get(activeTeamTaskId)).toEqual({ id: '' });
++	expect(store.get(detailedTaskState)).toBeNull();
++	expect(getActiveTaskIdCookie()).toBe('');
++	expect(getActiveUserTaskCookie()).toEqual({ taskId: '', userId: '' });
++	expect(getActiveProjectIdCookie()).toBe('');
++	expect(getActiveTeamIdCookie()).toBe(newTeam.id);
++
++	// Populate newTeam state then switch to teamWithProject -> clears newTeam state and sets proj-3
++	store.set(teamTasksState, [newTask] as any);
++	store.set(activeTeamTaskState, newTask as any);
++	store.set(detailedTaskState, newTask as any);
++	setActiveTaskIdCookie(newTask.id);
++
++	fireEvent.click(screen.getByRole('button', { name: 'Switch to project team' }));
++
++	expect(store.get(activeTeamIdState)).toBe(teamWithProject.id);
++	expect(store.get(teamTasksState)).toEqual([]);
++	expect(store.get(activeTeamTaskState)).toBeNull();
++	expect(store.get(detailedTaskState)).toBeNull();
++	expect(getActiveTaskIdCookie()).toBe('');
++	expect(getActiveProjectIdCookie()).toBe('proj-3');
++});
++
++test('test_R5_reselecting_same_team_preserves_tasks_and_active_task_PRVerify', () => {
++	const store = createStore();
++	store.set(organizationTeamsState, [oldTeam, newTeam] as any);
++	store.set(activeTeamIdState, oldTeam.id);
++	store.set(teamTasksState, [oldTask] as any);
++	store.set(activeTeamTaskState, oldTask as any);
++	store.set(activeTeamTaskId, { id: oldTask.id });
++	store.set(detailedTaskState, oldTask as any);
++	setActiveTaskIdCookie(oldTask.id);
++	setActiveUserTaskCookie({ taskId: oldTask.id, userId: 'user-1' });
++
++	render(
++		<Provider store={store}>
++			<TeamSwitchHarness />
++		</Provider>
++	);
++
++	// 1) Re-selecting the already active team preserves all loaded task state and cookies
++	fireEvent.click(screen.getByRole('button', { name: 'Select old team' }));
++
++	expect(store.get(teamTasksState)).toEqual([oldTask]);
++	expect(store.get(activeTeamTaskState)).toEqual(oldTask);
++	expect(store.get(activeTeamTaskId)).toEqual({ id: oldTask.id });
++	expect(store.get(detailedTaskState)).toEqual(oldTask);
++	expect(getActiveTaskIdCookie()).toBe(oldTask.id);
++	expect(getActiveUserTaskCookie()).toEqual({ taskId: oldTask.id, userId: 'user-1' });
++
++	// 2) Switching to a different team DOES clear them
++	fireEvent.click(screen.getByRole('button', { name: 'Switch to new team' }));
++	expect(store.get(teamTasksState)).toEqual([]);
++	expect(store.get(activeTeamTaskState)).toBeNull();
++	expect(store.get(detailedTaskState)).toBeNull();
++	expect(getActiveTaskIdCookie()).toBe('');
++
++	// 3) Re-selecting the newly active team preserves its tasks
++	store.set(teamTasksState, [newTask] as any);
++	store.set(activeTeamTaskState, newTask as any);
++	fireEvent.click(screen.getByRole('button', { name: 'Switch to new team' }));
++	expect(store.get(teamTasksState)).toEqual([newTask]);
++	expect(store.get(activeTeamTaskState)).toEqual(newTask);
++});
++
++test('test_R5_tasks_by_team_atom_and_public_fallback_exclude_other_team_tasks_PRVerify', () => {
++	const sharedTask = {
++		id: 'shared-task',
++		title: 'Shared task',
++		createdAt: '2026-01-03T00:00:00.000Z',
++		teams: [{ id: 'old-team' }, { id: 'new-team' }],
++		members: []
++	};
++	const orphanTask = {
++		id: 'orphan-task',
++		title: 'Orphan task',
++		createdAt: '2026-01-04T00:00:00.000Z',
++		teams: [],
++		members: []
++	};
++
++	const store = createStore();
++	store.set(organizationTeamsState, [oldTeam, newTeam] as any);
++	store.set(activeTeamIdState, newTeam.id);
++	store.set(teamTasksState, [oldTask, newTask, sharedTask, orphanTask] as any);
++
++	const derived = store.get(tasksByTeamState);
++	expect(derived.map((t) => t.id)).toEqual(['shared-task', 'new-task']);
++
++	// Public-team fallback must never return an old-team task when teamTasksState still holds one
++	const publicStore = createStore();
++	publicStore.set(organizationTeamsState, [oldTeam, newTeam] as any);
++	publicStore.set(activeTeamIdState, newTeam.id);
++	publicStore.set(publicState, true);
++	publicStore.set(teamTasksState, [oldTask] as any);
++	publicStore.set(activeTeamTaskState, null);
++
++	const { rerender } = render(
++		<Provider store={publicStore}>
++			<ActiveTaskHarness />
++		</Provider>
++	);
++
++	expect(screen.getByLabelText('restored active task')).toHaveTextContent('No active task');
++
++	// Once a valid task for new-team is present, public fallback displays it
++	publicStore.set(teamTasksState, [oldTask, newTask] as any);
++	rerender(
++		<Provider store={publicStore}>
++			<ActiveTaskHarness />
++		</Provider>
++	);
++	expect(screen.getByLabelText('restored active task')).toHaveTextContent('New team task');
++});
+diff --git a/apps/web/core/hooks/organizations/teams/active-task-restoration.prverify.spec.tsx b/apps/web/core/hooks/organizations/teams/active-task-restoration.prverify.spec.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/core/hooks/organizations/teams/active-task-restoration.prverify.spec.tsx
+@@ -0,0 +1,499 @@
++/** @jest-environment jsdom */
++const mockCookieStore: Record<string, string> = {};
++const mockUpdateEmployeeActiveTask = jest.fn();
++const mockToastSuccess = jest.fn();
++const mockToastError = jest.fn();
++
++const mockAuthUser = {
++  id: 'member-user',
++  employee: { id: 'emp-1', userId: 'member-user' }
++};
++
++jest.mock('cookies-next', () => ({
++  getCookie: jest.fn((name: string) => {
++    if (name.includes('totalChunks')) return undefined;
++    return mockCookieStore[name];
++  }),
++  setCookie: jest.fn((name: string, value: unknown) => {
++    mockCookieStore[name] = value === undefined || value === null ? '' : String(value);
++  }),
++  deleteCookie: jest.fn((name: string) => {
++    delete mockCookieStore[name];
++  })
++}));
++
++jest.mock('sonner', () => ({
++  toast: {
++    success: (...args: unknown[]) => mockToastSuccess(...args),
++    error: (...args: unknown[]) => mockToastError(...args)
++  }
++}));
++
++jest.mock('../../common', () => {
++  const React = require('react');
++  return {
++    useSyncRef: (value: unknown) => {
++      const ref = React.useRef(value);
++      ref.current = value;
++      return ref;
++    },
++    useFirstLoad: () => ({ firstLoad: true, firstLoadData: jest.fn() }),
++    useConditionalUpdateEffect: (cb: () => void, deps: unknown[], skipFirst: boolean) => {
++      const first = React.useRef(true);
++      React.useEffect(() => {
++        if (first.current) {
++          first.current = false;
++          if (skipFirst) return;
++        }
++        return cb();
++      }, deps);
++    },
++    useQueryCall: (fn: (...args: any[]) => Promise<any>) => ({
++      queryCall: fn,
++      loading: false
++    })
++  };
++});
++
++jest.mock('../../auth', () => ({
++  useAuthenticateUser: () => ({
++    user: mockAuthUser,
++    $user: { current: mockAuthUser },
++    userLoading: false,
++    refreshToken: jest.fn()
++  })
++}));
++
++jest.mock('./use-organization-teams-employee', () => ({
++  useOrganizationEmployeeTeams: () => ({
++    updateOrganizationTeamEmployeeActiveTask: (...args: unknown[]) => mockUpdateEmployeeActiveTask(...args)
++  })
++}));
++
++import React from 'react';
++import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
++import { Provider, createStore } from 'jotai';
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
++import { activeTeamIdState, activeTeamTaskState, organizationTeamsState, teamTasksState } from '@/core/stores';
++import { getActiveTaskIdCookie, setActiveTaskIdCookie, setActiveUserTaskCookie } from '@/core/lib/helpers/cookies';
++import { useActiveTeamTask } from '../../tasks/use-active-team-task';
++import { useTeamTasks } from './use-team-tasks';
++import { taskService } from '@/core/services/client/api';
++
++jest.mock('@/core/hooks/queries/user-user.query', () => ({
++  useUserQuery: () => ({ data: mockAuthUser, isLoading: false })
++}));
++jest.mock('@/core/services/client/api', () => ({
++  taskService: {
++    getTaskById: jest.fn(),
++    getTasks: jest.fn().mockResolvedValue({ items: [], total: 0 }),
++    updateTask: jest.fn()
++  }
++}));
++
++function createDeferred<T>() {
++  let resolve!: (value: T) => void;
++  let reject!: (reason?: unknown) => void;
++  const promise = new Promise<T>((res, rej) => {
++    resolve = res;
++    reject = rej;
++  });
++  return { promise, resolve, reject };
++}
++
++beforeEach(() => {
++  for (const key of Object.keys(mockCookieStore)) {
++    delete mockCookieStore[key];
++  }
++  (taskService.getTasks as jest.Mock).mockResolvedValue({ items: [], total: 0 });
++});
++
++afterEach(() => { cleanup(); jest.clearAllMocks(); });
++
++const restoreFromServer = (taskTeamId: string) => {
++  const store = createStore();
++  const currentTeam = {
++    id: 'current-team', organizationId: 'organization-1', name: 'Current team', projects: [],
++    members: [{ employee: { userId: 'member-user' }, activeTaskId: 'server-task' }]
++  };
++  const returnedTask = {
++    id: 'server-task', title: 'Restored server task', teams: [{ id: taskTeamId }],
++    members: [{ userId: 'member-user' }]
++  };
++  store.set(organizationTeamsState, [currentTeam] as any);
++  store.set(activeTeamIdState, currentTeam.id);
++  store.set(teamTasksState, []);
++  store.set(activeTeamTaskState, null);
++  (taskService.getTaskById as jest.Mock).mockResolvedValue(returnedTask);
++  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const wrapper = ({ children }: React.PropsWithChildren) => (
++    <Provider store={store}><QueryClientProvider client={queryClient}>{children}</QueryClientProvider></Provider>
++  );
++  const view = renderHook(() => useActiveTeamTask(), { wrapper });
++  return { ...view, store, queryClient, returnedTask };
++};
++
++test('test_C1_user_active_id_does_not_restore_server_task_from_other_team_PRVerify', async () => {
++  const view = restoreFromServer('other-team');
++  try {
++    await waitFor(() => expect(taskService.getTaskById).toHaveBeenCalledWith('server-task'));
++    await waitFor(() => expect(view.result.current.isLoading).toBe(false));
++    expect(view.result.current.isError).toBe(false);
++    expect(view.result.current.activeTask).toBeNull();
++    expect(view.store.get(activeTeamTaskState)).toBeNull();
++  } finally { view.unmount(); view.queryClient.clear(); }
++});
++
++test('restores_server_active_task_belonging_to_current_team_PRVerify', async () => {
++  const view = restoreFromServer('current-team');
++  try {
++    await waitFor(() => expect(taskService.getTaskById).toHaveBeenCalledWith('server-task'));
++    await waitFor(() => expect(view.result.current.activeTask?.id).toBe('server-task'));
++    expect(view.result.current.activeTask?.title).toBe('Restored server task');
++    await waitFor(() => expect(view.store.get(activeTeamTaskState)?.id).toBe('server-task'));
++  } finally { view.unmount(); view.queryClient.clear(); }
++});
++
++test('test_R5_stale_cross_team_atom_does_not_block_current_team_restoration_PRVerify', async () => {
++  const staleOldTask = {
++    id: 'stale-old-task',
++    title: 'Old team task',
++    teams: [{ id: 'old-team' }],
++    members: [{ userId: 'member-user' }]
++  };
++  const validNewTask = {
++    id: 'new-team-task',
++    title: 'New team restored task',
++    teams: [{ id: 'new-team' }],
++    members: [{ userId: 'member-user' }]
++  };
++
++  // Part A: stale cross-team activeTeamTaskState must not block restoring new-team's valid activeTaskId
++  const storeA = createStore();
++  const teamNewWithActive = {
++    id: 'new-team',
++    organizationId: 'organization-1',
++    name: 'New team',
++    projects: [],
++    members: [{ employee: { userId: 'member-user' }, activeTaskId: 'new-team-task' }]
++  };
++  storeA.set(organizationTeamsState, [teamNewWithActive] as any);
++  storeA.set(activeTeamIdState, 'new-team');
++  storeA.set(teamTasksState, []);
++  storeA.set(activeTeamTaskState, staleOldTask as any);
++
++  (taskService.getTaskById as jest.Mock).mockResolvedValueOnce(validNewTask);
++
++  const queryClientA = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const wrapperA = ({ children }: React.PropsWithChildren) => (
++    <Provider store={storeA}><QueryClientProvider client={queryClientA}>{children}</QueryClientProvider></Provider>
++  );
++  const viewA = renderHook(() => useActiveTeamTask(), { wrapper: wrapperA });
++
++  try {
++    expect(viewA.result.current.activeTask).toBeNull();
++    await waitFor(() => expect(taskService.getTaskById).toHaveBeenCalledWith('new-team-task'));
++    await waitFor(() => expect(viewA.result.current.activeTask?.id).toBe('new-team-task'));
++    await waitFor(() => expect(storeA.get(activeTeamTaskState)?.id).toBe('new-team-task'));
++  } finally {
++    viewA.unmount();
++    queryClientA.clear();
++  }
++
++  // Part B: when the new team has no activeTaskId, stale cross-team atom is cleared to null
++  const storeB = createStore();
++  const teamEmpty = {
++    id: 'empty-team',
++    organizationId: 'organization-1',
++    name: 'Empty team',
++    projects: [],
++    members: [{ employee: { userId: 'member-user' }, activeTaskId: null }]
++  };
++  storeB.set(organizationTeamsState, [teamEmpty] as any);
++  storeB.set(activeTeamIdState, 'empty-team');
++  storeB.set(teamTasksState, []);
++  storeB.set(activeTeamTaskState, staleOldTask as any);
++
++  const queryClientB = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const wrapperB = ({ children }: React.PropsWithChildren) => (
++    <Provider store={storeB}><QueryClientProvider client={queryClientB}>{children}</QueryClientProvider></Provider>
++  );
++  const viewB = renderHook(() => useActiveTeamTask(), { wrapper: wrapperB });
++
++  try {
++    expect(viewB.result.current.activeTask).toBeNull();
++    await waitFor(() => expect(storeB.get(activeTeamTaskState)).toBeNull());
++  } finally {
++    viewB.unmount();
++    queryClientB.clear();
++  }
++});
++
++test('test_R5_falls_back_to_last_worked_task_when_active_task_id_belongs_to_other_team_PRVerify', async () => {
++  const store = createStore();
++  const currentTeam = {
++    id: 'current-team',
++    organizationId: 'organization-1',
++    name: 'Current team',
++    projects: [],
++    members: [
++      {
++        employee: { user: { id: 'member-user' } },
++        activeTaskId: 'cross-team-task',
++        lastWorkedTask: { id: 'valid-last-worked' }
++      }
++    ]
++  };
++  const crossTeamTask = {
++    id: 'cross-team-task',
++    title: 'Wrong team task',
++    teams: [{ id: 'other-team' }],
++    members: [{ userId: 'member-user' }]
++  };
++  const validLastWorked = {
++    id: 'valid-last-worked',
++    title: 'Fallback last worked task',
++    teams: [{ id: 'current-team' }],
++    members: [{ user: { id: 'member-user' } }]
++  };
++
++  store.set(organizationTeamsState, [currentTeam] as any);
++  store.set(activeTeamIdState, 'current-team');
++  store.set(teamTasksState, []);
++  store.set(activeTeamTaskState, null);
++
++  (taskService.getTaskById as jest.Mock).mockImplementation(async (taskId: string) => {
++    if (taskId === 'cross-team-task') return crossTeamTask;
++    if (taskId === 'valid-last-worked') return validLastWorked;
++    throw new Error(`Unexpected task lookup: ${taskId}`);
++  });
++
++  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const wrapper = ({ children }: React.PropsWithChildren) => (
++    <Provider store={store}><QueryClientProvider client={queryClient}>{children}</QueryClientProvider></Provider>
++  );
++  const view = renderHook(() => useActiveTeamTask(), { wrapper });
++
++  try {
++    await waitFor(() => expect(taskService.getTaskById).toHaveBeenCalledWith('cross-team-task'));
++    await waitFor(() => expect(taskService.getTaskById).toHaveBeenCalledWith('valid-last-worked'));
++    await waitFor(() => expect(view.result.current.activeTask?.id).toBe('valid-last-worked'));
++    expect(view.result.current.activeTask?.title).toBe('Fallback last worked task');
++    await waitFor(() => expect(store.get(activeTeamTaskState)?.id).toBe('valid-last-worked'));
++  } finally {
++    view.unmount();
++    queryClient.clear();
++  }
++});
++
++test('test_R5_rapid_team_switch_ignores_late_fetch_from_previous_team_PRVerify', async () => {
++  const teamA = {
++    id: 'team-a',
++    organizationId: 'organization-1',
++    name: 'Team A',
++    projects: [],
++    members: [{ employee: { userId: 'member-user' }, activeTaskId: 'task-a' }]
++  };
++  const teamB = {
++    id: 'team-b',
++    organizationId: 'organization-1',
++    name: 'Team B',
++    projects: [],
++    members: [{ employee: { userId: 'member-user' }, activeTaskId: 'task-b' }]
++  };
++  const teamC = {
++    id: 'team-c',
++    organizationId: 'organization-1',
++    name: 'Team C',
++    projects: [],
++    members: [{ employee: { userId: 'member-user' }, activeTaskId: 'task-a', lastWorkedTask: { id: 'task-c' } }]
++  };
++
++  const taskA = { id: 'task-a', title: 'Task A', teams: [{ id: 'team-a' }], members: [{ userId: 'member-user' }] };
++  const taskB = { id: 'task-b', title: 'Task B', teams: [{ id: 'team-b' }], members: [{ userId: 'member-user' }] };
++  const taskC = { id: 'task-c', title: 'Task C', teams: [{ id: 'team-c' }], members: [{ userId: 'member-user' }] };
++
++  const deferredTaskB = createDeferred<any>();
++
++  (taskService.getTaskById as jest.Mock).mockImplementation((taskId: string) => {
++    if (taskId === 'task-a') return Promise.resolve(taskA);
++    if (taskId === 'task-b') return deferredTaskB.promise;
++    if (taskId === 'task-c') return Promise.resolve(taskC);
++    return Promise.reject(new Error(`Unexpected task lookup: ${taskId}`));
++  });
++
++  const store = createStore();
++  store.set(organizationTeamsState, [teamA, teamB, teamC] as any);
++  store.set(activeTeamIdState, 'team-a');
++  store.set(teamTasksState, []);
++  store.set(activeTeamTaskState, null);
++
++  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const wrapper = ({ children }: React.PropsWithChildren) => (
++    <Provider store={store}><QueryClientProvider client={queryClient}>{children}</QueryClientProvider></Provider>
++  );
++  const view = renderHook(() => useActiveTeamTask(), { wrapper });
++
++  try {
++    // Step 1: Team A restores task-a
++    await waitFor(() => expect(view.result.current.activeTask?.id).toBe('task-a'));
++    await waitFor(() => expect(store.get(activeTeamTaskState)?.id).toBe('task-a'));
++
++    // Step 2: Switch directly to Team B while task-b is pending -> must NOT display task-a
++    act(() => {
++      store.set(activeTeamIdState, 'team-b');
++    });
++    expect(view.result.current.activeTask).toBeNull();
++    await waitFor(() => expect(taskService.getTaskById).toHaveBeenCalledWith('task-b'));
++    expect(view.result.current.activeTask).toBeNull();
++
++    // Step 3: Resolve task-b -> Team B restores task-b and replaces stale task-a in Jotai
++    await act(async () => {
++      deferredTaskB.resolve(taskB);
++      await deferredTaskB.promise;
++    });
++    await waitFor(() => expect(view.result.current.activeTask?.id).toBe('task-b'));
++    await waitFor(() => expect(store.get(activeTeamTaskState)?.id).toBe('task-b'));
++
++    // Step 4: Switch to Team C whose activeTaskId points to cached task-a -> ignores task-a and falls back to task-c
++    act(() => {
++      store.set(activeTeamIdState, 'team-c');
++    });
++    await waitFor(() => expect(view.result.current.activeTask?.id).toBe('task-c'));
++    await waitFor(() => expect(store.get(activeTeamTaskState)?.id).toBe('task-c'));
++  } finally {
++    view.unmount();
++    queryClient.clear();
++  }
++});
++
++test('test_R5_set_active_task_rejects_cross_team_and_isolates_rollback_across_switches_and_overlap_PRVerify', async () => {
++  const teamA = {
++    id: 'team-a',
++    organizationId: 'org-1',
++    tenantId: 'tenant-1',
++    name: 'Team A',
++    projects: [],
++    members: [{ id: 'te-a', employeeId: 'emp-1', employee: { id: 'emp-1', userId: 'member-user' } }]
++  };
++  const teamB = {
++    id: 'team-b',
++    organizationId: 'org-1',
++    tenantId: 'tenant-1',
++    name: 'Team B',
++    projects: [],
++    members: [{ id: 'te-b', employeeId: 'emp-1', employee: { id: 'emp-1', userId: 'member-user' } }]
++  };
++
++  const taskA1 = {
++    id: 'task-a1',
++    title: 'Team A Task 1',
++    organizationId: 'org-1',
++    teams: [{ id: 'team-a' }],
++    members: [{ id: 'emp-1', userId: 'member-user' }]
++  };
++  const taskA2 = {
++    id: 'task-a2',
++    title: 'Team A Task 2',
++    organizationId: 'org-1',
++    teams: [{ id: 'team-a' }],
++    members: [{ id: 'emp-1', userId: 'member-user' }]
++  };
++  const taskB1 = {
++    id: 'task-b1',
++    title: 'Team B Task 1',
++    organizationId: 'org-1',
++    teams: [{ id: 'team-b' }],
++    members: [{ id: 'emp-1', userId: 'member-user' }]
++  };
++  const taskB2 = {
++    id: 'task-b2',
++    title: 'Team B Task 2',
++    organizationId: 'org-1',
++    teams: [{ id: 'team-b' }],
++    members: [{ id: 'emp-1', userId: 'member-user' }]
++  };
++
++  const store = createStore();
++  store.set(organizationTeamsState, [teamA, teamB] as any);
++  store.set(activeTeamIdState, 'team-a');
++  store.set(teamTasksState, [taskA1, taskA2] as any);
++  store.set(activeTeamTaskState, taskA1 as any);
++  setActiveTaskIdCookie(taskA1.id);
++  setActiveUserTaskCookie({ taskId: taskA1.id, userId: 'member-user' });
++
++  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const wrapper = ({ children }: React.PropsWithChildren) => (
++    <Provider store={store}><QueryClientProvider client={queryClient}>{children}</QueryClientProvider></Provider>
++  );
++  const view = renderHook(() => useTeamTasks(), { wrapper });
++
++  try {
++    // (A) Cross-team guard: calling setActiveTask with a team-b task while on team-a must be refused
++    await act(async () => {
++      await view.result.current.setActiveTask(taskB1 as any);
++    });
++    expect(store.get(activeTeamTaskState)?.id).toBe('task-a1');
++    expect(getActiveTaskIdCookie()).toBe('task-a1');
++    expect(mockUpdateEmployeeActiveTask).not.toHaveBeenCalled();
++
++    // (B) Switch-safe failure rollback: start setActiveTask(taskA2) on team-a, switch to team-b, then reject team-a mutation
++    const deferredA2 = createDeferred<any>();
++    mockUpdateEmployeeActiveTask.mockReturnValueOnce(deferredA2.promise);
++
++    let a2Promise!: Promise<void>;
++    act(() => {
++      a2Promise = view.result.current.setActiveTask(taskA2 as any) as Promise<void>;
++    });
++    await waitFor(() => expect(mockUpdateEmployeeActiveTask).toHaveBeenCalledTimes(1));
++
++    // User switches to team-b before taskA2 mutation settles
++    act(() => {
++      store.set(teamTasksState, [taskB1, taskB2] as any);
++      store.set(activeTeamTaskState, null);
++      setActiveTaskIdCookie('');
++      store.set(activeTeamIdState, 'team-b');
++    });
++
++    await act(async () => {
++      deferredA2.reject(new Error('Network timeout on team A'));
++      await a2Promise;
++    });
++
++    // Team A rollback must NOT leak taskA1 back into Team B state or cookies
++    expect(store.get(activeTeamTaskState)).toBeNull();
++    expect(getActiveTaskIdCookie()).toBe('');
++
++    // (C) Overlapping same-team calls: earlier failing call (taskB1) must not roll back newer succeeding call (taskB2)
++    const deferredB1 = createDeferred<any>();
++    const deferredB2 = createDeferred<any>();
++    mockUpdateEmployeeActiveTask
++      .mockReturnValueOnce(deferredB1.promise)
++      .mockReturnValueOnce(deferredB2.promise);
++
++    let b1Promise!: Promise<void>;
++    let b2Promise!: Promise<void>;
++    act(() => {
++      b1Promise = view.result.current.setActiveTask(taskB1 as any) as Promise<void>;
++    });
++    await waitFor(() => expect(mockUpdateEmployeeActiveTask).toHaveBeenCalledTimes(2));
++
++    act(() => {
++      b2Promise = view.result.current.setActiveTask(taskB2 as any) as Promise<void>;
++    });
++    await waitFor(() => expect(mockUpdateEmployeeActiveTask).toHaveBeenCalledTimes(3));
++
++    // Newer call (taskB2) resolves first, then older call (taskB1) rejects
++    await act(async () => {
++      deferredB2.resolve({ affected: 1, generatedMaps: [], raw: [] });
++      deferredB1.reject(new Error('Stale taskB1 failure'));
++      await Promise.all([b1Promise, b2Promise]);
++    });
++
++    expect(store.get(activeTeamTaskState)?.id).toBe('task-b2');
++    expect(getActiveTaskIdCookie()).toBe('task-b2');
++  } finally {
++    view.unmount();
++    queryClient.clear();
++  }
++});

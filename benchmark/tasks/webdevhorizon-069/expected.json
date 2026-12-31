@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_deactivated_user_passkey_login_is_rejected_PRVerify",
+    "test_C2_shows_deactivated_account_passkey_error_PRVerify",
+    "test_H1_backend_deactivated_login_http_contract_and_audit_PRVerify",
+    "test_H2_backend_soft_deleted_user_passkey_login_rejected_PRVerify",
+    "test_H3_backend_invalid_credentials_returns_401_json_and_audit_PRVerify",
+    "test_H4_backend_registration_filter_blocks_deactivated_and_deleted_users_PRVerify",
+    "test_H5_frontend_distinguishes_403_deactivated_from_401_and_500_login_PRVerify",
+    "test_H6_frontend_registration_handles_403_deactivated_user_PRVerify"
+  ],
+  "instance_id": "t-8ea8c899d0856999a985",
+  "log_parser": "composite_gradle_jest",
+  "pass_to_pass": [
+    "test_P1_activated_user_passkey_login_still_succeeds_PRVerify",
+    "should handle generic error during login_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/test/java/de/tum/cit/aet/artemis/core/security/passkey/ArtemisWebAuthnAuthenticationProviderTest.java",
+    "src/main/webapp/app/core/user/settings/passkey-settings/webauthn.prverify.spec.ts"
+  ]
+}

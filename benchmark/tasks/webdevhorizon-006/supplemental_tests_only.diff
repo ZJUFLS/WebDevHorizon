@@ -1,0 +1,1052 @@
+diff --git a/packages/features/di/containers/FeatureRepositories.cache.spec.ts b/packages/features/di/containers/FeatureRepositories.cache.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111
+--- /dev/null
++++ b/packages/features/di/containers/FeatureRepositories.cache.spec.ts
+@@ -0,0 +1,744 @@
++import React, { useEffect, useState } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++
++import { getFeatureRepository } from "./FeatureRepository";
++import { getFeaturesRepository } from "./FeaturesRepository";
++import { getRedisService } from "@calcom/features/di/containers/Redis";
++import { getTeamFeatureRepository } from "./TeamFeatureRepository";
++import { featureFlagRouter } from "../../flags/server/router";
++import { createCallerFactory } from "../../../trpc/server/trpc";
++import { toggleFeatureFlagHandler } from "../../../trpc/server/routers/viewer/admin/toggleFeatureFlag.handler";
++import { assignFeatureToTeamHandler } from "../../../trpc/server/routers/viewer/admin/assignFeatureToTeam.handler";
++import { unassignFeatureFromTeamHandler } from "../../../trpc/server/routers/viewer/admin/unassignFeatureFromTeam.handler";
++
++import type { PrismaClient } from "@calcom/prisma";
++
++interface MockFeatureRecord {
++  slug: string;
++  enabled: boolean;
++  description: string;
++  type: "RELEASE" | "EXPERIMENT" | "OPERATIONAL" | "KILL_SWITCH" | "PERMANENT";
++  stale: boolean;
++  lastUsedAt: Date | null;
++  createdAt: Date;
++  updatedAt: Date;
++  updatedBy: number | null;
++}
++
++const featureDto = (
++  enabled: boolean,
++  overrides: Partial<MockFeatureRecord> = {}
++): MockFeatureRecord => ({
++  slug: "calendar-cache",
++  enabled,
++  description: "Cache calendar availability responses",
++  type: "OPERATIONAL",
++  stale: false,
++  lastUsedAt: null,
++  createdAt: new Date("2024-01-01"),
++  updatedAt: new Date("2024-01-01"),
++  updatedBy: null,
++  ...overrides,
++});
++
++const defaultCatalog = (): MockFeatureRecord[] => [
++  featureDto(false, {
++    slug: "booking-audit",
++    description: "Audit trail for calendar bookings",
++    type: "RELEASE",
++  }),
++  featureDto(false, {
++    slug: "calendar-cache",
++    description: "Cache calendar availability responses",
++    type: "OPERATIONAL",
++  }),
++  featureDto(true, {
++    slug: "workflows",
++    description: "Automated booking reminders",
++    type: "RELEASE",
++  }),
++];
++
++const state = vi.hoisted(() => ({
++  cache: new Map<string, unknown>(),
++  features: [] as MockFeatureRecord[],
++  teamFeatures: new Map<string, boolean>(),
++  nextUpdateError: null as Error | null,
++  pendingGate: null as null | { promise: Promise<void>; resolve: () => void },
++}));
++
++const uiBridge = vi.hoisted(() => ({
++  flags: [] as MockFeatureRecord[],
++  listeners: new Set<() => void>(),
++  invalidateListCalls: 0,
++  invalidateMapCalls: 0,
++  fetchFlags: null as null | (() => Promise<MockFeatureRecord[]>),
++  toggleHandler: null as null | ((input: { slug: string; enabled: boolean }) => Promise<unknown>),
++  notify() {
++    for (const listener of this.listeners) {
++      listener();
++    }
++  },
++}));
++
++const mockShowToast = vi.hoisted(() => vi.fn());
++
++const mockRedis = vi.hoisted(() => ({
++  get: vi.fn(async (key: string) => state.cache.get(key) ?? null),
++  set: vi.fn(async (key: string, value: unknown) => {
++    state.cache.set(key, value);
++    return "OK";
++  }),
++  del: vi.fn(async (key: string) => {
++    state.cache.delete(key);
++    return 1;
++  }),
++  expire: vi.fn(),
++  lrange: vi.fn(),
++  lpush: vi.fn(),
++}));
++
++const teamFeatureDto = (teamId: number, featureId: string, enabled: boolean) => ({
++  teamId,
++  featureId,
++  enabled,
++  assignedBy: "user:1",
++  updatedAt: new Date("2024-01-01"),
++});
++
++const mockPrisma = vi.hoisted(() => ({
++  feature: {
++    findMany: vi.fn(),
++    findUnique: vi.fn(),
++    update: vi.fn(),
++  },
++  teamFeatures: {
++    findUnique: vi.fn(),
++    findMany: vi.fn(),
++    upsert: vi.fn(),
++    delete: vi.fn(),
++    deleteMany: vi.fn(),
++  },
++  team: {
++    findUnique: vi.fn(),
++    findMany: vi.fn(),
++    update: vi.fn(),
++  },
++  $queryRaw: vi.fn(),
++}));
++
++vi.mock("@calcom/features/di/containers/Redis", () => ({
++  getRedisService: () => mockRedis,
++}));
++
++vi.mock("@calcom/prisma", () => ({
++  default: mockPrisma,
++  prisma: mockPrisma,
++  readonlyPrisma: mockPrisma,
++}));
++
++vi.mock("@sentry/nextjs", () => ({
++  captureException: vi.fn(),
++}));
++
++vi.mock("@calcom/lib/hooks/useLocale", () => ({
++  useLocale: () => ({
++    t: (key: string) => key,
++    i18n: { language: "en" },
++  }),
++}));
++
++vi.mock("@calcom/ui/components/toast", () => ({
++  showToast: mockShowToast,
++}));
++
++vi.mock("@calcom/trpc/react", () => {
++  const invalidateList = async () => {
++    uiBridge.invalidateListCalls += 1;
++    if (uiBridge.fetchFlags) {
++      const fresh = await uiBridge.fetchFlags();
++      uiBridge.flags = fresh.map((f) => ({ ...f }));
++      uiBridge.notify();
++    }
++  };
++  const invalidateMap = async () => {
++    uiBridge.invalidateMapCalls += 1;
++  };
++  return {
++    trpc: {
++      useUtils: () => ({
++        viewer: {
++          features: {
++            list: {
++              invalidate: invalidateList,
++              refetch: invalidateList,
++              cancel: async () => {},
++              getData: () => uiBridge.flags.map((f) => ({ ...f })),
++              setData: (
++                _input: unknown,
++                updater:
++                  | MockFeatureRecord[]
++                  | ((old: MockFeatureRecord[] | undefined) => MockFeatureRecord[] | undefined)
++              ) => {
++                const next =
++                  typeof updater === "function" ? updater(uiBridge.flags.map((f) => ({ ...f }))) : updater;
++                if (Array.isArray(next)) {
++                  uiBridge.flags = next.map((f) => ({ ...f }));
++                  uiBridge.notify();
++                }
++              },
++            },
++            map: {
++              invalidate: invalidateMap,
++              refetch: invalidateMap,
++              cancel: async () => {},
++            },
++          },
++          admin: {
++            getTeamsForFeature: {
++              invalidate: vi.fn(),
++            },
++          },
++        },
++      }),
++      viewer: {
++        features: {
++          list: {
++            useSuspenseQuery: () => {
++              const [, setTick] = useState(0);
++              useEffect(() => {
++                const listener = () => setTick((n) => n + 1);
++                uiBridge.listeners.add(listener);
++                return () => {
++                  uiBridge.listeners.delete(listener);
++                };
++              }, []);
++              return [uiBridge.flags, { refetch: invalidateList }];
++            },
++          },
++        },
++        admin: {
++          toggleFeatureFlag: {
++            useMutation: (hookOpts?: {
++              onMutate?: (vars: { slug: string; enabled: boolean }) => unknown;
++              onSuccess?: (data: unknown, vars: { slug: string; enabled: boolean }, ctx: unknown) => unknown;
++              onError?: (err: Error, vars: { slug: string; enabled: boolean }, ctx: unknown) => unknown;
++              onSettled?: (
++                data: unknown,
++                err: Error | null,
++                vars: { slug: string; enabled: boolean },
++                ctx: unknown
++              ) => unknown;
++            }) => {
++              const [isPending, setIsPending] = useState(false);
++
++              const runMutation = async (
++                vars: { slug: string; enabled: boolean },
++                callOpts?: {
++                  onSuccess?: (data: unknown, vars: { slug: string; enabled: boolean }, ctx: unknown) => unknown;
++                  onError?: (err: Error, vars: { slug: string; enabled: boolean }, ctx: unknown) => unknown;
++                  onSettled?: (
++                    data: unknown,
++                    err: Error | null,
++                    vars: { slug: string; enabled: boolean },
++                    ctx: unknown
++                  ) => unknown;
++                }
++              ) => {
++                setIsPending(true);
++                let mutationCtx: unknown;
++                try {
++                  mutationCtx = await hookOpts?.onMutate?.(vars);
++                  if (!uiBridge.toggleHandler) {
++                    throw new Error("toggleHandler not initialized");
++                  }
++                  const result = await uiBridge.toggleHandler(vars);
++                  await hookOpts?.onSuccess?.(result, vars, mutationCtx);
++                  await callOpts?.onSuccess?.(result, vars, mutationCtx);
++                  await hookOpts?.onSettled?.(result, null, vars, mutationCtx);
++                  await callOpts?.onSettled?.(result, null, vars, mutationCtx);
++                  return result;
++                } catch (err) {
++                  const error = err instanceof Error ? err : new Error(String(err));
++                  await hookOpts?.onError?.(error, vars, mutationCtx);
++                  await callOpts?.onError?.(error, vars, mutationCtx);
++                  await hookOpts?.onSettled?.(undefined, error, vars, mutationCtx);
++                  await callOpts?.onSettled?.(undefined, error, vars, mutationCtx);
++                  throw error;
++                } finally {
++                  setIsPending(false);
++                }
++              };
++
++              return {
++                isPending,
++                isLoading: isPending,
++                mutate: (
++                  vars: { slug: string; enabled: boolean },
++                  callOpts?: Parameters<typeof runMutation>[1]
++                ) => {
++                  void runMutation(vars, callOpts).catch(() => {});
++                },
++                mutateAsync: runMutation,
++              };
++            },
++          },
++          getTeamsForFeature: {
++            useInfiniteQuery: () => ({
++              data: { pages: [] },
++              fetchNextPage: vi.fn(),
++              hasNextPage: false,
++              isFetchingNextPage: false,
++              isPending: false,
++            }),
++          },
++          assignFeatureToTeam: {
++            useMutation: () => ({ mutate: vi.fn(), isPending: false }),
++          },
++          unassignFeatureFromTeam: {
++            useMutation: () => ({ mutate: vi.fn(), isPending: false }),
++          },
++        },
++      },
++    },
++  };
++});
++
++import { FlagAdminList } from "@calcom/web/modules/feature-flags/components/FlagAdminList";
++
++if (typeof globalThis.IntersectionObserver === "undefined") {
++  globalThis.IntersectionObserver = class IntersectionObserver {
++    observe() {}
++    unobserve() {}
++    disconnect() {}
++    takeRecords() {
++      return [];
++    }
++  } as unknown as typeof globalThis.IntersectionObserver;
++}
++
++const getFlagSwitch = (slug: string) => {
++  const titleEl = screen.getByText(slug);
++  const row = titleEl.closest("li") ?? titleEl.parentElement?.parentElement;
++  if (!row) {
++    throw new Error(`Could not locate row container for flag ${slug}`);
++  }
++  return within(row as HTMLElement).getByRole("switch");
++};
++
++const getSearchInput = () =>
++  screen.queryByRole("searchbox") ??
++  screen.queryByPlaceholderText(/search|filter/i) ??
++  screen.getByRole("textbox");
++
++const selectStatusFilter = (label: "All" | "Enabled" | "Disabled") => {
++  const pattern = new RegExp(`^${label}\\b`, "i");
++  const control =
++    screen.queryByRole("button", { name: pattern }) ??
++    screen.queryByRole("tab", { name: pattern }) ??
++    screen.queryByRole("radio", { name: pattern });
++  if (control) {
++    fireEvent.click(control);
++    return;
++  }
++  const select = screen.getByRole("combobox");
++  fireEvent.change(select, { target: { value: label.toLowerCase() } });
++};
++
++describe("feature repository reads after admin mutations", () => {
++  afterEach(() => {
++    cleanup();
++  });
++
++  beforeEach(() => {
++    state.cache.clear();
++    state.features = defaultCatalog();
++    state.teamFeatures.clear();
++    state.nextUpdateError = null;
++    state.pendingGate = null;
++    uiBridge.flags = [];
++    uiBridge.listeners.clear();
++    uiBridge.invalidateListCalls = 0;
++    uiBridge.invalidateMapCalls = 0;
++    vi.clearAllMocks();
++
++    mockRedis.get.mockImplementation(async (key: string) => state.cache.get(key) ?? null);
++    mockRedis.set.mockImplementation(async (key: string, value: unknown) => {
++      state.cache.set(key, value);
++      return "OK";
++    });
++    mockRedis.del.mockImplementation(async (key: string) => {
++      state.cache.delete(key);
++      return 1;
++    });
++    const activeRedis = getRedisService();
++    if (activeRedis && activeRedis !== mockRedis) {
++      Object.assign(activeRedis, mockRedis);
++    }
++
++    mockPrisma.feature.findMany.mockImplementation(async () =>
++      state.features.map((f) => ({ ...f }))
++    );
++    mockPrisma.feature.findUnique.mockImplementation(
++      async ({ where }: { where: { slug: string } }) => {
++        const found = state.features.find((f) => f.slug === where.slug);
++        return found ? { ...found } : null;
++      }
++    );
++    mockPrisma.feature.update.mockImplementation(
++      async ({ where, data }: { where: { slug: string }; data: { enabled: boolean; updatedBy?: number } }) => {
++        if (state.pendingGate) {
++          await state.pendingGate.promise;
++        }
++        if (state.nextUpdateError) {
++          const err = state.nextUpdateError;
++          state.nextUpdateError = null;
++          throw err;
++        }
++        const target = state.features.find((f) => f.slug === where.slug);
++        if (!target) {
++          throw new Error(`Feature ${where.slug} not found`);
++        }
++        target.enabled = data.enabled;
++        target.updatedBy = data.updatedBy ?? target.updatedBy;
++        target.updatedAt = new Date("2024-01-02");
++        return { ...target };
++      }
++    );
++
++    mockPrisma.teamFeatures.findUnique.mockImplementation(
++      async ({ where }: { where: { teamId_featureId: { teamId: number; featureId: string } } }) => {
++        const { teamId, featureId } = where.teamId_featureId;
++        const enabled = state.teamFeatures.get(`${teamId}:${featureId}`);
++        return enabled === undefined ? null : teamFeatureDto(teamId, featureId, enabled);
++      }
++    );
++    mockPrisma.teamFeatures.findMany.mockImplementation(
++      async ({ where }: { where: { teamId: number; enabled?: boolean } }) => {
++        return [...state.teamFeatures.entries()]
++          .filter(
++            ([key, enabled]) =>
++              key.startsWith(`${where.teamId}:`) && (where.enabled === undefined || enabled === where.enabled)
++          )
++          .map(([key, enabled]) => ({
++            ...teamFeatureDto(where.teamId, key.slice(key.indexOf(":") + 1), enabled),
++            feature: { slug: key.slice(key.indexOf(":") + 1) },
++          }));
++      }
++    );
++    mockPrisma.teamFeatures.upsert.mockImplementation(
++      async ({ create }: { create: { teamId: number; featureId: string; enabled: boolean; assignedBy: string } }) => {
++        state.teamFeatures.set(`${create.teamId}:${create.featureId}`, create.enabled);
++        return teamFeatureDto(create.teamId, create.featureId, create.enabled);
++      }
++    );
++    mockPrisma.teamFeatures.delete.mockImplementation(
++      async ({ where }: { where: { teamId_featureId: { teamId: number; featureId: string } } }) => {
++        const { teamId, featureId } = where.teamId_featureId;
++        const key = `${teamId}:${featureId}`;
++        const enabled = state.teamFeatures.get(key);
++        if (enabled === undefined) {
++          throw Object.assign(new Error("Record to delete does not exist"), { code: "P2025" });
++        }
++        state.teamFeatures.delete(key);
++        return teamFeatureDto(teamId, featureId, enabled);
++      }
++    );
++    mockPrisma.teamFeatures.deleteMany.mockImplementation(
++      async ({ where }: { where: { teamId: number; featureId: string } }) => {
++        state.teamFeatures.delete(`${where.teamId}:${where.featureId}`);
++        return { count: 1 };
++      }
++    );
++
++    const caller = createCallerFactory(featureFlagRouter)({} as never);
++    uiBridge.fetchFlags = async () => (await caller.list()) as MockFeatureRecord[];
++    uiBridge.toggleHandler = async ({ slug, enabled }) =>
++      toggleFeatureFlagHandler({
++        ctx: { user: { id: 1 }, prisma: mockPrisma as unknown as PrismaClient },
++        input: { slug, enabled },
++      });
++  });
++
++  it("test_C1_global_toggle_refreshes_single_and_full_reads_PRVerify", async () => {
++    const repository = getFeatureRepository();
++    // The base interface has no single reader. Check its existence at runtime so
++    // the base fails as a missing feature, not as a TypeScript compile error.
++    const singleReader = repository as unknown as {
++      findBySlug?: (slug: string) => Promise<{ enabled: boolean } | null>;
++    };
++    const readSingle = async () => {
++      expect(singleReader.findBySlug).toBeTypeOf("function");
++      return (await singleReader.findBySlug!("calendar-cache"))?.enabled;
++    };
++    const readList = async () =>
++      (await repository.findAll()).find((feature) => feature.slug === "calendar-cache")?.enabled;
++
++    // Warm both independent cache keys on the same production repository.
++    expect(await readSingle()).toBe(false);
++    expect(await readList()).toBe(false);
++
++    await toggleFeatureFlagHandler({
++      ctx: { user: { id: 1 }, prisma: mockPrisma as unknown as PrismaClient },
++      input: { slug: "calendar-cache", enabled: true },
++    });
++    expect(await readSingle()).toBe(true);
++    expect(await readList()).toBe(true);
++
++    await toggleFeatureFlagHandler({
++      ctx: { user: { id: 1 }, prisma: mockPrisma as unknown as PrismaClient },
++      input: { slug: "calendar-cache", enabled: false },
++    });
++    expect(await readSingle()).toBe(false);
++    expect(await readList()).toBe(false);
++  });
++
++  it("test_C2_team_assignment_and_removal_refresh_enabled_features_PRVerify", async () => {
++    // This is the production collection reader used by the settings layout on base and gold.
++    // Keep one real repository instance across both real admin mutations.
++    const repository = getFeaturesRepository();
++    const readEnabled = () => repository.getEnabledTeamFeatures(41);
++    const calendarCache = state.features.find((f) => f.slug === "calendar-cache");
++    if (calendarCache) {
++      calendarCache.enabled = true;
++    }
++    expect((await readEnabled())?.["calendar-cache"] === true).toBe(false);
++
++    await assignFeatureToTeamHandler({
++      ctx: { user: { id: 1 } as never, prisma: mockPrisma as unknown as PrismaClient },
++      input: { teamId: 41, featureId: "calendar-cache" },
++    });
++    expect((await readEnabled())?.["calendar-cache"]).toBe(true);
++    // Read again before removal so a production cache, if present, is populated.
++    expect((await readEnabled())?.["calendar-cache"]).toBe(true);
++
++    await unassignFeatureFromTeamHandler({
++      ctx: { user: { id: 1 } as never, prisma: mockPrisma as unknown as PrismaClient },
++      input: { teamId: 41, featureId: "calendar-cache" },
++    });
++    expect((await readEnabled())?.["calendar-cache"] === true).toBe(false);
++    expect((await readEnabled())?.["calendar-cache"] === true).toBe(false);
++  });
++
++  it("should return cached features on cache hit_PRVerify", async () => {
++    const repository = getFeatureRepository();
++
++    const cachedFeatures = [featureDto(true)];
++    vi.mocked(mockRedis.get).mockResolvedValue(cachedFeatures);
++
++    const result = await repository.findAll();
++
++    expect(result).toEqual(cachedFeatures);
++    expect(mockRedis.get).toHaveBeenCalledWith("features:global:all");
++    expect(mockPrisma.feature.findMany).not.toHaveBeenCalled();
++  });
++
++  it("test_C3_team_assignment_and_removal_invalidate_cached_team_reads_PRVerify", async () => {
++    const teamRepo = getTeamFeatureRepository();
++    const maybeEnabledReader = teamRepo as unknown as {
++      getEnabledFeatures?: (teamId: number) => Promise<Record<string, boolean> | null>;
++    };
++
++    // Assign feature and warm both single-feature and enabled-features cached reads on the team repository.
++    await assignFeatureToTeamHandler({
++      ctx: { user: { id: 1 } as never, prisma: mockPrisma as unknown as PrismaClient },
++      input: { teamId: 41, featureId: "calendar-cache" },
++    });
++
++    const assignedRecord = await teamRepo.findByTeamIdAndFeatureId(41, "calendar-cache");
++    expect(assignedRecord?.enabled).toBe(true);
++    if (typeof maybeEnabledReader.getEnabledFeatures === "function") {
++      expect((await maybeEnabledReader.getEnabledFeatures(41))?.["calendar-cache"]).toBe(true);
++    }
++
++    // Remove the team feature and verify cached reads immediately reflect removal (no stale Redis hit).
++    await unassignFeatureFromTeamHandler({
++      ctx: { user: { id: 1 } as never, prisma: mockPrisma as unknown as PrismaClient },
++      input: { teamId: 41, featureId: "calendar-cache" },
++    });
++
++    const afterRemoval = await teamRepo.findByTeamIdAndFeatureId(41, "calendar-cache");
++    expect(afterRemoval).toBeNull();
++    if (typeof maybeEnabledReader.getEnabledFeatures === "function") {
++      expect((await maybeEnabledReader.getEnabledFeatures(41))?.["calendar-cache"] === true).toBe(false);
++    }
++
++    // Re-assign after removal and verify cached reads immediately reflect re-assignment.
++    await assignFeatureToTeamHandler({
++      ctx: { user: { id: 1 } as never, prisma: mockPrisma as unknown as PrismaClient },
++      input: { teamId: 41, featureId: "calendar-cache" },
++    });
++
++    const reassigned = await teamRepo.findByTeamIdAndFeatureId(41, "calendar-cache");
++    expect(reassigned?.enabled).toBe(true);
++    if (typeof maybeEnabledReader.getEnabledFeatures === "function") {
++      expect((await maybeEnabledReader.getEnabledFeatures(41))?.["calendar-cache"]).toBe(true);
++    }
++  });
++
++  it("test_C4_feature_flag_router_list_and_map_reflect_global_toggle_PRVerify", async () => {
++    const caller = createCallerFactory(featureFlagRouter)({} as never);
++
++    // Warm both public feature endpoints before toggling.
++    const initialList = await caller.list();
++    const initialMap = await caller.map();
++    expect(initialList.find((f) => f.slug === "calendar-cache")?.enabled).toBe(false);
++    expect(initialMap["calendar-cache"]).toBe(false);
++
++    await toggleFeatureFlagHandler({
++      ctx: { user: { id: 1 }, prisma: mockPrisma as unknown as PrismaClient },
++      input: { slug: "calendar-cache", enabled: true },
++    });
++
++    const enabledList = await caller.list();
++    const enabledMap = await caller.map();
++    expect(enabledList.find((f) => f.slug === "calendar-cache")?.enabled).toBe(true);
++    expect(enabledMap["calendar-cache"]).toBe(true);
++
++    await toggleFeatureFlagHandler({
++      ctx: { user: { id: 1 }, prisma: mockPrisma as unknown as PrismaClient },
++      input: { slug: "calendar-cache", enabled: false },
++    });
++
++    const disabledList = await caller.list();
++    const disabledMap = await caller.map();
++    expect(disabledList.find((f) => f.slug === "calendar-cache")?.enabled).toBe(false);
++    expect(disabledMap["calendar-cache"]).toBe(false);
++  });
++
++  it("test_C5_admin_flags_ui_reflects_backend_toggle_and_reverts_on_failure_PRVerify", async () => {
++    uiBridge.flags = await uiBridge.fetchFlags!();
++
++    render(React.createElement(FlagAdminList));
++
++    // Initial state from backend.
++    const cacheSwitch = getFlagSwitch("calendar-cache");
++    expect(cacheSwitch).toHaveAttribute("aria-checked", "false");
++    expect(getFlagSwitch("workflows")).toHaveAttribute("aria-checked", "true");
++
++    // 1. Successful toggle updates backend, invalidates queries, updates switch, and shows success toast.
++    fireEvent.click(cacheSwitch);
++    await waitFor(() => {
++      expect(getFlagSwitch("calendar-cache")).toHaveAttribute("aria-checked", "true");
++    });
++    expect(uiBridge.invalidateListCalls).toBeGreaterThanOrEqual(1);
++    expect(uiBridge.invalidateMapCalls).toBeGreaterThanOrEqual(1);
++    expect(mockShowToast).toHaveBeenCalledWith(expect.any(String), "success");
++
++    // 2. Pending toggle disables the switch until the request settles.
++    let releasePending!: () => void;
++    state.pendingGate = {
++      promise: new Promise<void>((resolve) => {
++        releasePending = resolve;
++      }),
++      resolve: () => releasePending(),
++    };
++    fireEvent.click(getFlagSwitch("calendar-cache"));
++    await waitFor(() => {
++      expect(getFlagSwitch("calendar-cache")).toBeDisabled();
++    });
++    state.pendingGate = null;
++    releasePending();
++    await waitFor(() => {
++      expect(getFlagSwitch("calendar-cache")).not.toBeDisabled();
++      expect(getFlagSwitch("calendar-cache")).toHaveAttribute("aria-checked", "false");
++    });
++
++    // 3. Failed toggle reverts the switch back to its server state and shows an error toast without success toast.
++    mockShowToast.mockClear();
++    state.nextUpdateError = new Error("Database write failed");
++    fireEvent.click(getFlagSwitch("calendar-cache"));
++    await waitFor(() => {
++      expect(mockShowToast).toHaveBeenCalledWith(expect.any(String), "error");
++    });
++    expect(getFlagSwitch("calendar-cache")).toHaveAttribute("aria-checked", "false");
++    expect(mockShowToast).not.toHaveBeenCalledWith(expect.any(String), "success");
++
++    // 4. External server refresh updates controlled switch state rather than staying stuck on initial defaultChecked.
++    await toggleFeatureFlagHandler({
++      ctx: { user: { id: 1 }, prisma: mockPrisma as unknown as PrismaClient },
++      input: { slug: "workflows", enabled: false },
++    });
++    uiBridge.flags = await uiBridge.fetchFlags!();
++    act(() => {
++      uiBridge.notify();
++    });
++    await waitFor(() => {
++      expect(getFlagSwitch("workflows")).toHaveAttribute("aria-checked", "false");
++    });
++  });
++
++  it("test_C6_admin_flags_ui_search_status_filter_and_clear_empty_state_PRVerify", async () => {
++    uiBridge.flags = await uiBridge.fetchFlags!();
++
++    render(React.createElement(FlagAdminList));
++
++    // All flags and categories are initially visible.
++    expect(screen.getByText("calendar-cache")).toBeInTheDocument();
++    expect(screen.getByText("workflows")).toBeInTheDocument();
++    expect(screen.getByText("booking-audit")).toBeInTheDocument();
++    expect(screen.getByText("OPERATIONAL")).toBeInTheDocument();
++    expect(screen.getByText("RELEASE")).toBeInTheDocument();
++
++    // Case-insensitive trimmed search by slug hides non-matching flags and empty category panels.
++    const searchInput = getSearchInput();
++    fireEvent.change(searchInput, { target: { value: "  AUDIT  " } });
++    expect(screen.getByText("booking-audit")).toBeInTheDocument();
++    expect(screen.queryByText("calendar-cache")).not.toBeInTheDocument();
++    expect(screen.queryByText("workflows")).not.toBeInTheDocument();
++    expect(screen.queryByText("OPERATIONAL")).not.toBeInTheDocument();
++
++    // Search also matches description text.
++    fireEvent.change(searchInput, { target: { value: "reminders" } });
++    expect(screen.getByText("workflows")).toBeInTheDocument();
++    expect(screen.queryByText("booking-audit")).not.toBeInTheDocument();
++    expect(screen.queryByText("calendar-cache")).not.toBeInTheDocument();
++
++    // Clear search and verify status filtering (Enabled / Disabled).
++    fireEvent.change(searchInput, { target: { value: "" } });
++    selectStatusFilter("Enabled");
++    expect(screen.getByText("workflows")).toBeInTheDocument();
++    expect(screen.queryByText("calendar-cache")).not.toBeInTheDocument();
++    expect(screen.queryByText("booking-audit")).not.toBeInTheDocument();
++    expect(screen.queryByText("OPERATIONAL")).not.toBeInTheDocument();
++
++    selectStatusFilter("Disabled");
++    expect(screen.getByText("calendar-cache")).toBeInTheDocument();
++    expect(screen.getByText("booking-audit")).toBeInTheDocument();
++    expect(screen.queryByText("workflows")).not.toBeInTheDocument();
++
++    // Combine Disabled filter with search query.
++    fireEvent.change(searchInput, { target: { value: "availability" } });
++    expect(screen.getByText("calendar-cache")).toBeInTheDocument();
++    expect(screen.queryByText("booking-audit")).not.toBeInTheDocument();
++    expect(screen.queryByText("RELEASE")).not.toBeInTheDocument();
++
++    // No-match empty state with a reset/clear filters control restores the full list.
++    fireEvent.change(searchInput, { target: { value: "no-such-feature-xyz" } });
++    expect(screen.queryAllByRole("switch")).toHaveLength(0);
++    const clearButton = screen.getByRole("button", { name: /clear|reset/i });
++    fireEvent.click(clearButton);
++
++    await waitFor(() => {
++      expect(screen.getByText("calendar-cache")).toBeInTheDocument();
++      expect(screen.getByText("workflows")).toBeInTheDocument();
++      expect(screen.getByText("booking-audit")).toBeInTheDocument();
++    });
++
++    // Toggling a flag while filtered by Disabled moves it out of Disabled and into Enabled immediately.
++    selectStatusFilter("Disabled");
++    expect(screen.getByText("calendar-cache")).toBeInTheDocument();
++    fireEvent.click(getFlagSwitch("calendar-cache"));
++
++    await waitFor(() => {
++      expect(screen.queryByText("calendar-cache")).not.toBeInTheDocument();
++    });
++
++    selectStatusFilter("Enabled");
++    await waitFor(() => {
++      expect(screen.getByText("calendar-cache")).toBeInTheDocument();
++      expect(screen.getByText("workflows")).toBeInTheDocument();
++    });
++  });
++});
+diff --git a/packages/features/flags/repositories/__tests__/UserFeatureRepository.test.ts b/packages/features/flags/repositories/__tests__/UserFeatureRepository.test.ts
+new file mode 100644
+index 0000000..847bb04
+--- /dev/null
++++ b/packages/features/flags/repositories/__tests__/UserFeatureRepository.test.ts
+@@ -0,0 +1,296 @@
++import { existsSync } from "node:fs";
++import { fileURLToPath } from "node:url";
++import { dirname, resolve } from "node:path";
++import type { IRedisService } from "@calcom/features/redis/IRedisService";
++import type { PrismaClient } from "@calcom/prisma/client";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import type { CachedUserFeatureRepository } from "../CachedUserFeatureRepository";
++import type { PrismaUserFeatureRepository } from "../PrismaUserFeatureRepository";
++
++interface MockPrisma {
++  userFeatures: {
++    findUnique: ReturnType<typeof vi.fn>;
++    findMany: ReturnType<typeof vi.fn>;
++    upsert: ReturnType<typeof vi.fn>;
++    delete: ReturnType<typeof vi.fn>;
++  };
++  user: {
++    findUnique: ReturnType<typeof vi.fn>;
++    update: ReturnType<typeof vi.fn>;
++  };
++}
++
++function createMockRedis(): IRedisService {
++  return {
++    get: vi.fn(),
++    set: vi.fn(),
++    del: vi.fn(),
++    expire: vi.fn(),
++    lrange: vi.fn(),
++    lpush: vi.fn(),
++  };
++}
++
++function createMockPrisma(): MockPrisma {
++  return {
++    userFeatures: {
++      findUnique: vi.fn(),
++      findMany: vi.fn(),
++      upsert: vi.fn(),
++      delete: vi.fn(),
++    },
++    user: {
++      findUnique: vi.fn(),
++      update: vi.fn(),
++    },
++  };
++}
++
++let mockRedis: IRedisService;
++
++vi.mock("@calcom/features/di/containers/Redis", () => ({
++  getRedisService: () => mockRedis,
++}));
++
++describe("CachedUserFeatureRepository", () => {
++  let mockPrisma: MockPrisma;
++  let prismaRepository: PrismaUserFeatureRepository;
++  let repository: CachedUserFeatureRepository;
++
++  beforeEach(async () => {
++    mockRedis = createMockRedis();
++    mockPrisma = createMockPrisma();
++    const productionPath = (name: string) => resolve(dirname(fileURLToPath(import.meta.url)), "..", name + ".ts");
++    const cachedPath = productionPath("CachedUserFeatureRepository");
++    // Import actual production classes after collection. The base owns its
++    // existing cached repository; the patched state owns the delegating pair.
++    // Nonliteral imports leave absent new modules unresolved until this branch.
++    if (existsSync(cachedPath)) {
++      const { PrismaUserFeatureRepository } = await import(/* @vite-ignore */ productionPath("PrismaUserFeatureRepository"));
++      const { CachedUserFeatureRepository } = await import(/* @vite-ignore */ cachedPath);
++      prismaRepository = new PrismaUserFeatureRepository(mockPrisma as unknown as PrismaClient);
++      repository = new CachedUserFeatureRepository(prismaRepository);
++    } else {
++      const { UserFeatureRepository } = await import(/* @vite-ignore */ productionPath("UserFeatureRepository"));
++      repository = new UserFeatureRepository(mockPrisma as unknown as PrismaClient) as unknown as CachedUserFeatureRepository;
++    }
++    vi.clearAllMocks();
++  });
++
++  describe("findByUserIdAndFeatureId", () => {
++    it("should return cached user feature on cache hit", async () => {
++      const cachedFeature = {
++        userId: 1,
++        featureId: "feature-1",
++        enabled: true,
++        assignedBy: "admin",
++        updatedAt: new Date("2024-01-01"),
++      };
++      vi.mocked(mockRedis.get).mockResolvedValue(cachedFeature);
++
++      const result = await repository.findByUserIdAndFeatureId(1, "feature-1");
++
++      expect(result).toEqual(cachedFeature);
++      expect(mockRedis.get).toHaveBeenCalledWith("features:user:1:feature-1");
++      expect(mockPrisma.userFeatures.findUnique).not.toHaveBeenCalled();
++    });
++
++    it("should fetch from database and cache on cache miss", async () => {
++      const dbFeature = {
++        userId: 1,
++        featureId: "feature-1",
++        enabled: true,
++        assignedBy: "admin",
++        updatedAt: new Date("2024-01-01"),
++      };
++      vi.mocked(mockRedis.get).mockResolvedValue(null);
++      vi.mocked(mockPrisma.userFeatures.findUnique).mockResolvedValue(dbFeature);
++      vi.mocked(mockRedis.set).mockResolvedValue("OK");
++
++      const result = await repository.findByUserIdAndFeatureId(1, "feature-1");
++
++      expect(result).toEqual(dbFeature);
++      expect(mockPrisma.userFeatures.findUnique).toHaveBeenCalledWith({
++        where: {
++          userId_featureId: {
++            userId: 1,
++            featureId: "feature-1",
++          },
++        },
++      });
++      expect(mockRedis.set).toHaveBeenCalled();
++    });
++
++    it("should return null when user feature not found", async () => {
++      vi.mocked(mockRedis.get).mockResolvedValue(null);
++      vi.mocked(mockPrisma.userFeatures.findUnique).mockResolvedValue(null);
++
++      const result = await repository.findByUserIdAndFeatureId(1, "non-existent");
++
++      expect(result).toBeNull();
++      expect(mockRedis.set).not.toHaveBeenCalled();
++    });
++  });
++
++  describe("findByUserIdAndFeatureIds", () => {
++    it("should return empty object when featureIds is empty", async () => {
++      const result = await repository.findByUserIdAndFeatureIds(1, []);
++
++      expect(result).toEqual({});
++    });
++
++    it("should return features grouped by featureId", async () => {
++      const dbFeature1 = {
++        userId: 1,
++        featureId: "feature-1",
++        enabled: true,
++        assignedBy: "admin",
++        updatedAt: new Date("2024-01-01"),
++      };
++      const dbFeature2 = {
++        userId: 1,
++        featureId: "feature-2",
++        enabled: false,
++        assignedBy: "admin",
++        updatedAt: new Date("2024-01-01"),
++      };
++
++      vi.mocked(mockPrisma.userFeatures.findMany).mockResolvedValue([dbFeature1, dbFeature2]);
++
++      const result = await repository.findByUserIdAndFeatureIds(1, ["feature-1", "feature-2"]);
++
++      expect(result).toEqual({
++        "feature-1": dbFeature1,
++        "feature-2": dbFeature2,
++      });
++      expect(mockPrisma.userFeatures.findMany).toHaveBeenCalledWith({
++        where: {
++          userId: 1,
++          featureId: {
++            in: ["feature-1", "feature-2"],
++          },
++        },
++        select: {
++          userId: true,
++          featureId: true,
++          enabled: true,
++          assignedBy: true,
++          updatedAt: true,
++        },
++      });
++    });
++  });
++
++  describe("upsert", () => {
++    it("should upsert user feature and invalidate cache", async () => {
++      const upsertedFeature = {
++        userId: 1,
++        featureId: "feature-1",
++        enabled: true,
++        assignedBy: "admin",
++        updatedAt: new Date("2024-01-01"),
++      };
++      vi.mocked(mockPrisma.userFeatures.upsert).mockResolvedValue(upsertedFeature);
++      vi.mocked(mockRedis.del).mockResolvedValue(1);
++
++      const result = await repository.upsert(1, "feature-1", true, "admin");
++
++      expect(result).toEqual(upsertedFeature);
++      expect(mockPrisma.userFeatures.upsert).toHaveBeenCalledWith({
++        where: {
++          userId_featureId: {
++            userId: 1,
++            featureId: "feature-1",
++          },
++        },
++        create: {
++          userId: 1,
++          featureId: "feature-1",
++          enabled: true,
++          assignedBy: "admin",
++        },
++        update: {
++          enabled: true,
++          assignedBy: "admin",
++        },
++      });
++      expect(mockRedis.del).toHaveBeenCalledWith("features:user:1:feature-1");
++    });
++  });
++
++  describe("delete", () => {
++    it("should delete user feature and invalidate cache", async () => {
++      vi.mocked(mockPrisma.userFeatures.delete).mockResolvedValue({
++        userId: 1,
++        featureId: "feature-1",
++        enabled: true,
++        assignedBy: "admin",
++        updatedAt: new Date("2024-01-01"),
++      });
++      vi.mocked(mockRedis.del).mockResolvedValue(1);
++
++      await repository.delete(1, "feature-1");
++
++      expect(mockPrisma.userFeatures.delete).toHaveBeenCalledWith({
++        where: {
++          userId_featureId: {
++            userId: 1,
++            featureId: "feature-1",
++          },
++        },
++      });
++      expect(mockRedis.del).toHaveBeenCalledWith("features:user:1:feature-1");
++    });
++  });
++
++  describe("findAutoOptInByUserId", () => {
++    it("should return cached auto opt-in value on cache hit", async () => {
++      vi.mocked(mockRedis.get).mockResolvedValue(true);
++
++      const result = await repository.findAutoOptInByUserId(1);
++
++      expect(result).toBe(true);
++      expect(mockRedis.get).toHaveBeenCalledWith("features:user:autoOptIn:1");
++      expect(mockPrisma.user.findUnique).not.toHaveBeenCalled();
++    });
++
++    it("should fetch from database and cache on cache miss", async () => {
++      vi.mocked(mockRedis.get).mockResolvedValue(null);
++      vi.mocked(mockPrisma.user.findUnique).mockResolvedValue({ id: 1, autoOptInFeatures: true });
++      vi.mocked(mockRedis.set).mockResolvedValue("OK");
++
++      const result = await repository.findAutoOptInByUserId(1);
++
++      expect(result).toBe(true);
++      expect(mockPrisma.user.findUnique).toHaveBeenCalledWith({
++        where: { id: 1 },
++        select: { autoOptInFeatures: true },
++      });
++      expect(mockRedis.set).toHaveBeenCalled();
++    });
++
++    it("should return false when user not found", async () => {
++      vi.mocked(mockRedis.get).mockResolvedValue(null);
++      vi.mocked(mockPrisma.user.findUnique).mockResolvedValue(null);
++
++      const result = await repository.findAutoOptInByUserId(1);
++
++      expect(result).toBe(false);
++    });
++  });
++
++  describe("setAutoOptIn", () => {
++    it("should update auto opt-in and invalidate cache", async () => {
++      vi.mocked(mockPrisma.user.update).mockResolvedValue({ id: 1, autoOptInFeatures: true });
++      vi.mocked(mockRedis.del).mockResolvedValue(1);
++
++      await repository.setAutoOptIn(1, true);
++
++      expect(mockPrisma.user.update).toHaveBeenCalledWith({
++        where: { id: 1 },
++        data: { autoOptInFeatures: true },
++      });
++      expect(mockRedis.del).toHaveBeenCalledWith("features:user:autoOptIn:1");
++    });
++  });
++});

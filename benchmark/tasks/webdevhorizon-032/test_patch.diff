@@ -1,0 +1,1325 @@
+diff --git a/packages/app-tests/e2e/envelope-editor-v2/envelope-pdf-replacement.PRVerify.spec.ts b/packages/app-tests/e2e/envelope-editor-v2/envelope-pdf-replacement.PRVerify.spec.ts
+new file mode 100644
+index 00000000..eb50b70c
+--- /dev/null
++++ b/packages/app-tests/e2e/envelope-editor-v2/envelope-pdf-replacement.PRVerify.spec.ts
+@@ -0,0 +1,1291 @@
++import { type APIRequestContext, type Page, expect, test } from '@playwright/test';
++import { DocumentDataType, DocumentStatus, FieldType, Prisma } from '@prisma/client';
++import { randomUUID } from 'node:crypto';
++import fs from 'node:fs';
++import path from 'node:path';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import type { CreateEmbeddingPresignTokenOptions } from '@documenso/lib/server-only/embedding-presign/create-embedding-presign-token';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { DEFAULT_EMBEDDED_EDITOR_CONFIG } from '@documenso/lib/types/envelope-editor';
++import { getFileServerSide } from '@documenso/lib/universal/upload/get-file.server';
++import { prisma } from '@documenso/prisma';
++import { seedBlankDocument } from '@documenso/prisma/seed/documents';
++import { seedBlankTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin } from '../fixtures/authentication';
++import {
++  clickEnvelopeEditorStep,
++  createEmbeddedEnvelopeEditHash,
++  getEnvelopeItemTitleInputs,
++  openDocumentEnvelopeEditor,
++  openEmbeddedEnvelopeEditor,
++} from '../fixtures/envelope-editor';
++
++test.use({
++  storageState: {
++    cookies: [],
++    origins: [],
++  },
++});
++
++const singlePagePdfBuffer = fs.readFileSync(
++  path.join(__dirname, '../../../../assets/example.pdf'),
++);
++
++const multiPagePdfBuffer = fs.readFileSync(
++  path.join(__dirname, '../../../../assets/field-font-alignment.pdf'),
++);
++
++// The replace control is located by what the request names (a "replace" action on an item). Accept
++// the base test-id convention (`envelope-item-<action>-button-<id>`, like remove/drag-handle), any
++// button whose accessible name/title says "replace", or an item-row button wrapping a file input.
++const replacementButtons = (root: Page) =>
++  root
++    .locator('[data-testid^="envelope-item-replace-button-"]')
++    .or(root.getByRole('button', { name: /replace/i }))
++    .or(
++      root
++        .locator('[data-testid^="envelope-item-row-"]')
++        .locator('button:has(input[type="file"]), label:has(input[type="file"])'),
++    );
++
++const envelopeItemRows = (root: Page) => root.locator('[data-testid^="envelope-item-row-"]');
++
++const selectReplacementFileOnUploadStep = async (
++  root: Page,
++  file: { name: string; mimeType: string; buffer: Buffer },
++) => {
++  const button = replacementButtons(root).first();
++
++  // This is the behavioral F2P boundary: before the feature the editor renders no
++  // replacement control; after it, a user can see and activate the control.
++  await expect(button).toBeVisible();
++  await expect(button).toBeEnabled();
++
++  const [fileChooser] = await Promise.all([
++    root.waitForEvent('filechooser'),
++    button.click(),
++  ]);
++
++  await fileChooser.setFiles(file);
++};
++
++const replaceFirstPdfThroughEditor = async (
++  root: Page,
++  file: { name: string; mimeType: string; buffer: Buffer } = {
++    name: 'replacement-three-pages.pdf',
++    mimeType: 'application/pdf',
++    buffer: multiPagePdfBuffer,
++  },
++  expectedPages = '3',
++) => {
++  await selectReplacementFileOnUploadStep(root, file);
++
++  await clickEnvelopeEditorStep(root, 'addFields');
++
++  const renderedPdf = root.locator('[data-pdf-content]').first();
++  await expect(renderedPdf).toBeVisible({ timeout: 15000 });
++  await expect(renderedPdf).toHaveAttribute('data-page-count', expectedPages, { timeout: 15000 });
++};
++
++const loadEnvelopeItems = async (envelopeId: string) => {
++  const envelope = await prisma.envelope.findUniqueOrThrow({
++    where: { id: envelopeId },
++    include: { envelopeItems: { include: { documentData: true } } },
++  });
++
++  return envelope.envelopeItems;
++};
++
++const loadEnvelopeItem = async (envelopeItemId: string) =>
++  prisma.envelopeItem.findUniqueOrThrow({ where: { id: envelopeItemId } });
++
++const createSignatureField = async (
++  envelopeId: string,
++  envelopeItemId: string,
++  recipientId: number,
++  page: number,
++) =>
++  prisma.field.create({
++    data: {
++      envelopeId,
++      envelopeItemId,
++      recipientId,
++      type: FieldType.SIGNATURE,
++      page,
++      positionX: new Prisma.Decimal(10),
++      positionY: new Prisma.Decimal(page * 10),
++      width: new Prisma.Decimal(20),
++      height: new Prisma.Decimal(10),
++      customText: '',
++      inserted: false,
++    },
++  });
++
++const createRecipient = async (envelopeId: string) =>
++  prisma.recipient.create({
++    data: {
++      envelopeId,
++      email: `signer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`,
++      name: 'Test Signer',
++      token: `tok-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
++      signingOrder: 1,
++    },
++  });
++
++const documentAuditLogIds = async (envelopeId: string) =>
++  new Set(
++    (
++      await prisma.documentAuditLog.findMany({
++        where: { envelopeId },
++        select: { id: true },
++      })
++    ).map((log) => log.id),
++  );
++
++const newAuditLogsSince = async (envelopeId: string, knownLogIds: Set<string>) =>
++  (await prisma.documentAuditLog.findMany({ where: { envelopeId } })).filter(
++    (log) => !knownLogIds.has(log.id),
++  );
++
++const auditLogMentionsItem = (log: { data: unknown }, item: { id: string; title: string }) => {
++  const data = JSON.stringify(log.data);
++
++  return data.includes(item.id) || data.includes(item.title);
++};
++
++// Find the replacement control inside the row of a specific envelope item, so a multi-item
++// envelope can replace one named item rather than "the first one on screen".
++const replacementButtonForItem = (root: Page, envelopeItemId: string) => {
++  const row = root.locator(`[data-testid="envelope-item-row-${envelopeItemId}"]`);
++
++  return row
++    .locator('[data-testid^="envelope-item-replace-button-"]')
++    .or(row.getByRole('button', { name: /replace/i }))
++    .or(row.locator('button:has(input[type="file"]), label:has(input[type="file"])'))
++    .first();
++};
++
++const selectReplacementFileForItem = async (
++  root: Page,
++  envelopeItemId: string,
++  file: { name: string; mimeType: string; buffer: Buffer },
++) => {
++  const button = replacementButtonForItem(root, envelopeItemId);
++
++  await expect(button).toBeVisible();
++  await expect(button).toBeEnabled();
++
++  const [fileChooser] = await Promise.all([root.waitForEvent('filechooser'), button.click()]);
++
++  await fileChooser.setFiles(file);
++};
++
++// Capture the endpoint and auth header the editor itself uses for a replacement, by triggering
++// one real replacement through the UI.
++const captureReplacementRequest = async (root: Page, trigger: () => Promise<void>) => {
++  const requestPromise = root.waitForRequest(
++    (request) =>
++      request.method() === 'POST' &&
++      (request.headers()['content-type'] ?? '').includes('multipart/form-data') &&
++      request.url().includes('/api/trpc/'),
++    { timeout: 15000 },
++  );
++
++  await trigger();
++
++  const request = await requestPromise;
++
++  return {
++    url: request.url(),
++    teamId: request.headers()['x-team-id'],
++  };
++};
++
++const postDirectReplacement = async (
++  root: Page,
++  url: string,
++  payload: Record<string, unknown>,
++  file: { name: string; mimeType: string; buffer: Buffer },
++  teamId?: string,
++) =>
++  root.request.post(url, {
++    headers: teamId ? { 'x-team-id': teamId } : undefined,
++    multipart: {
++      payload: JSON.stringify(payload),
++      file,
++    },
++  });
++
++const readWarningDialogText = async (root: Page) => {
++  const dialog = root.getByRole('dialog');
++
++  await expect(dialog).toBeVisible({ timeout: 10000 });
++
++  return (await dialog.innerText()).replace(/\s+/g, ' ');
++};
++
++const confirmReplacementDialog = async (root: Page) => {
++  const dialog = root.getByRole('dialog');
++
++  await expect(dialog).toBeVisible({ timeout: 10000 });
++
++  const confirmButton = dialog
++    .locator(
++      '[data-testid="envelope-item-replace-confirm-button"], [data-testid="envelope-item-edit-update-button"]',
++    )
++    .or(dialog.getByRole('button', { name: /replace|confirm|update|continue/i }))
++    .first();
++
++  await expect(confirmButton).toBeVisible();
++  await confirmButton.click();
++  await expect(dialog).toBeHidden({ timeout: 15000 });
++};
++
++// Seed a 3-page PDF on the item and place one signature field on page 1 and one on page 3.
++const seedThreePageItemWithPage1AndPage3Fields = async (envelopeId: string) => {
++  const [item] = await loadEnvelopeItems(envelopeId);
++
++  await prisma.documentData.update({
++    where: { id: item.documentDataId },
++    data: {
++      type: DocumentDataType.BYTES_64,
++      data: multiPagePdfBuffer.toString('base64'),
++      initialData: multiPagePdfBuffer.toString('base64'),
++    },
++  });
++
++  const recipient = await prisma.recipient.create({
++    data: {
++      envelopeId,
++      email: `signer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`,
++      name: 'Test Signer',
++      token: `tok-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
++      signingOrder: 1,
++    },
++  });
++
++  const fieldPage1 = await prisma.field.create({
++    data: {
++      envelopeId,
++      envelopeItemId: item.id,
++      recipientId: recipient.id,
++      type: FieldType.SIGNATURE,
++      page: 1,
++      positionX: new Prisma.Decimal(10),
++      positionY: new Prisma.Decimal(10),
++      width: new Prisma.Decimal(20),
++      height: new Prisma.Decimal(10),
++      customText: '',
++      inserted: false,
++    },
++  });
++
++  const fieldPage3 = await prisma.field.create({
++    data: {
++      envelopeId,
++      envelopeItemId: item.id,
++      recipientId: recipient.id,
++      type: FieldType.SIGNATURE,
++      page: 3,
++      positionX: new Prisma.Decimal(10),
++      positionY: new Prisma.Decimal(20),
++      width: new Prisma.Decimal(20),
++      height: new Prisma.Decimal(10),
++      customText: '',
++      inserted: false,
++    },
++  });
++
++  return { item, recipient, fieldPage1, fieldPage3 };
++};
++
++// Seed a 3-page document with page-1 and page-3 fields BEFORE opening the editor so client
++// recipient autosave cannot race with post-load DB seeding.
++const openThreePageDocumentEditorWithFields = async (page: Page) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const seeded = await seedThreePageItemWithPage1AndPage3Fields(document.id);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++  });
++  await expect(envelopeItemRows(page).first()).toBeVisible({ timeout: 15000 });
++
++  return { envelopeId: document.id, ...seeded };
++};
++
++// Seed a document with two 3-page items. Each item has a field on page 1 and page 3, so replacing
++// one item with a 1-page PDF can be checked against the other item's fields and PDF bytes.
++const openTwoThreePageItemDocumentEditorWithFields = async (page: Page) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id, {
++    internalVersion: 2,
++  });
++
++  const [firstItem] = await loadEnvelopeItems(document.id);
++  const pdf64 = multiPagePdfBuffer.toString('base64');
++
++  await prisma.documentData.update({
++    where: { id: firstItem.documentDataId },
++    data: {
++      type: DocumentDataType.BYTES_64,
++      data: pdf64,
++      initialData: pdf64,
++    },
++  });
++
++  const secondDocumentData = await prisma.documentData.create({
++    data: {
++      type: DocumentDataType.BYTES_64,
++      data: pdf64,
++      initialData: pdf64,
++    },
++  });
++
++  const secondItem = await prisma.envelopeItem.create({
++    data: {
++      id: randomUUID(),
++      envelopeId: document.id,
++      title: `second-item-${Date.now()}.pdf`,
++      order: 2,
++      documentDataId: secondDocumentData.id,
++    },
++  });
++
++  const recipient = await createRecipient(document.id);
++
++  const firstPage1 = await createSignatureField(document.id, firstItem.id, recipient.id, 1);
++  const firstPage3 = await createSignatureField(document.id, firstItem.id, recipient.id, 3);
++  const secondPage1 = await createSignatureField(document.id, secondItem.id, recipient.id, 1);
++  const secondPage3 = await createSignatureField(document.id, secondItem.id, recipient.id, 3);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++  });
++  await expect(envelopeItemRows(page)).toHaveCount(2, { timeout: 15000 });
++
++  return {
++    envelopeId: document.id,
++    firstItem,
++    secondItem,
++    recipient,
++    firstPage1,
++    firstPage3,
++    secondPage1,
++    secondPage3,
++  };
++};
++
++// Seed a 3-page template with page-1 and page-3 fields BEFORE opening the embedded editor.
++const openThreePageEmbeddedTemplateEditorWithFields = async (
++  page: Page,
++  features: typeof DEFAULT_EMBEDDED_EDITOR_CONFIG,
++) => {
++  const { user, team } = await seedUser();
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: {
++      title: `E2E Template ${Date.now()}`,
++      userId: user.id,
++      teamId: team.id,
++      internalVersion: 2,
++    },
++  });
++
++  const seeded = await seedThreePageItemWithPage1AndPage3Fields(template.id);
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: `prverify-replace-prune-template`,
++    expiresIn: null,
++  });
++
++  const presignRes = await page
++    .context()
++    .request.post(`${NEXT_PUBLIC_WEBAPP_URL()}/api/v2/embedding/create-presign-token`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'Content-Type': 'application/json',
++      },
++      data: { scope: `envelopeId:${template.id}` },
++    });
++  expect(presignRes.ok()).toBe(true);
++  const presignData = (await presignRes.json()) as { token: string };
++
++  const hash = createEmbeddedEnvelopeEditHash({ features });
++  await page.goto(
++    new URL(
++      `/embed/v2/authoring/envelope/edit/${template.id}?token=${encodeURIComponent(presignData.token)}#${hash}`,
++      NEXT_PUBLIC_WEBAPP_URL(),
++    ).toString(),
++  );
++  await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible({ timeout: 15000 });
++
++  return { envelopeId: template.id, ...seeded };
++};
++
++// The request does not name the new feature option. Every boolean option that existed before the
++// feature is listed here, so the option the feature added is the one boolean leaf of the embedded
++// default configuration that is not in this list (preferring one whose name says "replace").
++const BASE_FEATURE_PATHS = new Set([
++  'general.allowConfigureEnvelopeTitle',
++  'general.allowUploadAndRecipientStep',
++  'general.allowAddFieldsStep',
++  'general.allowPreviewStep',
++  'general.minimizeLeftSidebar',
++  'settings.allowConfigureSignatureTypes',
++  'settings.allowConfigureLanguage',
++  'settings.allowConfigureDateFormat',
++  'settings.allowConfigureTimezone',
++  'settings.allowConfigureRedirectUrl',
++  'settings.allowConfigureDistribution',
++  'settings.allowConfigureExpirationPeriod',
++  'settings.allowConfigureEmailSender',
++  'settings.allowConfigureEmailReplyTo',
++  'actions.allowAttachments',
++  'actions.allowDistributing',
++  'actions.allowDirectLink',
++  'actions.allowDuplication',
++  'actions.allowDownloadPDF',
++  'actions.allowDeletion',
++  'envelopeItems.allowConfigureTitle',
++  'envelopeItems.allowConfigureOrder',
++  'envelopeItems.allowUpload',
++  'envelopeItems.allowDelete',
++  'recipients.allowAIDetection',
++  'recipients.allowConfigureSigningOrder',
++  'recipients.allowConfigureDictateNextSigner',
++  'recipients.allowApproverRole',
++  'recipients.allowViewerRole',
++  'recipients.allowCCerRole',
++  'recipients.allowAssistantRole',
++  'fields.allowAIDetection',
++]);
++
++const collectBooleanPaths = (value: unknown, prefix: string[] = []): string[][] => {
++  if (typeof value === 'boolean') {
++    return [prefix];
++  }
++
++  if (value && typeof value === 'object') {
++    return Object.entries(value).flatMap(([key, child]) =>
++      collectBooleanPaths(child, [...prefix, key]),
++    );
++  }
++
++  return [];
++};
++
++const findReplaceFeaturePath = () => {
++  const added = collectBooleanPaths(DEFAULT_EMBEDDED_EDITOR_CONFIG).filter(
++    (featurePath) => !BASE_FEATURE_PATHS.has(featurePath.join('.')),
++  );
++  const chosen =
++    added.find((featurePath) => /replac/i.test(featurePath.join('.'))) ??
++    added.find((featurePath) => featurePath[0] === 'envelopeItems');
++
++  if (!chosen) {
++    throw new Error(
++      'No feature option for PDF replacement was added to the embedded editor configuration',
++    );
++  }
++
++  return chosen;
++};
++
++const featuresWithPdfReplacement = (enabled: boolean) => {
++  const features = structuredClone(DEFAULT_EMBEDDED_EDITOR_CONFIG) as Record<string, any>;
++  const featurePath = findReplaceFeaturePath();
++  const parent = featurePath.slice(0, -1).reduce((node, key) => node[key], features);
++
++  parent[featurePath[featurePath.length - 1]] = enabled;
++
++  return features as typeof DEFAULT_EMBEDDED_EDITOR_CONFIG;
++};
++
++test('test_C1_replaces_existing_item_pdf_and_keeps_item_PRVerify', async ({ page }) => {
++  const surface = await openDocumentEnvelopeEditor(page);
++  const envelopeId = surface.envelopeId;
++  if (!envelopeId) throw new Error('HARNESS_PREREQUISITE: edit fixture has no envelope ID');
++
++  const titleInputs = getEnvelopeItemTitleInputs(surface.root);
++
++  await expect(titleInputs).toHaveCount(1);
++  const originalTitle = await titleInputs.first().inputValue();
++
++  const itemsBefore = await loadEnvelopeItems(envelopeId);
++  expect(itemsBefore).toHaveLength(1);
++  const originalItem = itemsBefore[0];
++  const originalPdf = Buffer.from(await getFileServerSide(originalItem.documentData));
++
++  await replaceFirstPdfThroughEditor(surface.root);
++  await clickEnvelopeEditorStep(surface.root, 'upload');
++
++  // The item is still listed once; no extra item was added by the replacement.
++  await expect(getEnvelopeItemTitleInputs(surface.root)).toHaveCount(1);
++
++  // The item keeps its title. The request does not say whether the title stays or follows the
++  // uploaded file, so the title must be the original one or the name of the uploaded file.
++  const titleAfter = await getEnvelopeItemTitleInputs(surface.root).first().inputValue();
++  expect([originalTitle, 'replacement-three-pages.pdf', 'replacement-three-pages']).toContain(
++    titleAfter,
++  );
++
++  // The same envelope item is now backed by the new file (persisted state).
++  await expect
++    .poll(
++      async () => {
++        const items = await loadEnvelopeItems(envelopeId);
++
++        if (items.length !== 1 || items[0].id !== originalItem.id) {
++          return 'item-changed';
++        }
++
++        const pdf = Buffer.from(await getFileServerSide(items[0].documentData));
++
++        return pdf.equals(originalPdf) ? 'pdf-unchanged' : 'replaced';
++      },
++      { timeout: 15000 },
++    )
++    .toBe('replaced');
++});
++
++test('test_C2_records_pdf_replacement_in_document_audit_log_PRVerify', async ({ page }) => {
++  const surface = await openDocumentEnvelopeEditor(page);
++  const envelopeId = surface.envelopeId;
++  if (!envelopeId) throw new Error('HARNESS_PREREQUISITE: edit fixture has no envelope ID');
++
++  const editorUrl = new URL(page.url());
++  const [item] = await loadEnvelopeItems(envelopeId);
++  const knownLogIds = new Set(
++    (await prisma.documentAuditLog.findMany({ where: { envelopeId }, select: { id: true } })).map(
++      (log) => log.id,
++    ),
++  );
++
++  await replaceFirstPdfThroughEditor(surface.root);
++
++  // The replacement is recorded as a new audit log entry of the document that describes the item.
++  const findNewLogs = async () =>
++    (await prisma.documentAuditLog.findMany({ where: { envelopeId } })).filter(
++      (log) => !knownLogIds.has(log.id),
++    );
++
++  await expect.poll(async () => (await findNewLogs()).length, { timeout: 15000 }).toBeGreaterThan(0);
++
++  const newLogs = await findNewLogs();
++  const describesItem = newLogs.some((log) => {
++    const data = JSON.stringify(log.data);
++
++    return data.includes(item.id) || data.includes(item.title);
++  });
++  expect(describesItem).toBe(true);
++
++  // Read the persisted effect through the same document activity UI a user sees. The request does
++  // not give the wording of the entry, so a log row has to say that something was replaced.
++  editorUrl.pathname = `${editorUrl.pathname.replace(/\/edit$/, '')}/logs`;
++  editorUrl.search = '';
++  editorUrl.hash = '';
++  await page.goto(editorUrl.toString());
++
++  await expect(page.locator('tbody tr').filter({ hasText: /replac/i }).first()).toBeVisible({
++    timeout: 15000,
++  });
++});
++
++test('test_C3_embedded_replacement_respects_feature_configuration_PRVerify', async ({ page }) => {
++  const disabledSurface = await openEmbeddedEnvelopeEditor(page, {
++    envelopeType: 'TEMPLATE',
++    mode: 'edit',
++    tokenNamePrefix: 'prverify-replace-disabled',
++    features: featuresWithPdfReplacement(false),
++  });
++
++  // Wait for the item list to render so the absence check below is meaningful.
++  await expect(envelopeItemRows(disabledSurface.root).first()).toBeVisible();
++  await expect(replacementButtons(disabledSurface.root)).toHaveCount(0);
++
++  const enabledSurface = await openEmbeddedEnvelopeEditor(page, {
++    envelopeType: 'TEMPLATE',
++    mode: 'edit',
++    tokenNamePrefix: 'prverify-replace-enabled',
++    features: featuresWithPdfReplacement(true),
++  });
++
++  const envelopeId = enabledSurface.envelopeId;
++  if (!envelopeId) throw new Error('HARNESS_PREREQUISITE: edit fixture has no envelope ID');
++  const editorUrl = page.url();
++  const before = await prisma.envelope.findUniqueOrThrow({
++    where: { id: envelopeId },
++    include: { envelopeItems: { include: { documentData: true } } },
++  });
++  expect(before.envelopeItems).toHaveLength(1);
++  const originalItem = before.envelopeItems[0];
++  const originalPdf = Buffer.from(await getFileServerSide(originalItem.documentData));
++
++  await replaceFirstPdfThroughEditor(enabledSurface.root);
++  await page.getByRole('button', { name: 'Update Template' }).click();
++  await expect(page.getByRole('heading', { name: 'Template Updated' })).toBeVisible();
++
++  // Read actual persistence after the real submit; local preview/success alone is insufficient.
++  const after = await prisma.envelope.findUniqueOrThrow({
++    where: { id: envelopeId },
++    include: { envelopeItems: { include: { documentData: true } } },
++  });
++  expect(after.envelopeItems.map((item) => item.id)).toEqual([originalItem.id]);
++  const persistedPdf = Buffer.from(await getFileServerSide(after.envelopeItems[0].documentData));
++  expect(persistedPdf.equals(originalPdf)).toBe(false);
++
++  // Fresh navigation discards the in-memory replacement; render the stored PDF again.
++  await page.goto(editorUrl);
++  await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++  await clickEnvelopeEditorStep(page, 'addFields');
++  const persistedView = page.locator('[data-pdf-content]').first();
++  await expect(persistedView).toBeVisible({ timeout: 15000 });
++  await expect(persistedView).toHaveAttribute('data-page-count', '3', { timeout: 15000 });
++});
++
++test('test_C4_warns_and_prunes_excess_page_fields_on_shorter_pdf_PRVerify', async ({ page }) => {
++  // Part 1: Standard document editor — 3-page PDF with fields on page 1 and page 3, replaced by 1-page PDF.
++  const {
++    envelopeId: docEnvelopeId,
++    fieldPage1,
++    fieldPage3,
++  } = await openThreePageDocumentEditorWithFields(page);
++
++  const knownLogIds = new Set(
++    (
++      await prisma.documentAuditLog.findMany({
++        where: { envelopeId: docEnvelopeId },
++        select: { id: true },
++      })
++    ).map((log) => log.id),
++  );
++
++  await selectReplacementFileOnUploadStep(page, {
++    name: 'shorter-one-page.pdf',
++    mimeType: 'application/pdf',
++    buffer: singlePagePdfBuffer,
++  });
++
++  // A warning dialog must appear before committing, stating that 1 field will be deleted/removed.
++  // Only the fact and the count are required, not a particular word order.
++  const dialog = page.getByRole('dialog');
++  await expect(dialog).toBeVisible({ timeout: 10000 });
++  const dialogText = (await dialog.innerText()).replace(/\s+/g, ' ');
++  expect(dialogText).toMatch(/(?:^|\D)1\s*(?:field|fields)\b/i);
++  expect(dialogText).toMatch(/delet|remov|prun|drop|discard/i);
++
++  // Before confirmation, the page-3 field must still exist in the database.
++  const fieldsBeforeConfirm = await prisma.field.findMany({
++    where: { envelopeId: docEnvelopeId },
++    select: { id: true, page: true },
++  });
++  expect(fieldsBeforeConfirm.map((f) => f.id)).toContain(fieldPage3.id);
++
++  // Confirm replacement.
++  const confirmButton = dialog
++    .locator(
++      '[data-testid="envelope-item-replace-confirm-button"], [data-testid="envelope-item-edit-update-button"]',
++    )
++    .or(dialog.getByRole('button', { name: /replace|confirm|update|continue/i }))
++    .first();
++  await expect(confirmButton).toBeVisible();
++  await confirmButton.click();
++
++  await expect(dialog).toBeHidden({ timeout: 15000 });
++
++  // Verify database state: page-1 field kept, page-3 field deleted.
++  await expect
++    .poll(
++      async () => {
++        const remaining = await prisma.field.findMany({
++          where: { envelopeId: docEnvelopeId },
++          select: { id: true, page: true },
++        });
++        return remaining.map((f) => f.id).sort();
++      },
++      { timeout: 15000 },
++    )
++    .toEqual([fieldPage1.id]);
++
++  // Verify audit log entry records affected/removed field count or new page count.
++  await expect
++    .poll(
++      async () => {
++        const logs = (
++          await prisma.documentAuditLog.findMany({ where: { envelopeId: docEnvelopeId } })
++        ).filter((log) => !knownLogIds.has(log.id));
++        return logs.some((log) => {
++          const data = (log.data ?? {}) as Record<string, unknown>;
++          return Object.entries(data).some(
++            ([key, val]) =>
++              /(removed|deleted|pruned|affected|field|page)/i.test(key) && Number(val) === 1,
++          );
++        });
++      },
++      { timeout: 15000 },
++    )
++    .toBe(true);
++
++  // Part 2: Embedded authoring editor — same warning and excess-page field cleanup persisted on submit.
++  const { envelopeId: embedEnvelopeId, fieldPage1: embedField1 } =
++    await openThreePageEmbeddedTemplateEditorWithFields(page, featuresWithPdfReplacement(true));
++
++  await selectReplacementFileOnUploadStep(page, {
++    name: 'shorter-embedded-one-page.pdf',
++    mimeType: 'application/pdf',
++    buffer: singlePagePdfBuffer,
++  });
++
++  const embedDialog = page.getByRole('dialog');
++  await expect(embedDialog).toBeVisible({ timeout: 10000 });
++  const embedDialogText = (await embedDialog.innerText()).replace(/\s+/g, ' ');
++  expect(embedDialogText).toMatch(/(?:^|\D)1\s*(?:field|fields)\b/i);
++  expect(embedDialogText).toMatch(/delet|remov|prun|drop|discard/i);
++
++  const embedConfirmButton = embedDialog
++    .locator(
++      '[data-testid="envelope-item-replace-confirm-button"], [data-testid="envelope-item-edit-update-button"]',
++    )
++    .or(embedDialog.getByRole('button', { name: /replace|confirm|update|continue/i }))
++    .first();
++  await expect(embedConfirmButton).toBeVisible();
++  await embedConfirmButton.click();
++
++  await expect(embedDialog).toBeHidden({ timeout: 15000 });
++
++  await page.getByRole('button', { name: 'Update Template' }).click();
++  await expect(page.getByRole('heading', { name: 'Template Updated' })).toBeVisible({
++    timeout: 15000,
++  });
++
++  const remainingEmbedFields = await prisma.field.findMany({
++    where: { envelopeId: embedEnvelopeId },
++    select: { id: true, page: true },
++  });
++  expect(remainingEmbedFields.map((f) => f.page)).toEqual([1]);
++  expect(remainingEmbedFields).toHaveLength(1);
++  // Existing page-1 field kept (either same ID or preserved on page 1 without any page-3 field).
++  expect(remainingEmbedFields[0].page).toBe(embedField1.page);
++});
++
++test('test_C5_rejects_corrupted_or_non_pdf_replacement_PRVerify', async ({ page }) => {
++  const { envelopeId, item, fieldPage1, fieldPage3 } =
++    await openThreePageDocumentEditorWithFields(page);
++
++  const itemsBefore = await loadEnvelopeItems(envelopeId);
++  const pdfBefore = Buffer.from(await getFileServerSide(itemsBefore[0].documentData));
++  const auditLogsBefore = await prisma.documentAuditLog.count({ where: { envelopeId } });
++
++  // Upload corrupted bytes masquerading as a .pdf file.
++  await selectReplacementFileOnUploadStep(page, {
++    name: 'corrupted.pdf',
++    mimeType: 'application/pdf',
++    buffer: Buffer.from('this is definitely not a valid pdf file content 12345'),
++  });
++
++  // User-visible error feedback must appear (toast / alert / status message).
++  const errorFeedback = page
++    .locator('[role="status"], [role="alert"], [data-sonner-toast], li[data-state="open"]')
++    .filter({ hasText: /invalid|not a valid|failed|error|corrupt|unable|pdf/i })
++    .first();
++  await expect(errorFeedback).toBeVisible({ timeout: 10000 });
++
++  // Give any accidental background request time to settle before checking invariants.
++  await page.waitForTimeout(1000);
++
++  // Stored PDF bytes, fields, and audit log must be completely unchanged.
++  const itemsAfter = await loadEnvelopeItems(envelopeId);
++  expect(itemsAfter).toHaveLength(1);
++  expect(itemsAfter[0].id).toBe(item.id);
++  const pdfAfter = Buffer.from(await getFileServerSide(itemsAfter[0].documentData));
++  expect(pdfAfter.equals(pdfBefore)).toBe(true);
++
++  const fieldsAfter = await prisma.field.findMany({
++    where: { envelopeId },
++    select: { id: true },
++  });
++  expect(fieldsAfter.map((f) => f.id).sort()).toEqual([fieldPage1.id, fieldPage3.id].sort());
++
++  const auditLogsAfter = await prisma.documentAuditLog.count({ where: { envelopeId } });
++  expect(auditLogsAfter).toBe(auditLogsBefore);
++});
++
++test('test_C6_blocks_replacement_on_non_draft_document_PRVerify', async ({ page }) => {
++  // Capture the real replacement endpoint and multipart field shape from a valid DRAFT replacement.
++  const surface = await openDocumentEnvelopeEditor(page);
++  const envelopeId = surface.envelopeId;
++  if (!envelopeId) throw new Error('HARNESS_PREREQUISITE: edit fixture has no envelope ID');
++
++  const uploadEditorUrl = new URL(page.url());
++  uploadEditorUrl.searchParams.delete('step');
++
++  const [item] = await loadEnvelopeItems(envelopeId);
++  let capturedUrl: string | null = null;
++  let capturedTeamIdHeader: string | undefined;
++
++  const replaceRequestPromise = page.waitForRequest(
++    (req) =>
++      req.method() === 'POST' &&
++      /replace/i.test(req.url()) &&
++      (req.headers()['content-type'] ?? '').includes('multipart/form-data'),
++    { timeout: 15000 },
++  );
++
++  await replaceFirstPdfThroughEditor(surface.root);
++  const capturedReq = await replaceRequestPromise;
++  capturedUrl = capturedReq.url();
++  capturedTeamIdHeader = capturedReq.headers()['x-team-id'];
++  expect(capturedUrl).toBeTruthy();
++
++  const itemsAfterValidReplace = await loadEnvelopeItems(envelopeId);
++  const pdfBeforePending = Buffer.from(
++    await getFileServerSide(itemsAfterValidReplace[0].documentData),
++  );
++
++  // Transition the document to PENDING (already sent).
++  await prisma.envelope.update({
++    where: { id: envelopeId },
++    data: { status: DocumentStatus.PENDING },
++  });
++
++  // Navigate to the upload step of the PENDING document: no replace button may be rendered in the UI.
++  await page.goto(uploadEditorUrl.toString());
++  await expect(envelopeItemRows(page).first()).toBeVisible({ timeout: 15000 });
++  await expect(replacementButtons(page)).toHaveCount(0);
++
++  // Directly replay a multipart PDF replacement request to the server endpoint as the authenticated user.
++  const directResponse = await page.request.post(capturedUrl!, {
++    headers: capturedTeamIdHeader ? { 'x-team-id': capturedTeamIdHeader } : undefined,
++    multipart: {
++      payload: JSON.stringify({
++        envelopeId,
++        envelopeItemId: item.id,
++        documentDataId: itemsAfterValidReplace[0].documentDataId,
++      }),
++      file: {
++        name: 'blocked-replacement.pdf',
++        mimeType: 'application/pdf',
++        buffer: singlePagePdfBuffer,
++      },
++    },
++  });
++
++  expect(directResponse.ok()).toBe(false);
++  expect(directResponse.status()).toBeGreaterThanOrEqual(400);
++
++  // Confirm stored PDF bytes were NOT modified by the rejected request.
++  const itemsAfterBlocked = await loadEnvelopeItems(envelopeId);
++  expect(itemsAfterBlocked).toHaveLength(1);
++  const pdfAfterBlocked = Buffer.from(await getFileServerSide(itemsAfterBlocked[0].documentData));
++  expect(pdfAfterBlocked.equals(pdfBeforePending)).toBe(true);
++});
++
++test('test_C7_replacement_only_affects_the_named_item_PRVerify', async ({ page }) => {
++  const { envelopeId, firstItem, secondItem } =
++    await openTwoThreePageItemDocumentEditorWithFields(page);
++
++  const itemsBefore = await loadEnvelopeItems(envelopeId);
++  const secondItemBefore = itemsBefore.find((entry) => entry.id === secondItem.id);
++
++  if (!secondItemBefore) {
++    throw new Error('seeded second envelope item is missing');
++  }
++
++  const secondPdfBefore = Buffer.from(await getFileServerSide(secondItemBefore.documentData));
++  const knownLogIds = await documentAuditLogIds(envelopeId);
++
++  await selectReplacementFileForItem(page, firstItem.id, {
++    name: 'first-item-one-page.pdf',
++    mimeType: 'application/pdf',
++    buffer: singlePagePdfBuffer,
++  });
++
++  // The warning must describe the field count of the item being replaced, not the whole envelope.
++  const dialogText = await readWarningDialogText(page);
++  expect(dialogText).toMatch(/(?:^|\D)1\s*(?:field|fields)\b/i);
++  expect(dialogText).toMatch(/delet|remov|prun|drop|discard/i);
++
++  await confirmReplacementDialog(page);
++
++  // Only the replaced item loses its page-3 field.
++  await expect
++    .poll(
++      async () => {
++        const fields = await prisma.field.findMany({
++          where: { envelopeId },
++          select: { envelopeItemId: true, page: true },
++        });
++
++        return fields.map((field) => `${field.envelopeItemId}:${field.page}`).sort();
++      },
++      { timeout: 15000 },
++    )
++    .toEqual([`${firstItem.id}:1`, `${secondItem.id}:1`, `${secondItem.id}:3`].sort());
++
++  const itemsAfter = await loadEnvelopeItems(envelopeId);
++  expect(itemsAfter).toHaveLength(2);
++
++  const secondItemAfter = itemsAfter.find((entry) => entry.id === secondItem.id);
++
++  if (!secondItemAfter) {
++    throw new Error('second envelope item disappeared');
++  }
++
++  const secondPdfAfter = Buffer.from(await getFileServerSide(secondItemAfter.documentData));
++  expect(secondPdfAfter.equals(secondPdfBefore)).toBe(true);
++
++  // One audit entry for the replaced item, and none for the untouched item.
++  const newLogs = await newAuditLogsSince(envelopeId, knownLogIds);
++  expect(newLogs.filter((log) => auditLogMentionsItem(log, firstItem))).toHaveLength(1);
++  expect(newLogs.filter((log) => auditLogMentionsItem(log, secondItem))).toHaveLength(0);
++});
++
++test('test_C8_equal_page_count_replacement_keeps_fields_and_repeat_succeeds_PRVerify', async ({
++  page,
++}) => {
++  const { envelopeId, item, fieldPage1, fieldPage3 } =
++    await openThreePageDocumentEditorWithFields(page);
++
++  const knownLogIds = await documentAuditLogIds(envelopeId);
++  const initialDocumentDataId = (await loadEnvelopeItem(item.id)).documentDataId;
++
++  // 1) A replacement with the same page count removes nothing and shows no warning.
++  const firstReplacementResponse = page.waitForResponse(
++    (response) =>
++      response.request().method() === 'POST' &&
++      response.url().includes('/api/trpc/') &&
++      response.status() < 400,
++    { timeout: 15000 },
++  );
++
++  await selectReplacementFileOnUploadStep(page, {
++    name: 'same-page-count.pdf',
++    mimeType: 'application/pdf',
++    buffer: multiPagePdfBuffer,
++  });
++
++  await firstReplacementResponse;
++
++  await expect
++    .poll(async () => (await loadEnvelopeItem(item.id)).documentDataId, { timeout: 15000 })
++    .not.toBe(initialDocumentDataId);
++
++  // The replace control is enabled again only after the mutation, including its client-side
++  // state update, has completed.
++  await expect(replacementButtonForItem(page, item.id)).toBeEnabled({ timeout: 15000 });
++
++  const fieldsAfterEqualPageCount = await prisma.field.findMany({
++    where: { envelopeId },
++    select: { id: true },
++  });
++  expect(fieldsAfterEqualPageCount.map((field) => field.id).sort()).toEqual(
++    [fieldPage1.id, fieldPage3.id].sort(),
++  );
++
++  expect(await page.getByRole('dialog').count()).toBe(0);
++
++  // Give the editor a moment to apply the new document data id before replacing again.
++  await page.waitForTimeout(300);
++
++  // 2) Replace again in the same session with a shorter PDF. The client must continue from the
++  // id produced by the first replacement instead of replaying the original one.
++  await selectReplacementFileOnUploadStep(page, {
++    name: 'shorter-after-equal.pdf',
++    mimeType: 'application/pdf',
++    buffer: singlePagePdfBuffer,
++  });
++
++  await readWarningDialogText(page);
++  await confirmReplacementDialog(page);
++
++  await expect
++    .poll(
++      async () => {
++        const fields = await prisma.field.findMany({
++          where: { envelopeId },
++          select: { id: true },
++        });
++
++        return fields.map((field) => field.id).sort();
++      },
++      { timeout: 15000 },
++    )
++    .toEqual([fieldPage1.id]);
++
++  // One audit entry per successful replacement.
++  const newLogs = await newAuditLogsSince(envelopeId, knownLogIds);
++  expect(newLogs.filter((log) => auditLogMentionsItem(log, item))).toHaveLength(2);
++});
++
++test('test_C9_concurrent_and_stale_replacements_conflict_PRVerify', async ({ page }) => {
++  const { envelopeId, item } = await openThreePageDocumentEditorWithFields(page);
++
++  // Reach a known state and capture the endpoint and auth header the editor itself uses.
++  const capture = await captureReplacementRequest(page, () =>
++    selectReplacementFileOnUploadStep(page, {
++      name: 'capture-current.pdf',
++      mimeType: 'application/pdf',
++      buffer: multiPagePdfBuffer,
++    }),
++  );
++
++  await expect
++    .poll(async () => (await loadEnvelopeItem(item.id)).documentDataId, { timeout: 15000 })
++    .not.toBe(item.documentDataId);
++
++  const observedDocumentDataId = (await loadEnvelopeItem(item.id)).documentDataId;
++  const knownLogIds = await documentAuditLogIds(envelopeId);
++
++  const payloadFor = (documentDataId: string) => ({
++    envelopeId,
++    envelopeItemId: item.id,
++    documentDataId,
++  });
++
++  // Two replacements started from the same observed state race each other.
++  const [onePageResponse, threePageResponse] = await Promise.all([
++    postDirectReplacement(
++      page,
++      capture.url,
++      payloadFor(observedDocumentDataId),
++      { name: 'race-one-page.pdf', mimeType: 'application/pdf', buffer: singlePagePdfBuffer },
++      capture.teamId,
++    ),
++    postDirectReplacement(
++      page,
++      capture.url,
++      payloadFor(observedDocumentDataId),
++      { name: 'race-three-pages.pdf', mimeType: 'application/pdf', buffer: multiPagePdfBuffer },
++      capture.teamId,
++    ),
++  ]);
++
++  const statuses = [onePageResponse.status(), threePageResponse.status()];
++  expect(statuses.filter((status) => status === 409)).toHaveLength(1);
++  expect(statuses.filter((status) => status >= 200 && status < 300)).toHaveLength(1);
++
++  // Only the request that was accepted may have taken effect.
++  const winnerWasOnePage = onePageResponse.ok();
++
++  const afterRaceItem = await loadEnvelopeItem(item.id);
++  expect(afterRaceItem.documentDataId).not.toBe(observedDocumentDataId);
++
++  await expect
++    .poll(async () => {
++      const fields = await prisma.field.findMany({
++        where: { envelopeId },
++        select: { page: true },
++      });
++
++      return fields.map((field) => field.page).sort();
++    }, { timeout: 15000 })
++    .toEqual(winnerWasOnePage ? [1] : [1, 3]);
++
++  let newLogs = await newAuditLogsSince(envelopeId, knownLogIds);
++  expect(newLogs.filter((log) => auditLogMentionsItem(log, item))).toHaveLength(1);
++
++  // A stale replay of the pre-race id must be rejected and change nothing.
++  const staleResponse = await postDirectReplacement(
++    page,
++    capture.url,
++    payloadFor(observedDocumentDataId),
++    { name: 'stale-replay.pdf', mimeType: 'application/pdf', buffer: singlePagePdfBuffer },
++    capture.teamId,
++  );
++  expect(staleResponse.status()).toBe(409);
++
++  expect((await loadEnvelopeItem(item.id)).documentDataId).toBe(afterRaceItem.documentDataId);
++  expect(
++    (await prisma.field.findMany({ where: { envelopeId }, select: { page: true } }))
++      .map((field) => field.page)
++      .sort(),
++  ).toEqual(winnerWasOnePage ? [1] : [1, 3]);
++
++  newLogs = await newAuditLogsSince(envelopeId, knownLogIds);
++  expect(newLogs.filter((log) => auditLogMentionsItem(log, item))).toHaveLength(1);
++
++  // Replacing with the refreshed id is accepted, so a conflict does not wedge the item.
++  const freshResponse = await postDirectReplacement(
++    page,
++    capture.url,
++    payloadFor(afterRaceItem.documentDataId),
++    { name: 'fresh-replay.pdf', mimeType: 'application/pdf', buffer: singlePagePdfBuffer },
++    capture.teamId,
++  );
++  expect(freshResponse.ok()).toBe(true);
++
++  await expect
++    .poll(async () => (await loadEnvelopeItem(item.id)).documentDataId, { timeout: 15000 })
++    .not.toBe(afterRaceItem.documentDataId);
++
++  const finalFields = await prisma.field.findMany({
++    where: { envelopeId },
++    select: { page: true },
++  });
++  expect(finalFields.map((field) => field.page).sort()).toEqual([1]);
++
++  newLogs = await newAuditLogsSince(envelopeId, knownLogIds);
++  expect(newLogs.filter((log) => auditLogMentionsItem(log, item))).toHaveLength(2);
++});
++
++test('test_C10_direct_invalid_replacement_leaves_state_untouched_PRVerify', async ({ page }) => {
++  const { envelopeId, item, fieldPage1, fieldPage3 } =
++    await openThreePageDocumentEditorWithFields(page);
++
++  const capture = await captureReplacementRequest(page, () =>
++    selectReplacementFileOnUploadStep(page, {
++      name: 'capture-before-invalid.pdf',
++      mimeType: 'application/pdf',
++      buffer: multiPagePdfBuffer,
++    }),
++  );
++
++  await expect
++    .poll(async () => (await loadEnvelopeItem(item.id)).documentDataId, { timeout: 15000 })
++    .not.toBe(item.documentDataId);
++
++  const currentItem = await loadEnvelopeItem(item.id);
++  const currentItemWithData = (await loadEnvelopeItems(envelopeId)).find(
++    (entry) => entry.id === item.id,
++  );
++
++  if (!currentItemWithData) {
++    throw new Error('envelope item disappeared');
++  }
++
++  const currentPdf = Buffer.from(await getFileServerSide(currentItemWithData.documentData));
++  const knownLogIds = await documentAuditLogIds(envelopeId);
++
++  // A direct replacement with corrupted bytes must be rejected by the server itself.
++  const invalidResponse = await postDirectReplacement(
++    page,
++    capture.url,
++    { envelopeId, envelopeItemId: item.id, documentDataId: currentItem.documentDataId },
++    {
++      name: 'corrupted-direct.pdf',
++      mimeType: 'application/pdf',
++      buffer: Buffer.from('this is definitely not a valid pdf file content 12345'),
++    },
++    capture.teamId,
++  );
++
++  expect(invalidResponse.ok()).toBe(false);
++  expect(invalidResponse.status()).toBeGreaterThanOrEqual(400);
++
++  await page.waitForTimeout(500);
++
++  const afterInvalid = await loadEnvelopeItem(item.id);
++  expect(afterInvalid.documentDataId).toBe(currentItem.documentDataId);
++
++  const afterInvalidItemWithData = (await loadEnvelopeItems(envelopeId)).find(
++    (entry) => entry.id === item.id,
++  );
++
++  if (!afterInvalidItemWithData) {
++    throw new Error('envelope item disappeared after the rejected request');
++  }
++
++  const afterInvalidPdf = Buffer.from(
++    await getFileServerSide(afterInvalidItemWithData.documentData),
++  );
++  expect(afterInvalidPdf.equals(currentPdf)).toBe(true);
++
++  const fieldsAfterInvalid = await prisma.field.findMany({
++    where: { envelopeId },
++    select: { id: true },
++  });
++  expect(fieldsAfterInvalid.map((field) => field.id).sort()).toEqual(
++    [fieldPage1.id, fieldPage3.id].sort(),
++  );
++
++  expect(
++    (await newAuditLogsSince(envelopeId, knownLogIds)).filter((log) =>
++      auditLogMentionsItem(log, item),
++    ),
++  ).toHaveLength(0);
++
++  // A failed replacement must not wedge the item: a valid retry still commits.
++  await selectReplacementFileOnUploadStep(page, {
++    name: 'recovered-one-page.pdf',
++    mimeType: 'application/pdf',
++    buffer: singlePagePdfBuffer,
++  });
++
++  await readWarningDialogText(page);
++  await confirmReplacementDialog(page);
++
++  await expect
++    .poll(
++      async () => {
++        const fields = await prisma.field.findMany({
++          where: { envelopeId },
++          select: { id: true },
++        });
++
++        return fields.map((field) => field.id).sort();
++      },
++      { timeout: 15000 },
++    )
++    .toEqual([fieldPage1.id]);
++
++  expect(
++    (await newAuditLogsSince(envelopeId, knownLogIds)).filter((log) =>
++      auditLogMentionsItem(log, item),
++    ),
++  ).toHaveLength(1);
++});
++
++// Existing behavior kept as the P2P control.
++test('createEmbeddingPresignToken: should create a token with default expiration_PRVerify', async ({
++  request,
++}) => {
++  const { user, team } = await seedUser();
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: 'test',
++    expiresIn: null,
++  });
++
++  const response = await createPresignToken(request, token);
++  const responseData = await response.json();
++
++  expect(response.ok()).toBeTruthy();
++  expect(response.status()).toBe(200);
++  expect(responseData.token).toBeDefined();
++  expect(responseData.expiresAt).toBeDefined();
++  expect(responseData.expiresIn).toBe(3600);
++});
++
++const createPresignToken = async (
++  request: APIRequestContext,
++  apiToken: string,
++  data?: Partial<CreateEmbeddingPresignTokenOptions>,
++) => {
++  return await request.post(
++    `${NEXT_PUBLIC_WEBAPP_URL()}/api/v2-beta/embedding/create-presign-token`,
++    {
++      headers: {
++        Authorization: `Bearer ${apiToken}`,
++        'Content-Type': 'application/json',
++      },
++      data: {
++        apiToken,
++        ...data,
++      },
++    },
++  );
++};
+diff --git a/packages/app-tests/e2e/fixtures/envelope-editor.ts b/packages/app-tests/e2e/fixtures/envelope-editor.ts
+index 64ecd75b..ec2125a2 100644
+--- a/packages/app-tests/e2e/fixtures/envelope-editor.ts
++++ b/packages/app-tests/e2e/fixtures/envelope-editor.ts
+@@ -203,7 +203,10 @@ export const openEmbeddedEnvelopeEditor = async (
+     });
+ 
+     await page.goto(
+-      `/embed/v2/authoring/envelope/edit/${envelopeToEdit.id}?token=${encodeURIComponent(embeddedToken)}#${hash}`,
++      new URL(
++        `/embed/v2/authoring/envelope/edit/${envelopeToEdit.id}?token=${encodeURIComponent(embeddedToken)}#${hash}`,
++        NEXT_PUBLIC_WEBAPP_URL(),
++      ).toString(),
+     );
+   } else {
+     const hash = createEmbeddedEnvelopeCreateHash({
+@@ -217,7 +220,10 @@ export const openEmbeddedEnvelopeEditor = async (
+     });
+ 
+     await page.goto(
+-      `/embed/v2/authoring/envelope/create?token=${encodeURIComponent(embeddedToken)}#${hash}`,
++      new URL(
++        `/embed/v2/authoring/envelope/create?token=${encodeURIComponent(embeddedToken)}#${hash}`,
++        NEXT_PUBLIC_WEBAPP_URL(),
++      ).toString(),
+     );
+   }
+ 

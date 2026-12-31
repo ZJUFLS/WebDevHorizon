@@ -1,0 +1,30 @@
+{
+  "fail_to_pass": [
+    "test_C1_returns_faq_rewrite_directly_PRVerify",
+    "test_C2_faq_http_response_contains_rewritten_text_PRVerify",
+    "test_C3_students_cannot_rewrite_faqs_PRVerify",
+    "test_C4_users_outside_the_course_cannot_rewrite_faqs_PRVerify",
+    "test_C5_course_staff_receive_the_rewritten_text_PRVerify",
+    "test_C6_rewrite_keeps_the_stored_faq_unchanged_PRVerify",
+    "test_C7_repeated_rewrites_do_not_duplicate_or_modify_faqs_PRVerify",
+    "test_C8_stored_faqs_read_back_unchanged_after_a_rewrite_PRVerify",
+    "test_C9_provider_failures_surface_as_server_errors_and_keep_faqs_PRVerify",
+    "test_C10_blank_provider_output_is_not_returned_as_success_PRVerify",
+    "test_C11_blank_request_text_is_rejected_before_calling_the_provider_PRVerify"
+  ],
+  "instance_id": "t-46a20576eb2f91075dfd",
+  "log_parser": "composite_gradle_jest",
+  "pass_to_pass": [
+    "should create the component_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/main/webapp/app/communication/faq/faq-update.component.spec.ts",
+    "src/main/webapp/app/shared/monaco-editor/model/actions/artemis-intelligence/artemis-intelligence.service.spec.ts",
+    "src/main/webapp/app/shared/monaco-editor/model/actions/artemis-intelligence/artemis-intelligence.direct-response.spec.ts",
+    "src/test/java/de/tum/cit/aet/artemis/core/connector/IrisRequestMockProvider.java",
+    "src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqDirectResponsePRVerifyTest.java",
+    "src/test/java/de/tum/cit/aet/artemis/hyperion/resource/FaqRewriteContractPRVerifyTest.java",
+    "src/test/java/de/tum/cit/aet/artemis/iris/PyrisRewritingIntegrationTest.java",
+    "gradle/prverify-faq.init.gradle"
+  ]
+}

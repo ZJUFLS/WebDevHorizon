@@ -1,0 +1,528 @@
+diff --git a/cms/tests/frontend/integration/toolbarQueryStateBrowser.js b/cms/tests/frontend/integration/toolbarQueryStateBrowser.js
+new file mode 100644
+index 000000000..38ce7064c
+--- /dev/null
++++ b/cms/tests/frontend/integration/toolbarQueryStateBrowser.js
+@@ -0,0 +1,217 @@
++'use strict';
++
++const { spawn } = require('child_process');
++const WebSocket = require('ws');
++
++const CHROME = process.env.CHROME_BIN || '/opt/fuxa-chromium/chromium';
++const DEBUG_PORT = Number(process.env.CHROME_DEBUG_PORT || 9222);
++const ORIGIN = process.env.TOOLBAR_TEST_ORIGIN || 'http://localhost:8000';
++
++const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
++
++async function waitForJson(url, timeoutMs = 30000) {
++    const deadline = Date.now() + timeoutMs;
++    let lastError;
++    while (Date.now() < deadline) {
++        try {
++            const response = await fetch(url);
++            if (response.ok) {
++                return response.json();
++            }
++            lastError = new Error(`${url} returned ${response.status}`);
++        } catch (error) {
++            lastError = error;
++        }
++        await sleep(100);
++    }
++    throw lastError || new Error(`Timed out waiting for ${url}`);
++}
++
++class DevToolsSession {
++    constructor(socketUrl) {
++        this.socket = new WebSocket(socketUrl);
++        this.nextId = 1;
++        this.pending = new Map();
++        this.listeners = new Map();
++        this.socket.on('message', data => {
++            const message = JSON.parse(String(data));
++            if (message.id && this.pending.has(message.id)) {
++                const { resolve, reject } = this.pending.get(message.id);
++                this.pending.delete(message.id);
++                if (message.error) {
++                    reject(new Error(JSON.stringify(message.error)));
++                } else {
++                    resolve(message.result || {});
++                }
++                return;
++            }
++            const callbacks = this.listeners.get(message.method) || [];
++            callbacks.splice(0).forEach(callback => callback(message.params || {}));
++        });
++    }
++
++    async open() {
++        if (this.socket.readyState === WebSocket.OPEN) {
++            return;
++        }
++        await new Promise((resolve, reject) => {
++            this.socket.once('open', resolve);
++            this.socket.once('error', reject);
++        });
++    }
++
++    send(method, params = {}) {
++        const id = this.nextId++;
++        return new Promise((resolve, reject) => {
++            this.pending.set(id, { resolve, reject });
++            this.socket.send(JSON.stringify({ id, method, params }));
++        });
++    }
++
++    event(method, timeoutMs = 30000) {
++        return new Promise((resolve, reject) => {
++            const callbacks = this.listeners.get(method) || [];
++            const timeout = setTimeout(() => reject(new Error(`Timed out waiting for ${method}`)), timeoutMs);
++            callbacks.push(params => {
++                clearTimeout(timeout);
++                resolve(params);
++            });
++            this.listeners.set(method, callbacks);
++        });
++    }
++
++    async evaluate(expression, awaitPromise = true) {
++        const result = await this.send('Runtime.evaluate', {
++            expression,
++            awaitPromise,
++            returnByValue: true,
++        });
++        if (result.exceptionDetails) {
++            throw new Error(result.exceptionDetails.text || 'Browser evaluation failed');
++        }
++        return result.result.value;
++    }
++
++    async navigate(url) {
++        const loaded = this.event('Page.loadEventFired');
++        await this.send('Page.navigate', { url });
++        await loaded;
++    }
++
++    async waitFor(expression, timeoutMs = 30000) {
++        const deadline = Date.now() + timeoutMs;
++        while (Date.now() < deadline) {
++            if (await this.evaluate(`Boolean(${expression})`)) {
++                return;
++            }
++            await sleep(100);
++        }
++        throw new Error(`Timed out waiting for browser condition: ${expression}`);
++    }
++
++    async realClick(selector, navigates = false) {
++        const point = await this.evaluate(`(() => {
++            const element = document.querySelector(${JSON.stringify(selector)});
++            if (!element) return null;
++            const rect = element.getBoundingClientRect();
++            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
++        })()`);
++        if (!point) {
++            throw new Error(`Browser control not found: ${selector}`);
++        }
++        const loaded = navigates ? this.event('Page.loadEventFired') : null;
++        await this.send('Input.dispatchMouseEvent', {
++            type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1,
++        });
++        await this.send('Input.dispatchMouseEvent', {
++            type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1,
++        });
++        if (loaded) {
++            await loaded;
++        }
++    }
++}
++
++async function main() {
++    const chrome = spawn(CHROME, [
++        '--headless',
++        '--no-sandbox',
++        '--disable-dev-shm-usage',
++        '--disable-gpu',
++        `--remote-debugging-port=${DEBUG_PORT}`,
++        '--remote-debugging-address=127.0.0.1',
++        '--user-data-dir=/shared/toolbar-query-state-chrome',
++        'about:blank',
++    ], { stdio: ['ignore', 'ignore', 'pipe'] });
++    let chromeErrors = '';
++    chrome.stderr.on('data', chunk => { chromeErrors += String(chunk); });
++
++    try {
++        await waitForJson(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
++        const pageTarget = await fetch(
++            `http://127.0.0.1:${DEBUG_PORT}/json/new?about:blank`, { method: 'PUT' }
++        ).then(response => response.json());
++        const session = new DevToolsSession(pageTarget.webSocketDebuggerUrl);
++        await session.open();
++        await session.send('Page.enable');
++        await session.send('Runtime.enable');
++
++        await session.navigate(`${ORIGIN}/admin/login/`);
++        await session.waitFor("document.querySelector('#id_username') && document.querySelector('#id_password')");
++        const loginLoaded = session.event('Page.loadEventFired');
++        await session.evaluate(`(() => {
++            document.querySelector('#id_username').value = 'editor';
++            document.querySelector('#id_password').value = 'editor';
++            document.querySelector('form').submit();
++        })()`);
++        await loginLoaded;
++
++        const pageUrl = `${ORIGIN}/en/browser-query-state/?filter=recent&tag=one&tag=two&language=de`;
++        await session.navigate(pageUrl);
++        await session.waitFor("document.querySelector('.cms-btn-switch-edit')");
++        await session.realClick('.cms-btn-switch-edit', true);
++        await session.waitFor("document.querySelector('[data-cms-structure-btn]')");
++
++        await session.realClick('[data-cms-structure-btn]');
++        await session.waitFor("document.documentElement.classList.contains('cms-structure-mode-structure')");
++        const firstStructureAddress = await session.evaluate('window.location.href');
++        await session.realClick('[data-cms-structure-btn]');
++        await session.waitFor("document.documentElement.classList.contains('cms-structure-mode-content')");
++        const contentAddress = await session.evaluate('window.location.href');
++        await session.realClick('[data-cms-structure-btn]');
++        await session.waitFor("document.documentElement.classList.contains('cms-structure-mode-structure')");
++        const addressBar = await session.evaluate('window.location.href');
++        const structureVisible = await session.evaluate(
++            "document.documentElement.classList.contains('cms-structure-mode-structure')"
++        );
++
++        console.log('test_P1_real_browser_structure_toggle_PRVerify ... ' + (structureVisible ? 'ok' : 'FAIL'));
++
++        const observed = new URL(addressBar);
++        const queryOk =
++            observed.searchParams.get('filter') === 'recent' &&
++            JSON.stringify(observed.searchParams.getAll('tag')) === JSON.stringify(['one', 'two']) &&
++            JSON.stringify(observed.searchParams.getAll('language')) === JSON.stringify(['de']) &&
++            !observed.search.slice(1).includes('?');
++        console.log('test_C2_structure_toggle_address_bar_query_state_PRVerify ... ' + (queryOk ? 'ok' : 'FAIL'));
++        console.log(`BROWSER_FIRST_STRUCTURE_ADDRESS=${firstStructureAddress}`);
++        console.log(`BROWSER_CONTENT_ADDRESS=${contentAddress}`);
++        console.log(`BROWSER_ADDRESS_BAR=${addressBar}`);
++        console.log('Ran 2 tests in real Chromium');
++        if (!structureVisible || !queryOk) {
++            console.log(`FAILED (failures=${Number(!structureVisible) + Number(!queryOk)})`);
++            process.exitCode = 1;
++        } else {
++            console.log('OK');
++        }
++        session.socket.close();
++    } catch (error) {
++        console.error('BROWSER_INFRA_ERROR=' + (error.stack || error));
++        console.error(chromeErrors.slice(-4000));
++        process.exitCode = 2;
++    } finally {
++        chrome.kill('SIGTERM');
++    }
++}
++
++main();
+diff --git a/cms/tests/test_toolbar.py b/cms/tests/test_toolbar.py
+index bbf0e53f8..0e228fec3 100644
+--- a/cms/tests/test_toolbar.py
++++ b/cms/tests/test_toolbar.py
+@@ -8,7 +8,7 @@ from django.conf import settings
+ from django.contrib import admin
+ from django.contrib.auth.models import AnonymousUser, Permission
+ from django.contrib.contenttypes.models import ContentType
+-from django.http import HttpResponse
++from django.http import HttpResponse, QueryDict
+ from django.template.defaultfilters import truncatewords
+ from django.test import TestCase
+ from django.test.client import RequestFactory
+@@ -2280,6 +2280,183 @@ class ToolbarUtilsTestCase(ToolbarTestBase):
+         url = get_object_structure_url(obj, language="es")
+         self.assertIn("?language=es", url)
+ 
++    # --- Tests for GET parameter forwarding (params argument) ---
++
++    @patch("cms.toolbar.utils.get_cms_setting")
++    @patch("cms.toolbar.utils.get_language_from_path")
++    @patch("cms.toolbar.utils.admin_reverse")
++    @patch("cms.toolbar.utils.ContentType")
++    def test_get_object_edit_url_appends_extra_params(
++        self, mock_contenttype, mock_admin_reverse, mock_get_lang_from_path, mock_get_cms_setting
++    ):
++        """Extra GET parameters passed via a QueryDict are appended to the edit URL."""
++        mock_get_cms_setting.return_value = False
++        mock_get_lang_from_path.return_value = None
++        mock_admin_reverse.return_value = "/admin/cms/placeholder/render/object/edit/1/"
++        mock_contenttype.objects.get_for_model.return_value = SimpleNamespace(pk=42)
++
++        params = QueryDict("foo=bar&baz=qux")
++        obj = SimpleNamespace(pk=1)
++        url = get_object_edit_url(obj, language="de", params=params)
++        self.assertIn("foo=bar", url)
++        self.assertIn("baz=qux", url)
++        self.assertIn("language=de", url)
++
++    @patch("cms.toolbar.utils.get_cms_setting")
++    @patch("cms.toolbar.utils.get_language_from_path")
++    @patch("cms.toolbar.utils.admin_reverse")
++    @patch("cms.toolbar.utils.ContentType")
++    def test_get_object_preview_url_appends_extra_params(
++        self, mock_contenttype, mock_admin_reverse, mock_get_lang_from_path, mock_get_cms_setting
++    ):
++        """Extra GET parameters passed via a QueryDict are appended to the preview URL."""
++        mock_get_cms_setting.return_value = False
++        mock_get_lang_from_path.return_value = None
++        mock_admin_reverse.return_value = "/admin/cms/placeholder/render/object/preview/1/"
++        mock_contenttype.objects.get_for_model.return_value = SimpleNamespace(pk=99)
++
++        params = QueryDict("alpha=1&beta=2")
++        obj = SimpleNamespace(pk=2)
++        url = get_object_preview_url(obj, language="fr", params=params)
++        self.assertIn("alpha=1", url)
++        self.assertIn("beta=2", url)
++        self.assertIn("language=fr", url)
++
++    @patch("cms.toolbar.utils.get_language_from_path")
++    @patch("cms.toolbar.utils.admin_reverse")
++    @patch("cms.toolbar.utils.ContentType")
++    def test_get_object_structure_url_appends_extra_params(
++        self, mock_contenttype, mock_admin_reverse, mock_get_lang_from_path
++    ):
++        """Extra GET parameters passed via a QueryDict are appended to the structure URL."""
++        mock_get_lang_from_path.return_value = None
++        mock_admin_reverse.return_value = "/admin/cms/placeholder/render/object/structure/1/"
++        mock_contenttype.objects.get_for_model.return_value = SimpleNamespace(pk=7)
++
++        params = QueryDict("x=10&y=20")
++        obj = SimpleNamespace(pk=3)
++        url = get_object_structure_url(obj, language="es", params=params)
++        self.assertIn("x=10", url)
++        self.assertIn("y=20", url)
++        self.assertIn("language=es", url)
++
++    @patch("cms.toolbar.utils.get_cms_setting")
++    @patch("cms.toolbar.utils.get_language_from_path")
++    @patch("cms.toolbar.utils.admin_reverse")
++    @patch("cms.toolbar.utils.ContentType")
++    def test_get_object_url_without_params_has_no_extra_querystring(
++        self, mock_contenttype, mock_admin_reverse, mock_get_lang_from_path, mock_get_cms_setting
++    ):
++        """When params is None, only the language parameter (if needed) is appended."""
++        mock_get_cms_setting.return_value = False
++        mock_get_lang_from_path.return_value = None
++        mock_admin_reverse.return_value = "/admin/cms/placeholder/render/object/edit/1/"
++        mock_contenttype.objects.get_for_model.return_value = SimpleNamespace(pk=42)
++
++        obj = SimpleNamespace(pk=1)
++        url = get_object_edit_url(obj, language="de", params=None)
++        self.assertEqual(url, "/admin/cms/placeholder/render/object/edit/1/?language=de")
++
++    @patch("cms.toolbar.utils.get_cms_setting")
++    @patch("cms.toolbar.utils.get_language_from_path")
++    @patch("cms.toolbar.utils.admin_reverse")
++    @patch("cms.toolbar.utils.ContentType")
++    def test_get_object_url_does_not_mutate_original_params(
++        self, mock_contenttype, mock_admin_reverse, mock_get_lang_from_path, mock_get_cms_setting
++    ):
++        """Calling get_object_*_url must not mutate the original QueryDict."""
++        mock_get_cms_setting.return_value = False
++        mock_get_lang_from_path.return_value = None
++        mock_admin_reverse.return_value = "/admin/cms/placeholder/render/object/edit/1/"
++        mock_contenttype.objects.get_for_model.return_value = SimpleNamespace(pk=42)
++
++        params = QueryDict("keep=me")
++        obj = SimpleNamespace(pk=1)
++        get_object_edit_url(obj, language="de", params=params)
++        # The original immutable QueryDict must not have been altered
++        self.assertNotIn("language", params)
++        self.assertEqual(params["keep"], "me")
++
++    # --- Integration tests: toolbar methods forward request.GET ---
++
++    def test_toolbar_get_object_edit_url_passes_request_get(self):
++        """CMSToolbar.get_object_edit_url forwards request.GET to the utility function."""
++        page = create_page("home", "nav_playground.html", "en")
++        page_content = page.get_content_obj()
++
++        superuser = self.get_superuser()
++        edit_url = get_object_edit_url(page_content)
++        request = self.get_page_request(page, superuser, edit_url + "?custom=value")
++        toolbar = CMSToolbar(request)
++        toolbar.set_object(page_content)
++
++        url = toolbar.get_object_edit_url()
++        self.assertIn("custom=value", url)
++
++    def test_toolbar_get_object_preview_url_passes_request_get(self):
++        """CMSToolbar.get_object_preview_url forwards request.GET to the utility function."""
++        page = create_page("home", "nav_playground.html", "en")
++        page_content = page.get_content_obj()
++
++        superuser = self.get_superuser()
++        edit_url = get_object_edit_url(page_content)
++        request = self.get_page_request(page, superuser, edit_url + "?custom=value")
++        toolbar = CMSToolbar(request)
++        toolbar.set_object(page_content)
++
++        url = toolbar.get_object_preview_url()
++        self.assertIn("custom=value", url)
++
++    def test_toolbar_get_object_structure_url_passes_request_get(self):
++        """CMSToolbar.get_object_structure_url forwards request.GET to the utility function."""
++        page = create_page("home", "nav_playground.html", "en")
++        page_content = page.get_content_obj()
++
++        superuser = self.get_superuser()
++        edit_url = get_object_edit_url(page_content)
++        request = self.get_page_request(page, superuser, edit_url + "?custom=value")
++        toolbar = CMSToolbar(request)
++        toolbar.set_object(page_content)
++
++        url = toolbar.get_object_structure_url()
++        self.assertIn("custom=value", url)
++
++    # --- Template integration test: URLs with params are correctly escaped in JS config ---
++
++    def test_toolbar_javascript_template_contains_escaped_urls_with_params(self):
++        """
++        The toolbar_javascript.html template renders cms_edit_url, cms_preview_url,
++        and cms_structure_url through the escapejs filter so that query-string
++        ampersands appear as \\u0026 inside the JSON string literals.
++        """
++        page = create_page("home", "nav_playground.html", "en")
++        page_content = page.get_content_obj()
++        superuser = self.get_superuser()
++        edit_url = get_object_edit_url(page_content)
++
++        with self.login_user_context(superuser):
++            response = self.client.get(edit_url + "?myparam=myval")
++        self.assertEqual(response.status_code, 200)
++
++        content = response.content.decode()
++        # The rendered JSON should contain the custom parameter in all three URLs.
++        # The template uses {{ ... | escapejs }} so '&' becomes '\\u0026'.
++        self.assertIn("myparam=myval", content)
++
++        # Verify the edit, edit_off (preview), and structure keys exist with the param
++        import json
++        # Extract the JSON config block from the <script> tag
++        match = re.search(
++            r'<script[^>]*id="cms-config-json"[^>]*>\s*(\{.*?\})\s*</script>',
++            content,
++            re.DOTALL,
++        )
++        self.assertIsNotNone(match, "Could not find cms-config-json script block")
++        config = json.loads(match.group(1))
++        self.assertIn("myparam=myval", config["settings"]["edit"])
++        self.assertIn("myparam=myval", config["settings"]["edit_off"])
++        self.assertIn("myparam=myval", config["settings"]["structure"])
++
+ 
+ class CharPkFrontendPlaceholderAdminTest(ToolbarTestBase):
+ 
+diff --git a/cms/tests/test_toolbar_query_state.py b/cms/tests/test_toolbar_query_state.py
+new file mode 100644
+index 000000000..829bcf21b
+--- /dev/null
++++ b/cms/tests/test_toolbar_query_state.py
+@@ -0,0 +1,54 @@
++from urllib.parse import parse_qs, urlsplit
++
++from django.test import TestCase
++
++from cms.api import create_page
++from cms.test_utils.testcases import CMSTestCase
++from cms.toolbar.items import LinkItem, ToolbarAPIMixin
++from cms.toolbar.toolbar import CMSToolbar
++from cms.toolbar.utils import get_object_edit_url
++
++
++class ToolbarQueryStateTests(CMSTestCase):
++    def test_C1_toolbar_mode_urls_preserve_query_state_PRVerify(self):
++        page = create_page("query-state", "nav_playground.html", "en")
++        page_content = page.get_content_obj()
++        edit_url = get_object_edit_url(page_content)
++        separator = "&" if "?" in edit_url else "?"
++        request_url = edit_url + separator + "filter=recent&tag=one&tag=two&language=de"
++        request = self.get_page_request(page, self.get_superuser(), request_url)
++        toolbar = CMSToolbar(request)
++        toolbar.set_object(page_content)
++
++        generated_urls = (
++            toolbar.get_object_edit_url(),
++            toolbar.get_object_preview_url(),
++            toolbar.get_object_structure_url(),
++        )
++
++        self.assertEqual(len(generated_urls), 3)
++        for generated_url in generated_urls:
++            query = parse_qs(urlsplit(generated_url).query)
++            self.assertEqual(query.get("filter"), ["recent"], generated_url)
++            self.assertEqual(query.get("tag"), ["one", "two"], generated_url)
++            self.assertEqual(query.get("language"), [toolbar.request_language], generated_url)
++
++
++class ToolbarQueryStatePreventionTests(TestCase):
++    # P2P from cms/tests/test_toolbar.py:2337
++    def test_find_item_PRVerify(self):
++        api = ToolbarAPIMixin()
++        first = api.add_link_item("First", "http://www.example.org")
++        second = api.add_link_item("Second", "http://www.example.org")
++        all_links = api.find_items(LinkItem)
++        self.assertEqual(len(all_links), 2)
++        result = api.find_first(LinkItem, name="First")
++        self.assertNotEqual(result, None)
++        self.assertEqual(result.index, 0)
++        self.assertEqual(result.item, first)
++        result = api.find_first(LinkItem, name="Second")
++        self.assertNotEqual(result, None)
++        self.assertEqual(result.index, 1)
++        self.assertEqual(result.item, second)
++        no_result = api.find_first(LinkItem, name="Third")
++        self.assertEqual(no_result, None)
+diff --git a/testserver.py b/testserver.py
+index b5d1d054e..1d63e89cc 100644
+--- a/testserver.py
++++ b/testserver.py
+@@ -63,6 +63,7 @@ HELPER_SETTINGS = dict(
+         'permissions': 0,
+     },
+     CMS_PAGE_CACHE=False,
++    CMS_CONFIRM_VERSION4=True,
+     # required for integration tests
+     LOGIN_URL='/admin/login/?user-login=test',
+     CMS_LANGUAGES={
+@@ -129,6 +130,9 @@ HELPER_SETTINGS = dict(
+         'cms.middleware.toolbar.ToolbarMiddleware',
+     ],
+     TEMPLATE_DIRS=(
++        os.path.join(
++            os.path.dirname(__file__),
++            'cms', 'test_utils', 'project', 'templates'),
+         os.path.join(
+             os.path.dirname(__file__),
+             'cms', 'test_utils', 'project', 'templates', 'integration'),
+@@ -154,12 +158,25 @@ HELPER_SETTINGS = dict(
+ def _helper_patch(*args, **kwargs):
+     from django.core.management import call_command
+     from app_helper import utils
++    from cms.api import create_page
++    from cms.models import Page
+ 
+     call_command('migrate', run_syncdb=True)
+     utils.create_user(
+         'normal', 'normal@normal.normal', 'normal', is_staff=True, base_cms_permissions=True,
+         permissions=['view_page']
+     )
++    editor = utils.create_user(
++        'editor', 'editor@example.test', 'editor', is_staff=True, is_superuser=True
++    )
++    if not Page.objects.exists():
++        create_page(
++            'Browser Query State',
++            'page.html',
++            'en',
++            slug='browser-query-state',
++            created_by=editor,
++        )
+ 
+ 
+ def run():

@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-119",
+  "ordinal": 119,
+  "instance_id": "twentyhq_twenty_v2.2.0_t29",
+  "source_task_key": "t-8ca0340122149a580020",
+  "repository": "twentyhq/twenty",
+  "upstream_url": "https://github.com/twentyhq/twenty",
+  "upstream_license": "AGPL-3.0 / Twenty EE (source-available paths)",
+  "base_commit": "d8e2de48e662eb069c9b82735200264fecd2c102",
+  "release_tag": "v2.2.0",
+  "release_date": "2026-05-04",
+  "release_url": "https://github.com/twentyhq/twenty/releases/tag/v2.2.0",
+  "pr_urls": [
+    "https://github.com/twentyhq/twenty/pull/20074"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Interface & visualization",
+  "behavior_categories": "CELU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": false,
+  "request_words": 778,
+  "reference_patch_files_nontest": 5,
+  "reference_patch_lines_nontest": 553,
+  "target_check_count": 10,
+  "regression_check_count": 2,
+  "log_parser": "jest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

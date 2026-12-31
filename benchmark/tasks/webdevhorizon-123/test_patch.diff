@@ -1,0 +1,574 @@
+diff --git a/apps/web/src/lib/upload-task-image.asset-security.test.ts b/apps/web/src/lib/upload-task-image.asset-security.test.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/lib/upload-task-image.asset-security.test.ts
+@@ -0,0 +1,305 @@
++// @vitest-environment node
++
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const boundaryMocks = vi.hoisted(() => ({
++  select: vi.fn(),
++  insert: vi.fn(),
++  update: vi.fn(),
++  transaction: vi.fn(),
++  execute: vi.fn(),
++  getPrivateObject: vi.fn(),
++  getSession: vi.fn(),
++  createImageUpload: vi.fn(),
++  finalizeImageUpload: vi.fn(),
++  uploadFetch: vi.fn(),
++  asset: {
++    id: "asset-matrix-1",
++    objectKey: "workspace/ws-1/assets/matrix.bin",
++    mimeType: "application/octet-stream",
++    filename: "matrix.bin",
++    workspaceId: "ws-1",
++    isPublic: false,
++  },
++  object: {
++    body: "asset-body",
++    contentType: "application/octet-stream" as string | undefined,
++    contentLength: 10,
++    etag: "etag-matrix-1",
++    lastModified: new Date("2026-01-01T00:00:00.000Z"),
++  },
++}));
++
++vi.mock("../../../api/src/database", async () => {
++  const actual = await vi.importActual<
++    typeof import("../../../api/src/database")
++  >("../../../api/src/database");
++  return {
++    default: {
++      select: (...args: unknown[]) => boundaryMocks.select(...args),
++      insert: (...args: unknown[]) => boundaryMocks.insert(...args),
++      update: (...args: unknown[]) => boundaryMocks.update(...args),
++      transaction: (...args: unknown[]) => boundaryMocks.transaction(...args),
++      execute: (...args: unknown[]) => boundaryMocks.execute(...args),
++    },
++    schema: actual.schema,
++  };
++});
++
++vi.mock("../../../api/src/auth", () => ({
++  auth: { api: { getSession: boundaryMocks.getSession } },
++}));
++
++vi.mock("../../../api/src/storage/s3", async (importOriginal) => {
++  const actual = await importOriginal<
++    typeof import("../../../api/src/storage/s3")
++  >();
++  return {
++    ...actual,
++    getPrivateObject: (...args: unknown[]) =>
++      boundaryMocks.getPrivateObject(...args),
++  };
++});
++
++vi.mock("../../../api/src/utils/workspace-access-middleware", () => {
++  const passThrough = () =>
++    async (_context: unknown, next: () => Promise<void>) => next();
++  return {
++    workspaceAccessMiddleware: passThrough,
++    workspaceAccess: new Proxy(
++      {},
++      {
++        get: () => passThrough,
++      },
++    ),
++  };
++});
++
++vi.mock("../../../api/src/utils/require-workspace-permission", () => ({
++  requireWorkspacePermission:
++    () => async (_context: unknown, next: () => Promise<void>) => next(),
++}));
++
++vi.mock("@/fetchers/task/create-image-upload", () => ({
++  default: boundaryMocks.createImageUpload,
++  finalizeImageUpload: boundaryMocks.finalizeImageUpload,
++}));
++
++vi.mock("@kaneo/email", () => ({
++  sendMagicLinkEmail: vi.fn(),
++  sendOtpEmail: vi.fn(),
++  sendWorkspaceInvitationEmail: vi.fn(),
++  sendNotificationEmail: vi.fn(),
++  sendPasswordResetEmail: vi.fn(),
++}));
++
++vi.mock("@kaneo/permissions", () => ({
++  ac: {},
++  DEFAULT_ROLE_NAMES: [],
++  defaultRolePayloads: {},
++  owner: {},
++  viewer: {},
++  member: {},
++  admin: {},
++  builtInRoles: {},
++}));
++
++describe("production asset security boundaries", () => {
++  beforeEach(async () => {
++    vi.clearAllMocks();
++
++    const { schema } = await import("../../../api/src/database");
++    boundaryMocks.getSession.mockResolvedValue({
++      session: {
++        id: "session-1",
++        token: "session-token",
++        userId: "asset-user",
++        expiresAt: new Date("2999-01-01T00:00:00.000Z"),
++        createdAt: new Date(),
++        updatedAt: new Date(),
++        ipAddress: null,
++        userAgent: null,
++      },
++      user: {
++        id: "asset-user",
++        email: "asset-user@example.com",
++        emailVerified: true,
++        name: "Asset User",
++        createdAt: new Date(),
++        updatedAt: new Date(),
++      },
++    });
++    boundaryMocks.getPrivateObject.mockImplementation(async () => ({
++      ...boundaryMocks.object,
++    }));
++
++    boundaryMocks.select.mockImplementation(() => {
++      let selectedTable: unknown;
++      const query: Record<string, unknown> = {};
++      query.from = (table: unknown) => {
++        selectedTable = table;
++        return query;
++      };
++      query.innerJoin = () => query;
++      query.where = () => query;
++      query.limit = () => query;
++      query.orderBy = () => query;
++      query.then = (
++        resolve: (value: unknown[]) => unknown,
++        reject: (reason: unknown) => unknown,
++      ) => {
++        const rows =
++          selectedTable === schema.assetTable
++            ? [{ ...boundaryMocks.asset }]
++            : [
++                {
++                  role: "admin",
++                  taskId: "task-svg-1",
++                  projectId: "project-1",
++                  workspaceId: "ws-1",
++                },
++              ];
++        return Promise.resolve(rows).then(resolve, reject);
++      };
++      return query;
++    });
++
++    boundaryMocks.insert.mockImplementation(() => ({
++      values: vi.fn((row: Record<string, unknown>) => ({
++        returning: vi.fn(async () => [{ ...row, id: "asset-created-1" }]),
++      })),
++    }));
++    boundaryMocks.update.mockImplementation(() => ({
++      set: vi.fn(() => ({
++        where: vi.fn(() => ({ returning: vi.fn(async () => [{}]) })),
++      })),
++    }));
++    boundaryMocks.transaction.mockImplementation(
++      async (callback: (transaction: unknown) => Promise<unknown>) =>
++        callback(boundaryMocks),
++    );
++    boundaryMocks.execute.mockResolvedValue(undefined);
++
++    boundaryMocks.createImageUpload.mockResolvedValue({
++      key: "workspace/ws-1/task/task-svg-1/malicious.svg",
++      uploadUrl: "https://storage.example/upload",
++      headers: { "Content-Type": "image/svg+xml" },
++    });
++    boundaryMocks.uploadFetch.mockResolvedValue({ ok: true });
++    boundaryMocks.finalizeImageUpload.mockResolvedValue({
++      id: "asset-svg-1",
++      url: "https://app.kaneo.test/api/asset/asset-svg-1",
++    });
++    vi.stubGlobal("fetch", boundaryMocks.uploadFetch);
++  });
++
++  afterEach(() => {
++    vi.unstubAllGlobals();
++    vi.restoreAllMocks();
++  });
++
++  it("test_C3_enforces_download_mime_matrix_and_rejects_svg_at_both_upload_boundaries_PRVerify", async () => {
++    const { createApp } = await import("../../../api/src/index");
++    const { uploadTaskImage } = await import("./upload-task-image");
++    const { app } = createApp();
++
++    const matrix = [
++      {
++        filename: "safe.png",
++        assetType: "application/octet-stream",
++        storedType: "image/png; charset=binary",
++        disposition: "inline",
++        responseType: "image/png",
++      },
++      {
++        filename: "mislabelled.png",
++        assetType: "image/png",
++        storedType: "text/html",
++        disposition: "attachment",
++        responseType: "application/octet-stream",
++      },
++      {
++        filename: "notes.txt",
++        assetType: "text/plain",
++        storedType: "text/plain",
++        disposition: "attachment",
++        responseType: "application/octet-stream",
++      },
++      {
++        filename: "fallback.jpg",
++        assetType: "image/jpeg",
++        storedType: undefined,
++        disposition: "inline",
++        responseType: "image/jpeg",
++      },
++    ];
++    const observedMatrix: Array<Record<string, string | null>> = [];
++
++    for (const entry of matrix) {
++      boundaryMocks.asset.filename = entry.filename;
++      boundaryMocks.asset.mimeType = entry.assetType;
++      boundaryMocks.object.contentType = entry.storedType;
++      const response = await app.request("/api/asset/asset-matrix-1");
++      observedMatrix.push({
++        disposition:
++          response.headers.get("Content-Disposition")?.split(";", 1)[0] ??
++          null,
++        responseType:
++          response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() ?? null,
++        nosniff: response.headers.get("X-Content-Type-Options"),
++      });
++    }
++
++    const svgFile = {
++      name: "malicious.svg",
++      type: "image/svg+xml",
++      size: 128,
++    } as File;
++    let clientRejected = false;
++    try {
++      await uploadTaskImage({
++        taskId: "task-svg-1",
++        surface: "description",
++        file: svgFile,
++      });
++    } catch {
++      clientRejected = true;
++    }
++
++    const serverResponse = await app.request(
++      "/api/task/image-upload/task-svg-1",
++      {
++        method: "PUT",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({
++          filename: "malicious.svg",
++          contentType: "image/svg+xml",
++          size: 128,
++          surface: "description",
++        }),
++      },
++    );
++
++    expect({
++      matrix: observedMatrix,
++      clientRejected,
++      clientBoundaryCalls: {
++        create: boundaryMocks.createImageUpload.mock.calls.length,
++        put: boundaryMocks.uploadFetch.mock.calls.length,
++        finalize: boundaryMocks.finalizeImageUpload.mock.calls.length,
++      },
++      serverStatus: serverResponse.status,
++      serverRejected: !serverResponse.ok,
++    }).toEqual({
++      matrix: matrix.map((entry) => ({
++        disposition: entry.disposition,
++        responseType: entry.responseType,
++        nosniff: "nosniff",
++      })),
++      clientRejected: true,
++      clientBoundaryCalls: { create: 0, put: 0, finalize: 0 },
++      serverStatus: 400,
++      serverRejected: true,
++    });
++  });
++});
+diff --git a/packages/email/dist/index.d.ts b/packages/email/dist/index.d.ts
+new file mode 100644
+index 0000000..067b8f1
+--- /dev/null
++++ b/packages/email/dist/index.d.ts
+@@ -0,0 +1,5 @@
++export declare function sendMagicLinkEmail(email: string, subject: string, props: unknown): Promise<unknown>;
++export declare function sendOtpEmail(email: string, subject: string, props: unknown): Promise<unknown>;
++export declare function sendWorkspaceInvitationEmail(email: string, subject: string, props: unknown): Promise<unknown>;
++export declare function sendNotificationEmail(email: string, subject: string, props: unknown): Promise<unknown>;
++export declare function sendPasswordResetEmail(email: string, subject: string, props: unknown): Promise<unknown>;
+diff --git a/packages/email/dist/index.js b/packages/email/dist/index.js
+new file mode 100644
+index 0000000..40a6d68
+--- /dev/null
++++ b/packages/email/dist/index.js
+@@ -0,0 +1,5 @@
++export async function sendMagicLinkEmail() {}
++export async function sendOtpEmail() {}
++export async function sendWorkspaceInvitationEmail() {}
++export async function sendNotificationEmail() {}
++export async function sendPasswordResetEmail() {}
+diff --git a/packages/permissions/dist/index.d.ts b/packages/permissions/dist/index.d.ts
+new file mode 100644
+index 0000000..1cb4b71
+--- /dev/null
++++ b/packages/permissions/dist/index.d.ts
+@@ -0,0 +1,8 @@
++export declare const ac: Record<string, unknown>;
++export declare const DEFAULT_ROLE_NAMES: readonly string[];
++export declare const defaultRolePayloads: Record<string, Record<string, string[]>>;
++export declare const owner: Record<string, unknown>;
++export declare const viewer: Record<string, unknown>;
++export declare const member: Record<string, unknown>;
++export declare const admin: Record<string, unknown>;
++export declare const builtInRoles: Record<string, unknown>;
+diff --git a/packages/permissions/dist/index.js b/packages/permissions/dist/index.js
+new file mode 100644
+index 0000000..2e7ffb8
+--- /dev/null
++++ b/packages/permissions/dist/index.js
+@@ -0,0 +1,8 @@
++export const ac = {};
++export const DEFAULT_ROLE_NAMES = [];
++export const defaultRolePayloads = {};
++export const owner = {};
++export const viewer = {};
++export const member = {};
++export const admin = {};
++export const builtInRoles = {};
+diff --git a/tests/api/utils/asset-serving-prverify.test.ts b/tests/api/utils/asset-serving-prverify.test.ts
+new file mode 100644
+index 0000000..51f4b6b
+--- /dev/null
++++ b/tests/api/utils/asset-serving-prverify.test.ts
+@@ -0,0 +1,208 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { branchPatterns } from "../../../apps/api/src/plugins/github/config";
++
++const databaseMocks = vi.hoisted(() => ({
++  select: vi.fn(),
++  insert: vi.fn(),
++  update: vi.fn(),
++  transaction: vi.fn(),
++  execute: vi.fn(),
++  getPrivateObject: vi.fn(),
++  getSession: vi.fn(),
++}));
++
++function queryResult(rows: unknown[]) {
++  const query: Record<string, unknown> = {};
++  const returnQuery = () => query;
++
++  query.from = vi.fn(returnQuery);
++  query.where = vi.fn(returnQuery);
++  query.limit = vi.fn(returnQuery);
++  query.innerJoin = vi.fn(returnQuery);
++  query.orderBy = vi.fn(returnQuery);
++  query.then = (
++    resolve: (value: unknown[]) => unknown,
++    reject: (reason: unknown) => unknown,
++  ) => Promise.resolve(rows).then(resolve, reject);
++
++  return query;
++}
++
++vi.mock("../../../apps/api/src/database", async () => {
++  // Pull the real schema object so route modules receive real table
++  // definitions (e.g. `schema.assetTable`) while `db` itself is mocked.
++  const actual = await vi.importActual<typeof import("../../../apps/api/src/database")>(
++    "../../../apps/api/src/database",
++  );
++  return {
++    default: {
++      select: (...args: unknown[]) => databaseMocks.select(...args),
++      insert: (...args: unknown[]) => databaseMocks.insert(...args),
++      update: (...args: unknown[]) => databaseMocks.update(...args),
++      transaction: (...args: unknown[]) => databaseMocks.transaction(...args),
++      execute: (...args: unknown[]) => databaseMocks.execute(...args),
++    },
++    schema: actual.schema,
++  };
++});
++
++vi.mock("../../../apps/api/src/auth", () => ({
++  auth: {
++    api: {
++      getSession: databaseMocks.getSession,
++    },
++  },
++}));
++
++vi.mock("../../../apps/api/src/storage/s3", async (importOriginal) => {
++  // Keep the real isImageContentType / allowedImageMimeTypes (they encode the
++  // upload-side of the fix) while stubbing the storage boundary getPrivateObject.
++  const actual = await importOriginal<typeof import("../../../apps/api/src/storage/s3")>();
++  return {
++    ...actual,
++    getPrivateObject: databaseMocks.getPrivateObject,
++  };
++});
++
++vi.mock("@kaneo/email", () => ({
++  sendMagicLinkEmail: vi.fn(),
++  sendOtpEmail: vi.fn(),
++  sendWorkspaceInvitationEmail: vi.fn(),
++  sendNotificationEmail: vi.fn(),
++  sendPasswordResetEmail: vi.fn(),
++}));
++
++vi.mock("@kaneo/permissions", () => ({
++  ac: {},
++  DEFAULT_ROLE_NAMES: [],
++  defaultRolePayloads: {},
++  owner: {},
++  viewer: {},
++  member: {},
++  admin: {},
++  builtInRoles: {},
++}));
++
++describe("asset serving security", () => {
++  beforeEach(async () => {
++    vi.clearAllMocks();
++
++    const { schema } = await import("../../../apps/api/src/database");
++
++    // A logged-in user so resolveAssetBearerOrCookie yields a userId and the
++    // route proceeds past the auth gate into the response builder.
++    databaseMocks.getSession.mockResolvedValue({
++      session: {
++        id: "session-1",
++        token: "session-token",
++        userId: "asset-user",
++        expiresAt: new Date("2999-01-01T00:00:00.000Z"),
++        createdAt: new Date(),
++        updatedAt: new Date(),
++        ipAddress: null,
++        userAgent: null,
++      },
++      user: {
++        id: "asset-user",
++        email: "asset-user@example.com",
++        emailVerified: true,
++        name: "Asset User",
++        createdAt: new Date(),
++        updatedAt: new Date(),
++      },
++    });
++
++    databaseMocks.getPrivateObject.mockResolvedValue({
++      body: "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
++      contentType: "image/svg+xml",
++      contentLength: 80,
++      etag: "etag-svg-1",
++      lastModified: new Date("2026-01-01T00:00:00.000Z"),
++    });
++
++    // db.select(...).from(table).innerJoin(...).where(...).limit(1)
++    // Distinguish by the table object identity (real schema from the mocked
++    // database module). Asset rows come from the asset query; the admin role
++    // satisfies validateWorkspaceAccess.
++    databaseMocks.select.mockImplementation(() => {
++      const q: Record<string, unknown> = {};
++      q.from = (table: unknown) => {
++        const qq: Record<string, unknown> = {};
++        qq.innerJoin = () => qq;
++        qq.where = () => qq;
++        qq.limit = () => qq;
++        qq.then = (resolve: (value: unknown[]) => unknown) => {
++          if (table === schema.assetTable) {
++            return Promise.resolve([
++              {
++                id: "asset-svg-1",
++                objectKey: "workspace/ws-1/.../malicious.svg",
++                mimeType: "image/svg+xml",
++                filename: "malicious.svg",
++                workspaceId: "ws-1",
++                isPublic: false,
++              },
++            ]).then(resolve);
++          }
++          // userTable role lookup inside validateWorkspaceAccess
++          return Promise.resolve([{ role: "admin" }]).then(resolve);
++        };
++        return qq;
++      };
++      return q;
++    });
++
++    databaseMocks.insert.mockImplementation(() => ({
++      values: vi.fn((row: Record<string, unknown>) => ({
++        returning: vi.fn(async () => [{ ...row, id: "gen-" + Math.random() }]),
++      })),
++    }));
++
++    databaseMocks.update.mockImplementation(() => ({
++      set: vi.fn(() => ({
++        where: vi.fn(() => ({
++          returning: vi.fn(async () => [{}]),
++        })),
++      })),
++    }));
++
++    databaseMocks.transaction.mockImplementation(
++      async (cb: (tx: unknown) => Promise<unknown>) => cb(databaseMocks),
++    );
++
++    databaseMocks.execute.mockResolvedValue(undefined);
++  });
++
++  afterEach(() => {
++    vi.restoreAllMocks();
++  });
++
++  it("test_C1_serves_svg_asset_as_download_not_active_content_PRVerify", async () => {
++    const { createApp } = await import("../../../apps/api/src/index");
++    const { app } = createApp();
++
++    const response = await app.request("/api/asset/asset-svg-1");
++
++    expect(response.status).toBe(200);
++    const disposition = response.headers.get("Content-Disposition") ?? "";
++    expect(disposition.toLowerCase().startsWith("attachment")).toBe(true);
++    expect(response.headers.get("Content-Type")).toBe("application/octet-stream");
++    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
++  });
++
++  it("test_C2_rejects_svg_as_uploadable_image_content_type_PRVerify", async () => {
++    const { isImageContentType } = await import(
++      "../../../apps/api/src/storage/s3"
++    );
++
++    expect(isImageContentType("image/svg+xml")).toBe(false);
++    expect(isImageContentType("image/png")).toBe(true);
++  });
++});
++
++describe("github config publication precedent", () => {
++  it("exposes the supported branch patterns_PRVerify", () => {
++    expect(branchPatterns).toContain("{slug}-{number}");
++    expect(branchPatterns).toContain("fix/{number}-{title}");
++  });
++});

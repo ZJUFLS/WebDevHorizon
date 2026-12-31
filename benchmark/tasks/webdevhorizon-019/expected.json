@@ -1,0 +1,30 @@
+{
+  "fail_to_pass": [
+    "test_C1_editor_shows_overlapping_fields_warning_PRVerify",
+    "test_C2_dashed_warning_highlight_follows_moved_field_PRVerify",
+    "test_C3_distribute_dialog_warns_without_blocking_send_PRVerify",
+    "test_C4_significance_uses_forty_percent_of_smaller_field_PRVerify",
+    "test_C5_warning_lists_each_affected_document_page_PRVerify",
+    "test_C6_review_button_cycles_through_overlapping_fields_PRVerify",
+    "test_C7_resolving_overlap_clears_warning_highlight_and_dialog_PRVerify",
+    "test_C8_api_overlapping_fields_tracks_mutations_and_permissions_PRVerify",
+    "test_C9_distribute_api_and_concurrent_send_audit_snapshot_PRVerify",
+    "test_C10_audit_log_and_activity_views_reflect_sent_overlap_state_PRVerify",
+    "test_C11_distribute_dialog_syncs_unsaved_and_external_changes_PRVerify",
+    "test_C12_dialog_warns_about_overlap_created_while_open_PRVerify",
+    "test_C13_dialog_clears_when_overlap_resolved_while_open_PRVerify",
+    "test_C14_sending_from_open_dialog_records_live_overlap_PRVerify"
+  ],
+  "instance_id": "t-a77e45c8c4e345fe9888",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "[ADMIN]: error handling for invalid organisation_PRVerify",
+    "send document via email_PRVerify",
+    "send document shows validation when signers lack signature fields_PRVerify",
+    "duplicate document_PRVerify",
+    "download PDF dialog shows envelope items_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/envelope-editor-v2/envelope-overlapping-fields.spec.ts"
+  ]
+}

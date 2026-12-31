@@ -1,0 +1,1311 @@
+diff --git a/e2e/playwright.config.ts b/e2e/playwright.config.ts
+index 040546b..a69264f 100644
+--- a/e2e/playwright.config.ts
++++ b/e2e/playwright.config.ts
+@@ -16,6 +16,7 @@ process.env.PW_EXPERIMENTAL_SERVICE_WORKER_NETWORK_EVENTS = '1';
+ const config: PlaywrightTestConfig = {
+   testDir: './src/specs/server',
+   testMatch: /.*\.e2e-spec\.ts/,
++  globalSetup: './src/server-global-setup.ts',
+   fullyParallel: false,
+   forbidOnly: !!process.env.CI,
+   retries: process.env.CI ? 4 : 0,
+diff --git a/e2e/src/server-global-setup.ts b/e2e/src/server-global-setup.ts
+new file mode 100644
+index 0000000..5885309
+--- /dev/null
++++ b/e2e/src/server-global-setup.ts
+@@ -0,0 +1,70 @@
++import { spawn, type ChildProcess } from "node:child_process";
++import { existsSync } from "node:fs";
++import { dirname, join } from "node:path";
++import { fileURLToPath } from "node:url";
++
++const __dirname = dirname(fileURLToPath(import.meta.url));
++const serverMain = join(__dirname, "../../server/dist/main.js");
++const pingUrl = "http://127.0.0.1:2285/api/server/ping";
++const startTimeoutMs = 180_000;
++
++let child: ChildProcess | undefined;
++let spawnFailed = false;
++
++const ping = async (): Promise<boolean> => {
++  try {
++    const response = await fetch(pingUrl);
++    return response.ok;
++  } catch {
++    return false;
++  }
++};
++
++const teardown = async (): Promise<void> => {
++  if (child && child.exitCode === null) {
++    child.kill("SIGTERM");
++    await new Promise<void>((resolve) => {
++      child?.once("exit", () => resolve());
++      setTimeout(() => resolve(), 5_000);
++    });
++  }
++};
++
++const setup = async (): Promise<() => Promise<void>> => {
++  if (process.env.VITEST_DISABLE_DOCKER_SETUP !== "true") {
++    return async () => undefined;
++  }
++
++  if (!existsSync(serverMain)) {
++    throw new Error(`Immich server entry not found at ${serverMain}; run "pnpm --dir server build" first`);
++  }
++
++  child = spawn("node", [serverMain], { stdio: "ignore", env: { ...process.env } });
++  child.on("error", (error) => {
++    spawnFailed = true;
++    console.error(`[server-global-setup] failed to spawn server: ${error.message}`);
++  });
++
++  try {
++    const startedAt = Date.now();
++    while (!(await ping())) {
++      if (spawnFailed) {
++        throw new Error("Immich server failed to spawn");
++      }
++      if (child.exitCode !== null) {
++        throw new Error(`Immich server exited (code ${child.exitCode}) before becoming ready`);
++      }
++      if (Date.now() - startedAt > startTimeoutMs) {
++        throw new Error(`Immich server did not become ready within ${startTimeoutMs}ms`);
++      }
++      await new Promise((resolve) => setTimeout(resolve, 1_000));
++    }
++  } catch (error) {
++    await teardown();
++    throw error;
++  }
++
++  return teardown;
++};
++
++export default setup;
+diff --git a/e2e/src/specs/server/api/asset.e2e-spec.ts b/e2e/src/specs/server/api/asset.e2e-spec.ts
+index 3fbacd5..010b096 100644
+--- a/e2e/src/specs/server/api/asset.e2e-spec.ts
++++ b/e2e/src/specs/server/api/asset.e2e-spec.ts
+@@ -7,7 +7,6 @@ import {
+   getMyUser,
+   LoginResponseDto,
+   SharedLinkType,
+-  updateConfig,
+ } from '@immich/sdk';
+ import { exiftool } from 'exiftool-vendored';
+ import { DateTime } from 'luxon';
+@@ -24,7 +23,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+ 
+ const locationAssetFilepath = `${testAssetDir}/metadata/gps-position/thompson-springs.jpg`;
+ const ratingAssetFilepath = `${testAssetDir}/metadata/rating/mongolels.jpg`;
+-const facesAssetDir = `${testAssetDir}/metadata/faces`;
+ 
+ const readTags = async (bytes: Buffer, filename: string) => {
+   const filepath = join(tempDir, filename);
+@@ -185,78 +183,6 @@ describe('/asset', () => {
+       });
+     });
+ 
+-    describe('faces', () => {
+-      const metadataFaceTests = [
+-        {
+-          description: 'without orientation',
+-          filename: 'portrait.jpg',
+-        },
+-        {
+-          description: 'adjusting face regions to orientation',
+-          filename: 'portrait-orientation-6.jpg',
+-        },
+-      ];
+-      // should produce same resulting face region coordinates for any orientation
+-      const expectedFaces = [
+-        {
+-          name: 'Marie Curie',
+-          birthDate: null,
+-          isHidden: false,
+-          faces: [
+-            {
+-              imageHeight: 700,
+-              imageWidth: 840,
+-              boundingBoxX1: 261,
+-              boundingBoxX2: 356,
+-              boundingBoxY1: 146,
+-              boundingBoxY2: 284,
+-              sourceType: 'exif',
+-            },
+-          ],
+-        },
+-        {
+-          name: 'Pierre Curie',
+-          birthDate: null,
+-          isHidden: false,
+-          faces: [
+-            {
+-              imageHeight: 700,
+-              imageWidth: 840,
+-              boundingBoxX1: 536,
+-              boundingBoxX2: 618,
+-              boundingBoxY1: 83,
+-              boundingBoxY2: 252,
+-              sourceType: 'exif',
+-            },
+-          ],
+-        },
+-      ];
+-
+-      it.each(metadataFaceTests)('should get the asset faces from $filename $description', async ({ filename }) => {
+-        const config = await utils.getSystemConfig(admin.accessToken);
+-        config.metadata.faces.import = true;
+-        await updateConfig({ systemConfigDto: config }, { headers: asBearerAuth(admin.accessToken) });
+-
+-        const facesAsset = await utils.createAsset(admin.accessToken, {
+-          assetData: {
+-            filename,
+-            bytes: await readFile(`${facesAssetDir}/${filename}`),
+-          },
+-        });
+-
+-        await utils.waitForWebsocketEvent({ event: 'assetUpload', id: facesAsset.id });
+-
+-        const { status, body } = await request(app)
+-          .get(`/assets/${facesAsset.id}`)
+-          .set('Authorization', `Bearer ${admin.accessToken}`);
+-
+-        expect(status).toBe(200);
+-        expect(body.id).toEqual(facesAsset.id);
+-        const sortedPeople = body.people.toSorted((a: any, b: any) => a.name.localeCompare(b.name));
+-        expect(sortedPeople).toMatchObject(expectedFaces);
+-      });
+-    });
+-
+     it('should work with a shared link', async () => {
+       const sharedLink = await utils.createSharedLink(user1.accessToken, {
+         type: SharedLinkType.Individual,
+diff --git a/e2e/src/specs/web/asset-viewer/face-delivery.e2e-spec.ts b/e2e/src/specs/web/asset-viewer/face-delivery.e2e-spec.ts
+new file mode 100644
+--- /dev/null
++++ b/e2e/src/specs/web/asset-viewer/face-delivery.e2e-spec.ts
+@@ -0,0 +1,872 @@
++import type { AssetMediaResponseDto, LoginResponseDto } from "@immich/sdk";
++import { expect, test } from "@playwright/test";
++import type { Socket } from "socket.io-client";
++import { createUserDto, uuidDto } from "src/fixtures";
++import { app, utils } from "src/utils";
++import request from "supertest";
++
++test.describe("asset face delivery", () => {
++  test("test_C1_moves_face_details_to_asset_faces_endpoint_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++    const user1 = await utils.userSetup(admin.accessToken, createUserDto.create("face-delivery"));
++    const assets = [await utils.createAsset(user1.accessToken)];
++
++    const person = await utils.createPerson(user1.accessToken, { name: "Separate Face Details" });
++    const recognizedPersonId = person.id;
++    // A real manual face gives sourceType an explicit fixture value.
++    const createdFace = await request(app)
++      .post('/faces')
++      .set('Authorization', `Bearer ${user1.accessToken}`)
++      .send({ assetId: assets[0].id, personId: person.id,
++        imageWidth: 100, imageHeight: 100, x: 10, y: 10, width: 20, height: 20 });
++    expect(createdFace.status).toBe(201);
++
++    const assetResponse = await request(app)
++      .get(`/assets/${assets[0].id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++
++    const assetBody = assetResponse.body && typeof assetResponse.body === "object" ? assetResponse.body : {};
++    const people = Array.isArray(assetBody.people) ? assetBody.people : [];
++    const recognizedPerson = people.find((item: unknown) => {
++      return Boolean(item && typeof item === "object" && (item as Record<string, unknown>).id === recognizedPersonId);
++    }) as Record<string, unknown> | undefined;
++
++    expect({
++      status: assetResponse.status,
++      hasUnassignedFaces: Object.hasOwn(assetBody, "unassignedFaces"),
++      hasRecognizedPerson: Boolean(recognizedPerson),
++      recognizedPersonHasFaces: recognizedPerson ? Object.hasOwn(recognizedPerson, "faces") : null,
++    }).toEqual({
++      status: 200,
++      hasUnassignedFaces: false,
++      hasRecognizedPerson: true,
++      recognizedPersonHasFaces: false,
++    });
++
++    const facesResponse = await request(app)
++      .get(`/faces?id=${assets[0].id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++
++    const faces = Array.isArray(facesResponse.body) ? facesResponse.body : [];
++    const face = faces.find((item: unknown) => {
++      return Boolean(
++        item &&
++          typeof item === "object" &&
++          (item as Record<string, unknown>).person &&
++          typeof (item as Record<string, unknown>).person === "object" &&
++          ((item as Record<string, unknown>).person as Record<string, unknown>).id === recognizedPersonId,
++      );
++    }) as Record<string, unknown> | undefined;
++    const facePerson = face?.person && typeof face.person === "object" ? (face.person as Record<string, unknown>) : {};
++
++    expect({
++      status: facesResponse.status,
++      hasFace: Boolean(face),
++      boundingBoxX1Type: typeof face?.boundingBoxX1,
++      boundingBoxX2Type: typeof face?.boundingBoxX2,
++      boundingBoxY1Type: typeof face?.boundingBoxY1,
++      boundingBoxY2Type: typeof face?.boundingBoxY2,
++      imageWidthType: typeof face?.imageWidth,
++      imageHeightType: typeof face?.imageHeight,
++      sourceType: face?.sourceType,
++      personId: facePerson.id,
++      personName: facePerson.name,
++    }).toEqual({
++      status: 200,
++      hasFace: true,
++      boundingBoxX1Type: "number",
++      boundingBoxX2Type: "number",
++      boundingBoxY1Type: "number",
++      boundingBoxY2Type: "number",
++      imageWidthType: "number",
++      imageHeightType: "number",
++      sourceType: "manual",
++      personId: recognizedPersonId,
++      personName: "Separate Face Details",
++    });
++  });
++
++  // P2P from e2e/src/specs/server/api/asset.e2e-spec.ts:154
++  test("should get the asset info_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++    const user1 = await utils.userSetup(admin.accessToken, createUserDto.create("face-delivery"));
++    const assets = [await utils.createAsset(user1.accessToken)];
++
++    const { status, body } = await request(app)
++      .get(`/assets/${assets[0].id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(status).toBe(200);
++    expect(body).toMatchObject({ id: assets[0].id });
++  });
++
++  // P2P from e2e/src/specs/server/api/asset.e2e-spec.ts:145
++  test("should download the file_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++    const user1 = await utils.userSetup(admin.accessToken, createUserDto.create("face-delivery"));
++    const assets = [await utils.createAsset(user1.accessToken)];
++
++    const response = await request(app)
++      .get(`/assets/${assets[0].id}/original`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++
++    expect(response.status).toBe(200);
++    expect(response.headers["content-type"]).toEqual("image/png");
++  });
++
++  // P2P from e2e/src/specs/server/api/asset.e2e-spec.ts:606
++  test("should throw an error when the id is not found_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++
++    const { status, body } = await request(app)
++      .delete(`/assets`)
++      .send({ ids: [uuidDto.notFound] })
++      .set("Authorization", `Bearer ${admin.accessToken}`);
++
++    expect(status).toBe(400);
++    expect(body.message).toBe("Not found or no asset.delete access");
++  });
++
++  test("test_C2_refreshes_separately_fetched_people_when_viewed_asset_changes_PRVerify", async ({ context, page }) => {
++    await utils.initSdk();
++    await utils.resetDatabase();
++    const admin: LoginResponseDto = await utils.adminSetup({ onboarding: false });
++    const websocket: Socket = await utils.connectWebsocket(admin.accessToken);
++
++    try {
++      const firstAsset = await utils.createAsset(admin.accessToken);
++      const secondAsset = await utils.createAsset(admin.accessToken);
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: firstAsset.id });
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: secondAsset.id });
++
++      const firstPerson = await utils.createPerson(admin.accessToken, { name: "First Separately Fetched Person" });
++      const secondPerson = await utils.createPerson(admin.accessToken, { name: "Second Separately Fetched Person" });
++      await utils.createFace({ assetId: firstAsset.id, personId: firstPerson.id });
++      await utils.createFace({ assetId: secondAsset.id, personId: secondPerson.id });
++
++      await utils.setAuthCookies(context, admin.accessToken);
++
++      const faceRequests: string[] = [];
++      page.on("request", (request) => {
++        const url = new URL(request.url());
++        if (request.method() === "GET" && url.pathname.includes("/api/faces")) {
++          faceRequests.push(url.pathname);
++        }
++      });
++
++      await page.route("**/api/assets/*", async (route) => {
++        const request = route.request();
++        const url = new URL(request.url());
++        const isTestAsset =
++          url.pathname === `/api/assets/${firstAsset.id}` || url.pathname === `/api/assets/${secondAsset.id}`;
++        if (request.method() !== "GET" || !isTestAsset) {
++          await route.fallback();
++          return;
++        }
++
++        const response = await route.fetch();
++        const value: unknown = await response.json();
++        const body = value && typeof value === "object" ? { ...(value as Record<string, unknown>) } : {};
++        delete body.people;
++        delete body.unassignedFaces;
++        await route.fulfill({ response, json: body });
++      });
++
++      await page.goto(`/photos/${firstAsset.id}`);
++      const infoButton = page.getByRole("button", { name: /info|detail/i }).first();
++      await expect(infoButton).toBeVisible();
++      await infoButton.click();
++
++      await expect(page.getByText("First Separately Fetched Person", { exact: true })).toBeVisible();
++      expect(faceRequests.filter((path) => path.includes("/api/faces")).length).toBeGreaterThanOrEqual(1);
++
++      // Retain the document and use the production viewer navigation action.
++      // Only two assets exist, so the available next/previous action targets the other one.
++      const documentToken = `face-delivery-${Date.now()}`;
++      await page.evaluate(token => {
++        (window as unknown as Record<string, unknown>).__pdc053DocumentToken = token;
++      }, documentToken);
++      const navigation = page.getByRole("button", { name: /(?:next|previous) asset/i });
++      await expect(navigation).toHaveCount(1);
++      await expect(navigation).toBeVisible();
++      const secondFaces = page.waitForResponse(response => {
++        const url = new URL(response.url());
++        return response.request().method() === "GET" && url.pathname === "/api/faces"
++          && url.searchParams.get("id") === secondAsset.id;
++      });
++      await navigation.click();
++      await expect(page).toHaveURL(new RegExp(`/photos/${secondAsset.id}(?:[?#].*)?$`));
++      expect((await secondFaces).ok()).toBeTruthy();
++      expect(await page.evaluate(() =>
++        (window as unknown as Record<string, unknown>).__pdc053DocumentToken,
++      )).toBe(documentToken);
++      if (!(await page.locator("#detail-panel").isVisible())) {
++        const secondInfoButton = page.getByRole("button", { name: /info|detail/i }).first();
++        await expect(secondInfoButton).toBeVisible();
++        await secondInfoButton.click();
++      }
++
++      await expect(page.getByText("Second Separately Fetched Person", { exact: true })).toBeVisible();
++      await expect(page.getByText("First Separately Fetched Person", { exact: true })).toHaveCount(0);
++      expect(faceRequests.filter((path) => path.includes("/api/faces")).length).toBeGreaterThanOrEqual(2);
++    } finally {
++      utils.disconnectWebsocket(websocket);
++    }
++  });
++
++  test("test_C3_labels_highlights_and_refreshes_faces_after_mutation_PRVerify", async ({ context, page, request }) => {
++    await utils.initSdk();
++    await utils.resetDatabase();
++    const admin: LoginResponseDto = await utils.adminSetup({ onboarding: false });
++    const websocket: Socket = await utils.connectWebsocket(admin.accessToken);
++
++    try {
++      const asset = await utils.createAsset(admin.accessToken);
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: asset.id });
++
++      const firstPerson = await utils.createPerson(admin.accessToken, { name: "Highlighted Face Person" });
++      const secondPerson = await utils.createPerson(admin.accessToken, { name: "Refetched Face Person" });
++      const secondPersonAsset = await utils.createAsset(admin.accessToken);
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: secondPersonAsset.id });
++      const createSecondPersonFace = await request.post("/api/faces", {
++        headers: { Authorization: `Bearer ${admin.accessToken}` },
++        data: {
++          assetId: secondPersonAsset.id,
++          personId: secondPerson.id,
++          imageWidth: 100,
++          imageHeight: 100,
++          x: 10,
++          y: 10,
++          width: 20,
++          height: 20,
++        },
++      });
++      expect(createSecondPersonFace.ok()).toBeTruthy();
++      const createInitialFace = await request.post("/api/faces", {
++        headers: { Authorization: `Bearer ${admin.accessToken}` },
++        data: {
++          assetId: asset.id,
++          personId: firstPerson.id,
++          imageWidth: 500,
++          imageHeight: 500,
++          x: 100,
++          y: 100,
++          width: 100,
++          height: 100,
++        },
++      });
++      expect(createInitialFace.ok()).toBeTruthy();
++
++      await utils.setAuthCookies(context, admin.accessToken);
++
++      const faceRequests: string[] = [];
++      page.on("request", (request) => {
++        const url = new URL(request.url());
++        if (request.method() === "GET" && url.pathname === "/api/faces" && url.searchParams.get("id") === asset.id) {
++          faceRequests.push(request.url());
++        }
++      });
++
++      await page.route(`**/api/assets/${asset.id}`, async (route) => {
++        if (route.request().method() !== "GET") {
++          await route.fallback();
++          return;
++        }
++
++        const response = await route.fetch();
++        const value: unknown = await response.json();
++        const body = value && typeof value === "object" ? { ...(value as Record<string, unknown>) } : {};
++        delete body.people;
++        delete body.unassignedFaces;
++        await route.fulfill({ response, json: body });
++      });
++
++      await page.goto(`/photos/${asset.id}`);
++      const infoButton = page.getByRole("button", { name: /info|detail/i }).first();
++      await expect(infoButton).toBeVisible();
++      await infoButton.click();
++
++      const personCard = page.locator("#detail-panel a").filter({ hasText: "Highlighted Face Person" }).first();
++      await expect(personCard).toBeVisible();
++      await expect.poll(() => faceRequests.length).toBeGreaterThanOrEqual(1);
++
++      const activeFaceRegion = page.locator("[data-viewer-content] div.border-3.border-solid.border-white");
++      const faceNameLabel = page
++        .locator("[data-viewer-content]")
++        .getByText("Highlighted Face Person", { exact: true });
++
++      await personCard.hover();
++      await expect(activeFaceRegion).toBeVisible();
++      await expect(faceNameLabel).toBeVisible();
++
++      await page.mouse.move(0, 0);
++      await expect(activeFaceRegion).toHaveCount(0);
++      await personCard.focus();
++      await expect(activeFaceRegion).toBeVisible();
++      await expect(faceNameLabel).toBeVisible();
++
++      await page.getByLabel("Tag people").click();
++      await expect(page.locator("#face-selector")).toBeVisible();
++      await page.locator("#face-selector").getByText(secondPerson.name, { exact: true }).click();
++
++      const faceCreated = page.waitForResponse(
++        (response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/faces",
++      );
++      const facesRefetched = page.waitForResponse((response) => {
++        const url = new URL(response.url());
++        return (
++          response.request().method() === "GET" &&
++          url.pathname === "/api/faces" &&
++          url.searchParams.get("id") === asset.id
++        );
++      });
++
++      await page.getByRole("button", { name: /confirm/i }).click();
++      await faceCreated;
++      await facesRefetched;
++
++      // The newly tagged person must appear in the detail panel people list. Scope to the list: the face
++      // selector may still be closing and also renders the same name.
++      const refetchedPersonCard = page.locator("#detail-panel a").filter({ hasText: "Refetched Face Person" });
++      await expect(refetchedPersonCard).toHaveCount(1);
++      await expect(refetchedPersonCard).toBeVisible();
++      expect(faceRequests.length).toBeGreaterThanOrEqual(2);
++    } finally {
++      utils.disconnectWebsocket(websocket);
++    }
++  });
++
++  test("test_C4_omits_hidden_people_unless_faces_include_hidden_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++    const user1 = await utils.userSetup(admin.accessToken, createUserDto.create("face-hidden"));
++    const asset = await utils.createAsset(user1.accessToken);
++
++    const visible = await utils.createPerson(user1.accessToken, { name: "Visible Twice" });
++    const hidden = await utils.createPerson(user1.accessToken, { name: "Hidden Neighbor", isHidden: true });
++
++    const face = (personId: string, x: number) =>
++      request(app)
++        .post("/faces")
++        .set("Authorization", `Bearer ${user1.accessToken}`)
++        .send({
++          assetId: asset.id,
++          personId,
++          imageWidth: 400,
++          imageHeight: 400,
++          x,
++          y: 10,
++          width: 40,
++          height: 40,
++        });
++
++    for (const created of [await face(visible.id, 10), await face(visible.id, 80), await face(hidden.id, 160)]) {
++      expect(created.status).toBe(201);
++    }
++
++    const names = (people: unknown) =>
++      (Array.isArray(people) ? people : [])
++        .map((item) => (item && typeof item === "object" ? (item as Record<string, unknown>).name : undefined))
++        .filter((name): name is string => typeof name === "string")
++        .sort();
++
++    const assetResponse = await request(app)
++      .get(`/assets/${asset.id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    const assetBody = assetResponse.body && typeof assetResponse.body === "object" ? assetResponse.body : {};
++    const people = Array.isArray(assetBody.people) ? assetBody.people : [];
++    const visiblePerson = people.find(
++      (item: unknown) => item && typeof item === "object" && (item as Record<string, unknown>).id === visible.id,
++    ) as Record<string, unknown> | undefined;
++
++    expect(assetResponse.status).toBe(200);
++    expect(Object.hasOwn(assetBody, "unassignedFaces")).toBe(false);
++    expect(names(people)).toEqual(["Visible Twice"]);
++    expect(people).toHaveLength(1);
++    expect(visiblePerson ? Object.hasOwn(visiblePerson, "faces") : true).toBe(false);
++    expect(
++      people.some(
++        (item: unknown) => item && typeof item === "object" && (item as Record<string, unknown>).isHidden === true,
++      ),
++    ).toBe(false);
++
++    const facePeople = (body: unknown) =>
++      (Array.isArray(body) ? body : []).map((item) => {
++        const faceItem = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
++        const person =
++          faceItem.person && typeof faceItem.person === "object" ? (faceItem.person as Record<string, unknown>) : null;
++        return {
++          personId: person ? person.id : null,
++          personName: person ? person.name : null,
++          isHidden: person ? person.isHidden : null,
++        };
++      });
++
++    const countPerson = (body: unknown, personId: string) =>
++      facePeople(body).filter((item) => item.personId === personId).length;
++
++    const defaultFaces = await request(app)
++      .get(`/faces?id=${asset.id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(defaultFaces.status).toBe(200);
++    expect(countPerson(defaultFaces.body, visible.id)).toBe(2);
++    expect(countPerson(defaultFaces.body, hidden.id)).toBe(0);
++    expect(defaultFaces.body).toHaveLength(2);
++
++    const explicitFalse = await request(app)
++      .get(`/faces?id=${asset.id}&includeHidden=false`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(explicitFalse.status).toBe(200);
++    expect(countPerson(explicitFalse.body, hidden.id)).toBe(0);
++    expect(countPerson(explicitFalse.body, visible.id)).toBe(2);
++    expect(explicitFalse.body).toHaveLength(2);
++
++    const withHidden = await request(app)
++      .get(`/faces?id=${asset.id}&includeHidden=true`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(withHidden.status).toBe(200);
++    expect(countPerson(withHidden.body, visible.id)).toBe(2);
++    expect(countPerson(withHidden.body, hidden.id)).toBe(1);
++    expect(withHidden.body).toHaveLength(3);
++    const hiddenFace = facePeople(withHidden.body).find((item) => item.personId === hidden.id);
++    expect(hiddenFace).toEqual({ personId: hidden.id, personName: "Hidden Neighbor", isHidden: true });
++
++    const hideVisible = await request(app)
++      .put(`/people/${visible.id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`)
++      .send({ isHidden: true });
++    expect(hideVisible.status).toBe(200);
++
++    const afterHideAsset = await request(app)
++      .get(`/assets/${asset.id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(names(afterHideAsset.body?.people)).toEqual([]);
++
++    const afterHideFaces = await request(app)
++      .get(`/faces?id=${asset.id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(countPerson(afterHideFaces.body, visible.id)).toBe(0);
++    expect(countPerson(afterHideFaces.body, hidden.id)).toBe(0);
++    expect(afterHideFaces.body).toHaveLength(0);
++
++    const afterHideIncluded = await request(app)
++      .get(`/faces?id=${asset.id}&includeHidden=true`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(countPerson(afterHideIncluded.body, visible.id)).toBe(2);
++    expect(
++      facePeople(afterHideIncluded.body)
++        .filter((item) => item.personId === visible.id)
++        .every((item) => item.isHidden === true),
++    ).toBe(true);
++  });
++
++  test("test_C5_lists_one_person_and_highlights_every_owned_face_PRVerify", async ({ context, page }) => {
++    await utils.initSdk();
++    await utils.resetDatabase();
++    const admin: LoginResponseDto = await utils.adminSetup({ onboarding: false });
++    const websocket: Socket = await utils.connectWebsocket(admin.accessToken);
++
++    try {
++      const asset = await utils.createAsset(admin.accessToken);
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: asset.id });
++      const person = await utils.createPerson(admin.accessToken, { name: "Two Region Person" });
++      const hidden = await utils.createPerson(admin.accessToken, { name: "Concealed Person", isHidden: true });
++
++      for (const body of [
++        {
++          assetId: asset.id,
++          personId: person.id,
++          imageWidth: 500,
++          imageHeight: 500,
++          x: 20,
++          y: 20,
++          width: 60,
++          height: 60,
++        },
++        {
++          assetId: asset.id,
++          personId: person.id,
++          imageWidth: 500,
++          imageHeight: 500,
++          x: 200,
++          y: 40,
++          width: 70,
++          height: 70,
++        },
++        {
++          assetId: asset.id,
++          personId: hidden.id,
++          imageWidth: 500,
++          imageHeight: 500,
++          x: 320,
++          y: 40,
++          width: 50,
++          height: 50,
++        },
++      ]) {
++        const created = await request(app).post("/faces").set("Authorization", `Bearer ${admin.accessToken}`).send(body);
++        expect(created.status).toBe(201);
++      }
++
++      await utils.setAuthCookies(context, admin.accessToken);
++      await page.route(`**/api/assets/${asset.id}`, async (route) => {
++        if (route.request().method() !== "GET") {
++          await route.fallback();
++          return;
++        }
++        const response = await route.fetch();
++        const value: unknown = await response.json();
++        const body = value && typeof value === "object" ? { ...(value as Record<string, unknown>) } : {};
++        delete body.people;
++        delete body.unassignedFaces;
++        await route.fulfill({ response, json: body });
++      });
++
++      const facesLoaded = page.waitForResponse((response) => {
++        const url = new URL(response.url());
++        return (
++          response.request().method() === "GET" &&
++          url.pathname === "/api/faces" &&
++          url.searchParams.get("id") === asset.id
++        );
++      });
++      await page.goto(`/photos/${asset.id}`);
++      expect((await facesLoaded).ok()).toBeTruthy();
++
++      const infoButton = page.getByRole("button", { name: /info|detail/i }).first();
++      await expect(infoButton).toBeVisible();
++      await infoButton.click();
++
++      const personCards = page.locator("#detail-panel a").filter({ hasText: "Two Region Person" });
++      await expect(personCards).toHaveCount(1);
++      await expect(page.getByText("Concealed Person", { exact: true })).toHaveCount(0);
++
++      const activeFaceRegion = page.locator("[data-viewer-content] div.border-3.border-solid.border-white");
++      await personCards.first().hover();
++      await expect(activeFaceRegion).toHaveCount(2);
++      await expect(page.locator("[data-viewer-content]").getByText("Two Region Person", { exact: true })).toHaveCount(2);
++    } finally {
++      utils.disconnectWebsocket(websocket);
++    }
++  });
++
++  // P2P from e2e/src/specs/server/api/person.e2e-spec.ts:246
++  test("should create a person_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++
++    const { status, body } = await request(app)
++      .post(`/people`)
++      .set("Authorization", `Bearer ${admin.accessToken}`)
++      .send({
++        name: "New Person",
++        birthDate: "1990-01-01",
++        color: "#333",
++      });
++    expect(status).toBe(201);
++    expect(body).toMatchObject({
++      id: expect.any(String),
++      name: "New Person",
++      birthDate: "1990-01-01",
++    });
++  });
++
++  // P2P from e2e/src/specs/server/api/person.e2e-spec.ts:215
++  test("should return person information_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++    const visiblePerson = await utils.createPerson(admin.accessToken, { name: "visible_person" });
++
++    const { status, body } = await request(app)
++      .get(`/people/${visiblePerson.id}`)
++      .set("Authorization", `Bearer ${admin.accessToken}`);
++
++    expect(status).toBe(200);
++    expect(body).toEqual(expect.objectContaining({ id: visiblePerson.id }));
++  });
++
++  test("test_C6_hides_hidden_faces_from_non_owners_and_validates_include_hidden_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++    const owner = await utils.userSetup(admin.accessToken, createUserDto.create("face-owner"));
++    const viewer = await utils.userSetup(admin.accessToken, createUserDto.create("face-viewer"));
++    const asset = await utils.createAsset(owner.accessToken);
++
++    const shown = await utils.createPerson(owner.accessToken, { name: "Shown To Album" });
++    const secret = await utils.createPerson(owner.accessToken, { name: "Kept Private", isHidden: true });
++    for (const [personId, x] of [
++      [shown.id, 20],
++      [secret.id, 200],
++    ] as const) {
++      const created = await request(app)
++        .post("/faces")
++        .set("Authorization", `Bearer ${owner.accessToken}`)
++        .send({ assetId: asset.id, personId, imageWidth: 400, imageHeight: 400, x, y: 20, width: 40, height: 40 });
++      expect(created.status).toBe(201);
++    }
++
++    const album = await request(app)
++      .post("/albums")
++      .set("Authorization", `Bearer ${owner.accessToken}`)
++      .send({ albumName: "Shared faces", assetIds: [asset.id], albumUsers: [{ userId: viewer.userId, role: "viewer" }] });
++    expect(album.status).toBe(201);
++
++    const getFaces = (token: string, query: string) =>
++      request(app).get(`/faces?id=${asset.id}${query}`).set("Authorization", `Bearer ${token}`);
++    const summary = (body: unknown) =>
++      (Array.isArray(body) ? body : []).map((item) => {
++        const face = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
++        const person = face.person && typeof face.person === "object" ? (face.person as Record<string, unknown>) : null;
++        return { x1: face.boundingBoxX1, person: person ? person.name : null };
++      });
++
++    // only "true" and "false" are accepted
++    for (const value of ["yes", "1"]) {
++      const invalid = await getFaces(owner.accessToken, `&includeHidden=${value}`);
++      expect({ value, status: invalid.status }).toEqual({ value, status: 400 });
++    }
++
++    // the owner can still ask for hidden people's faces
++    const ownerFaces = await getFaces(owner.accessToken, "&includeHidden=true");
++    expect(ownerFaces.status).toBe(200);
++    expect(summary(ownerFaces.body).map((face) => face.person).sort()).toEqual(["Kept Private", "Shown To Album"]);
++
++    // another user who can read the asset never gets the hidden person's face
++    for (const query of ["", "&includeHidden=false", "&includeHidden=true"]) {
++      const viewerFaces = await getFaces(viewer.accessToken, query);
++      expect({ query, status: viewerFaces.status, faces: summary(viewerFaces.body) }).toEqual({
++        query,
++        status: 200,
++        faces: [{ x1: 20, person: null }],
++      });
++    }
++
++    const viewerAsset = await request(app)
++      .get(`/assets/${asset.id}`)
++      .set("Authorization", `Bearer ${viewer.accessToken}`);
++    const viewerAssetBody = viewerAsset.body && typeof viewerAsset.body === "object" ? viewerAsset.body : {};
++    expect({
++      status: viewerAsset.status,
++      people: viewerAssetBody.people,
++      hasUnassignedFaces: Object.hasOwn(viewerAssetBody, "unassignedFaces"),
++    }).toEqual({ status: 200, people: [], hasUnassignedFaces: false });
++  });
++
++  test("test_C7_orders_faces_and_people_left_to_right_PRVerify", async () => {
++    await utils.resetDatabase();
++    const admin = await utils.adminSetup({ onboarding: false });
++    const user1 = await utils.userSetup(admin.accessToken, createUserDto.create("face-order"));
++    const asset = await utils.createAsset(user1.accessToken);
++
++    const ada = await utils.createPerson(user1.accessToken, { name: "Ada Far Left" });
++    const ben = await utils.createPerson(user1.accessToken, { name: "Ben Upper" });
++    const cal = await utils.createPerson(user1.accessToken, { name: "Cal Middle" });
++    const dee = await utils.createPerson(user1.accessToken, { name: "Dee Lower" });
++
++    // Created in an order that differs from the left-to-right order.
++    for (const [personId, x, y] of [
++      [dee.id, 150, 200],
++      [ben.id, 150, 10],
++      [ada.id, 300, 10],
++      [cal.id, 220, 10],
++      [ada.id, 20, 10],
++    ] as const) {
++      const created = await request(app)
++        .post("/faces")
++        .set("Authorization", `Bearer ${user1.accessToken}`)
++        .send({ assetId: asset.id, personId, imageWidth: 400, imageHeight: 400, x, y, width: 30, height: 30 });
++      expect(created.status).toBe(201);
++    }
++
++    const facesResponse = await request(app)
++      .get(`/faces?id=${asset.id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    expect(facesResponse.status).toBe(200);
++    const faces = (Array.isArray(facesResponse.body) ? facesResponse.body : []).map((item: unknown) => {
++      const face = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
++      const person = face.person && typeof face.person === "object" ? (face.person as Record<string, unknown>) : {};
++      return [person.name, face.boundingBoxX1, face.boundingBoxY1];
++    });
++    expect(faces).toEqual([
++      ["Ada Far Left", 20, 10],
++      ["Ben Upper", 150, 10],
++      ["Dee Lower", 150, 200],
++      ["Cal Middle", 220, 10],
++      ["Ada Far Left", 300, 10],
++    ]);
++
++    const assetResponse = await request(app)
++      .get(`/assets/${asset.id}`)
++      .set("Authorization", `Bearer ${user1.accessToken}`);
++    const assetBody = assetResponse.body && typeof assetResponse.body === "object" ? assetResponse.body : {};
++    const people = (Array.isArray(assetBody.people) ? assetBody.people : []).map((item: unknown) =>
++      item && typeof item === "object" ? (item as Record<string, unknown>).name : undefined,
++    );
++    expect({
++      status: assetResponse.status,
++      hasUnassignedFaces: Object.hasOwn(assetBody, "unassignedFaces"),
++      people,
++    }).toEqual({
++      status: 200,
++      hasUnassignedFaces: false,
++      people: ["Ada Far Left", "Ben Upper", "Dee Lower", "Cal Middle"],
++    });
++  });
++
++  test("test_C8_reports_face_loading_failure_and_recovers_on_next_asset_PRVerify", async ({ context, page }) => {
++    test.setTimeout(180_000);
++    await utils.initSdk();
++    await utils.resetDatabase();
++    const admin: LoginResponseDto = await utils.adminSetup({ onboarding: false });
++    const websocket: Socket = await utils.connectWebsocket(admin.accessToken);
++
++    try {
++      const failingAsset = await utils.createAsset(admin.accessToken);
++      const workingAsset = await utils.createAsset(admin.accessToken);
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: failingAsset.id });
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: workingAsset.id });
++
++      const failingPerson = await utils.createPerson(admin.accessToken, { name: "Unreachable Face Person" });
++      const workingPerson = await utils.createPerson(admin.accessToken, { name: "Reachable Face Person" });
++      await utils.createFace({ assetId: failingAsset.id, personId: failingPerson.id });
++      await utils.createFace({ assetId: workingAsset.id, personId: workingPerson.id });
++
++      await utils.setAuthCookies(context, admin.accessToken);
++
++      // The error notification is short-lived, so record when it appears.
++      await page.addInitScript(() => {
++        const state = window as unknown as Record<string, unknown>;
++        state.__faceLoadErrorShown = false;
++        const check = () => {
++          if (!state.__faceLoadErrorShown && /Can.t get faces/.test(document.body?.textContent ?? "")) {
++            state.__faceLoadErrorShown = true;
++          }
++        };
++        new MutationObserver(check).observe(document, { childList: true, subtree: true, characterData: true });
++      });
++
++      await page.route("**/api/assets/*", async (route) => {
++        const request = route.request();
++        const url = new URL(request.url());
++        const isTestAsset =
++          url.pathname === `/api/assets/${failingAsset.id}` || url.pathname === `/api/assets/${workingAsset.id}`;
++        if (request.method() !== "GET" || !isTestAsset) {
++          await route.fallback();
++          return;
++        }
++
++        const response = await route.fetch();
++        const value: unknown = await response.json();
++        const body = value && typeof value === "object" ? { ...(value as Record<string, unknown>) } : {};
++        delete body.people;
++        delete body.unassignedFaces;
++        await route.fulfill({ response, json: body });
++      });
++
++      // Loading the faces of the first asset fails at the network level.
++      await page.route(
++        (url) => url.pathname === "/api/faces" && url.searchParams.get("id") === failingAsset.id,
++        async (route) => {
++          if (route.request().method() === "GET") {
++            await route.abort();
++            return;
++          }
++          await route.fallback();
++        },
++      );
++
++      await page.goto(`/photos/${failingAsset.id}`);
++      const infoButton = page.getByRole("button", { name: /info|detail/i }).first();
++      await expect(infoButton).toBeVisible({ timeout: 30_000 });
++      await infoButton.click();
++
++      await expect
++        .poll(() => page.evaluate(() => (window as unknown as Record<string, unknown>).__faceLoadErrorShown), {
++          timeout: 30_000,
++        })
++        .toBe(true);
++
++      const description = page.getByPlaceholder("Add a description");
++      await expect(description).toBeVisible({ timeout: 30_000 });
++      await expect(description).toBeEditable();
++      await expect(page.getByText("Unreachable Face Person", { exact: true })).toHaveCount(0);
++
++      const navigation = page.getByRole("button", { name: /(?:next|previous) asset/i });
++      await expect(navigation).toHaveCount(1, { timeout: 30_000 });
++      await navigation.click();
++      await expect(page).toHaveURL(new RegExp(`/photos/${workingAsset.id}(?:[?#].*)?$`), { timeout: 30_000 });
++      if (!(await page.locator("#detail-panel").isVisible())) {
++        const secondInfoButton = page.getByRole("button", { name: /info|detail/i }).first();
++        await expect(secondInfoButton).toBeVisible({ timeout: 30_000 });
++        await secondInfoButton.click();
++      }
++
++      await expect(
++        page.locator("#detail-panel a").filter({ hasText: "Reachable Face Person" }).first(),
++      ).toBeVisible({ timeout: 30_000 });
++    } finally {
++      utils.disconnectWebsocket(websocket);
++    }
++  });
++
++  test("test_C9_edit_faces_panel_still_lists_hidden_people_PRVerify", async ({ context, page }) => {
++    test.setTimeout(180_000);
++    await utils.initSdk();
++    await utils.resetDatabase();
++    const admin: LoginResponseDto = await utils.adminSetup({ onboarding: false });
++    const websocket: Socket = await utils.connectWebsocket(admin.accessToken);
++
++    try {
++      const asset = await utils.createAsset(admin.accessToken);
++      await utils.waitForWebsocketEvent({ event: "assetUpload", id: asset.id });
++      const visible = await utils.createPerson(admin.accessToken, { name: "Listed Editable Person" });
++      const hidden = await utils.createPerson(admin.accessToken, { name: "Hidden Editable Person", isHidden: true });
++      for (const [personId, x] of [
++        [visible.id, 30],
++        [hidden.id, 260],
++      ] as const) {
++        const created = await request(app)
++          .post("/faces")
++          .set("Authorization", `Bearer ${admin.accessToken}`)
++          .send({ assetId: asset.id, personId, imageWidth: 500, imageHeight: 500, x, y: 40, width: 60, height: 60 });
++        expect(created.status).toBe(201);
++      }
++
++      await utils.setAuthCookies(context, admin.accessToken);
++      await page.route(`**/api/assets/${asset.id}`, async (route) => {
++        if (route.request().method() !== "GET") {
++          await route.fallback();
++          return;
++        }
++        const response = await route.fetch();
++        const value: unknown = await response.json();
++        const body = value && typeof value === "object" ? { ...(value as Record<string, unknown>) } : {};
++        delete body.people;
++        delete body.unassignedFaces;
++        await route.fulfill({ response, json: body });
++      });
++
++      await page.goto(`/photos/${asset.id}`);
++      const infoButton = page.getByRole("button", { name: /info|detail/i }).first();
++      await expect(infoButton).toBeVisible({ timeout: 30_000 });
++      await infoButton.click();
++
++      await expect(
++        page.locator("#detail-panel a").filter({ hasText: "Listed Editable Person" }).first(),
++      ).toBeVisible({ timeout: 30_000 });
++      await expect(page.getByText("Hidden Editable Person", { exact: true })).toHaveCount(0);
++
++      const editPeople = page.getByRole("button", { name: "Edit people", exact: true });
++      await expect(editPeople).toBeVisible({ timeout: 30_000 });
++      await editPeople.click();
++
++      await expect(page.getByText("Hidden Editable Person", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
++    } finally {
++      utils.disconnectWebsocket(websocket);
++    }
++  });
++
++});
+diff --git a/e2e/src/ui/generators/timeline/rest-response.ts b/e2e/src/ui/generators/timeline/rest-response.ts
+index 83a6055..bc55003 100644
+--- a/e2e/src/ui/generators/timeline/rest-response.ts
++++ b/e2e/src/ui/generators/timeline/rest-response.ts
+@@ -338,7 +338,6 @@ export function toAssetResponseDto(asset: MockTimelineAsset, owner?: UserRespons
+     livePhotoVideoId: asset.livePhotoVideoId,
+     tags: [],
+     people: [],
+-    unassignedFaces: [],
+     stack: asset.stack,
+     isOffline: false,
+     hasMetadata: true,
+diff --git a/e2e/src/ui/mock-network/broken-asset-network.ts b/e2e/src/ui/mock-network/broken-asset-network.ts
+index ce66412..2137cdd 100644
+--- a/e2e/src/ui/mock-network/broken-asset-network.ts
++++ b/e2e/src/ui/mock-network/broken-asset-network.ts
+@@ -66,7 +66,6 @@ export const createMockStackAsset = (ownerId: string): AssetResponseDto => {
+     livePhotoVideoId: null,
+     tags: [],
+     people: [],
+-    unassignedFaces: [],
+     stack: undefined,
+     isOffline: false,
+     hasMetadata: true,
+diff --git a/e2e/src/utils.ts b/e2e/src/utils.ts
+index 74c2832..b72bc66 100644
+--- a/e2e/src/utils.ts
++++ b/e2e/src/utils.ts
+@@ -79,7 +79,7 @@ type WaitOptions = { event: EventType; id?: string; total?: number; timeout?: nu
+ type AdminSetupOptions = { onboarding?: boolean };
+ type FileData = { bytes?: Buffer; filename: string };
+ 
+-const dbUrl = `postgres://postgres:postgres@${playwrightDbHost}:5435/immich`;
++const dbUrl = `postgres://postgres:postgres@${playwrightDbHost}:5432/immich`;
+ export const baseUrl = playwriteBaseUrl;
+ export const shareUrl = `${baseUrl}/share`;
+ export const app = `${baseUrl}/api`;
+diff --git a/server/src/dtos/asset-response.dto.spec.ts b/server/src/dtos/asset-response.dto.spec.ts
+deleted file mode 100644
+index 8e85b98..0000000
+--- a/server/src/dtos/asset-response.dto.spec.ts
++++ /dev/null
+@@ -1,192 +0,0 @@
+-import { mapAsset } from 'src/dtos/asset-response.dto';
+-import { AssetEditAction } from 'src/dtos/editing.dto';
+-import { AssetFaceFactory } from 'test/factories/asset-face.factory';
+-import { AssetFactory } from 'test/factories/asset.factory';
+-import { PersonFactory } from 'test/factories/person.factory';
+-import { getForAsset } from 'test/mappers';
+-
+-describe('mapAsset', () => {
+-  describe('peopleWithFaces', () => {
+-    it('should transform all faces when a person has multiple faces in the same image', () => {
+-      const person = PersonFactory.create();
+-      const face1 = {
+-        boundingBoxX1: 100,
+-        boundingBoxY1: 100,
+-        boundingBoxX2: 200,
+-        boundingBoxY2: 200,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      };
+-
+-      const face2 = {
+-        boundingBoxX1: 300,
+-        boundingBoxY1: 400,
+-        boundingBoxX2: 400,
+-        boundingBoxY2: 500,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      };
+-
+-      const asset = AssetFactory.from()
+-        .face(face1, (builder) => builder.person(person))
+-        .face(face2, (builder) => builder.person(person))
+-        .exif({ exifImageWidth: 1000, exifImageHeight: 800 })
+-        .edit({
+-          action: AssetEditAction.Crop,
+-          parameters: {
+-            width: 1512,
+-            height: 1152,
+-            x: 216,
+-            y: 1512,
+-          },
+-        })
+-        .build();
+-
+-      const result = mapAsset(getForAsset(asset));
+-
+-      expect(result.people).toBeDefined();
+-      expect(result.people).toHaveLength(1);
+-      expect(result.people![0].faces).toHaveLength(2);
+-
+-      // Verify that both faces have been transformed (bounding boxes adjusted for crop)
+-      const firstFace = result.people![0].faces[0];
+-      const secondFace = result.people![0].faces[1];
+-
+-      // After crop (x: 216, y: 1512), the coordinates should be adjusted
+-      // Faces outside the crop area will be clamped
+-      expect(firstFace.boundingBoxX1).toBe(-116); // 100 - 216 = -116
+-      expect(firstFace.boundingBoxY1).toBe(-1412); // 100 - 1512 = -1412
+-      expect(firstFace.boundingBoxX2).toBe(-16); // 200 - 216 = -16
+-      expect(firstFace.boundingBoxY2).toBe(-1312); // 200 - 1512 = -1312
+-
+-      expect(secondFace.boundingBoxX1).toBe(84); // 300 - 216
+-      expect(secondFace.boundingBoxY1).toBe(-1112); // 400 - 1512 = -1112
+-      expect(secondFace.boundingBoxX2).toBe(184); // 400 - 216
+-      expect(secondFace.boundingBoxY2).toBe(-1012); // 500 - 1512 = -1012
+-    });
+-
+-    it('should transform unassigned faces with edits and dimensions', () => {
+-      const unassignedFace = AssetFaceFactory.create({
+-        boundingBoxX1: 100,
+-        boundingBoxY1: 100,
+-        boundingBoxX2: 200,
+-        boundingBoxY2: 200,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      });
+-
+-      const asset = AssetFactory.from()
+-        .face(unassignedFace)
+-        .exif({ exifImageWidth: 1000, exifImageHeight: 800 })
+-        .edit({ action: AssetEditAction.Crop, parameters: { x: 50, y: 50, width: 500, height: 400 } })
+-        .build();
+-
+-      const result = mapAsset(getForAsset(asset));
+-
+-      expect(result.unassignedFaces).toBeDefined();
+-      expect(result.unassignedFaces).toHaveLength(1);
+-
+-      // Verify that unassigned face has been transformed
+-      const face = result.unassignedFaces![0];
+-      expect(face.boundingBoxX1).toBe(50); // 100 - 50
+-      expect(face.boundingBoxY1).toBe(50); // 100 - 50
+-      expect(face.boundingBoxX2).toBe(150); // 200 - 50
+-      expect(face.boundingBoxY2).toBe(150); // 200 - 50
+-    });
+-
+-    it('should handle multiple people each with multiple faces', () => {
+-      const person1Face1 = {
+-        boundingBoxX1: 100,
+-        boundingBoxY1: 100,
+-        boundingBoxX2: 200,
+-        boundingBoxY2: 200,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      };
+-
+-      const person1Face2 = {
+-        boundingBoxX1: 300,
+-        boundingBoxY1: 300,
+-        boundingBoxX2: 400,
+-        boundingBoxY2: 400,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      };
+-
+-      const person2Face1 = {
+-        boundingBoxX1: 500,
+-        boundingBoxY1: 100,
+-        boundingBoxX2: 600,
+-        boundingBoxY2: 200,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      };
+-
+-      const person = PersonFactory.create({ id: 'person-1' });
+-
+-      const asset = AssetFactory.from()
+-        .face(person1Face1, (builder) => builder.person(person))
+-        .face(person1Face2, (builder) => builder.person(person))
+-        .face(person2Face1, (builder) => builder.person({ id: 'person-2' }))
+-        .exif({ exifImageWidth: 1000, exifImageHeight: 800 })
+-        .build();
+-
+-      const result = mapAsset(getForAsset(asset));
+-
+-      expect(result.people).toBeDefined();
+-      expect(result.people).toHaveLength(2);
+-
+-      const person1 = result.people!.find((p) => p.id === 'person-1');
+-      const person2 = result.people!.find((p) => p.id === 'person-2');
+-
+-      expect(person1).toBeDefined();
+-      expect(person1!.faces).toHaveLength(2);
+-      // No edits, so coordinates should be unchanged
+-      expect(person1!.faces[0].boundingBoxX1).toBe(100);
+-      expect(person1!.faces[0].boundingBoxY1).toBe(100);
+-      expect(person1!.faces[1].boundingBoxX1).toBe(300);
+-      expect(person1!.faces[1].boundingBoxY1).toBe(300);
+-
+-      expect(person2).toBeDefined();
+-      expect(person2!.faces).toHaveLength(1);
+-      expect(person2!.faces[0].boundingBoxX1).toBe(500);
+-      expect(person2!.faces[0].boundingBoxY1).toBe(100);
+-    });
+-
+-    it('should combine faces of the same person into a single entry', () => {
+-      const face1 = {
+-        boundingBoxX1: 100,
+-        boundingBoxY1: 100,
+-        boundingBoxX2: 200,
+-        boundingBoxY2: 200,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      };
+-
+-      const face2 = {
+-        boundingBoxX1: 300,
+-        boundingBoxY1: 300,
+-        boundingBoxX2: 400,
+-        boundingBoxY2: 400,
+-        imageWidth: 1000,
+-        imageHeight: 800,
+-      };
+-
+-      const person = PersonFactory.create();
+-
+-      const asset = AssetFactory.from()
+-        .face(face1, (builder) => builder.person(person))
+-        .face(face2, (builder) => builder.person(person))
+-        .exif({ exifImageWidth: 1000, exifImageHeight: 800 })
+-        .build();
+-
+-      const result = mapAsset(getForAsset(asset));
+-
+-      expect(result.people).toBeDefined();
+-      expect(result.people).toHaveLength(1);
+-
+-      expect(result.people![0].id).toBe(person.id);
+-      expect(result.people![0].faces).toHaveLength(2);
+-    });
+-  });
+-});
+diff --git a/web/src/lib/stores/ocr.svelte.spec.ts b/web/src/lib/stores/ocr.svelte.spec.ts
+index 3e5bd0f..79c4b8d 100644
+--- a/web/src/lib/stores/ocr.svelte.spec.ts
++++ b/web/src/lib/stores/ocr.svelte.spec.ts
+@@ -7,6 +7,7 @@ import { ocrManager, type OcrBoundingBox } from '$lib/stores/ocr.svelte';
+ vi.mock('@immich/sdk', () => ({
+   getAssetInfo: vi.fn(),
+   getAssetOcr: vi.fn(),
++  getFaces: vi.fn(),
+ }));
+ 
+ const createMockOcrData = (overrides?: Partial<OcrBoundingBox>): OcrBoundingBox[] => [

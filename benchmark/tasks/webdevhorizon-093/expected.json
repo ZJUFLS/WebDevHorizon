@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C2_net_worth_chart_hover_shows_signed_change_and_omits_it_for_first_point_PRVerify",
+    "tests/test_net_worth_change_prverify.py::test_net_worth_api_trend_change_and_percent_contract",
+    "tests/test_net_worth_change_prverify.py::test_net_worth_api_zero_and_negative_baseline_change_percent",
+    "tests/test_net_worth_change_prverify.py::test_net_worth_api_breakdown_changes_across_components",
+    "tests/test_net_worth_change_prverify.py::test_net_worth_api_change_fields_across_intervals_and_ytd",
+    "test_C3_net_worth_tooltip_shows_percentage_change_and_handles_zero_previous",
+    "test_C4_evolution_bar_tooltip_shows_breakdown_deltas_and_omits_for_first_point",
+    "test_C5_net_worth_and_evolution_tooltips_mask_changes_in_privacy_mode"
+  ],
+  "instance_id": "t-9592e3618f00066995cc",
+  "log_parser": "pytest_playwright",
+  "pass_to_pass": [
+    "tests/test_net_worth_change_prverify.py::test_net_worth_api_endpoint",
+    "test_P1_net_worth_chart_hover_keeps_value_tooltip_PRVerify",
+    "test_net_worth_report_fixture_contract_PRVerify"
+  ],
+  "scoped_test_files": [
+    "backend/tests/test_report_service.py",
+    "backend/tests/test_net_worth_change_prverify.py",
+    "frontend/tests/browser/net-worth-hover.e2e.spec.ts"
+  ]
+}

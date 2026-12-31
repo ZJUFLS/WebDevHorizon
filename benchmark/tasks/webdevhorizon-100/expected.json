@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_contacts_page_toggle_succeeds_with_csrf_and_changes_visible_state_PRVerify",
+    "test_C2_alias_contact_manager_toggle_succeeds_with_csrf_and_persists_PRVerify",
+    "test_C3_dashboard_toggle_persists_and_second_activation_restores_PRVerify",
+    "test_C4_bad_csrf_and_foreign_contact_do_not_change_block_state_PRVerify",
+    "test_C5_api_toggle_flips_without_csrf_and_rejects_unauthorized_PRVerify",
+    "test_C6_contact_detail_page_toggle_reflects_and_sets_state_PRVerify",
+    "test_C7_api_toggle_rejects_malformed_or_non_object_json_body_PRVerify",
+    "test_C8_only_real_state_changes_are_recorded_in_alias_audit_log_PRVerify",
+    "test_C9_dashboard_home_offers_toggle_after_blocked_email_PRVerify"
+  ],
+  "instance_id": "t-5762479bc214990c0ded",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_email_log_message_id_cap_PRVerify",
+    "test_get_setting_PRVerify",
+    "test_update_settings_notification_PRVerify",
+    "test_toggle_contact_PRVerify",
+    "test_block_contact_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/dashboard/test_toggle_contact_csrf.py"
+  ]
+}

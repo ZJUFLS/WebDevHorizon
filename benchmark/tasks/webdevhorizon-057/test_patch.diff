@@ -1,0 +1,974 @@
+diff --git a/pkg/app/workout_details_prverify_test.go b/pkg/app/workout_details_prverify_test.go
+new file mode 100644
+index 0000000..9fbc797
+--- /dev/null
++++ b/pkg/app/workout_details_prverify_test.go
+@@ -0,0 +1,412 @@
++package app
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"html"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"regexp"
++	"strconv"
++	"strings"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/templatehelpers"
++	session "github.com/spazzymoto/echo-scs-session"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// workoutDetailsPRVerifyGPX is a two point run of about 2 km horizontally with
++// an elevation change of `rise` meters, starting at `hour` o'clock (a user
++// cannot have two workouts with the same start time).
++func workoutDetailsPRVerifyGPX(rise float64, hour int) []byte {
++	return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>Test workout</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>2024-01-01T%02d:00:00Z</time></trkpt>
++    <trkpt lat="50.018000" lon="4.000000"><ele>%g</ele><time>2024-01-01T%02d:10:00Z</time></trkpt>
++  </trkseg></trk>
++</gpx>`, hour, rise, hour))
++}
++
++func renderWorkoutShowPage(t *testing.T, a *App, u *database.User, id uint64) string {
++	t.Helper()
++
++	e := a.echo
++
++	req := httptest.NewRequest(http.MethodGet, e.Reverse("workout-show", id), nil)
++	rec := httptest.NewRecorder()
++
++	c := contextValue{e.NewContext(req, rec)}
++	c.SetParamNames("id")
++	c.SetParamValues(strconv.FormatUint(id, 10))
++	a.setContext(c)
++	c.Set("user_info", u)
++
++	s := session.LoadAndSave(a.sessionManager)
++	h := s(a.workoutsShowHandler)
++
++	require.NoError(t, h(c))
++	assert.Equal(t, http.StatusOK, rec.Code)
++
++	return html.UnescapeString(rec.Body.String())
++}
++
++func renderSharedWorkoutPage(t *testing.T, a *App, viewer *database.User, shareUUID uuid.UUID) string {
++	t.Helper()
++
++	e := a.echo
++
++	req := httptest.NewRequest(http.MethodGet, e.Reverse("share", shareUUID.String()), nil)
++	rec := httptest.NewRecorder()
++
++	c := contextValue{e.NewContext(req, rec)}
++	c.SetParamNames("uuid")
++	c.SetParamValues(shareUUID.String())
++	a.setContext(c)
++	if viewer != nil {
++		c.Set("user_info", viewer)
++	}
++
++	s := session.LoadAndSave(a.sessionManager)
++	h := s(a.workoutShowShared)
++
++	require.NoError(t, h(c))
++	assert.Equal(t, http.StatusOK, rec.Code)
++
++	return html.UnescapeString(rec.Body.String())
++}
++
++// importWorkoutPRVerify imports a GPX run through the public import path and
++// returns the saved workout together with its horizontal (2D) length in meters.
++func importWorkoutPRVerify(t *testing.T, a *App, u *database.User, rise float64, hour int) (*database.Workout, float64) {
++	t.Helper()
++
++	workouts, err := database.NewWorkout(u, database.WorkoutTypeRunning, "", "workout.gpx", workoutDetailsPRVerifyGPX(rise, hour))
++	require.NoError(t, err)
++	require.Len(t, workouts, 1)
++
++	w := workouts[0]
++	require.NoError(t, w.Save(a.db))
++
++	require.NotNil(t, w.Data.Details)
++	points := w.Data.Details.Points
++	require.Len(t, points, 2)
++
++	return w, points[0].DistanceTo(&points[1])
++}
++
++// pagePlainText strips the markup so that values can be matched as the user reads them.
++func pagePlainText(page string) string {
++	plain := regexp.MustCompile(`(?s)<[^>]*>`).ReplaceAllString(page, " ")
++
++	return strings.Join(strings.Fields(plain), " ")
++}
++
++// containsValue reports whether text contains value as a whole number, so that
++// "2 km" does not match inside "12 km" or "2.5 km".
++func containsValue(text, value string) bool {
++	return regexp.MustCompile(`(^|[^0-9.])` + regexp.QuoteMeta(value) + `($|[^0-9])`).MatchString(text)
++}
++
++func assert2DDisplayedWithValue(t *testing.T, page, expected2D, expected3D string) {
++	t.Helper()
++
++	assert.Regexp(t, `(?i)\b2D\b`, page)
++	text := pagePlainText(page)
++	label := regexp.MustCompile(`(?i)\b2D\b`)
++	shown2D := false
++
++	for _, loc := range label.FindAllStringIndex(text, -1) {
++		from := max(0, loc[0]-100)
++		to := min(len(text), loc[1]+100)
++
++		if containsValue(text[from:to], expected2D) {
++			shown2D = true
++		}
++	}
++
++	assert.True(t, shown2D, "render the horizontal total (%s) next to the 2D label, not only a 2D label", expected2D)
++	assert.True(t, containsValue(text, expected3D), "preserve the existing elevation-aware total (%s)", expected3D)
++}
++
++func TestWorkoutDetailsDistanceDisplayPRVerify(t *testing.T) {
++	t.Run("test_C2_displays_2d_distance_only_above_ten_percent_difference_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++
++		u := defaultUser(a.db)
++		require.NoError(t, u.Save(a.db))
++
++		unit := u.PreferredUnits().Distance()
++		human := templatehelpers.HumanDistanceFor(unit)
++
++		// 1500 m of climbing over about 2 km horizontally: the 3D total is about
++		// 25% longer than the 2D total, so the 2D distance must be shown.
++		w, horizontal := importWorkoutPRVerify(t, a, u, 1500, 8)
++		expected2D := human(horizontal) + " " + unit
++		expected3D := human(w.TotalDistance()) + " " + unit
++		require.NotEqual(t, expected2D, expected3D)
++		require.Greater(t, w.TotalDistance()/horizontal, 1.1)
++
++		page := renderWorkoutShowPage(t, a, u, w.ID)
++		assert2DDisplayedWithValue(t, page, expected2D, expected3D)
++
++		// 640 m of climbing over about 2 km horizontally: the 3D total is about
++		// 5% longer than the 2D total, so the 2D distance must be left out.
++		w, horizontal = importWorkoutPRVerify(t, a, u, 640, 9)
++		require.Greater(t, w.TotalDistance()/horizontal, 1.02)
++		require.Less(t, w.TotalDistance()/horizontal, 1.08)
++
++		page = renderWorkoutShowPage(t, a, u, w.ID)
++		assert.True(t, containsValue(pagePlainText(page), human(w.TotalDistance())+" "+unit), "the existing total must still be shown")
++		assert.NotRegexp(t, `(?i)\b2D\b`, page)
++	})
++
++	t.Run("test_H5_api_workout_and_breakdown_expose_2d_distances_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		u := defaultAPIUser(a.db)
++
++		// Build a 3-point steep GPX track spanning ~2.2 km 3D (~1.6 km 2D) so breakdown has > 1 km bucket.
++		steepMultiBucketGPX := []byte(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>API Steep Run</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>2024-01-03T08:00:00Z</time></trkpt>
++    <trkpt lat="50.007200" lon="4.000000"><ele>800</ele><time>2024-01-03T08:05:00Z</time></trkpt>
++    <trkpt lat="50.014400" lon="4.000000"><ele>1600</ele><time>2024-01-03T08:10:00Z</time></trkpt>
++  </trkseg></trk>
++</gpx>`)
++
++		ws, err := database.NewWorkout(u, database.WorkoutTypeRunning, "", "api-steep.gpx", steepMultiBucketGPX)
++		require.NoError(t, err)
++		require.Len(t, ws, 1)
++		w := ws[0]
++		require.NoError(t, w.Save(a.db))
++
++		pts := w.Data.Details.Points
++		require.Len(t, pts, 3)
++		seg1H := pts[0].DistanceTo(&pts[1])
++		seg2H := pts[1].DistanceTo(&pts[2])
++		totalH := seg1H + seg2H
++
++		client := &http.Client{}
++
++		// 1. GET /api/v1/workouts/:id?details=true exposes data.totalDistance2D and per-point distance2D/totalDistance2D.
++		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/workouts/%d?details=true", ts.URL, w.ID), nil)
++		require.NoError(t, err)
++		req.Header.Set("Authorization", "Bearer my-api-key")
++
++		res, err := client.Do(req)
++		require.NoError(t, err)
++		defer res.Body.Close()
++		require.Equal(t, http.StatusOK, res.StatusCode)
++
++		body, err := io.ReadAll(res.Body)
++		require.NoError(t, err)
++
++		var workoutResp struct {
++			Results struct {
++				Data struct {
++					TotalDistance   float64 `json:"totalDistance"`
++					TotalDistance2D float64 `json:"totalDistance2D"`
++					Details         struct {
++						Points []struct {
++							Distance        float64 `json:"distance"`
++							Distance2D      float64 `json:"distance2D"`
++							TotalDistance   float64 `json:"totalDistance"`
++							TotalDistance2D float64 `json:"totalDistance2D"`
++						} `json:"points"`
++					} `json:"details"`
++				} `json:"data"`
++			} `json:"results"`
++			Errors []string `json:"errors"`
++		}
++		require.NoError(t, json.Unmarshal(body, &workoutResp))
++		assert.Empty(t, workoutResp.Errors)
++		assert.InDelta(t, totalH, workoutResp.Results.Data.TotalDistance2D, 2.0)
++		assert.Greater(t, workoutResp.Results.Data.TotalDistance, workoutResp.Results.Data.TotalDistance2D*1.2)
++		require.Len(t, workoutResp.Results.Data.Details.Points, 3)
++		assert.InDelta(t, 0, workoutResp.Results.Data.Details.Points[0].Distance2D, 0.01)
++		assert.InDelta(t, seg1H, workoutResp.Results.Data.Details.Points[1].Distance2D, 2.0)
++		assert.InDelta(t, seg1H, workoutResp.Results.Data.Details.Points[1].TotalDistance2D, 2.0)
++		assert.InDelta(t, seg2H, workoutResp.Results.Data.Details.Points[2].Distance2D, 2.0)
++		assert.InDelta(t, totalH, workoutResp.Results.Data.Details.Points[2].TotalDistance2D, 2.0)
++
++		// 2. GET /api/v1/workouts/:id/breakdown?unit=km&count=1 exposes per-bucket distance2D and cumulative totalDistance2D.
++		reqBD, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/workouts/%d/breakdown?unit=km&count=1", ts.URL, w.ID), nil)
++		require.NoError(t, err)
++		reqBD.Header.Set("Authorization", "Bearer my-api-key")
++
++		resBD, err := client.Do(reqBD)
++		require.NoError(t, err)
++		defer resBD.Body.Close()
++		require.Equal(t, http.StatusOK, resBD.StatusCode)
++
++		bodyBD, err := io.ReadAll(resBD.Body)
++		require.NoError(t, err)
++
++		var bdResp struct {
++			Results struct {
++				Unit  string `json:"unit"`
++				Items []struct {
++					Distance        float64 `json:"distance"`
++					Distance2D      float64 `json:"distance2D"`
++					TotalDistance   float64 `json:"totalDistance"`
++					TotalDistance2D float64 `json:"totalDistance2D"`
++				} `json:"items"`
++			} `json:"results"`
++			Errors []string `json:"errors"`
++		}
++		require.NoError(t, json.Unmarshal(bodyBD, &bdResp))
++		assert.Empty(t, bdResp.Errors)
++		require.GreaterOrEqual(t, len(bdResp.Results.Items), 2)
++
++		var sum2D float64
++		for i, item := range bdResp.Results.Items {
++			sum2D += item.Distance2D
++			assert.InDelta(t, sum2D, item.TotalDistance2D, 0.5, "bucket %d totalDistance2D must be cumulative", i+1)
++			assert.LessOrEqual(t, item.Distance2D, item.Distance+0.1)
++		}
++		last := bdResp.Results.Items[len(bdResp.Results.Items)-1]
++		assert.InDelta(t, totalH, last.TotalDistance2D, 2.0)
++		assert.Less(t, last.TotalDistance2D, last.TotalDistance)
++
++		// 3. Invalid breakdown unit returns HTTP 400 with error.
++		reqBad, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/workouts/%d/breakdown?unit=invalid&count=1", ts.URL, w.ID), nil)
++		require.NoError(t, err)
++		reqBad.Header.Set("Authorization", "Bearer my-api-key")
++		resBad, err := client.Do(reqBad)
++		require.NoError(t, err)
++		defer resBad.Body.Close()
++		assert.Equal(t, http.StatusBadRequest, resBad.StatusCode)
++	})
++
++	t.Run("test_H6_manual_workout_sets_2d_distance_and_gps_update_preserves_2d_distance_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		u := defaultAPIUser(a.db)
++		client := &http.Client{}
++
++		// 1. Create a manual workout via POST /api/v1/workouts (distance in user's km unit = 5 km -> 5000 m).
++		payload := []byte(`{"name":"Manual Track Run","date":"2024-01-04T09:00","type":"running","distance":5.0,"duration_minutes":25}`)
++		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/workouts", bytes.NewReader(payload))
++		require.NoError(t, err)
++		req.Header.Set("Authorization", "Bearer my-api-key")
++		req.Header.Set("Content-Type", "application/json")
++
++		res, err := client.Do(req)
++		require.NoError(t, err)
++		defer res.Body.Close()
++		require.Equal(t, http.StatusOK, res.StatusCode)
++
++		body, err := io.ReadAll(res.Body)
++		require.NoError(t, err)
++
++		var createResp struct {
++			Results struct {
++				ID   uint64 `json:"id"`
++				Data struct {
++					TotalDistance   float64 `json:"totalDistance"`
++					TotalDistance2D float64 `json:"totalDistance2D"`
++				} `json:"data"`
++			} `json:"results"`
++			Errors []string `json:"errors"`
++		}
++		require.NoError(t, json.Unmarshal(body, &createResp))
++		assert.Empty(t, createResp.Errors)
++		require.NotZero(t, createResp.Results.ID)
++		assert.InDelta(t, 5000, createResp.Results.Data.TotalDistance, 1.0)
++		assert.InDelta(t, 5000, createResp.Results.Data.TotalDistance2D, 1.0)
++
++		// Manual workout page must not show a 2D difference since 2D == 3D.
++		page := renderWorkoutShowPage(t, a, u, createResp.Results.ID)
++		assert.NotRegexp(t, `(?i)\b2D\b`, page)
++
++		// 2. Updating distance via ManualWorkout.Update on a GPS-backed workout preserves its GPS-derived 2D distance.
++		gpsWorkout, horizontal := importWorkoutPRVerify(t, a, u, 1500, 10)
++		newDistKM := 4.5
++		mw := &ManualWorkout{
++			Distance: &newDistKM,
++			units:    u.PreferredUnits(),
++		}
++		mw.Update(gpsWorkout)
++
++		encoded, err := json.Marshal(gpsWorkout.Data)
++		require.NoError(t, err)
++		var gpsData struct {
++			TotalDistance   float64 `json:"totalDistance"`
++			TotalDistance2D float64 `json:"totalDistance2D"`
++		}
++		require.NoError(t, json.Unmarshal(encoded, &gpsData))
++		assert.InDelta(t, 4500, gpsData.TotalDistance, 1.0)
++		assert.InDelta(t, horizontal, gpsData.TotalDistance2D, 2.0,
++			"ManualWorkout.Update must preserve GPS-derived totalDistance2D when track points exist")
++	})
++
++	t.Run("test_H7_shared_view_preferred_units_and_zero_2d_edge_cases_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++
++		u := defaultUser(a.db)
++		u.Profile.PreferredUnits.DistanceRaw = "mi"
++		require.NoError(t, u.Save(a.db))
++		require.NoError(t, u.Profile.Save(a.db))
++
++		humanMi := templatehelpers.HumanDistanceFor("mi")
++
++		// Steep workout (~2 km 2D, ~2.5 km 3D -> ~25% diff > 10%), shared via PublicUUID.
++		wSteep, horizontal := importWorkoutPRVerify(t, a, u, 1500, 11)
++		shareID := uuid.New()
++		wSteep.PublicUUID = &shareID
++		require.NoError(t, wSteep.Save(a.db))
++
++		expected2DMi := humanMi(horizontal) + " mi"
++		expected3DMi := humanMi(wSteep.TotalDistance()) + " mi"
++		require.NotEqual(t, expected2DMi, expected3DMi)
++
++		// Owner view in miles displays 2D distance in miles.
++		ownerPage := renderWorkoutShowPage(t, a, u, wSteep.ID)
++		assert2DDisplayedWithValue(t, ownerPage, expected2DMi, expected3DMi)
++
++		// Shared view (/share/:uuid) for a mile-preferring viewer displays 2D distance in miles.
++		sharedPageMi := renderSharedWorkoutPage(t, a, u, shareID)
++		assert2DDisplayedWithValue(t, sharedPageMi, expected2DMi, expected3DMi)
++
++		// Shared view for an anonymous viewer defaults to km and displays 2D distance in km.
++		humanKm := templatehelpers.HumanDistanceFor("km")
++		sharedPageAnon := renderSharedWorkoutPage(t, a, nil, shareID)
++		assert2DDisplayedWithValue(t, sharedPageAnon, humanKm(horizontal)+" km", humanKm(wSteep.TotalDistance())+" km")
++
++		// Flat workout (0 m rise) shared page must NOT show 2D distance.
++		wFlat, _ := importWorkoutPRVerify(t, a, u, 0, 12)
++		flatShareID := uuid.New()
++		wFlat.PublicUUID = &flatShareID
++		require.NoError(t, wFlat.Save(a.db))
++
++		flatSharedPage := renderSharedWorkoutPage(t, a, u, flatShareID)
++		assert.NotRegexp(t, `(?i)\b2D\b`, flatSharedPage)
++
++		// Workout with totalDistance > 0 and totalDistance2D == 0 (e.g., legacy record before migration) must NOT panic or show 2D.
++		legacy := &database.Workout{
++			User:   u,
++			UserID: u.ID,
++			Name:   "Legacy workout",
++			Type:   database.WorkoutTypeRunning,
++			Data:   &database.MapData{},
++		}
++		legacy.Data.TotalDistance = 3000
++		require.NoError(t, legacy.Save(a.db))
++
++		legacyPage := renderWorkoutShowPage(t, a, u, legacy.ID)
++		assert.NotRegexp(t, `(?i)\b2D\b`, legacyPage)
++		assert.True(t, containsValue(pagePlainText(legacyPage), humanMi(3000)+" mi"))
++	})
++}
+diff --git a/pkg/database/workouts_prverify_test.go b/pkg/database/workouts_prverify_test.go
+new file mode 100644
+index 0000000..7b6cbe7
+--- /dev/null
++++ b/pkg/database/workouts_prverify_test.go
+@@ -0,0 +1,550 @@
++package database
++
++import (
++	"encoding/json"
++	"fmt"
++	"log/slog"
++	"math"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// slopePRVerifyGPX is a three point track: two flat 40 m steps followed by
++// (or ending in) an elevation change of `rise` meters over the last step.
++func slopePRVerifyGPX(rise float64) []byte {
++	return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>Slope test</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>2024-01-01T00:00:00Z</time></trkpt>
++    <trkpt lat="50.000360" lon="4.000000"><ele>0</ele><time>2024-01-01T00:00:10Z</time></trkpt>
++    <trkpt lat="50.000720" lon="4.000000"><ele>%g</ele><time>2024-01-01T00:00:20Z</time></trkpt>
++  </trkseg></trk>
++</gpx>`, rise))
++}
++
++func buildSteepGPX(name string, points []struct {
++	lat float64
++	ele float64
++	sec int
++}) []byte {
++	var b strings.Builder
++	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>`)
++	b.WriteString(name)
++	b.WriteString(`</name><type>running</type><trkseg>`)
++	baseTime := time.Date(2024, 1, 2, 8, 0, 0, 0, time.UTC)
++	for _, pt := range points {
++		ts := baseTime.Add(time.Duration(pt.sec) * time.Second).Format(time.RFC3339)
++		b.WriteString(fmt.Sprintf("\n    <trkpt lat=\"%.6f\" lon=\"4.000000\"><ele>%g</ele><time>%s</time></trkpt>", pt.lat, pt.ele, ts))
++	}
++	b.WriteString("\n  </trkseg></trk>\n</gpx>")
++	return []byte(b.String())
++}
++
++func TestWorkoutDistanceAndSlopePRVerify(t *testing.T) {
++	t.Run("test_C1_calculates_and_exposes_total_2d_distance_PRVerify", func(t *testing.T) {
++		// gpxFS is only populated by populateGPXFS() (gpx_samples_test.go);
++		// defaultWorkout reads sample1.gpx from it. Must populate before use.
++		populateGPXFS()
++
++		w := defaultWorkout(t)
++
++		encoded, err := json.Marshal(w.Data)
++		require.NoError(t, err)
++
++		var data map[string]any
++		require.NoError(t, json.Unmarshal(encoded, &data))
++
++		totalDistance, ok := data["totalDistance"].(float64)
++		assert.True(t, ok)
++		assert.InDelta(t, 3125, totalDistance, 1)
++
++		// The request does not name the field: accept any top-level numeric
++		// workout data entry that is a 2D distance (e.g. totalDistance2D,
++		// total2DDistance, distance2d), next to the existing 3D total.
++		found := map[string]float64{}
++
++		for k, v := range data {
++			norm := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(k))
++			if k == "totalDistance" || !strings.Contains(norm, "2d") || !strings.Contains(norm, "distance") {
++				continue
++			}
++
++			if f, isNumber := v.(float64); isNumber {
++				found[k] = f
++			}
++		}
++
++		require.NotEmpty(t, found, "no 2D total distance exposed next to totalDistance in the workout data")
++
++		matched := false
++
++		for _, f := range found {
++			if math.Abs(f-3096) <= 1 {
++				matched = true
++			}
++
++			assert.NotEqual(t, totalDistance, f)
++		}
++
++		assert.True(t, matched, "2D total distance should be about 3096 m, got %v", found)
++	})
++
++	t.Run("test_C3_uses_horizontal_distance_for_smoothed_slope_grades_PRVerify", func(t *testing.T) {
++		// The points come from importing a GPX file, so whichever distance
++		// bookkeeping the implementation keeps per point is filled in by the
++		// implementation itself. A 200 m rise over about 40 m is inside the
++		// 100 m smoothing window when the run is horizontal, but outside it
++		// when the run is the elevation-inclusive distance.
++		for _, rise := range []float64{200, -200} {
++			ws, err := NewWorkout(defaultUser(), WorkoutTypeRunning, "", "slope.gpx", slopePRVerifyGPX(rise))
++			require.NoError(t, err)
++			require.Len(t, ws, 1)
++			require.NotNil(t, ws[0].Data)
++			require.NotNil(t, ws[0].Data.Details)
++
++			points := ws[0].Data.Details.Points
++			require.Len(t, points, 3)
++			require.InDelta(t, rise, points[2].Elevation, 0.001)
++
++			left := points[0].DistanceTo(&points[1])
++			right := points[1].DistanceTo(&points[2])
++			require.InDelta(t, 40, left, 1)
++			require.InDelta(t, 40, right, 1)
++
++			SmoothSlopeGrades(points, 100, 1)
++
++			// Keep the existing inverse-distance smoother, but verify that the
++			// run denominator is the horizontal rather than the spatial length.
++			expected := ((rise / right) * 100 / right) / (1/left + 1/right)
++			assert.InDelta(t, expected, points[1].SlopeGrade, math.Abs(expected)*0.02)
++		}
++	})
++
++	t.Run("test_H1_exposes_per_point_and_multisegment_2d_distance_json_PRVerify", func(t *testing.T) {
++		// Multi-segment GPX with two steep segments and a flat comparison track.
++		multiSegGPX := []byte(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>Multi-segment steep</name><type>running</type>
++    <trkseg>
++      <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>2024-01-02T08:00:00Z</time></trkpt>
++      <trkpt lat="50.000900" lon="4.000000"><ele>100</ele><time>2024-01-02T08:01:00Z</time></trkpt>
++    </trkseg>
++    <trkseg>
++      <trkpt lat="50.001800" lon="4.000000"><ele>100</ele><time>2024-01-02T08:02:00Z</time></trkpt>
++      <trkpt lat="50.002700" lon="4.000000"><ele>200</ele><time>2024-01-02T08:03:00Z</time></trkpt>
++    </trkseg>
++  </trk>
++</gpx>`)
++
++		ws, err := NewWorkout(defaultUser(), WorkoutTypeRunning, "", "multi.gpx", multiSegGPX)
++		require.NoError(t, err)
++		require.Len(t, ws, 1)
++		w := ws[0]
++
++		encoded, err := json.Marshal(w.Data)
++		require.NoError(t, err)
++
++		var raw struct {
++			TotalDistance   float64 `json:"totalDistance"`
++			TotalDistance2D float64 `json:"totalDistance2D"`
++			Details         struct {
++				Points []struct {
++					Distance        float64 `json:"distance"`
++					Distance2D      float64 `json:"distance2D"`
++					TotalDistance   float64 `json:"totalDistance"`
++					TotalDistance2D float64 `json:"totalDistance2D"`
++				} `json:"points"`
++			} `json:"details"`
++		}
++		require.NoError(t, json.Unmarshal(encoded, &raw))
++		require.Len(t, raw.Details.Points, 4)
++
++		pts := w.Data.Details.Points
++		seg1H := pts[0].DistanceTo(&pts[1])
++		seg2H := pts[2].DistanceTo(&pts[3])
++		gapH := pts[1].DistanceTo(&pts[2])
++
++		// TotalDistance2D sums segment lengths across all track segments (~200 m).
++		assert.InDelta(t, seg1H+seg2H, raw.TotalDistance2D, 1.0)
++		assert.Less(t, raw.TotalDistance2D, raw.TotalDistance)
++
++		// Per-point JSON exposes distance2D and cumulative totalDistance2D.
++		assert.InDelta(t, 0, raw.Details.Points[0].Distance2D, 0.001)
++		assert.InDelta(t, 0, raw.Details.Points[0].TotalDistance2D, 0.001)
++		assert.InDelta(t, seg1H, raw.Details.Points[1].Distance2D, 0.5)
++		assert.InDelta(t, seg1H, raw.Details.Points[1].TotalDistance2D, 0.5)
++		assert.Less(t, raw.Details.Points[1].Distance2D, raw.Details.Points[1].Distance)
++		assert.InDelta(t, gapH, raw.Details.Points[2].Distance2D, 0.5)
++		assert.InDelta(t, seg1H+gapH, raw.Details.Points[2].TotalDistance2D, 0.5)
++		assert.InDelta(t, seg2H, raw.Details.Points[3].Distance2D, 0.5)
++		assert.InDelta(t, seg1H+gapH+seg2H, raw.Details.Points[3].TotalDistance2D, 0.5)
++
++		// Flat track: 2D and 3D distances must match.
++		flatGPX := buildSteepGPX("Flat", []struct {
++			lat float64
++			ele float64
++			sec int
++		}{
++			{50.000000, 50, 0},
++			{50.000900, 50, 30},
++			{50.001800, 50, 60},
++		})
++		fws, err := NewWorkout(defaultUser(), WorkoutTypeRunning, "", "flat.gpx", flatGPX)
++		require.NoError(t, err)
++		require.Len(t, fws, 1)
++
++		flatJSON, err := json.Marshal(fws[0].Data)
++		require.NoError(t, err)
++		var flatRaw struct {
++			TotalDistance   float64 `json:"totalDistance"`
++			TotalDistance2D float64 `json:"totalDistance2D"`
++		}
++		require.NoError(t, json.Unmarshal(flatJSON, &flatRaw))
++		assert.Greater(t, flatRaw.TotalDistance2D, 150.0)
++		assert.InDelta(t, flatRaw.TotalDistance, flatRaw.TotalDistance2D, 0.01)
++	})
++
++	t.Run("test_H2_climb_and_descent_detection_uses_horizontal_2d_distance_PRVerify", func(t *testing.T) {
++		// Case A: Concave-up steep climb whose 2D horizontal length is ~280 m (< MinLength 300 m)
++		// but whose 3D path length is ~355 m (> 300 m). Using 2D distance, it must
++		// NOT be detected as a significant climb.
++		shortSteepPts := make([]struct {
++			lat float64
++			ele float64
++			sec int
++		}, 9)
++		for i := range shortSteepPts {
++			// 0.000315 deg lat ~ 35 m horizontal; 8 steps => ~280 m 2D (< 300 m)
++			// ele = 0.0025 * u^2 => 196 m gain and ~355 m 3D (> 300 m).
++			u := float64(i) * 35.0
++			shortSteepPts[i] = struct {
++				lat float64
++				ele float64
++				sec int
++			}{
++				lat: 50.0 + float64(i)*0.000315,
++				ele: 0.0025 * u * u,
++				sec: i * 15,
++			}
++		}
++
++		wsShort, err := NewWorkout(defaultUser(), WorkoutTypeRunning, "", "short-steep.gpx", buildSteepGPX("Short steep", shortSteepPts))
++		require.NoError(t, err)
++		require.Len(t, wsShort, 1)
++		require.Greater(t, wsShort[0].Data.TotalDistance, 330.0)
++		require.Less(t, wsShort[0].Data.Details.Points[0].DistanceTo(&wsShort[0].Data.Details.Points[8]), 295.0)
++
++		shortClimbs := DetectSignificantSegments(wsShort[0].Data.Details.Points, "climb")
++		assert.Empty(t, shortClimbs, "climb with 2D horizontal length < 300 m must not be detected even when 3D length > 300 m")
++
++		// Case B: Steep descent lead-in (so StartDistance differs between 2D and 3D) followed
++		// by a concave-up steep climb whose 2D Length (~600 m) and AvgSlope (~54%) differ sharply
++		// from 3D Length (~747 m) and AvgSlope (~43%).
++		var longSteepPts []struct {
++			lat float64
++			ele float64
++			sec int
++		}
++		idx := 0
++		for i := 0; i <= 4; i++ {
++			longSteepPts = append(longSteepPts, struct {
++				lat float64
++				ele float64
++				sec int
++			}{
++				lat: 50.0 + float64(idx)*0.00036,
++				ele: 200.0 - float64(i)*40.0,
++				sec: idx * 15,
++			})
++			idx++
++		}
++		for i := 1; i <= 13; i++ {
++			u := float64(i) * 40.0
++			longSteepPts = append(longSteepPts, struct {
++				lat float64
++				ele float64
++				sec int
++			}{
++				lat: 50.0 + float64(idx)*0.00036,
++				ele: 40.0 + 0.0012*u*u,
++				sec: idx * 15,
++			})
++			idx++
++		}
++
++		wsLong, err := NewWorkout(defaultUser(), WorkoutTypeRunning, "", "long-steep.gpx", buildSteepGPX("Long steep", longSteepPts))
++		require.NoError(t, err)
++		require.Len(t, wsLong, 1)
++
++		wsLong[0].Data.CalculateSlopes()
++		var foundClimb *Segment
++		for i := range wsLong[0].Data.Climbs {
++			if wsLong[0].Data.Climbs[i].Type == "climb" {
++				foundClimb = &wsLong[0].Data.Climbs[i]
++				break
++			}
++		}
++		require.NotNil(t, foundClimb, "expected a climb segment to be detected")
++
++		pts := wsLong[0].Data.Details.Points
++		expectedStart2D := 0.0
++		for i := 1; i <= foundClimb.StartIdx; i++ {
++			expectedStart2D += pts[i-1].DistanceTo(&pts[i])
++		}
++		expectedLen2D := 0.0
++		for i := foundClimb.StartIdx + 1; i <= foundClimb.EndIdx; i++ {
++			expectedLen2D += pts[i-1].DistanceTo(&pts[i])
++		}
++		expectedAvgSlope2D := (foundClimb.Elevation / expectedLen2D) * 100.0
++
++		assert.InDelta(t, expectedStart2D, foundClimb.StartDistance, 2.0)
++		assert.InDelta(t, expectedStart2D+expectedLen2D, foundClimb.EndDistance, 2.0)
++		assert.InDelta(t, expectedLen2D, foundClimb.Length, 2.0)
++		assert.InDelta(t, expectedAvgSlope2D, foundClimb.AvgSlope, 1.5)
++		// 3D average slope would be ~43% (or ~22% with 3D smoothing), whereas 2D average slope is ~54%.
++		assert.Greater(t, foundClimb.AvgSlope, 50.0)
++	})
++
++	t.Run("test_H3_breakdown_statistics_track_cumulative_2d_distance_PRVerify", func(t *testing.T) {
++		populateGPXFS()
++
++		w := defaultWorkout(t)
++		require.NotNil(t, w)
++		require.NotNil(t, w.Data)
++
++		// Compute expected 2D total from the GPX points directly.
++		var expectedPoints2D float64
++		for i := 1; i < len(w.Data.Details.Points); i++ {
++			expectedPoints2D += w.Data.Details.Points[i-1].DistanceTo(&w.Data.Details.Points[i])
++		}
++		require.InDelta(t, 3096, expectedPoints2D, 2.0)
++
++		for _, tc := range []struct {
++			name      string
++			count     float64
++			unit      string
++			wantItems int
++		}{
++			{name: "per_km", count: 1, unit: "km", wantItems: 4},
++			{name: "per_min", count: 1, unit: "min", wantItems: 16},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				stats, err := w.StatisticsPer(tc.count, tc.unit)
++				require.NoError(t, err)
++				require.Len(t, stats.Items, tc.wantItems)
++
++				encoded, err := json.Marshal(stats)
++				require.NoError(t, err)
++
++				var raw struct {
++					Unit  string `json:"unit"`
++					Items []struct {
++						Counter         int     `json:"counter"`
++						Distance        float64 `json:"distance"`
++						Distance2D      float64 `json:"distance2D"`
++						TotalDistance   float64 `json:"totalDistance"`
++						TotalDistance2D float64 `json:"totalDistance2D"`
++					} `json:"items"`
++				}
++				require.NoError(t, json.Unmarshal(encoded, &raw))
++				require.Len(t, raw.Items, tc.wantItems)
++
++				var running2D float64
++				for idx, item := range raw.Items {
++					assert.Greater(t, item.Distance2D, 0.0, "bucket %d should have positive distance2D", idx+1)
++					assert.LessOrEqual(t, item.Distance2D, item.Distance+0.01, "bucket %d distance2D cannot exceed 3D distance", idx+1)
++					running2D += item.Distance2D
++					assert.InDelta(t, running2D, item.TotalDistance2D, 0.1,
++						"bucket %d totalDistance2D must be cumulative across buckets", idx+1)
++					if idx > 0 {
++						assert.GreaterOrEqual(t, item.TotalDistance2D, raw.Items[idx-1].TotalDistance2D,
++							"totalDistance2D must be monotonically non-decreasing")
++					}
++				}
++
++				last := raw.Items[len(raw.Items)-1]
++				assert.InDelta(t, expectedPoints2D, last.TotalDistance2D, 2.0)
++				assert.Less(t, last.TotalDistance2D, last.TotalDistance)
++			})
++		}
++
++		// Unknown unit and missing track points preserve error paths.
++		_, err := w.StatisticsPer(1, "furlong")
++		require.Error(t, err)
++
++		manual := &Workout{Data: &MapData{}}
++		_, err = manual.StatisticsPer(1, "km")
++		require.Error(t, err)
++	})
++
++	t.Run("test_H4_locked_workout_refresh_preserves_locked_2d_distance_PRVerify", func(t *testing.T) {
++		populateGPXFS()
++		db := createMemoryDB(t)
++
++		w := defaultWorkout(t)
++		require.NoError(t, w.Save(db))
++
++		// Verify initial GPX-derived totalDistance2D (~3096 m).
++		initialJSON, err := json.Marshal(w.Data)
++		require.NoError(t, err)
++		var initial struct {
++			TotalDistance   float64 `json:"totalDistance"`
++			TotalDistance2D float64 `json:"totalDistance2D"`
++		}
++		require.NoError(t, json.Unmarshal(initialJSON, &initial))
++		require.InDelta(t, 3096, initial.TotalDistance2D, 2.0)
++
++		// Lock the workout with custom 3D and 2D distances via JSON update, save, and refresh from GPX.
++		require.NoError(t, json.Unmarshal([]byte(`{"totalDistance": 5500, "totalDistance2D": 5000}`), w.Data))
++		w.Locked = true
++		require.NoError(t, w.Save(db))
++
++		require.NoError(t, w.UpdateData(db))
++
++		refreshedJSON, err := json.Marshal(w.Data)
++		require.NoError(t, err)
++		var refreshed struct {
++			TotalDistance   float64 `json:"totalDistance"`
++			TotalDistance2D float64 `json:"totalDistance2D"`
++		}
++		require.NoError(t, json.Unmarshal(refreshedJSON, &refreshed))
++		assert.InDelta(t, 5500, refreshed.TotalDistance, 0.01)
++		assert.InDelta(t, 5000, refreshed.TotalDistance2D, 0.01)
++
++		// Unlocking and refreshing recomputes both from GPX.
++		w.Locked = false
++		require.NoError(t, w.Save(db))
++		require.NoError(t, w.UpdateData(db))
++
++		unlockedJSON, err := json.Marshal(w.Data)
++		require.NoError(t, err)
++		var unlocked struct {
++			TotalDistance   float64 `json:"totalDistance"`
++			TotalDistance2D float64 `json:"totalDistance2D"`
++		}
++		require.NoError(t, json.Unmarshal(unlockedJSON, &unlocked))
++		assert.InDelta(t, initial.TotalDistance, unlocked.TotalDistance, 1.0)
++		assert.InDelta(t, initial.TotalDistance2D, unlocked.TotalDistance2D, 1.0)
++	})
++
++	t.Run("test_H8_route_segments_store_and_expose_2d_distance_PRVerify", func(t *testing.T) {
++		// Three points roughly 100 m apart, with a 150 m climb over the last step.
++		hilly := []byte(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>Hilly segment</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>2024-01-03T00:00:00Z</time></trkpt>
++    <trkpt lat="50.000900" lon="4.000000"><ele>0</ele><time>2024-01-03T00:01:00Z</time></trkpt>
++    <trkpt lat="50.001800" lon="4.000000"><ele>150</ele><time>2024-01-03T00:02:00Z</time></trkpt>
++  </trkseg></trk>
++</gpx>`)
++
++		// Route segments expose their totals through JSON, so the checks keep
++		// working on any implementation instead of depending on Go field names.
++		decodeSegment := func(rs *RouteSegment) (string, float64, float64, []float64, []float64) {
++			body, err := json.Marshal(rs)
++			require.NoError(t, err)
++
++			var decoded struct {
++				TotalDistance   float64 `json:"totalDistance"`
++				TotalDistance2D float64 `json:"totalDistance2D"`
++				Points          []struct {
++					Distance2D      float64 `json:"distance2D"`
++					TotalDistance2D float64 `json:"totalDistance2D"`
++				} `json:"points"`
++			}
++			require.NoError(t, json.Unmarshal(body, &decoded))
++
++			steps := make([]float64, len(decoded.Points))
++			cumulative := make([]float64, len(decoded.Points))
++			for i, p := range decoded.Points {
++				steps[i] = p.Distance2D
++				cumulative[i] = p.TotalDistance2D
++			}
++
++			return string(body), decoded.TotalDistance, decoded.TotalDistance2D, steps, cumulative
++		}
++
++		rs, err := NewRouteSegment("", "hilly-segment.gpx", hilly)
++		require.NoError(t, err)
++		require.NoError(t, rs.UpdateFromContent())
++
++		// A route segment stores the horizontal distance alongside the 3D one.
++		body, total3D, total2D, steps, cumulative := decodeSegment(rs)
++		assert.Positive(t, total2D)
++		assert.Less(t, total2D, total3D)
++
++		// It is the sum of the per-point horizontal steps and of the last point's cumulative value.
++		require.NotEmpty(t, steps)
++		var sum2D float64
++		for _, step := range steps {
++			sum2D += step
++		}
++		assert.InDelta(t, sum2D, total2D, 0.01)
++		assert.InDelta(t, cumulative[len(cumulative)-1], total2D, 0.01)
++
++		// The public JSON representation names the field.
++		assert.Contains(t, body, `"totalDistance2D"`)
++
++		// A flat track keeps both distances equal.
++		flat := []byte(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>Flat segment</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>10</ele><time>2024-01-03T00:00:00Z</time></trkpt>
++    <trkpt lat="50.000900" lon="4.000000"><ele>10</ele><time>2024-01-03T00:01:00Z</time></trkpt>
++    <trkpt lat="50.001800" lon="4.000000"><ele>10</ele><time>2024-01-03T00:02:00Z</time></trkpt>
++  </trkseg></trk>
++</gpx>`)
++
++		flatSegment, err := NewRouteSegment("", "flat-segment.gpx", flat)
++		require.NoError(t, err)
++		require.NoError(t, flatSegment.UpdateFromContent())
++		_, flat3D, flat2D, _, _ := decodeSegment(flatSegment)
++		assert.InDelta(t, flat3D, flat2D, 0.01)
++
++		// Recalculating from updated content refreshes the 3D total while the
++		// horizontal total stays the same, because the coordinates did not move.
++		rs.Content = []byte(`<?xml version="1.0" encoding="UTF-8"?>
++<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
++  <trk><name>Hilly segment</name><type>running</type><trkseg>
++    <trkpt lat="50.000000" lon="4.000000"><ele>0</ele><time>2024-01-03T00:00:00Z</time></trkpt>
++    <trkpt lat="50.000900" lon="4.000000"><ele>0</ele><time>2024-01-03T00:01:00Z</time></trkpt>
++    <trkpt lat="50.001800" lon="4.000000"><ele>300</ele><time>2024-01-03T00:02:00Z</time></trkpt>
++  </trkseg></trk>
++</gpx>`)
++		require.NoError(t, rs.UpdateFromContent())
++		_, newTotal3D, newTotal2D, _, _ := decodeSegment(rs)
++		assert.InDelta(t, total2D, newTotal2D, 0.01)
++		assert.Greater(t, newTotal3D, newTotal2D+100)
++	})
++}
++
++// P2P from pkg/database/gorm_test.go:11
++func TestGorm_Connect_PRVerify(t *testing.T) {
++	db, err := Connect("memory", "", false, slog.Default())
++	require.NoError(t, err)
++	assert.NotNil(t, db)
++
++	db, err = Connect("invalid-driver", "some-dsn", false, slog.Default())
++	require.Error(t, err)
++	assert.Nil(t, db)
++}
++
++func TestWorkoutType_String_PRVerify(t *testing.T) {
++	assert.Equal(t, "running", WorkoutTypeRunning.String())
++	assert.Equal(t, "cycling", WorkoutTypeCycling.String())
++	assert.Equal(t, "walking", WorkoutTypeWalking.String())
++}
++
++func TestWorkoutType_IsDistance_PRVerify(t *testing.T) {
++	assert.True(t, WorkoutTypeRunning.IsDistance())
++	assert.True(t, WorkoutTypeCycling.IsDistance())
++	assert.True(t, WorkoutTypeWalking.IsDistance())
++
++	assert.False(t, WorkoutTypeAutoDetect.IsDistance())
++}

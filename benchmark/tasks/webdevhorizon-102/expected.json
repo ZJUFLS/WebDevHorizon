@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "test_C1_maintenance_page_and_api_PRVerify",
+    "test_C2_health_static_and_admin_exemptions_PRVerify",
+    "test_C3_maintenance_survives_database_unavailable_PRVerify",
+    "test_C4_maintenance_switch_values_PRVerify",
+    "test_C5_exemptions_match_whole_path_segments_PRVerify",
+    "test_C6_retry_after_and_no_store_headers_PRVerify",
+    "test_C7_api_maintenance_is_readable_cross_origin_PRVerify",
+    "test_C8_writes_are_rejected_without_side_effects_PRVerify"
+  ],
+  "instance_id": "t-cafbc0152d4e404b5c91",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_email_log_message_id_cap_PRVerify",
+    "test_get_setting_PRVerify",
+    "test_update_settings_notification_PRVerify",
+    "test_update_settings_alias_generator_PRVerify",
+    "test_update_settings_sender_format_PRVerify",
+    "test_redirect_login_page_PRVerify",
+    "test_wrong_api_key_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/test_maintenance_mode.py"
+  ]
+}

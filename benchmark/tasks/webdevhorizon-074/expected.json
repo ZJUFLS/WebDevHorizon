@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_exports_registered_users_and_keeps_dialog_open_with_warning_on_failure_PRVerify",
+    "test_C2_prefixes_formula_like_values_in_downloaded_csv_PRVerify",
+    "test_C3_csv_has_fixed_header_semicolon_separator_and_rfc4180_quoting_PRVerify",
+    "test_C4_rows_are_ordered_by_room_then_seat_in_natural_order_with_unassigned_last_by_login_PRVerify",
+    "test_C5_students_without_planned_room_have_empty_room_seat_and_location_PRVerify",
+    "test_C6_export_uses_registrations_stored_on_server_at_export_time_PRVerify",
+    "test_C7_confirm_is_disabled_while_exporting_and_one_export_downloads_one_file_PRVerify",
+    "test_C8_export_button_only_for_non_test_exams_PRVerify",
+    "test_C9_formula_prefix_applies_to_location_as_a_whole_PRVerify"
+  ],
+  "instance_id": "t-b12a97f7d2e9c4bac745",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should forward navigation call to observable",
+    "should initialize_PRVerify",
+    "should reload with only registered users_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/main/webapp/app/exam/manage/students/export-users/students-export-dialog.f2p.spec.ts"
+  ]
+}

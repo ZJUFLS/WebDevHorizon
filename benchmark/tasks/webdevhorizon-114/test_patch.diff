@@ -1,0 +1,527 @@
+diff --git a/src/backend/core/tests/test_api_users_proximity_prverify.py b/src/backend/core/tests/test_api_users_proximity_prverify.py
+new file mode 100644
+index 0000000..ae2345c
+--- /dev/null
++++ b/src/backend/core/tests/test_api_users_proximity_prverify.py
+@@ -0,0 +1,412 @@
++"""Behavioral tests for proximity-aware user search."""
++
++import subprocess
++from pathlib import Path
++import os
++import sys
++import json
++
++from django.conf import settings
++from django.core.cache import cache
++from django.test import override_settings
++from django.db import connection
++import re
++from django.utils import timezone
++
++import pytest
++from freezegun import freeze_time
++from rest_framework.test import APIClient
++
++from core import factories
++
++pytestmark = pytest.mark.django_db
++
++
++def leaves(value, path=()):
++    if isinstance(value, dict):
++        return {p: v for k, child in value.items() for p, v in leaves(child, path + (k,)).items()}
++    return {path: value}
++
++
++def default_minimum_candidates():
++    # The published default minimum is 3. Operators configure deployment values
++    # through environment variables named like the published setting (see
++    # docs/env.md and the values.*Value(environ_name=...) entries in settings.py).
++    published = APIClient().get('/api/v1.0/config/').json()
++    return sorted({path[-1] for path, value in leaves(published).items()
++                   if path and isinstance(path[-1], str)
++                   and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', path[-1])
++                   and not isinstance(value, bool) and value == 3})
++
++
++BOOT_PROBE = r"""
++import os, json
++import configurations
++configurations.setup()
++from django.conf import settings
++from django.db import transaction
++# Share only the verifier's dedicated test database, never the application DB.
++settings.DATABASES['default'].update(json.loads(os.environ['PRVERIFY_TEST_DB']))
++# Standalone APIClient does not receive pytest-django's testserver allowance.
++# Add only its local synthetic host; keep production host checks and operator
++# threshold configuration unchanged. No wildcard host or middleware bypass.
++settings.ALLOWED_HOSTS = [*settings.ALLOWED_HOSTS, 'testserver']
++from rest_framework.test import APIClient
++from core import factories
++response = APIClient().get('/api/v1.0/config/')
++result = {'config_status': response.status_code, 'config': response.json()}
++if os.environ.get('PRVERIFY_PROBE_REQUESTS') == '1':
++    with transaction.atomic():
++        user = factories.UserFactory(email='operator-probe@prverify.example')
++        client = APIClient(); client.force_login(user)
++        result['below'] = client.get('/api/v1.0/users/?q=abcdef').status_code
++        result['at'] = client.get('/api/v1.0/users/?q=abcdefg').status_code
++        transaction.set_rollback(True)
++print('PRVERIFY_BOOT_RESULT=' + json.dumps(result))
++"""
++
++
++def boot_probe(requests=False):
++    candidates = default_minimum_candidates()
++    baseline = leaves(APIClient().get('/api/v1.0/config/').json())
++    env = os.environ.copy()
++    env['PRVERIFY_TEST_DB'] = json.dumps(connection.settings_dict, default=str)
++    for name in candidates:
++        # django-configurations reads NAME when environ_prefix=None and
++        # DJANGO_NAME for a plain values.*Value(); set both to seven.
++        env[name] = '7'
++        env['DJANGO_' + name] = '7'
++    env['PRVERIFY_PROBE_REQUESTS'] = '1' if requests else '0'
++    result = subprocess.run([sys.executable, '-c', BOOT_PROBE], env=env,
++                            cwd=Path(__file__).resolve().parents[2],
++                            capture_output=True, text=True, timeout=90)
++    assert result.returncode == 0, result.stdout + result.stderr
++    records = [line.partition('=')[2] for line in result.stdout.splitlines()
++               if line.startswith('PRVERIFY_BOOT_RESULT=')]
++    assert len(records) == 1, 'Fresh application did not emit one actual config response'
++    payload = json.loads(records[0])
++    assert payload['config_status'] == 200
++    after = leaves(payload['config'])
++    # Public configuration delta: an entry that was 3 and is now 7.
++    configurable = any(value == 7 and baseline.get(path) == 3
++                       for path, value in after.items())
++    return payload, configurable
++
++
++def test_C1_orders_shared_by_recency_then_same_domain_PRVerify():
++    """Collaborators precede domain peers, with recent collaborators first."""
++    searcher = factories.UserFactory(
++        email="searcher@agency.gouv.fr", full_name="Search User"
++    )
++    client = APIClient()
++    client.force_login(searcher)
++
++    recent_shared = factories.UserFactory(
++        email="recent@external.example", full_name="Pierre Searc"
++    )
++    older_shared = factories.UserFactory(
++        email="older@other.example", full_name="Pierre Search"
++    )
++    same_domain = factories.UserFactory(
++        email="domain@agency.gouv.fr", full_name="Pierre Sea"
++    )
++
++    # Each collaboration is created at its own controlled instant, so that
++    # "shared more recently" holds whichever timestamp of the share is used.
++    now = timezone.now()
++    with freeze_time(now - timezone.timedelta(days=30)):
++        older_document = factories.DocumentFactory(creator=searcher)
++        factories.UserDocumentAccessFactory(user=searcher, document=older_document)
++        factories.UserDocumentAccessFactory(user=older_shared, document=older_document)
++    with freeze_time(now - timezone.timedelta(days=1)):
++        recent_document = factories.DocumentFactory(creator=searcher)
++        factories.UserDocumentAccessFactory(user=searcher, document=recent_document)
++        factories.UserDocumentAccessFactory(user=recent_shared, document=recent_document)
++
++    response = client.get("/api/v1.0/users/?q=Pierre%20Search")
++
++    assert response.status_code == 200
++    returned = [item.get("email") for item in response.json()]
++    relevant = [
++        email
++        for email in returned
++        if email in {recent_shared.email, older_shared.email, same_domain.email}
++    ]
++    assert relevant == [recent_shared.email, older_shared.email, same_domain.email]
++
++
++@override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "prverify114-revocation"}})
++def test_C2_omits_unrelated_different_domain_users_PRVerify():
++    """Partial searches do not expose unrelated users from another domain."""
++    cache.clear()
++    searcher = factories.UserFactory(email="owner@agency.gouv.fr", full_name="Revocation Requester")
++    client = APIClient()
++    client.force_login(searcher)
++
++    shared_user = factories.UserFactory(
++        email="marianne@external.example", full_name="Marianne Example"
++    )
++    same_domain_user = factories.UserFactory(
++        email="marianne@agency.gouv.fr", full_name="Marianne Example"
++    )
++    unrelated_user = factories.UserFactory(
++        email="marianne@unrelated.example", full_name="Marianne Example"
++    )
++
++    # A shared suffix is not the same full domain and must not reveal email.
++    sibling_domain = factories.UserFactory(email="marianne@other.gouv.fr", full_name="Marianne Example")
++    subdomain = factories.UserFactory(email="marianne@sub.agency.gouv.fr", full_name="Marianne Example")
++
++    document = factories.DocumentFactory(creator=searcher)
++    factories.UserDocumentAccessFactory(user=searcher, document=document)
++    shared_access = factories.UserDocumentAccessFactory(user=shared_user, document=document)
++
++    response = client.get("/api/v1.0/users/?q=Marianne")
++
++    assert response.status_code == 200
++    returned_emails = [item.get("email") for item in response.json()]
++    assert returned_emails == [shared_user.email, same_domain_user.email]
++    assert unrelated_user.email not in returned_emails
++    assert sibling_domain.email not in returned_emails
++    assert subdomain.email not in returned_emails
++
++    # The preceding real API request warmed the shared-user cache.
++    # Revoke the only shared relationship and re-read through the same API.
++    shared_access.delete()
++    after_revoke = client.get("/api/v1.0/users/?q=Marianne")
++    assert after_revoke.status_code == 200
++    assert [item.get("email") for item in after_revoke.json()] == [same_domain_user.email]
++
++
++def test_C3_short_full_email_bypasses_proximity_filter_PRVerify():
++    """A valid short full email retains direct matching without proximity filtering."""
++    searcher = factories.UserFactory(email="searcher@agency.gouv.fr")
++    matching_user = factories.UserFactory(email="a@b.co")
++    client = APIClient()
++    client.force_login(searcher)
++
++    response = client.get("/api/v1.0/users/?q=a@b.co")
++
++    assert response.status_code == 200
++    assert [item.get("id") for item in response.json()] == [str(matching_user.id)]
++
++
++# P2P adapted from src/backend/core/tests/test_api_users.py.
++def test_C3_existing_full_email_matching_behavior_PRVerify():
++    """Existing full-email typo matching remains available."""
++    user = factories.UserFactory()
++    client = APIClient()
++    client.force_login(user)
++
++    dave = factories.UserFactory(email="david.bowman@work.com")
++    factories.UserFactory(email="nicole.bowman@work.com")
++
++    response = client.get("/api/v1.0/users/?q=david.bowman@work.com")
++    assert response.status_code == 200
++    assert [item["id"] for item in response.json()] == [str(dave.id)]
++
++    response = client.get("/api/v1.0/users/?q=davig.bovman@worm.com")
++    assert response.status_code == 200
++    assert [item["id"] for item in response.json()] == [str(dave.id)]
++
++    response = client.get("/api/v1.0/users/?q=davig.bovman@worm.cop")
++    assert response.status_code == 200
++    assert [item["id"] for item in response.json()] == []
++
++
++def test_C4_defaults_to_three_and_rejects_shorter_queries_PRVerify():
++    """The installed default rejects two characters and accepts three."""
++    searcher = factories.UserFactory(email="owner@example.com", full_name="Threshold Requester")
++    factories.UserFactory(email="john.doe@example.com", full_name="John Doe")
++    factories.UserFactory(email="john.lennon@example.com", full_name="John Lennon")
++    client = APIClient()
++    client.force_login(searcher)
++
++    short_response = client.get("/api/v1.0/users/?q=jo")
++    assert short_response.status_code == 400
++
++    minimum_response = client.get("/api/v1.0/users/?q=joh")
++    assert minimum_response.status_code == 200
++    assert {item.get("email") for item in minimum_response.json()} == {
++        "john.doe@example.com",
++        "john.lennon@example.com",
++    }
++
++
++def test_C4_publishes_operator_configured_minimum_PRVerify():
++    """A newly booted application uses the operator threshold consistently."""
++    baseline = APIClient().get('/api/v1.0/config/')
++    assert baseline.status_code == 200
++    actual, configurable = boot_probe(requests=True)
++    assert configurable, 'No operator-configurable user search minimum is published as 3 and configurable to 7'
++    assert actual['below'] == 400, actual
++    assert actual['at'] == 200, actual
++    # Observe the public configuration delta, rather than requiring a private key.
++    before, after = leaves(baseline.json()), leaves(actual['config'])
++    assert any(value == 7 and before.get(path) == 3 for path, value in after.items()), actual
++
++
++def test_C5_sharing_modal_uses_configured_minimum_PRVerify():
++    """The sharing modal starts its user request at the published threshold."""
++    frontend_dir = Path(__file__).resolve().parents[3] / "frontend"
++    command = [
++        "/opt/node22/bin/node",
++        "/testbed/src/frontend/node_modules/vitest/vitest.mjs",
++        "run",
++        "/testbed/src/frontend/apps/impress/src/features/docs/doc-share/components/__tests__/DocShareModal.spec.tsx",
++        "--reporter=verbose",
++    ]
++
++    actual, configurable = boot_probe()
++    env = os.environ.copy()
++    env["PRVERIFY_PUBLIC_CONFIG"] = json.dumps(actual["config"])
++    env["PRVERIFY_UI_MINIMUM"] = "7" if configurable else "3"
++    result = subprocess.run(
++        command,
++        env=env,
++        cwd=frontend_dir / "apps" / "impress",
++        check=False,
++        capture_output=True,
++        text=True,
++        timeout=120,
++    )
++
++    assert result.returncode == 0, result.stdout + result.stderr
++
++def test_C6_document_scope_orders_collaborators_then_domain_by_similarity_PRVerify():
++    """With document_id, current members are excluded and other documents do not count."""
++    searcher = factories.UserFactory(email="searcher@agency.gouv.fr", full_name="Scope Requester")
++    client = APIClient()
++    client.force_login(searcher)
++
++    on_doc = factories.UserFactory(email="pierre@external.example", full_name="Pierre Zebra")
++    other_doc_same_domain = factories.UserFactory(
++        email="pierre@agency.gouv.fr", full_name="Pierre Alphabet"
++    )
++    other_doc_other_domain = factories.UserFactory(
++        email="pierre@elsewhere.example", full_name="Pierre Middle"
++    )
++
++    target = factories.DocumentFactory()
++    factories.UserDocumentAccessFactory(user=searcher, document=target)
++    factories.UserDocumentAccessFactory(user=on_doc, document=target)
++
++    elsewhere = factories.DocumentFactory()
++    factories.UserDocumentAccessFactory(user=searcher, document=elsewhere)
++    factories.UserDocumentAccessFactory(user=other_doc_same_domain, document=elsewhere)
++    factories.UserDocumentAccessFactory(user=other_doc_other_domain, document=elsewhere)
++
++    response = client.get(f"/api/v1.0/users/?q=Pierre&document_id={target.id}")
++    assert response.status_code == 200
++    returned = [item.get("email") for item in response.json()]
++    # Already has access to the document being shared, so stays excluded.
++    assert on_doc.email not in returned
++    # Shares only a different document: same domain still qualifies, other domain does not.
++    assert other_doc_same_domain.email in returned
++    assert other_doc_other_domain.email not in returned
++
++    # No document_id: any shared document counts, so the other-domain collaborator appears.
++    unscoped = client.get("/api/v1.0/users/?q=Pierre")
++    assert unscoped.status_code == 200
++    unscoped_emails = [item.get("email") for item in unscoped.json()]
++    assert other_doc_other_domain.email in unscoped_emails
++    assert on_doc.email in unscoped_emails
++
++
++def test_C7_excludes_self_and_matches_email_case_insensitively_PRVerify():
++    """The searcher is omitted, and a full email matches regardless of case."""
++    searcher = factories.UserFactory(email="camille@example.com", full_name="Camille Searcher")
++    client = APIClient()
++    client.force_login(searcher)
++
++    peer = factories.UserFactory(email="camille.peer@example.com", full_name="Camille Peer")
++    outsider = factories.UserFactory(email="alice@example.com", full_name="Alice Example")
++
++    by_name = client.get("/api/v1.0/users/?q=Camille")
++    assert by_name.status_code == 200
++    emails = [item.get("email") for item in by_name.json()]
++    assert searcher.email not in emails
++    assert peer.email in emails
++
++    self_email = client.get(f"/api/v1.0/users/?q={searcher.email}")
++    assert self_email.status_code == 200
++    assert self_email.json() == []
++
++    upper = client.get("/api/v1.0/users/?q=Alice@Example.com")
++    assert upper.status_code == 200
++    assert [item.get("email") for item in upper.json()] == [outsider.email]
++
++    lower = client.get("/api/v1.0/users/?q=alice@example.com")
++    assert lower.status_code == 200
++    assert [item.get("email") for item in lower.json()] == [outsider.email]
++
++
++def test_C8_normalizes_full_email_and_rejects_blank_or_padded_queries_PRVerify():
++    """Full emails are trimmed and case-folded; padding never satisfies the minimum."""
++    searcher = factories.UserFactory(email="searcher@agency.gouv.fr", full_name="Norm Requester")
++    client = APIClient()
++    client.force_login(searcher)
++    target = factories.UserFactory(email="alice@example.com", full_name="Alice Example")
++
++    found = client.get("/api/v1.0/users/?q=%20%20Alice@Example.com%20")
++    assert found.status_code == 200
++    assert [item.get("email") for item in found.json()] == [target.email]
++
++    missing = client.get("/api/v1.0/users/?q=nobody@example.com")
++    assert missing.status_code == 200
++    assert missing.json() == []
++
++    for query in ("", "   ", " jo"):
++        response = client.get("/api/v1.0/users/", {"q": query})
++        assert response.status_code == 400, query
++
++    absent = client.get("/api/v1.0/users/")
++    assert absent.status_code == 200
++    assert absent.json() == []
++
++    padded_short = client.get("/api/v1.0/users/", {"q": " jo "})
++    assert padded_short.status_code == 400
++
++    too_long = client.get("/api/v1.0/users/", {"q": "a" * 255})
++    assert too_long.status_code == 400
++
++    # Surrounding spaces do not count; the trimmed text is what is searched.
++    trimmed = client.get("/api/v1.0/users/", {"q": "  joh  "})
++    assert trimmed.status_code == 200
++
++
++def test_C9_hides_inactive_users_from_name_and_email_search_PRVerify():
++    """Inactive users are absent even from an exact email lookup."""
++    searcher = factories.UserFactory(email="owner@agency.gouv.fr", full_name="Active Requester")
++    client = APIClient()
++    client.force_login(searcher)
++
++    inactive = factories.UserFactory(
++        email="camille.inactive@agency.gouv.fr", full_name="Camille Inactive", is_active=False
++    )
++    active = factories.UserFactory(
++        email="camille.active@agency.gouv.fr", full_name="Camille Active"
++    )
++    document = factories.DocumentFactory()
++    factories.UserDocumentAccessFactory(user=searcher, document=document)
++    factories.UserDocumentAccessFactory(user=inactive, document=document)
++    factories.UserDocumentAccessFactory(user=active, document=document)
++
++    by_name = client.get("/api/v1.0/users/?q=Camille")
++    assert by_name.status_code == 200
++    assert inactive.email not in [item.get("email") for item in by_name.json()]
++    assert active.email in [item.get("email") for item in by_name.json()]
++
++    by_email = client.get(f"/api/v1.0/users/?q={inactive.email}")
++    assert by_email.status_code == 200
++    emails = [item.get("email") for item in by_email.json()]
++    # The inactive account itself is absent. A live address within the existing
++    # typo distance is still returned.
++    assert inactive.email not in emails
++    assert active.email in emails
++
++    # Case folding happens before the distance check, so an all-caps address
++    # (more than three case changes) still finds the same person.
++    folded = client.get("/api/v1.0/users/?q=CAMILLE.ACTIVE@AGENCY.GOUV.FR")
++    assert folded.status_code == 200
++    assert [item.get("email") for item in folded.json()] == [active.email]
+diff --git a/src/frontend/apps/impress/src/features/docs/doc-share/components/__tests__/DocShareModal.spec.tsx b/src/frontend/apps/impress/src/features/docs/doc-share/components/__tests__/DocShareModal.spec.tsx
+new file mode 100644
+index 0000000..0e26dcc
+--- /dev/null
++++ b/src/frontend/apps/impress/src/features/docs/doc-share/components/__tests__/DocShareModal.spec.tsx
+@@ -0,0 +1,103 @@
++import { act, render, screen, waitFor } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++import fetchMock from 'fetch-mock';
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { AppWrapper } from '@/tests/utils';
++
++import { DocShareModal } from '../DocShareModal';
++
++vi.stubGlobal(
++  'ResizeObserver',
++  class ResizeObserver {
++    observe() {}
++    unobserve() {}
++    disconnect() {}
++  },
++);
++
++vi.mock('@/stores', () => ({
++  useResponsiveStore: () => ({ isDesktop: true }),
++}));
++
++vi.mock('../DocInheritedShareContent', () => ({
++  DocInheritedShareContent: () => null,
++}));
++
++vi.mock('../DocShareAccessRequest', () => ({
++  ButtonAccessRequest: () => null,
++  QuickSearchGroupAccessRequest: () => null,
++}));
++
++vi.mock('../DocShareAddMemberList', () => ({
++  DocShareAddMemberList: () => null,
++}));
++
++vi.mock('../DocShareInvitation', () => ({
++  DocShareModalInviteUserRow: () => null,
++  QuickSearchGroupInvitation: () => null,
++}));
++
++vi.mock('../DocShareMember', () => ({
++  QuickSearchGroupMember: () => null,
++}));
++
++vi.mock('../DocShareModalFooter', () => ({
++  DocShareModalFooter: () => null,
++}));
++
++const actualConfig = JSON.parse(process.env.PRVERIFY_PUBLIC_CONFIG || '{}');
++const minimum = Number(process.env.PRVERIFY_UI_MINIMUM);
++const query = 'abcdefghijklmnop'.slice(0, minimum);
++const usersUrl = `http://test.jest/api/v1.0/users/?q=${query}&document_id=doc-search-threshold`;
++
++describe('DocShareModal configured search threshold', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    fetchMock.restore();
++    localStorage.clear();
++
++    fetchMock.get('http://test.jest/api/v1.0/config/', {
++      body: JSON.stringify(actualConfig),
++    });
++    fetchMock.get(
++      'http://test.jest/api/v1.0/documents/doc-search-threshold/accesses/',
++      { body: JSON.stringify([]) },
++    );
++    fetchMock.get(usersUrl, { body: JSON.stringify([]) });
++  });
++
++  it('waits below the configured minimum and searches when it is reached', async () => {
++    expect(Number.isInteger(minimum) && minimum >= 3 && minimum <= 16).toBe(true);
++    render(
++      <DocShareModal
++        doc={
++          {
++            id: 'doc-search-threshold',
++            abilities: { accesses_manage: true, accesses_view: true },
++          } as any
++        }
++        onClose={vi.fn()}
++      />,
++      { wrapper: AppWrapper },
++    );
++
++    await waitFor(() => {
++      expect(fetchMock.called('http://test.jest/api/v1.0/config/')).toBe(true);
++    });
++
++    const input = screen.getByPlaceholderText('Type a name or email');
++    const user = userEvent.setup();
++
++    await user.type(input, query.slice(0, -1));
++    await act(async () => {
++      await new Promise((resolve) => setTimeout(resolve, 350));
++    });
++    expect(fetchMock.calls().filter(([url]) => String(url).includes('/api/v1.0/users/?'))).toHaveLength(0);
++
++    await user.type(input, query.slice(-1));
++    await waitFor(() => {
++      expect(fetchMock.called(usersUrl)).toBe(true);
++    });
++  });
++});

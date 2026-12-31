@@ -1,0 +1,932 @@
+diff --git a/apps/web/src/components/auth/sign-up-form.PRVerify.test.tsx b/apps/web/src/components/auth/sign-up-form.PRVerify.test.tsx
+new file mode 100644
+index 0000000..6ae3461
+--- /dev/null
++++ b/apps/web/src/components/auth/sign-up-form.PRVerify.test.tsx
+@@ -0,0 +1,159 @@
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, expect, it, vi } from "vitest";
++import { SignUpForm } from "./sign-up-form";
++
++const transport = vi.hoisted(() => ({ email: vi.fn(), push: vi.fn() }));
++const mockToast = vi.hoisted(() => ({ error: vi.fn(), success: vi.fn() }));
++vi.mock("@/lib/auth-client", () => ({
++  authClient: { signUp: { email: transport.email } },
++}));
++vi.mock("@tanstack/react-router", () => ({
++  useRouter: () => ({ history: { push: transport.push } }),
++}));
++vi.mock("react-i18next", () => ({
++  useTranslation: () => ({ t: (key: string) => key }),
++}));
++vi.mock("@/lib/toast", () => ({ toast: mockToast }));
++afterEach(() => {
++  cleanup();
++  vi.clearAllMocks();
++});
++
++function extractCarriedInvitationIds(payload: any, options: any) {
++  const requestOptions = [options, payload?.fetchOptions].filter(Boolean);
++  const header = (name: string) =>
++    requestOptions
++      .map((requestOption) => new Headers(requestOption.headers).get(name))
++      .find(Boolean) ?? null;
++
++  return {
++    header,
++    carriedInvitationIds: [
++      payload?.invitationId,
++      ...requestOptions.flatMap((requestOption) => [
++        requestOption.query?.invitationId,
++        requestOption.body?.invitationId,
++      ]),
++      header("x-invitation-id"),
++    ].filter((value) => value !== undefined && value !== null),
++  };
++}
++
++it("test_C2_signup_form_sends_invitation_header_PRVerify", async () => {
++  transport.email.mockResolvedValue({ data: {}, error: null });
++  render(
++    <SignUpForm
++      invitationId="valid-invitation-id"
++      defaultEmail="invited@example.com"
++      turnstileToken="fixture-captcha"
++    />,
++  );
++  fireEvent.change(
++    screen.getByPlaceholderText("auth:signUpForm.namePlaceholder"),
++    { target: { value: "Invited User" } },
++  );
++  fireEvent.change(
++    screen.getByPlaceholderText("auth:forms.passwordPlaceholder"),
++    { target: { value: "long-password-123" } },
++  );
++  fireEvent.click(
++    screen.getByRole("button", { name: "auth:signUpForm.createAccount" }),
++  );
++  await waitFor(() => expect(transport.email).toHaveBeenCalledTimes(1));
++  const [payload, options] = transport.email.mock.calls[0];
++  expect(payload.email).toBe("invited@example.com");
++  // The API reads the invitation identifier from the JSON body, the query
++  // string or the x-invitation-id header; the form may use any of them, either
++  // as the second argument or as `fetchOptions` of the first one.
++  const { header, carriedInvitationIds } = extractCarriedInvitationIds(
++    payload,
++    options,
++  );
++  expect(carriedInvitationIds).toContain("valid-invitation-id");
++  expect(header("x-turnstile-token")).toBe("fixture-captcha");
++  await waitFor(() =>
++    expect(transport.push).toHaveBeenCalledWith(
++      "/invitation/accept/valid-invitation-id",
++    ),
++  );
++});
++
++it("test_H1_signup_form_trims_invitation_id_and_omits_blank_invitation_id", async () => {
++  transport.email.mockResolvedValue({ data: {}, error: null });
++  const { unmount } = render(
++    <SignUpForm
++      invitationId="  trimmed-invite-42  "
++      defaultEmail="invited@example.com"
++    />,
++  );
++  fireEvent.change(
++    screen.getByPlaceholderText("auth:signUpForm.namePlaceholder"),
++    { target: { value: "Invited User" } },
++  );
++  fireEvent.change(
++    screen.getByPlaceholderText("auth:forms.passwordPlaceholder"),
++    { target: { value: "long-password-123" } },
++  );
++  fireEvent.click(
++    screen.getByRole("button", { name: "auth:signUpForm.createAccount" }),
++  );
++  await waitFor(() => expect(transport.email).toHaveBeenCalledTimes(1));
++  const [trimmedPayload, trimmedOptions] = transport.email.mock.calls[0];
++  const trimmedExtracted = extractCarriedInvitationIds(
++    trimmedPayload,
++    trimmedOptions,
++  );
++  expect(trimmedExtracted.carriedInvitationIds).toContain("trimmed-invite-42");
++  await waitFor(() =>
++    expect(transport.push).toHaveBeenCalledWith(
++      "/invitation/accept/trimmed-invite-42",
++    ),
++  );
++
++  unmount();
++  vi.clearAllMocks();
++  transport.email.mockResolvedValue({ data: {}, error: null });
++
++  render(
++    <SignUpForm
++      invitationId="   "
++      defaultEmail="regular@example.com"
++    />,
++  );
++  fireEvent.change(
++    screen.getByPlaceholderText("auth:signUpForm.namePlaceholder"),
++    { target: { value: "Regular User" } },
++  );
++  fireEvent.change(
++    screen.getByPlaceholderText("auth:forms.passwordPlaceholder"),
++    { target: { value: "long-password-123" } },
++  );
++  fireEvent.click(
++    screen.getByRole("button", { name: "auth:signUpForm.createAccount" }),
++  );
++  await waitFor(() => expect(transport.email).toHaveBeenCalledTimes(1));
++  const [blankPayload, blankOptions] = transport.email.mock.calls[0];
++  const blankExtracted = extractCarriedInvitationIds(blankPayload, blankOptions);
++  expect(blankExtracted.carriedInvitationIds).toEqual([]);
++  await waitFor(() => expect(transport.push).toHaveBeenCalledWith("/dashboard"));
++
++  // Error from signUp.email surfaces via toast.error and does not navigate.
++  vi.clearAllMocks();
++  transport.email.mockResolvedValue({
++    data: null,
++    error: {
++      message:
++        "Registration is currently disabled. Please use a valid invitation link to create an account.",
++    },
++  });
++  fireEvent.click(
++    screen.getByRole("button", { name: "auth:signUpForm.createAccount" }),
++  );
++  await waitFor(() => expect(transport.email).toHaveBeenCalledTimes(1));
++  await waitFor(() =>
++    expect(mockToast.error).toHaveBeenCalledWith(
++      expect.stringMatching(/valid invitation link/i),
++    ),
++  );
++  expect(transport.push).not.toHaveBeenCalled();
++});
+diff --git a/tests/api/invitation/unverified-pending-invitations.test.ts b/tests/api/invitation/unverified-pending-invitations.test.ts
+new file mode 100644
+index 0000000..4420639
+--- /dev/null
++++ b/tests/api/invitation/unverified-pending-invitations.test.ts
+@@ -0,0 +1,419 @@
++import { eq, sql } from "drizzle-orm";
++import { Hono } from "hono";
++import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++
++// The app's own `database` module is backed by a real in-process PostgreSQL
++// (PGlite, the optional peer of drizzle-orm) migrated with the repo's drizzle
++// migrations, so any implementation that reads persisted rows behaves as in
++// production. Accounts and sessions come from the real better-auth instance.
++vi.mock("../../../apps/api/src/database", async (importOriginal) => {
++  const actual =
++    await importOriginal<typeof import("../../../apps/api/src/database")>();
++  const { drizzle } = await import("drizzle-orm/pglite");
++  const { fileURLToPath } = await import("node:url");
++  const { readFileSync } = await import("node:fs");
++  const testDb = drizzle("memory://", { schema: actual.schema });
++  // Apply the repo's drizzle migrations in journal order. Some of them hold
++  // several statements without breakpoints, so each file is run as a script.
++  const folder = fileURLToPath(
++    new URL("../../../apps/api/drizzle", import.meta.url),
++  );
++  const journal = JSON.parse(readFileSync(`${folder}/meta/_journal.json`, "utf8"));
++  for (const entry of journal.entries) {
++    await (testDb as any).$client.exec(
++      readFileSync(`${folder}/${entry.tag}.sql`, "utf8").replaceAll(
++        "--> statement-breakpoint",
++        "",
++      ),
++    );
++  }
++  return { ...actual, default: testDb };
++});
++
++const ORIGIN = "http://localhost:1337";
++const PASSWORD = "correct-horse-battery-staple";
++const touchedEnv = [
++  "AUTH_SECRET",
++  "KANEO_API_URL",
++  "KANEO_CLIENT_URL",
++  "KANEO_CLOUD",
++  "DISABLE_REGISTRATION",
++  "DISABLE_PASSWORD_REGISTRATION",
++] as const;
++const originalEnv = Object.fromEntries(
++  touchedEnv.map((key) => [key, process.env[key]]),
++);
++
++let db: any;
++let schema: any;
++let auth: any;
++let app: Hono;
++let getInvitationDetails: any;
++
++async function authPost(
++  path: string,
++  body: Record<string, unknown>,
++  cookie?: string,
++) {
++  const headers: Record<string, string> = {
++    "content-type": "application/json",
++    origin: ORIGIN,
++  };
++  if (cookie) {
++    headers.cookie = cookie;
++  }
++  return auth.handler(
++    new Request(`${ORIGIN}/api/auth${path}`, {
++      method: "POST",
++      headers,
++      body: JSON.stringify(body),
++    }),
++  ) as Promise<Response>;
++}
++
++function cookieOf(response: Response) {
++  return response.headers
++    .getSetCookie()
++    .map((cookie) => cookie.split(";")[0])
++    .join("; ");
++}
++
++async function signUp(email: string, name: string) {
++  const response = await authPost("/sign-up/email", {
++    email,
++    name,
++    password: PASSWORD,
++  });
++  expect(response.status).toBe(200);
++  return cookieOf(response);
++}
++
++async function signIn(email: string) {
++  const response = await authPost("/sign-in/email", {
++    email,
++    password: PASSWORD,
++  });
++  expect(response.status).toBe(200);
++  return cookieOf(response);
++}
++
++// One pending invitation to `inviteeEmail`, sent by an inviter account whose
++// own verification flag is given explicitly.
++async function seedPendingInvitation(options: {
++  inviteeEmail: string;
++  inviterVerified: boolean;
++  invitationId?: string;
++  status?: string;
++  expiresAt?: Date;
++}) {
++  await db.insert(schema.userTable).values({
++    id: "inviter-user",
++    name: "Workspace Admin",
++    email: "inviter@example.com",
++    emailVerified: options.inviterVerified,
++  });
++  await db.insert(schema.workspaceTable).values({
++    id: "workspace-1",
++    name: "Invited Workspace",
++    slug: "invited-workspace",
++    createdAt: new Date(),
++  });
++  await db.insert(schema.invitationTable).values({
++    id: options.invitationId ?? "invitation-1",
++    workspaceId: "workspace-1",
++    email: options.inviteeEmail,
++    role: "member",
++    status: options.status ?? "pending",
++    expiresAt:
++      options.expiresAt ?? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
++    inviterId: "inviter-user",
++  });
++}
++
++async function getPending(cookie: string) {
++  return app.request("/api/invitation/pending", { headers: { cookie } });
++}
++
++async function getDetails(invitationId: string, cookie: string) {
++  return app.request(`/api/invitation/${invitationId}`, {
++    headers: { cookie },
++  });
++}
++
++async function getPublicDetails(invitationId: string) {
++  return app.request(`/api/invitation/public/${invitationId}`);
++}
++
++describe("pending invitation HTTP security", () => {
++  beforeAll(async () => {
++    process.env.AUTH_SECRET = "test-secret-with-at-least-32-chars";
++    process.env.KANEO_API_URL = ORIGIN;
++    process.env.KANEO_CLIENT_URL = "http://localhost:5173";
++    process.env.KANEO_CLOUD = "false";
++    process.env.DISABLE_REGISTRATION = "false";
++    process.env.DISABLE_PASSWORD_REGISTRATION = "false";
++
++    ({ default: db, schema } = await import(
++      "../../../apps/api/src/database"
++    ));
++    ({ auth } = await import("../../../apps/api/src/auth"));
++    const { authenticateApiRequest } = await import(
++      "../../../apps/api/src/utils/authenticate-api-request"
++    );
++    const { default: invitation } = await import(
++      "../../../apps/api/src/invitation"
++    );
++    ({ getInvitationDetails } = await import(
++      "../../../apps/api/src/utils/check-registration-allowed"
++    ));
++
++    // Same wiring as the API: public invitation details + session
++    // authentication in front of the invitation router mounted under
++    // /api/invitation.
++    app = new Hono();
++    app.get("/api/invitation/public/:id", async (c) => {
++      const { id } = c.req.param();
++      return c.json(await getInvitationDetails(id));
++    });
++    app.use("/api/invitation/*", async (c, next) => {
++      await authenticateApiRequest(c);
++      await next();
++    });
++    app.route("/api/invitation", invitation);
++  }, 120_000);
++
++  beforeEach(async () => {
++    await db.execute(sql`TRUNCATE TABLE "user", "workspace" CASCADE`);
++  });
++
++  afterAll(async () => {
++    for (const key of touchedEnv) {
++      if (originalEnv[key] === undefined) delete process.env[key];
++      else process.env[key] = originalEnv[key];
++    }
++    await db?.$client?.close?.();
++  });
++
++  it("test_C1_hides_pending_invitations_from_unverified_account_PRVerify", async () => {
++    // The inviter is verified and the invitee is not, so only the signed-in
++    // account's own verification state can explain an empty list.
++    await seedPendingInvitation({
++      inviteeEmail: "unverified@example.com",
++      inviterVerified: true,
++    });
++    const cookie = await signUp("unverified@example.com", "Unverified User");
++
++    const [account] = await db
++      .select()
++      .from(schema.userTable)
++      .where(eq(schema.userTable.email, "unverified@example.com"));
++    expect(account.emailVerified).toBe(false);
++
++    const response = await getPending(cookie);
++
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual([]);
++  }, 60_000);
++
++  it("verified_invited_account_can_see_pending_invitation_PRVerify", async () => {
++    await seedPendingInvitation({
++      inviteeEmail: "verified@example.com",
++      inviterVerified: false,
++    });
++    await signUp("verified@example.com", "Verified User");
++    await db
++      .update(schema.userTable)
++      .set({ emailVerified: true })
++      .where(eq(schema.userTable.email, "verified@example.com"));
++    // A fresh sign-in, so the session reflects the verified account.
++    const cookie = await signIn("verified@example.com");
++
++    const response = await getPending(cookie);
++
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual([
++      expect.objectContaining({
++        id: "invitation-1",
++        email: "verified@example.com",
++        workspaceId: "workspace-1",
++      }),
++    ]);
++  }, 60_000);
++
++  it("test_H3_pending_invitations_match_mixed_case_email_for_verified_user", async () => {
++    await seedPendingInvitation({
++      inviteeEmail: "Mixed.Case@Example.COM",
++      inviterVerified: true,
++    });
++    await signUp("mixed.case@example.com", "Mixed Case User");
++    await db
++      .update(schema.userTable)
++      .set({ emailVerified: true })
++      .where(eq(schema.userTable.email, "mixed.case@example.com"));
++    const cookie = await signIn("mixed.case@example.com");
++
++    const response = await getPending(cookie);
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual([
++      expect.objectContaining({
++        id: "invitation-1",
++        email: "Mixed.Case@Example.COM",
++        workspaceId: "workspace-1",
++      }),
++    ]);
++  }, 60_000);
++
++  it("test_H4_authenticated_invitation_details_require_verified_matching_recipient", async () => {
++    await seedPendingInvitation({
++      inviteeEmail: "Target.User@Example.COM",
++      inviterVerified: true,
++    });
++
++    // 1. Unverified matching user cannot view invitation details.
++    const unverifiedCookie = await signUp(
++      "target.user@example.com",
++      "Target User",
++    );
++    const unverifiedResp = await getDetails("invitation-1", unverifiedCookie);
++    if (unverifiedResp.status === 200) {
++      const body = await unverifiedResp.json();
++      expect(body.valid).toBe(false);
++      expect(body.invitation).toBeUndefined();
++      expect(typeof body.error).toBe("string");
++    } else {
++      expect(unverifiedResp.status).toBe(403);
++    }
++
++    // 2. Verified non-recipient user cannot view someone else's invitation.
++    await signUp("other.user@example.com", "Other User");
++    await db
++      .update(schema.userTable)
++      .set({ emailVerified: true })
++      .where(eq(schema.userTable.email, "other.user@example.com"));
++    const otherVerifiedCookie = await signIn("other.user@example.com");
++    const otherResp = await getDetails("invitation-1", otherVerifiedCookie);
++    if (otherResp.status === 200) {
++      const body = await otherResp.json();
++      expect(body.valid).toBe(false);
++      expect(body.invitation).toBeUndefined();
++      expect(typeof body.error).toBe("string");
++    } else {
++      expect(otherResp.status).toBe(403);
++    }
++
++    // 3. Verified matching recipient (case-insensitive) receives full details.
++    await db
++      .update(schema.userTable)
++      .set({ emailVerified: true })
++      .where(eq(schema.userTable.email, "target.user@example.com"));
++    const verifiedTargetCookie = await signIn("target.user@example.com");
++    const okResp = await getDetails("invitation-1", verifiedTargetCookie);
++    expect(okResp.status).toBe(200);
++    expect(await okResp.json()).toEqual(
++      expect.objectContaining({
++        valid: true,
++        invitation: expect.objectContaining({
++          id: "invitation-1",
++          email: "Target.User@Example.COM",
++          workspaceName: "Invited Workspace",
++        }),
++      }),
++    );
++  }, 60_000);
++
++  it("test_H5_invitation_details_rejects_rejected_and_cancelled_statuses", async () => {
++    for (const status of ["rejected", "cancelled", "canceled"]) {
++      await db.execute(sql`TRUNCATE TABLE "user", "workspace" CASCADE`);
++      await seedPendingInvitation({
++        inviteeEmail: "verified@example.com",
++        inviterVerified: true,
++        status,
++      });
++      await signUp("verified@example.com", "Verified User");
++      await db
++        .update(schema.userTable)
++        .set({ emailVerified: true })
++        .where(eq(schema.userTable.email, "verified@example.com"));
++      const cookie = await signIn("verified@example.com");
++
++      const publicResp = await getPublicDetails("invitation-1");
++      expect(publicResp.status, `public status=${status}`).toBe(200);
++      const publicBody = await publicResp.json();
++      expect(publicBody.valid, `public valid for status=${status}`).toBe(false);
++      expect(publicBody.invitation, `public invitation for status=${status}`).toBeUndefined();
++      expect(typeof publicBody.error, `public error for status=${status}`).toBe("string");
++
++      const authResp = await getDetails("invitation-1", cookie);
++      expect(authResp.status, `auth status=${status}`).toBe(200);
++      const authBody = await authResp.json();
++      expect(authBody.valid, `auth valid for status=${status}`).toBe(false);
++      expect(authBody.invitation, `auth invitation for status=${status}`).toBeUndefined();
++      expect(typeof authBody.error, `auth error for status=${status}`).toBe("string");
++    }
++  }, 90_000);
++
++  it("test_H6_accept_and_reject_invitation_require_verified_email", async () => {
++    await seedPendingInvitation({
++      inviteeEmail: "invitee@example.com",
++      inviterVerified: true,
++    });
++    const unverifiedCookie = await signUp("invitee@example.com", "Invitee");
++
++    // Unverified account cannot accept or reject the invitation.
++    const unverifiedAccept = await authPost(
++      "/organization/accept-invitation",
++      { invitationId: "invitation-1" },
++      unverifiedCookie,
++    );
++    expect(unverifiedAccept.ok).toBe(false);
++    expect(unverifiedAccept.status).toBeGreaterThanOrEqual(400);
++    expect(unverifiedAccept.status).toBeLessThan(500);
++
++    const unverifiedReject = await authPost(
++      "/organization/reject-invitation",
++      { invitationId: "invitation-1" },
++      unverifiedCookie,
++    );
++    expect(unverifiedReject.ok).toBe(false);
++    expect(unverifiedReject.status).toBeGreaterThanOrEqual(400);
++    expect(unverifiedReject.status).toBeLessThan(500);
++
++    // Invitation must still be pending and no membership created.
++    const [invAfterUnverified] = await db
++      .select()
++      .from(schema.invitationTable)
++      .where(eq(schema.invitationTable.id, "invitation-1"));
++    expect(invAfterUnverified.status).toBe("pending");
++    const membersBefore = await db
++      .select()
++      .from(schema.workspaceUserTable)
++      .where(eq(schema.workspaceUserTable.workspaceId, "workspace-1"));
++    expect(membersBefore).toHaveLength(0);
++
++    // Once verified, the same user can accept the invitation.
++    await db
++      .update(schema.userTable)
++      .set({ emailVerified: true })
++      .where(eq(schema.userTable.email, "invitee@example.com"));
++    const verifiedCookie = await signIn("invitee@example.com");
++
++    const verifiedAccept = await authPost(
++      "/organization/accept-invitation",
++      { invitationId: "invitation-1" },
++      verifiedCookie,
++    );
++    expect(verifiedAccept.status).toBe(200);
++
++    const [invAfterVerified] = await db
++      .select()
++      .from(schema.invitationTable)
++      .where(eq(schema.invitationTable.id, "invitation-1"));
++    expect(invAfterVerified.status).toBe("accepted");
++
++    const membersAfter = await db
++      .select()
++      .from(schema.workspaceUserTable)
++      .where(eq(schema.workspaceUserTable.workspaceId, "workspace-1"));
++    expect(membersAfter).toHaveLength(1);
++  }, 60_000);
++});
+diff --git a/tests/api/utils/registration-invitation-security.test.ts b/tests/api/utils/registration-invitation-security.test.ts
+new file mode 100644
+index 0000000..028fbe0
+--- /dev/null
++++ b/tests/api/utils/registration-invitation-security.test.ts
+@@ -0,0 +1,336 @@
++import { count, eq, sql } from "drizzle-orm";
++import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++
++// The app's own `database` module is backed by a real in-process PostgreSQL
++// (PGlite, the optional peer of drizzle-orm) migrated with the repo's drizzle
++// migrations. Sign-ups go through the real better-auth HTTP handler, so every
++// registration path of the application is exercised, whichever hook enforces it.
++vi.mock("../../../apps/api/src/database", async (importOriginal) => {
++  const actual =
++    await importOriginal<typeof import("../../../apps/api/src/database")>();
++  const { drizzle } = await import("drizzle-orm/pglite");
++  const { fileURLToPath } = await import("node:url");
++  const { readFileSync } = await import("node:fs");
++  const testDb = drizzle("memory://", { schema: actual.schema });
++  // Apply the repo's drizzle migrations in journal order. Some of them hold
++  // several statements without breakpoints, so each file is run as a script.
++  const folder = fileURLToPath(
++    new URL("../../../apps/api/drizzle", import.meta.url),
++  );
++  const journal = JSON.parse(readFileSync(`${folder}/meta/_journal.json`, "utf8"));
++  for (const entry of journal.entries) {
++    await (testDb as any).$client.exec(
++      readFileSync(`${folder}/${entry.tag}.sql`, "utf8").replaceAll(
++        "--> statement-breakpoint",
++        "",
++      ),
++    );
++  }
++  return { ...actual, default: testDb };
++});
++
++const ORIGIN = "http://localhost:1337";
++const touchedEnv = [
++  "AUTH_SECRET",
++  "KANEO_API_URL",
++  "KANEO_CLIENT_URL",
++  "KANEO_CLOUD",
++  "DISABLE_REGISTRATION",
++  "DISABLE_PASSWORD_REGISTRATION",
++] as const;
++const originalEnv = Object.fromEntries(
++  touchedEnv.map((key) => [key, process.env[key]]),
++);
++
++let db: any;
++let schema: any;
++let auth: any;
++
++type Channel = "body" | "query" | "header";
++const ALL_CHANNELS: Channel[] = ["body", "query", "header"];
++
++// Email/password sign-up request. When an invitation identifier is given it
++// is carried on the given channels (JSON body, query string, x-invitation-id
++// header), all of them by default, as an invitation link hand-over would.
++async function signUp(
++  email: string,
++  invitationId?: string,
++  channels: Channel[] = ALL_CHANNELS,
++) {
++  const query =
++    invitationId !== undefined && channels.includes("query")
++      ? `?invitationId=${encodeURIComponent(invitationId)}`
++      : "";
++  const headers: Record<string, string> = {
++    "content-type": "application/json",
++    origin: ORIGIN,
++  };
++  if (invitationId !== undefined && channels.includes("header")) {
++    headers["x-invitation-id"] = invitationId;
++  }
++  const response: Response = await auth.handler(
++    new Request(`${ORIGIN}/api/auth/sign-up/email${query}`, {
++      method: "POST",
++      headers,
++      body: JSON.stringify({
++        email,
++        name: "New Member",
++        password: "correct-horse-battery-staple",
++        ...(invitationId !== undefined && channels.includes("body")
++          ? { invitationId }
++          : {}),
++      }),
++    }),
++  );
++  let body: any = null;
++  try {
++    body = await response.json();
++  } catch {}
++  return { response, body };
++}
++
++async function signUpWithChannels(
++  email: string,
++  channelValues: Partial<Record<Channel, string>>,
++) {
++  const query =
++    channelValues.query !== undefined
++      ? `?invitationId=${encodeURIComponent(channelValues.query)}`
++      : "";
++  const headers: Record<string, string> = {
++    "content-type": "application/json",
++    origin: ORIGIN,
++  };
++  if (channelValues.header !== undefined) {
++    headers["x-invitation-id"] = channelValues.header;
++  }
++  const response: Response = await auth.handler(
++    new Request(`${ORIGIN}/api/auth/sign-up/email${query}`, {
++      method: "POST",
++      headers,
++      body: JSON.stringify({
++        email,
++        name: "New Member",
++        password: "correct-horse-battery-staple",
++        ...(channelValues.body !== undefined
++          ? { invitationId: channelValues.body }
++          : {}),
++      }),
++    }),
++  );
++  let body: any = null;
++  try {
++    body = await response.json();
++  } catch {}
++  return { response, body };
++}
++
++async function accountCount(email: string) {
++  const [row] = await db
++    .select({ value: count() })
++    .from(schema.userTable)
++    .where(eq(schema.userTable.email, email.toLowerCase()));
++  return row.value as number;
++}
++
++// An existing instance (so no first-account bootstrap) with one pending
++// invitation for invited@example.com (or a custom email).
++async function seedExistingInstanceWithInvitation(
++  options: { status?: string; expiresAt?: Date; email?: string } = {},
++) {
++  await db.insert(schema.userTable).values({
++    id: "inviter-user",
++    name: "Workspace Admin",
++    email: "inviter@example.com",
++    emailVerified: true,
++  });
++  await db.insert(schema.workspaceTable).values({
++    id: "workspace-1",
++    name: "Invited Workspace",
++    slug: "invited-workspace",
++    createdAt: new Date(),
++  });
++  await db.insert(schema.invitationTable).values({
++    id: "valid-invitation-id",
++    workspaceId: "workspace-1",
++    email: options.email ?? "invited@example.com",
++    role: "member",
++    status: options.status ?? "pending",
++    expiresAt:
++      options.expiresAt ?? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
++    inviterId: "inviter-user",
++  });
++}
++
++describe("registration invitation security", () => {
++  beforeAll(async () => {
++    process.env.AUTH_SECRET = "test-secret-with-at-least-32-chars";
++    process.env.KANEO_API_URL = ORIGIN;
++    process.env.KANEO_CLIENT_URL = "http://localhost:5173";
++    process.env.KANEO_CLOUD = "false";
++    process.env.DISABLE_REGISTRATION = "true";
++    process.env.DISABLE_PASSWORD_REGISTRATION = "false";
++
++    ({ default: db, schema } = await import(
++      "../../../apps/api/src/database"
++    ));
++    ({ auth } = await import("../../../apps/api/src/auth"));
++  }, 120_000);
++
++  beforeEach(async () => {
++    await db.execute(sql`TRUNCATE TABLE "user", "workspace" CASCADE`);
++  });
++
++  afterAll(async () => {
++    for (const key of touchedEnv) {
++      if (originalEnv[key] === undefined) delete process.env[key];
++      else process.env[key] = originalEnv[key];
++    }
++    await db?.$client?.close?.();
++  });
++
++  it("test_C2_rejects_email_only_signup_with_invitation_link_message_PRVerify", async () => {
++    await seedExistingInstanceWithInvitation();
++
++    // The invited address alone is not enough: no invitation identifier.
++    const emailOnly = await signUp("invited@example.com");
++    expect(emailOnly.response.ok).toBe(false);
++    expect(emailOnly.response.status).toBeLessThan(500);
++    expect(String(emailOnly.body?.message ?? "")).toMatch(
++      /valid invitation link/i,
++    );
++    expect(await accountCount("invited@example.com")).toBe(0);
++
++    // An identifier that does not belong to the invitation is rejected too.
++    const wrongId = await signUp("invited@example.com", "wrong-invitation-id");
++    expect(wrongId.response.ok).toBe(false);
++    expect(await accountCount("invited@example.com")).toBe(0);
++
++    // The identifier carried over from the invitation link is accepted.
++    const withId = await signUp("invited@example.com", "valid-invitation-id");
++    expect(withId.response.status).toBe(200);
++    expect(await accountCount("invited@example.com")).toBe(1);
++  }, 60_000);
++
++  it("valid_matching_invitation_allows_registration_PRVerify", async () => {
++    await seedExistingInstanceWithInvitation();
++
++    const wrongEmail = await signUp("other@example.com", "valid-invitation-id");
++    expect(wrongEmail.response.ok).toBe(false);
++    expect(await accountCount("other@example.com")).toBe(0);
++
++    const wrongInvitationId = await signUp(
++      "invited@example.com",
++      "wrong-invitation-id",
++    );
++    expect(wrongInvitationId.response.ok).toBe(false);
++    expect(await accountCount("invited@example.com")).toBe(0);
++
++    const matching = await signUp("invited@example.com", "valid-invitation-id");
++    expect(matching.response.status).toBe(200);
++    expect(await accountCount("invited@example.com")).toBe(1);
++
++    for (const channel of ALL_CHANNELS) {
++      await db.execute(sql`TRUNCATE TABLE "user", "workspace" CASCADE`);
++      await seedExistingInstanceWithInvitation();
++
++      const accepted = await signUp("invited@example.com", "valid-invitation-id", [
++        channel,
++      ]);
++      expect(accepted.response.status, `identifier in ${channel} only`).toBe(200);
++      expect(await accountCount("invited@example.com")).toBe(1);
++    }
++
++    const cases = [
++      { label: "expired", options: { expiresAt: new Date(Date.now() - 60 * 1000) } },
++      { label: "accepted", options: { status: "accepted" } },
++      { label: "cancelled", options: { status: "cancelled" } },
++    ];
++
++    for (const { label, options } of cases) {
++      await db.execute(sql`TRUNCATE TABLE "user", "workspace" CASCADE`);
++      await seedExistingInstanceWithInvitation(options);
++
++      const rejected = await signUp("invited@example.com", "valid-invitation-id");
++      expect(rejected.response.ok, `${label} invitation`).toBe(false);
++      expect(await accountCount("invited@example.com"), `${label} invitation`).toBe(0);
++    }
++  }, 180_000);
++
++  it("first_account_bootstrap_remains_available_when_registration_disabled_PRVerify", async () => {
++    // Empty instance, registration disabled, no invitation anywhere.
++    const first = await signUp("first-owner@example.com");
++
++    expect(first.response.status).toBe(200);
++    expect(await accountCount("first-owner@example.com")).toBe(1);
++  }, 60_000);
++
++  it("test_H2_signup_matches_mixed_case_invitation_email_and_trims_invitation_id", async () => {
++    await seedExistingInstanceWithInvitation({
++      email: "Invited.Person@Example.COM",
++    });
++
++    // Blank / whitespace-only invitationId must be rejected with valid invitation link message.
++    const blankId = await signUp("invited.person@example.com", "   ", ["body"]);
++    expect(blankId.response.ok).toBe(false);
++    expect(blankId.response.status).toBeGreaterThanOrEqual(400);
++    expect(blankId.response.status).toBeLessThan(500);
++    expect(String(blankId.body?.message ?? "")).toMatch(/valid invitation link/i);
++    expect(await accountCount("invited.person@example.com")).toBe(0);
++
++    // Padded valid invitationId + mixed-case DB invitation email succeeds.
++    const padded = await signUp(
++      "invited.person@example.com",
++      "  valid-invitation-id  ",
++      ["body"],
++    );
++    expect(padded.response.status).toBe(200);
++    expect(await accountCount("invited.person@example.com")).toBe(1);
++  }, 60_000);
++
++  it("test_H7_signup_rejects_conflicting_channels_malformed_id_and_rejected_or_canceled_status", async () => {
++    await seedExistingInstanceWithInvitation();
++
++    // Conflicting invitationId across channels must be rejected rather than silently picking one.
++    const headerVsBody = await signUpWithChannels("invited@example.com", {
++      header: "valid-invitation-id",
++      body: "other-invitation-id",
++    });
++    expect(headerVsBody.response.ok).toBe(false);
++    expect(headerVsBody.response.status).toBeGreaterThanOrEqual(400);
++    expect(headerVsBody.response.status).toBeLessThan(500);
++    expect(await accountCount("invited@example.com")).toBe(0);
++
++    const queryVsBody = await signUpWithChannels("invited@example.com", {
++      query: "other-invitation-id",
++      body: "valid-invitation-id",
++    });
++    expect(queryVsBody.response.ok).toBe(false);
++    expect(queryVsBody.response.status).toBeGreaterThanOrEqual(400);
++    expect(queryVsBody.response.status).toBeLessThan(500);
++    expect(await accountCount("invited@example.com")).toBe(0);
++
++    // Malformed invitation identifier is rejected.
++    const malformed = await signUp(
++      "invited@example.com",
++      "../../invalid id!",
++      ["body"],
++    );
++    expect(malformed.response.ok).toBe(false);
++    expect(malformed.response.status).toBeGreaterThanOrEqual(400);
++    expect(malformed.response.status).toBeLessThan(500);
++    expect(await accountCount("invited@example.com")).toBe(0);
++
++    // Rejected and canceled (single-l) invitation statuses are also rejected.
++    for (const status of ["rejected", "canceled"]) {
++      await db.execute(sql`TRUNCATE TABLE "user", "workspace" CASCADE`);
++      await seedExistingInstanceWithInvitation({ status });
++
++      const rejected = await signUp("invited@example.com", "valid-invitation-id");
++      expect(rejected.response.ok, `status=${status}`).toBe(false);
++      expect(rejected.response.status, `status=${status}`).toBeGreaterThanOrEqual(400);
++      expect(rejected.response.status, `status=${status}`).toBeLessThan(500);
++      expect(await accountCount("invited@example.com"), `status=${status}`).toBe(0);
++    }
++  }, 90_000);
++});

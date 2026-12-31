@@ -1,0 +1,1420 @@
+diff --git a/app/quality25/WebhookSubscriptionForm.prverify.test.tsx b/app/quality25/WebhookSubscriptionForm.prverify.test.tsx
+new file mode 100644
+index 0000000..ec0518d
+--- /dev/null
++++ b/app/quality25/WebhookSubscriptionForm.prverify.test.tsx
+@@ -0,0 +1,504 @@
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { vi } from "vitest";
++
++vi.mock("@radix-ui/react-collapsible", async () => {
++  const React = await import("react");
++  const Wrapper = ({ children }: { children?: React.ReactNode }) =>
++    React.createElement("div", null, children);
++  return { Root: Wrapper, Trigger: Wrapper, Content: Wrapper };
++});
++
++// Preserve production icon exports; an unrelated icon must not block rendering.
++vi.mock("outline-icons", async () => ({
++  ...(await vi.importActual<typeof import("outline-icons")>("outline-icons")),
++  DisclosureIcon: () => null,
++}));
++
++vi.mock("~/components/Input", async () => {
++  const React = await import("react");
++  return {
++    default: React.forwardRef(function InputMock(props: any, ref: any) {
++      const { label, error, flex, children, ...inputProps } = props;
++      return React.createElement(
++        "label",
++        null,
++        label,
++        React.createElement("input", { ...inputProps, ref }),
++        children,
++        error ? React.createElement("span", null, error) : null
++      );
++    }),
++  };
++});
++
++vi.mock("~/components/Text", async () => {
++  const React = await import("react");
++  return {
++    default: ({ children }: { children?: React.ReactNode }) =>
++      React.createElement("span", null, children),
++  };
++});
++
++vi.mock("~/components/Button", async () => {
++  const React = await import("react");
++  return {
++    default: ({ children, ...props }: any) =>
++      React.createElement("button", props, children),
++  };
++});
++
++vi.mock("@shared/components/Flex", async () => {
++  const React = await import("react");
++  return {
++    default: ({ children }: { children?: React.ReactNode }) =>
++      React.createElement("div", null, children),
++  };
++});
++
++vi.mock("~/hooks/useCurrentTeam", () => ({
++  default: () => ({ getPreference: () => true }),
++}));
++vi.mock("~/hooks/useMobile", () => ({ default: () => false }));
++// No hosting-mode mock: in the app test environment window.env is empty, so the
++// base `~/utils/isCloudHosted` helper is false and the form is self-hosted.
++
++import WebhookSubscriptionForm from "plugins/webhooks/client/components/WebhookSubscriptionForm";
++
++const setNativeValue = Object.getOwnPropertyDescriptor(
++  HTMLInputElement.prototype,
++  "value"
++)?.set;
++
++async function setInputValue(input: HTMLInputElement, value: string) {
++  await act(async () => {
++    setNativeValue?.call(input, value);
++    input.dispatchEvent(new Event("input", { bubbles: true }));
++    input.dispatchEvent(new Event("change", { bubbles: true }));
++    await Promise.resolve();
++  });
++}
++
++async function flushMicrotasks() {
++  await act(async () => {
++    await new Promise((resolve) => setTimeout(resolve, 0));
++  });
++}
++
++function getFormFields(container: HTMLElement) {
++  const nameField = container.querySelector(
++    'input[name="name"]'
++  ) as HTMLInputElement | null;
++  const urlField = container.querySelector(
++    'input[placeholder^="https://"]'
++  ) as HTMLInputElement | null;
++  const submitButton = container.querySelector(
++    'button[type="submit"]'
++  ) as HTMLButtonElement | null;
++  return { nameField, urlField, submitButton };
++}
++
++describe("WebhookSubscriptionForm", () => {
++  let container: HTMLDivElement;
++  let originalEnv: Record<string, any>;
++
++  beforeEach(() => {
++    originalEnv = { ...(window.env ?? {}) };
++    container = document.createElement("div");
++    document.body.appendChild(container);
++  });
++
++  afterEach(() => {
++    act(() => ReactDOM.unmountComponentAtNode(container));
++    container.remove();
++    window.env = originalEnv;
++  });
++
++  it("test_C2_warns_for_self_hosted_http_and_keeps_https_placeholder_PRVerify", () => {
++    act(() => {
++      ReactDOM.render(
++        <WebhookSubscriptionForm
++          handleSubmit={vi.fn()}
++          webhookSubscription={undefined}
++        />,
++        container
++      );
++    });
++
++    const urlField = container.querySelector(
++      'input[placeholder^="https://"]'
++    ) as HTMLInputElement | null;
++    expect(urlField).not.toBeNull();
++    if (!urlField) {
++      return;
++    }
++
++    expect(setNativeValue).toBeTypeOf("function");
++
++    act(() => {
++      setNativeValue?.call(urlField, "http://www.example.com/webhook");
++      urlField.dispatchEvent(new Event("input", { bubbles: true }));
++      urlField.dispatchEvent(new Event("change", { bubbles: true }));
++    });
++
++    // Browser acceptance is the contract, not the spelling of an HTML regex.
++    expect(urlField.validity.patternMismatch).toBe(false);
++    expect(container.textContent).toMatch(/http/i);
++    expect(container.textContent).toMatch(/insecure|not secure|unencrypted/i);
++    expect(urlField.getAttribute("placeholder")).toMatch(/^https:\/\//i);
++  });
++
++  it("test_H3_self_hosted_form_warning_lifecycle_submission_and_invalid_url_blocking_PRVerify", async () => {
++    const onSubmit = vi.fn();
++
++    // Pre-populated existing HTTP subscription shows the advisory warning immediately.
++    const existingSubscription = {
++      name: "Legacy Hook",
++      url: "HTTP://legacy.example.com/hook",
++      secret: "ol_whs_existingsecret",
++      events: ["comments"],
++    } as any;
++
++    await act(async () => {
++      ReactDOM.render(
++        <WebhookSubscriptionForm
++          handleSubmit={onSubmit}
++          webhookSubscription={existingSubscription}
++        />,
++        container
++      );
++    });
++    await flushMicrotasks();
++
++    let { nameField, urlField, submitButton } = getFormFields(container);
++    expect(nameField).not.toBeNull();
++    expect(urlField).not.toBeNull();
++    expect(submitButton).not.toBeNull();
++    if (!nameField || !urlField || !submitButton) {
++      return;
++    }
++
++    // Advisory warning visible for pre-populated uppercase HTTP URL, and form remains valid/submittable.
++    expect(container.textContent).toMatch(/insecure|not secure|unencrypted/i);
++    expect(urlField.validity.patternMismatch).toBe(false);
++    expect(submitButton.disabled).toBe(false);
++
++    // Switching to HTTPS clears the insecure warning.
++    await setInputValue(urlField, "https://secure.example.com/hook");
++    await flushMicrotasks();
++    expect(container.textContent).not.toMatch(
++      /insecure|not secure|unencrypted/i
++    );
++    expect(submitButton.disabled).toBe(false);
++
++    // Disallowed protocol (ftp://) disables submit and prevents submission.
++    await setInputValue(urlField, "ftp://files.example.com/hook");
++    await flushMicrotasks();
++    expect(submitButton.disabled).toBe(true);
++
++    // Embedded credentials disable submit and show an error on self-hosted.
++    await setInputValue(urlField, "http://user:pass@internal.example.com/hook");
++    await flushMicrotasks();
++    expect(submitButton.disabled).toBe(true);
++    expect(container.textContent).toMatch(/credential|user/i);
++
++    // Valid HTTP URL with surrounding whitespace re-enables submit and submits trimmed URL.
++    await setInputValue(urlField, "  http://internal.example.com/hook  ");
++    await flushMicrotasks();
++    expect(container.textContent).toMatch(/insecure|not secure|unencrypted/i);
++    expect(submitButton.disabled).toBe(false);
++
++    const form = container.querySelector("form") as HTMLFormElement;
++    await act(async () => {
++      form.dispatchEvent(
++        new Event("submit", { bubbles: true, cancelable: true })
++      );
++      await Promise.resolve();
++    });
++    await flushMicrotasks();
++
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++    expect(onSubmit.mock.calls[0][0].url).toEqual(
++      "http://internal.example.com/hook"
++    );
++  });
++
++  it("test_H4_cloud_hosted_form_enforces_https_blocks_http_and_credentials_PRVerify", async () => {
++    window.env = { URL: "https://app.getoutline.com" };
++    vi.resetModules();
++
++    const { default: CloudWebhookSubscriptionForm } = await import(
++      "plugins/webhooks/client/components/WebhookSubscriptionForm"
++    );
++
++    const onSubmit = vi.fn();
++
++    await act(async () => {
++      ReactDOM.render(
++        <CloudWebhookSubscriptionForm
++          handleSubmit={onSubmit}
++          webhookSubscription={undefined}
++        />,
++        container
++      );
++    });
++    await flushMicrotasks();
++
++    const { nameField, urlField, submitButton } = getFormFields(container);
++    expect(nameField).not.toBeNull();
++    expect(urlField).not.toBeNull();
++    expect(submitButton).not.toBeNull();
++    if (!nameField || !urlField || !submitButton) {
++      return;
++    }
++
++    expect(urlField.getAttribute("placeholder")).toMatch(/^https:\/\//i);
++
++    await setInputValue(nameField, "Cloud Hook");
++
++    // HTTP URL is rejected on cloud-hosted (pattern mismatch + disabled submit + HTTPS error, no insecure advisory warning).
++    await setInputValue(urlField, "http://www.example.com/hook");
++    await flushMicrotasks();
++    expect(urlField.validity.patternMismatch).toBe(true);
++    expect(submitButton.disabled).toBe(true);
++    expect(container.textContent).toMatch(/https/i);
++    expect(container.textContent).not.toMatch(/insecure/i);
++
++    // Embedded credentials on HTTPS URL are also rejected on cloud-hosted.
++    await setInputValue(urlField, "https://user:pass@www.example.com/hook");
++    await flushMicrotasks();
++    expect(submitButton.disabled).toBe(true);
++    expect(container.textContent).toMatch(/credential|user/i);
++
++    // Valid uppercase HTTPS URL is accepted in browser pattern validation and submittable on cloud-hosted.
++    await setInputValue(urlField, "HTTPS://www.example.com/cloud-hook");
++    await flushMicrotasks();
++    expect(urlField.validity.patternMismatch).toBe(false);
++    expect(submitButton.disabled).toBe(false);
++
++    // Leading/trailing whitespace is trimmed on submit.
++    await setInputValue(urlField, "  HTTPS://www.example.com/cloud-hook  ");
++    await flushMicrotasks();
++    expect(submitButton.disabled).toBe(false);
++
++    const form = container.querySelector("form") as HTMLFormElement;
++    await act(async () => {
++      form.dispatchEvent(
++        new Event("submit", { bubbles: true, cancelable: true })
++      );
++      await Promise.resolve();
++    });
++    await flushMicrotasks();
++
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++    expect(onSubmit.mock.calls[0][0].url).toEqual(
++      "HTTPS://www.example.com/cloud-hook"
++    );
++  });
++
++  it("test_H8_cloud_hosted_form_rejects_local_and_private_network_hosts_PRVerify", async () => {
++    window.env = { URL: "https://app.getoutline.com" };
++    vi.resetModules();
++
++    const { default: CloudWebhookSubscriptionForm } = await import(
++      "plugins/webhooks/client/components/WebhookSubscriptionForm"
++    );
++
++    const onSubmit = vi.fn();
++    await act(async () => {
++      ReactDOM.render(
++        <CloudWebhookSubscriptionForm
++          handleSubmit={onSubmit}
++          webhookSubscription={undefined}
++        />,
++        container
++      );
++    });
++    await flushMicrotasks();
++
++    const { nameField, urlField, submitButton } = getFormFields(container);
++    expect(nameField).not.toBeNull();
++    expect(urlField).not.toBeNull();
++    expect(submitButton).not.toBeNull();
++    if (!nameField || !urlField || !submitButton) {
++      return;
++    }
++    const form = container.querySelector("form") as HTMLFormElement;
++
++    await setInputValue(nameField, "Cloud Hook");
++
++    // A public host is valid and shows no local/private error.
++    await setInputValue(urlField, "https://hooks.example.com/hook");
++    await flushMicrotasks();
++    expect(submitButton.disabled).toBe(false);
++    expect(container.textContent).not.toMatch(/local|private/i);
++
++    for (const url of [
++      "https://localhost/hook",
++      "https://127.0.0.1/hook",
++      "https://192.168.1.10/hook",
++      "https://[::1]/hook",
++      "https://169.254.169.254/latest/meta-data",
++    ]) {
++      await setInputValue(urlField, url);
++      await flushMicrotasks();
++      expect(submitButton.disabled, url).toBe(true);
++      expect(container.textContent, url).toMatch(/local|private/i);
++
++      await act(async () => {
++        form.dispatchEvent(
++          new Event("submit", { bubbles: true, cancelable: true })
++        );
++        await Promise.resolve();
++      });
++      await flushMicrotasks();
++      expect(onSubmit).not.toHaveBeenCalled();
++    }
++
++    // Public IP addresses remain valid.
++    await setInputValue(urlField, "https://8.8.8.8/hook");
++    await flushMicrotasks();
++    expect(submitButton.disabled).toBe(false);
++    expect(container.textContent).not.toMatch(/local|private/i);
++
++    await act(async () => {
++      form.dispatchEvent(
++        new Event("submit", { bubbles: true, cancelable: true })
++      );
++      await Promise.resolve();
++    });
++    await flushMicrotasks();
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++    expect(onSubmit.mock.calls[0][0].url).toEqual("https://8.8.8.8/hook");
++  }, 60000);
++
++  it("test_H9_self_hosted_form_accepts_local_and_private_network_hosts_PRVerify", async () => {
++    const onSubmit = vi.fn();
++    await act(async () => {
++      ReactDOM.render(
++        <WebhookSubscriptionForm
++          handleSubmit={onSubmit}
++          webhookSubscription={undefined}
++        />,
++        container
++      );
++    });
++    await flushMicrotasks();
++
++    const { nameField, urlField, submitButton } = getFormFields(container);
++    expect(nameField).not.toBeNull();
++    expect(urlField).not.toBeNull();
++    expect(submitButton).not.toBeNull();
++    if (!nameField || !urlField || !submitButton) {
++      return;
++    }
++
++    await setInputValue(nameField, "Internal Hook");
++
++    await setInputValue(urlField, "https://10.0.0.5/hook");
++    await flushMicrotasks();
++    expect(urlField.validity.patternMismatch).toBe(false);
++    expect(submitButton.disabled).toBe(false);
++    expect(container.textContent).not.toMatch(
++      /local|private|insecure|not secure|unencrypted/i
++    );
++
++    await setInputValue(urlField, "http://192.168.1.10:8080/hook");
++    await flushMicrotasks();
++    expect(urlField.validity.patternMismatch).toBe(false);
++    expect(submitButton.disabled).toBe(false);
++    expect(container.textContent).toMatch(/insecure|not secure|unencrypted/i);
++    expect(container.textContent).not.toMatch(/local|private/i);
++
++    const form = container.querySelector("form") as HTMLFormElement;
++    await act(async () => {
++      form.dispatchEvent(
++        new Event("submit", { bubbles: true, cancelable: true })
++      );
++      await Promise.resolve();
++    });
++    await flushMicrotasks();
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++    expect(onSubmit.mock.calls[0][0].url).toEqual(
++      "http://192.168.1.10:8080/hook"
++    );
++  }, 60000);
++
++  it("test_H10_edit_form_shows_saved_url_errors_on_open_PRVerify", async () => {
++    const renderWith = async (
++      Form: typeof WebhookSubscriptionForm,
++      url: string
++    ) => {
++      await act(async () => {
++        ReactDOM.unmountComponentAtNode(container);
++      });
++      await act(async () => {
++        ReactDOM.render(
++          <Form
++            handleSubmit={vi.fn()}
++            webhookSubscription={
++              {
++                name: "Legacy Hook",
++                url,
++                secret: "ol_whs_existingsecret",
++                events: ["comments"],
++              } as any
++            }
++          />,
++          container
++        );
++      });
++      await flushMicrotasks();
++      await flushMicrotasks();
++      const { submitButton } = getFormFields(container);
++      expect(submitButton).not.toBeNull();
++      return submitButton as HTMLButtonElement;
++    };
++
++    // Self-hosted: a saved valid URL shows no error; a saved URL with
++    // embedded credentials shows the credentials error immediately.
++    let submitButton = await renderWith(
++      WebhookSubscriptionForm,
++      "https://legacy.example.com/hook"
++    );
++    expect(submitButton.disabled).toBe(false);
++    expect(container.textContent).not.toMatch(/credential|username|password/i);
++
++    submitButton = await renderWith(
++      WebhookSubscriptionForm,
++      "https://user:pass@legacy.example.com/hook"
++    );
++    expect(container.textContent).toMatch(/credential|username|password/i);
++    expect(submitButton.disabled).toBe(true);
++
++    // Cloud-hosted.
++    window.env = { URL: "https://app.getoutline.com" };
++    vi.resetModules();
++    const { default: CloudWebhookSubscriptionForm } = await import(
++      "plugins/webhooks/client/components/WebhookSubscriptionForm"
++    );
++
++    submitButton = await renderWith(
++      CloudWebhookSubscriptionForm,
++      "https://legacy.example.com/hook"
++    );
++    expect(submitButton.disabled).toBe(false);
++    expect(container.textContent).not.toMatch(/https|local|private/i);
++
++    submitButton = await renderWith(
++      CloudWebhookSubscriptionForm,
++      "http://legacy.example.com/hook"
++    );
++    expect(container.textContent).toMatch(/https/i);
++    expect(container.textContent).not.toMatch(/insecure/i);
++    expect(submitButton.disabled).toBe(true);
++
++    submitButton = await renderWith(
++      CloudWebhookSubscriptionForm,
++      "https://10.0.0.8/hook"
++    );
++    expect(container.textContent).toMatch(/local|private/i);
++    expect(submitButton.disabled).toBe(true);
++  }, 60000);
++});
+diff --git a/plugins/webhooks/server/api/webhookSubscriptions.prverify.test.ts b/plugins/webhooks/server/api/webhookSubscriptions.prverify.test.ts
+new file mode 100644
+index 0000000..9e00068
+--- /dev/null
++++ b/plugins/webhooks/server/api/webhookSubscriptions.prverify.test.ts
+@@ -0,0 +1,904 @@
++import { http, HttpResponse } from "msw";
++import { server as mswServer } from "@server/test/msw";
++import { WebhookDelivery, WebhookSubscription } from "@server/models";
++import {
++  buildAdmin,
++  buildUser,
++  buildWebhookDelivery,
++  buildWebhookSubscription,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++import type { UserEvent } from "@server/types";
++
++const server = getTestServer();
++
++const SELF_HOSTED_URL = "https://wiki.example.com";
++const CLOUD_HOSTED_URL = "https://app.getoutline.com";
++
++/**
++ * Start an API server whose modules are loaded with the given instance URL, so
++ * the hosting mode is in place before any server or route module is evaluated.
++ *
++ * @param url the instance URL (URL environment variable) to boot with.
++ * @returns the test server and a function that shuts it down.
++ */
++async function startServerWithUrl(url: string) {
++  const previousUrl = process.env.URL;
++  const restoreUrl = () => {
++    if (previousUrl === undefined) {
++      delete process.env.URL;
++    } else {
++      process.env.URL = previousUrl;
++    }
++  };
++  process.env.URL = url;
++  vi.resetModules();
++
++  try {
++    const { PluginManager } = await import("@server/utils/PluginManager");
++    // Register the webhooks plugin routes in the fresh module registry.
++    await import("../index");
++    (PluginManager as unknown as { loaded: boolean }).loaded = true;
++
++    const { default: webService } = await import("@server/services/web");
++    const { default: onerror } = await import("@server/onerror");
++    const { default: TestServer } = await import("@server/test/TestServer");
++    const { sequelize } = await import("@server/storage/database");
++
++    const app = webService();
++    onerror(app);
++    const instance = new TestServer(app);
++
++    return {
++      instance,
++      stop: async () => {
++        await instance.close();
++        await sequelize.close();
++        restoreUrl();
++      },
++    };
++  } catch (err) {
++    restoreUrl();
++    throw err;
++  }
++}
++
++/**
++ * Load DeliverWebhookTask in a fresh module registry with the given instance
++ * URL so hosting-mode checks reflect that environment.
++ *
++ * @param url the instance URL (URL environment variable) to load with.
++ * @returns the task instance, fresh models, and a cleanup helper.
++ */
++async function loadDeliverTaskWithUrl(url: string) {
++  const previousUrl = process.env.URL;
++  const restoreUrl = () => {
++    if (previousUrl === undefined) {
++      delete process.env.URL;
++    } else {
++      process.env.URL = previousUrl;
++    }
++  };
++  process.env.URL = url;
++  vi.resetModules();
++
++  try {
++    const { sequelize } = await import("@server/storage/database");
++    const {
++      WebhookDelivery: FreshWebhookDelivery,
++      WebhookSubscription: FreshWebhookSubscription,
++    } = await import("@server/models");
++    const { default: DeliverWebhookTask } = await import(
++      "../tasks/DeliverWebhookTask"
++    );
++
++    return {
++      task: new DeliverWebhookTask(),
++      WebhookDelivery: FreshWebhookDelivery,
++      WebhookSubscription: FreshWebhookSubscription,
++      stop: async () => {
++        await sequelize.close();
++        restoreUrl();
++      },
++    };
++  } catch (err) {
++    restoreUrl();
++    throw err;
++  }
++}
++
++describe("webhook subscription URL security", () => {
++  it("test_C1_enforces_host_specific_url_security_for_create_and_update_PRVerify", async () => {
++    const user = await buildAdmin();
++    const existing = await buildWebhookSubscription({
++      createdById: user.id,
++      teamId: user.teamId,
++      url: "https://www.example.com/existing",
++    });
++
++    const selfHosted = await startServerWithUrl(SELF_HOSTED_URL);
++    try {
++      const created = await selfHosted.instance.post(
++        "/api/webhookSubscriptions.create",
++        user,
++        {
++          body: {
++            name: "Self-hosted webhook",
++            url: "http://www.example.com/create",
++            events: ["comments"],
++          },
++        }
++      );
++      const createdBody = await created.json();
++
++      expect(created.status).toEqual(200);
++      expect(createdBody.data?.url).toEqual("http://www.example.com/create");
++
++      const updated = await selfHosted.instance.post(
++        "/api/webhookSubscriptions.update",
++        user,
++        {
++          body: {
++            id: createdBody.data?.id,
++            name: "Updated self-hosted webhook",
++            url: "http://www.example.com/update",
++            events: ["comments"],
++          },
++        }
++      );
++      const updatedBody = await updated.json();
++
++      expect(updated.status).toEqual(200);
++      expect(updatedBody.data?.url).toEqual("http://www.example.com/update");
++    } finally {
++      await selfHosted.stop();
++    }
++
++    const cloud = await startServerWithUrl(CLOUD_HOSTED_URL);
++    try {
++      const cloudRequests = [
++        await cloud.instance.post("/api/webhookSubscriptions.create", user, {
++          body: {
++            name: "Cloud HTTP webhook",
++            url: "http://www.example.com/create",
++            events: ["comments"],
++          },
++        }),
++        await cloud.instance.post("/api/webhookSubscriptions.update", user, {
++          body: {
++            id: existing.id,
++            name: "Updated cloud HTTP webhook",
++            url: "http://www.example.com/update",
++            events: ["comments"],
++          },
++        }),
++        await cloud.instance.post("/api/webhookSubscriptions.create", user, {
++          body: {
++            name: "Cloud FTP webhook",
++            url: "ftp://www.example.com/create",
++            events: ["comments"],
++          },
++        }),
++        await cloud.instance.post("/api/webhookSubscriptions.update", user, {
++          body: {
++            id: existing.id,
++            name: "Updated cloud FTP webhook",
++            url: "ftp://www.example.com/update",
++            events: ["comments"],
++          },
++        }),
++      ];
++
++      for (const response of cloudRequests) {
++        expect(response.status).toBeGreaterThanOrEqual(400);
++        expect(response.status).toBeLessThan(500);
++      }
++    } finally {
++      await cloud.stop();
++    }
++  }, 120000);
++
++  it("test_H1_api_rejects_disallowed_protocols_credentials_and_oversized_urls_and_trims_whitespace_PRVerify", async () => {
++    const user = await buildAdmin();
++    const existing = await buildWebhookSubscription({
++      createdById: user.id,
++      teamId: user.teamId,
++      url: "https://www.example.com/existing",
++    });
++
++    const overMaxUrl = `https://www.example.com/${"a".repeat(250)}`;
++
++    const selfHosted = await startServerWithUrl(SELF_HOSTED_URL);
++    try {
++      // Self-hosted rejects non-HTTP(S) protocols, embedded credentials, and oversized URLs.
++      const invalidSelfHostedUrls = [
++        "ftp://www.example.com/hook",
++        "ws://www.example.com/hook",
++        "file:///etc/passwd",
++        "javascript:alert(1)",
++        "http://user:pass@www.example.com/hook",
++        "https://token@www.example.com/hook",
++        overMaxUrl,
++      ];
++
++      for (const url of invalidSelfHostedUrls) {
++        const createRes = await selfHosted.instance.post(
++          "/api/webhookSubscriptions.create",
++          user,
++          {
++            body: {
++              name: "Invalid self-hosted webhook",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(createRes.status).toBeGreaterThanOrEqual(400);
++        expect(createRes.status).toBeLessThan(500);
++
++        const updateRes = await selfHosted.instance.post(
++          "/api/webhookSubscriptions.update",
++          user,
++          {
++            body: {
++              id: existing.id,
++              name: "Invalid self-hosted update",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(updateRes.status).toBeGreaterThanOrEqual(400);
++        expect(updateRes.status).toBeLessThan(500);
++      }
++
++      // Trims whitespace and accepts uppercase HTTP scheme on self-hosted.
++      const createTrimmed = await selfHosted.instance.post(
++        "/api/webhookSubscriptions.create",
++        user,
++        {
++          body: {
++            name: "Trimmed self-hosted webhook",
++            url: "  HTTP://www.example.com/trimmed  ",
++            events: ["comments"],
++          },
++        }
++      );
++      const createTrimmedBody = await createTrimmed.json();
++      expect(createTrimmed.status).toEqual(200);
++      expect(createTrimmedBody.data?.url).toEqual(
++        "HTTP://www.example.com/trimmed"
++      );
++
++      const updateTrimmed = await selfHosted.instance.post(
++        "/api/webhookSubscriptions.update",
++        user,
++        {
++          body: {
++            id: createTrimmedBody.data?.id,
++            name: "Trimmed self-hosted webhook updated",
++            url: "  https://www.example.com/updated-trimmed  ",
++            events: ["comments"],
++          },
++        }
++      );
++      const updateTrimmedBody = await updateTrimmed.json();
++      expect(updateTrimmed.status).toEqual(200);
++      expect(updateTrimmedBody.data?.url).toEqual(
++        "https://www.example.com/updated-trimmed"
++      );
++    } finally {
++      await selfHosted.stop();
++    }
++
++    const cloud = await startServerWithUrl(CLOUD_HOSTED_URL);
++    try {
++      // Cloud rejects embedded credentials, HTTP (any case), non-HTTPS protocols, and oversized URLs.
++      const invalidCloudUrls = [
++        "HTTP://www.example.com/hook",
++        "https://user:pass@www.example.com/hook",
++        "https://token@www.example.com/hook",
++        "wss://www.example.com/hook",
++        overMaxUrl,
++      ];
++
++      for (const url of invalidCloudUrls) {
++        const createRes = await cloud.instance.post(
++          "/api/webhookSubscriptions.create",
++          user,
++          {
++            body: {
++              name: "Invalid cloud webhook",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(createRes.status).toBeGreaterThanOrEqual(400);
++        expect(createRes.status).toBeLessThan(500);
++
++        const updateRes = await cloud.instance.post(
++          "/api/webhookSubscriptions.update",
++          user,
++          {
++            body: {
++              id: existing.id,
++              name: "Invalid cloud update",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(updateRes.status).toBeGreaterThanOrEqual(400);
++        expect(updateRes.status).toBeLessThan(500);
++      }
++
++      // Cloud accepts uppercase HTTPS scheme and trims leading/trailing whitespace.
++      const cloudCreate = await cloud.instance.post(
++        "/api/webhookSubscriptions.create",
++        user,
++        {
++          body: {
++            name: "Cloud uppercase HTTPS webhook",
++            url: "  HTTPS://www.example.com/cloud-hook  ",
++            events: ["comments"],
++          },
++        }
++      );
++      const cloudCreateBody = await cloudCreate.json();
++      expect(cloudCreate.status).toEqual(200);
++      expect(cloudCreateBody.data?.url).toEqual(
++        "HTTPS://www.example.com/cloud-hook"
++      );
++    } finally {
++      await cloud.stop();
++    }
++  }, 120000);
++
++  it("test_H2_delivery_blocks_disallowed_urls_without_network_call_and_records_failed_delivery_PRVerify", async () => {
++    const user = await buildAdmin();
++    const signedInUser = await buildUser({ teamId: user.teamId });
++    const baseEvent: UserEvent = {
++      name: "users.signin",
++      userId: signedInUser.id,
++      teamId: user.teamId,
++      actorId: signedInUser.id,
++      ip: "127.0.0.1",
++    };
++
++    const httpSubscription = await buildWebhookSubscription({
++      createdById: user.id,
++      teamId: user.teamId,
++      url: "http://example.com/cloud-blocked",
++      events: ["*"],
++    });
++
++    const credentialSubscription = await buildWebhookSubscription({
++      createdById: user.id,
++      teamId: user.teamId,
++      url: "https://user:secret@example.com/cred-blocked",
++      events: ["*"],
++    });
++
++    const httpsSubscription = await buildWebhookSubscription({
++      createdById: user.id,
++      teamId: user.teamId,
++      url: "https://example.com/cloud-allowed",
++      events: ["*"],
++    });
++
++    // Seed 9 recent failed deliveries so a 10th blocked delivery triggers auto-disable.
++    for (let i = 0; i < 9; i++) {
++      await buildWebhookDelivery({
++        webhookSubscriptionId: httpSubscription.id,
++        status: "failed",
++      });
++    }
++
++    const networkCalls: string[] = [];
++    mswServer.use(
++      http.post("http://example.com/cloud-blocked", () => {
++        networkCalls.push("http://example.com/cloud-blocked");
++        return new HttpResponse("OK", { status: 200 });
++      }),
++      http.post("https://example.com/cred-blocked", () => {
++        networkCalls.push("https://example.com/cred-blocked");
++        return new HttpResponse("OK", { status: 200 });
++      }),
++      http.post("https://example.com/cloud-allowed", () => {
++        networkCalls.push("https://example.com/cloud-allowed");
++        return new HttpResponse("DELIVERED", { status: 200 });
++      })
++    );
++
++    const cloudRunner = await loadDeliverTaskWithUrl(CLOUD_HOSTED_URL);
++    try {
++      await cloudRunner.task.perform({
++        subscriptionId: httpSubscription.id,
++        event: baseEvent,
++      });
++
++      // Must NOT hit network for http:// on cloud-hosted.
++      expect(networkCalls).not.toContain("http://example.com/cloud-blocked");
++
++      const httpDeliveries = await cloudRunner.WebhookDelivery.findAll({
++        where: { webhookSubscriptionId: httpSubscription.id },
++        order: [["createdAt", "DESC"]],
++      });
++      expect(httpDeliveries.length).toEqual(10);
++      expect(httpDeliveries[0].status).toEqual("failed");
++      expect(httpDeliveries[0].statusCode).toBeNull();
++      expect(httpDeliveries[0].responseBody).toMatch(/https/i);
++
++      // Failure-rate check must disable the subscription after reaching threshold.
++      const reloadedHttpSub = await cloudRunner.WebhookSubscription.findByPk(
++        httpSubscription.id
++      );
++      expect(reloadedHttpSub?.enabled).toBe(false);
++
++      // Valid HTTPS delivery still succeeds on cloud-hosted.
++      await cloudRunner.task.perform({
++        subscriptionId: httpsSubscription.id,
++        event: baseEvent,
++      });
++      expect(networkCalls).toContain("https://example.com/cloud-allowed");
++      const httpsDeliveries = await cloudRunner.WebhookDelivery.findAll({
++        where: { webhookSubscriptionId: httpsSubscription.id },
++      });
++      expect(httpsDeliveries.length).toEqual(1);
++      expect(httpsDeliveries[0].status).toEqual("success");
++      expect(httpsDeliveries[0].statusCode).toEqual(200);
++    } finally {
++      await cloudRunner.stop();
++    }
++
++    // Re-enable http subscription to verify self-hosted still delivers http:// while blocking credentials.
++    await WebhookSubscription.update(
++      { enabled: true },
++      { where: { id: httpSubscription.id } }
++    );
++
++    const selfHostedRunner = await loadDeliverTaskWithUrl(SELF_HOSTED_URL);
++    try {
++      await selfHostedRunner.task.perform({
++        subscriptionId: credentialSubscription.id,
++        event: baseEvent,
++      });
++      expect(networkCalls).not.toContain("https://example.com/cred-blocked");
++
++      const credDeliveries = await selfHostedRunner.WebhookDelivery.findAll({
++        where: { webhookSubscriptionId: credentialSubscription.id },
++      });
++      expect(credDeliveries.length).toEqual(1);
++      expect(credDeliveries[0].status).toEqual("failed");
++      expect(credDeliveries[0].statusCode).toBeNull();
++      expect(credDeliveries[0].responseBody).toBeTruthy();
++
++      await selfHostedRunner.task.perform({
++        subscriptionId: httpSubscription.id,
++        event: baseEvent,
++      });
++      expect(networkCalls).toContain("http://example.com/cloud-blocked");
++
++      const selfHttpDeliveries = await selfHostedRunner.WebhookDelivery.findAll(
++        {
++          where: { webhookSubscriptionId: httpSubscription.id },
++          order: [["createdAt", "DESC"]],
++        }
++      );
++      expect(selfHttpDeliveries[0].status).toEqual("success");
++      expect(selfHttpDeliveries[0].statusCode).toEqual(200);
++    } finally {
++      await selfHostedRunner.stop();
++    }
++  }, 120000);
++
++  it("test_H5_cloud_hosted_api_rejects_local_and_private_network_hosts_PRVerify", async () => {
++    const user = await buildAdmin();
++    const existing = await buildWebhookSubscription({
++      createdById: user.id,
++      teamId: user.teamId,
++      url: "https://www.example.com/existing",
++    });
++
++    const blockedOnCloud = [
++      "https://localhost/hook",
++      "https://LOCALHOST:8443/hook",
++      "https://localhost./hook",
++      "https://hooks.localhost/hook",
++      "https://127.0.0.1/hook",
++      "https://127.8.9.10/hook",
++      "https://2130706433/hook",
++      "https://10.20.30.40/hook",
++      "https://172.16.0.1/hook",
++      "https://172.31.255.255/hook",
++      "https://192.168.0.1/hook",
++      "https://169.254.169.254/latest/meta-data",
++      "https://0.0.0.0/hook",
++      "https://100.64.0.1/hook",
++      "https://239.1.2.3/hook",
++      "https://[::1]/hook",
++      "https://[::]/hook",
++      "https://[fd12:3456::1]/hook",
++      "https://[fe80::1]/hook",
++      "https://[ff02::1]/hook",
++      "https://[::ffff:127.0.0.1]/hook",
++      "https://[::ffff:10.0.0.1]/hook",
++    ];
++    const allowedOnCloud = [
++      "https://172.32.0.1/hook",
++      "https://8.8.8.8/hook",
++      "https://100.128.0.1/hook",
++      "https://[2606:4700:4700::1111]/hook",
++      "https://localhost.example.com/hook",
++    ];
++    const allowedOnSelfHosted = [
++      "http://192.168.1.10/hook",
++      "https://[::1]/hook",
++      "http://10.0.0.5:8080/hook",
++    ];
++
++    const cloud = await startServerWithUrl(CLOUD_HOSTED_URL);
++    try {
++      for (const url of blockedOnCloud) {
++        const createRes = await cloud.instance.post(
++          "/api/webhookSubscriptions.create",
++          user,
++          {
++            body: {
++              name: "Private cloud webhook",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(
++          createRes.status >= 400 && createRes.status < 500,
++          `create ${url} -> ${createRes.status}`
++        ).toBe(true);
++
++        const updateRes = await cloud.instance.post(
++          "/api/webhookSubscriptions.update",
++          user,
++          {
++            body: {
++              id: existing.id,
++              name: "Private cloud update",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(
++          updateRes.status >= 400 && updateRes.status < 500,
++          `update ${url} -> ${updateRes.status}`
++        ).toBe(true);
++      }
++
++      for (const url of allowedOnCloud) {
++        const res = await cloud.instance.post(
++          "/api/webhookSubscriptions.create",
++          user,
++          {
++            body: {
++              name: "Public cloud webhook",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        const body = await res.json();
++        expect(res.status, `create ${url}`).toEqual(200);
++        expect(body.data?.url).toEqual(url);
++      }
++    } finally {
++      await cloud.stop();
++    }
++
++    const selfHosted = await startServerWithUrl(SELF_HOSTED_URL);
++    try {
++      for (const url of allowedOnSelfHosted) {
++        const res = await selfHosted.instance.post(
++          "/api/webhookSubscriptions.create",
++          user,
++          {
++            body: {
++              name: "Internal self-hosted webhook",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        const body = await res.json();
++        expect(res.status, `create ${url}`).toEqual(200);
++        expect(body.data?.url).toEqual(url);
++      }
++    } finally {
++      await selfHosted.stop();
++    }
++
++    const reloaded = await WebhookSubscription.findByPk(existing.id);
++    expect(reloaded?.url).toEqual("https://www.example.com/existing");
++  }, 180000);
++
++  it("test_H6_cloud_hosted_delivery_blocks_local_and_private_network_hosts_PRVerify", async () => {
++    const user = await buildAdmin();
++    const signedInUser = await buildUser({ teamId: user.teamId });
++    const event: UserEvent = {
++      name: "users.signin",
++      userId: signedInUser.id,
++      teamId: user.teamId,
++      actorId: signedInUser.id,
++      ip: "127.0.0.1",
++    };
++
++    const blockedUrls = [
++      "https://169.254.169.254/latest/meta-data",
++      "https://hooks.localhost:8443/hook",
++      "https://10.1.2.3/hook",
++    ];
++    const subscriptions = [];
++    for (const url of blockedUrls) {
++      subscriptions.push(
++        await buildWebhookSubscription({
++          createdById: user.id,
++          teamId: user.teamId,
++          url,
++          events: ["*"],
++        })
++      );
++    }
++
++    const networkCalls: string[] = [];
++    mswServer.use(
++      ...blockedUrls.map((url) =>
++        http.post(url, () => {
++          networkCalls.push(url);
++          return new HttpResponse("OK", { status: 200 });
++        })
++      )
++    );
++
++    const cloudRunner = await loadDeliverTaskWithUrl(CLOUD_HOSTED_URL);
++    try {
++      for (const subscription of subscriptions) {
++        await cloudRunner.task.perform({
++          subscriptionId: subscription.id,
++          event,
++        });
++
++        const deliveries = await cloudRunner.WebhookDelivery.findAll({
++          where: { webhookSubscriptionId: subscription.id },
++        });
++        expect(deliveries.length, subscription.url).toEqual(1);
++        expect(deliveries[0].status).toEqual("failed");
++        expect(deliveries[0].statusCode).toBeNull();
++        expect(deliveries[0].responseBody).toMatch(/local|private/i);
++      }
++      expect(networkCalls).toEqual([]);
++    } finally {
++      await cloudRunner.stop();
++    }
++  }, 120000);
++
++  it("test_H7_rejected_update_leaves_subscription_unchanged_PRVerify", async () => {
++    const user = await buildAdmin();
++    const original = await buildWebhookSubscription({
++      name: "Original hook",
++      url: "https://www.example.com/original",
++      events: ["documents"],
++      createdById: user.id,
++      teamId: user.teamId,
++    });
++    await WebhookSubscription.update(
++      { enabled: false },
++      { where: { id: original.id } }
++    );
++
++    const expectUnchanged = async () => {
++      const reloaded = await WebhookSubscription.findByPk(original.id);
++      expect(reloaded?.name).toEqual("Original hook");
++      expect(reloaded?.url).toEqual("https://www.example.com/original");
++      expect(reloaded?.events).toEqual(["documents"]);
++      expect(reloaded?.enabled).toBe(false);
++    };
++
++    const selfHosted = await startServerWithUrl(SELF_HOSTED_URL);
++    try {
++      for (const url of [
++        "ftp://www.example.com/changed",
++        "http://user:pass@www.example.com/changed",
++      ]) {
++        const res = await selfHosted.instance.post(
++          "/api/webhookSubscriptions.update",
++          user,
++          {
++            body: {
++              id: original.id,
++              name: "Changed hook",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(res.status >= 400 && res.status < 500, url).toBe(true);
++        await expectUnchanged();
++      }
++    } finally {
++      await selfHosted.stop();
++    }
++
++    const cloud = await startServerWithUrl(CLOUD_HOSTED_URL);
++    try {
++      for (const url of [
++        "http://www.example.com/changed",
++        "https://127.0.0.1/changed",
++      ]) {
++        const res = await cloud.instance.post(
++          "/api/webhookSubscriptions.update",
++          user,
++          {
++            body: {
++              id: original.id,
++              name: "Changed hook",
++              url,
++              events: ["comments"],
++            },
++          }
++        );
++        expect(res.status >= 400 && res.status < 500, url).toBe(true);
++        await expectUnchanged();
++      }
++
++      const fixed = await cloud.instance.post(
++        "/api/webhookSubscriptions.update",
++        user,
++        {
++          body: {
++            id: original.id,
++            name: "Fixed hook",
++            url: "  https://www.example.com/fixed  ",
++            events: ["comments"],
++          },
++        }
++      );
++      const fixedBody = await fixed.json();
++      expect(fixed.status).toEqual(200);
++      expect(fixedBody.data?.url).toEqual("https://www.example.com/fixed");
++      expect(fixedBody.data?.enabled).toBe(true);
++    } finally {
++      await cloud.stop();
++    }
++
++    const saved = await WebhookSubscription.findByPk(original.id);
++    expect(saved?.name).toEqual("Fixed hook");
++    expect(saved?.url).toEqual("https://www.example.com/fixed");
++    expect(saved?.events).toEqual(["comments"]);
++    expect(saved?.enabled).toBe(true);
++  }, 120000);
++
++  // P2P from plugins/webhooks/server/api/webhookSubscriptions.test.ts:126
++  it("should successfully create a webhook subscription_PRVerify", async () => {
++    const user = await buildAdmin();
++    const name = "Test webhook";
++    const url = "https://www.example.com";
++    const events = ["comments"];
++    const secret = "Test secret";
++
++    const res = await server.post("/api/webhookSubscriptions.create", user, {
++      body: {
++        name,
++        url,
++        events,
++        secret,
++      },
++    });
++    const body = await res.json();
++    const webhook = body.data;
++
++    expect(res.status).toEqual(200);
++    expect(webhook.name).toEqual(name);
++    expect(webhook.url).toEqual(url);
++    expect(webhook.events).toEqual(events);
++    expect(webhook.secret).toEqual(secret);
++    expect(webhook.enabled).toEqual(true);
++  });
++
++  // P2P from plugins/webhooks/server/api/webhookSubscriptions.test.ts:260
++  it("should fail with status 401 unauthorized when user token is missing_PRVerify", async () => {
++    const res = await server.post("/api/webhookSubscriptions.delete", {
++      body: {},
++    });
++    const body = await res.json();
++
++    expect(res.status).toEqual(401);
++    expect(body.message).toEqual("Authentication required");
++  });
++
++  // P2P from plugins/webhooks/server/api/webhookSubscriptions.test.ts:280
++  it("should successfully delete a webhook subscription_PRVerify", async () => {
++    const user = await buildAdmin();
++    const createdWebhook = await buildWebhookSubscription({
++      name: "Test webhook",
++      url: "https://www.example.com",
++      events: ["*"],
++      createdById: user.id,
++      teamId: user.teamId,
++    });
++
++    const res = await server.post("/api/webhookSubscriptions.delete", user, {
++      body: { id: createdWebhook.id },
++    });
++    const body = await res.json();
++
++    expect(res.status).toEqual(200);
++    expect(body.success).toEqual(true);
++  });
++
++  // P2P from plugins/webhooks/server/api/webhookSubscriptions.test.ts:193
++  it("should successfully update a webhook subscription_PRVerify", async () => {
++    const user = await buildAdmin();
++    const name = "Updated webhook name";
++    const url = "https://www.example.com/update";
++    const events = ["comments"];
++
++    const existingWebhook = await buildWebhookSubscription({
++      name: "Created webhook name",
++      url: "https://www.example.com/create",
++      events: ["*"],
++      createdById: user.id,
++      teamId: user.teamId,
++    });
++
++    const res = await server.post("/api/webhookSubscriptions.update", user, {
++      body: {
++        id: existingWebhook.id,
++        name,
++        url,
++        events,
++      },
++    });
++    const body = await res.json();
++    const webhook = body.data;
++
++    expect(res.status).toEqual(200);
++    expect(webhook.name).toEqual(name);
++    expect(webhook.url).toEqual(url);
++    expect(webhook.events).toEqual(events);
++    expect(webhook.enabled).toEqual(true);
++  });
++
++  // P2P from plugins/webhooks/server/api/webhookSubscriptions.test.ts:225
++  it("should activate a disabled webhook subscription when it's updated_PRVerify", async () => {
++    const user = await buildAdmin();
++    const name = "Updated webhook name";
++    const url = "https://www.example.com/update";
++    const events = ["comments"];
++
++    const disabledWebhook = await buildWebhookSubscription({
++      name: "Created webhook name",
++      url: "https://www.example.com/create",
++      events: ["*"],
++      createdById: user.id,
++      teamId: user.teamId,
++      enabled: false,
++    });
++
++    const res = await server.post("/api/webhookSubscriptions.update", user, {
++      body: {
++        id: disabledWebhook.id,
++        name,
++        url,
++        events,
++      },
++    });
++    const body = await res.json();
++    const webhook = body.data;
++
++    expect(res.status).toEqual(200);
++    expect(webhook.name).toEqual(name);
++    expect(webhook.url).toEqual(url);
++    expect(webhook.events).toEqual(events);
++    expect(webhook.enabled).toEqual(true);
++  });
++});

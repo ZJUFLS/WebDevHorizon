@@ -1,0 +1,277 @@
+diff --git a/apps/web/src/routes/mcp.authorize.dom.test.tsx b/apps/web/src/routes/mcp.authorize.dom.test.tsx
+new file mode 100644
+index 0000000..6ba96cd
+--- /dev/null
++++ b/apps/web/src/routes/mcp.authorize.dom.test.tsx
+@@ -0,0 +1,260 @@
++// @vitest-environment jsdom
++import React from 'react';
++import { createHash } from 'node:crypto';
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
++import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++const state = vi.hoisted(() => ({
++  signedIn: true, search: {} as Record<string, string>, navigation: [] as any[],
++  inserted: [] as any[],
++}));
++vi.mock('../../../api/src/auth', () => ({ auth: { api: { getSession: async ({ headers }: any) => {
++  const h = new Headers(headers);
++  return h.get('cookie')?.includes('claim_session=1') || h.get('authorization') === 'Bearer valid-device-token'
++    ? { user: { id: 'claim-user' }, session: { token: 'claim-session-token' } } : null;
++} } } }));
++vi.mock('../../../api/src/database', () => ({ default: { insert: () => ({ values: async (value: any) => { state.inserted.push(value); return value; } }) } }));
++vi.mock('../../../api/src/events', async (importOriginal) => ({ ...(await importOriginal<any>()), publishEvent: vi.fn() }));
++vi.mock('../../../api/src/mcp/tools', () => ({ registerMcpTools: vi.fn() }));
++// The web session hook is the only part of the auth client that is replaced; the rest of the base auth client stays real.
++vi.mock('@/lib/auth-client', async (importOriginal) => {
++  const original = await importOriginal<any>();
++  const useSession = () => ({ data: state.signedIn ? { user: { id: 'claim-user' } } : null, isPending: false });
++  return { ...original, authClient: new Proxy(original.authClient, { get: (target, key) => key === 'useSession' ? useSession : Reflect.get(target, key) }) };
++});
++vi.mock('@tanstack/react-router', () => {
++  const navigate = (value: any) => { state.navigation.push(value); return Promise.resolve(); };
++  const location = () => ({ pathname: '/', search: state.search, searchStr: '', hash: '', href: '/' });
++  return {
++    createFileRoute: (path: string) => (options: any) => ({ ...options, __path: path, useSearch: () => state.search, useNavigate: () => navigate, useParams: () => ({}), useLocation: location }),
++    useSearch: () => state.search,
++    useNavigate: () => navigate,
++    useParams: () => ({}),
++    useLocation: location,
++    useRouter: () => ({ navigate }),
++    redirect: (value: any) => value,
++    Navigate: (props: any) => { React.useEffect(() => { state.navigation.push(props); }, []); return null; },
++    Link: ({ to, search, children, ...rest }: any) => <a {...rest} href={to} onClick={(event) => { event.preventDefault(); state.navigation.push({ to, search }); }}>{children}</a>,
++    Outlet: () => null,
++  };
++});
++// Presentation-only shell; the production route, fetchers, queries, mutation,
++// buttons and consent handlers remain real.
++vi.mock('@/components/auth/layout', () => ({ AuthLayout: ({ title, subtitle, children }: any) => <main><h1>{title}</h1><p>{subtitle}</p>{children}</main> }));
++import mcp from '../../../api/src/mcp';
++
++const webOrigin = new URL(process.env.KANEO_CLIENT_URL || 'http://localhost:5173').origin;
++const clientRedirect = 'https://registered-client.example/callback';
++const verifier = 'prverify-pkce-verifier-with-more-than-forty-three-characters-123456789';
++const modules = import.meta.glob('./**/*.tsx');
++const sources = import.meta.glob('./**/*.tsx', { query: '?raw', import: 'default' });
++const approveName = /approve|allow|authorize|accept|grant|confirm/i;
++const denyName = /deny|decline|reject|refuse|cancel/i;
++const signInName = /sign[\s-]?in|log[\s-]?in/i;
++const realWindow = window;
++type Exchange = { path: string; init: RequestInit; status: number; body: any };
++let exchanges: Exchange[] = [];
++let intercept: ((request: Request) => Promise<Response> | undefined) | undefined;
++let queryClient: QueryClient | undefined;
++let decisionTemplate: Exchange | undefined;
++async function json(response: Response) { try { return await response.clone().json(); } catch { return {}; } }
++function authUrl(clientId: string, redirectUri = clientRedirect, extra: Record<string, string> = {}) {
++  const query = new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: redirectUri,
++    code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', state: 'original-state', ...extra });
++  return `/mcp/authorize?${query}`;
++}
++async function register(redirectUri = clientRedirect) {
++  const response = await mcp.request('/mcp/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ redirect_uris: [redirectUri], client_name: 'Untrusted Client <example>' }) });
++  expect(response.status).toBeGreaterThanOrEqual(200); expect(response.status).toBeLessThan(300);
++  return (await json(response)).client_id as string;
++}
++async function begin(signedIn = true) {
++  const clientId = await register();
++  const response = await mcp.request(authUrl(clientId), { headers: signedIn ? { cookie: 'claim_session=1' } : {} });
++  expect(response.status).toBeGreaterThanOrEqual(300); expect(response.status).toBeLessThan(400);
++  const location = new URL(response.headers.get('location') || 'http://invalid.example');
++  expect(location.origin).toBe(webOrigin); expect(location.searchParams.has('code')).toBe(false);
++  return { clientId, location };
++}
++async function mount(location: URL, signedIn = true) {
++  cleanup(); queryClient?.clear(); state.signedIn = signedIn;
++  state.search = Object.fromEntries(location.searchParams);
++  // Resolve the route the authorization redirect points at by its declared path, whatever the route file is called.
++  const wanted = location.pathname.replace(/\/$/, '');
++  let Route: any;
++  for (const [file, load] of Object.entries(modules)) {
++    if (Route || /(?:test|spec)\./i.test(file) || !String(await sources[file]()).includes(wanted)) continue;
++    const candidate: any = await load().catch(() => ({}));
++    const declared = String(candidate.Route?.__path ?? '').replace(/\/$/, '');
++    if (declared === wanted || declared.replace(/\/_[^/]+/g, '') === wanted) Route = candidate.Route;
++  }
++  expect(Route?.component, `The authorization redirect must resolve to a real route: ${location.pathname}`).toBeTypeOf('function');
++  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
++  const Component = Route.component;
++  render(<QueryClientProvider client={queryClient}><Component /></QueryClientProvider>);
++}
++// The page may put a value in its own element or inside a longer sentence; it only has to show it.
++async function shows(text: string) { return (await screen.findAllByText(text, { exact: false })).length > 0; }
++// An unsigned visitor is prompted with a sign-in control (button or link), or sent on to sign-in directly.
++async function signInDestination() {
++  const controls = () => [...screen.queryAllByRole('button', { name: signInName }), ...screen.queryAllByRole('link', { name: signInName })];
++  await waitFor(() => expect(state.navigation.length > 0 || controls().length > 0).toBe(true));
++  if (state.navigation.length === 0) fireEvent.click(controls()[0]);
++  await waitFor(() => expect(state.navigation.length).toBeGreaterThan(0));
++  return state.navigation.at(-1);
++}
++function expectCarries(destination: any, consentUrl: URL) {
++  let text = JSON.stringify(destination);
++  for (let i = 0; i < 3; i++) { try { const next = decodeURIComponent(text); if (next === text) break; text = next; } catch { break; } }
++  expect(text).toMatch(/sign-?in|log-?in/i);
++  for (const [, value] of consentUrl.searchParams) expect(text).toContain(value);
++}
++async function clickDecision(approve: boolean) {
++  const button = await screen.findByRole('button', { name: approve ? approveName : denyName });
++  const previous = exchanges.length;
++  await act(async () => { fireEvent.click(button); });
++  await waitFor(() => expect(exchanges.slice(previous).some((item) => item.init.method === 'POST')).toBe(true));
++  const response = exchanges.slice(previous).filter((item) => item.init.method === 'POST').at(-1)!;
++  decisionTemplate = response;
++  return response;
++}
++async function replay(template: Exchange, options: { signedIn?: boolean; origin?: string } = {}) {
++  const headers = new Headers(template.init.headers);
++  if (options.signedIn === false) headers.delete('cookie');
++  if (options.origin !== undefined) headers.set('origin', options.origin);
++  return mcp.request(template.path, { ...template.init, headers });
++}
++function externalNavigations(): string[] { return state.navigation.map((value) => typeof value === 'string' ? value : value?.href ?? value?.to).filter((value) => typeof value === 'string'); }
++function clientNavigations() { return externalNavigations().filter((value) => value.startsWith(clientRedirect)); }
++function expectClientRedirect(value: string, approve: boolean) {
++  const url = new URL(value);
++  expect(url.origin + url.pathname).toBe(clientRedirect);
++  expect(url.searchParams.get('state')).toBe('original-state');
++  if (approve) { expect(url.searchParams.get('code')).toBeTruthy(); expect(url.searchParams.has('error')).toBe(false); }
++  else { expect(url.searchParams.get('error')).toBe('access_denied'); expect(url.searchParams.has('code')).toBe(false); }
++}
++beforeEach(() => {
++  state.signedIn = true; state.navigation = []; state.inserted = []; exchanges = []; decisionTemplate = undefined; intercept = undefined;
++  // Capture actual navigation without allowing jsdom to discard a cross-origin URL.
++  const location = { href: '', origin: webOrigin, pathname: '/', hash: '', assign: (url: string) => state.navigation.push(url), replace: (url: string) => state.navigation.push(url) };
++  Object.defineProperty(location, 'href', { get: () => `${webOrigin}/`, set: (url) => state.navigation.push(url) });
++  Object.defineProperty(location, 'search', { get: () => `?${new URLSearchParams(state.search)}` });
++  vi.stubGlobal('window', new Proxy(realWindow, { get: (target, key) => key === 'location' ? location : Reflect.get(target, key, target) }));
++  vi.stubGlobal('location', location);
++  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
++    const request = new Request(input instanceof Request ? input : new URL(typeof input === 'string' ? input : input.href, webOrigin), init);
++    const url = new URL(request.url);
++    const headers = new Headers(request.headers);
++    headers.set('origin', webOrigin);
++    if (state.signedIn && (request.credentials === 'include' || (url.origin === webOrigin && request.credentials !== 'omit'))) headers.set('cookie', 'claim_session=1');
++    const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.text();
++    const path = url.pathname.replace(/^\/api\//, '/') + url.search;
++    const actualInit: RequestInit = { method: request.method, headers, body };
++    const response = await (intercept?.(new Request(`http://api.local${path}`, actualInit)) ?? mcp.request(path, actualInit));
++    exchanges.push({ path, init: actualInit, status: response.status, body: await json(response) });
++    return response;
++  });
++});
++afterEach(() => { cleanup(); queryClient?.clear(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
++
++describe('MCP OAuth public HTTP and production consent interaction', () => {
++  it('test_C1_rejects_missing_and_unsafe_redirect_uris_PRVerify', async () => {
++    for (const redirect_uris of [undefined, [], ['http://attacker.example/cb'], ['javascript:alert(1)'], ['data:text/html,attack'], ['https://user:password@client.example/cb'], ['https://client.example/cb#fragment']]) {
++      const response = await mcp.request('/mcp/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ redirect_uris }) });
++      expect(response.status).toBeGreaterThanOrEqual(400); expect(response.status).toBeLessThan(500);
++    }
++  });
++  it('test_C2_rejects_invalid_authorization_parameters_without_redirecting_PRVerify', async () => {
++    const id = await register();
++    const invalid = [authUrl(id, clientRedirect, { response_type: 'token' }), authUrl(id, clientRedirect, { code_challenge_method: 'plain' }), authUrl(id, 'https://attacker.example/cb'), authUrl(id, clientRedirect + '/extra'), authUrl('unknown-client'), authUrl(id, clientRedirect, { code_challenge: '' })];
++    for (const path of invalid) { const response = await mcp.request(path, { headers: { cookie: 'claim_session=1' } }); expect(response.status).toBeGreaterThanOrEqual(400); expect(response.status).toBeLessThan(500); expect(response.headers.get('location')).toBeNull(); }
++  });
++  it('test_C3_requires_consent_and_returns_approval_or_denial_redirects_PRVerify', async () => {
++    for (const approve of [true, false]) {
++      const pending = await begin(); await mount(pending.location);
++      await shows('Untrusted Client <example>'); await shows(clientRedirect);
++      expect(state.navigation).toHaveLength(0);
++      const result = await clickDecision(approve); expect(result.status).toBeGreaterThanOrEqual(200); expect(result.status).toBeLessThan(300);
++      await waitFor(() => expect(clientNavigations().length).toBeGreaterThan(0));
++      expectClientRedirect(clientNavigations().at(-1)!, approve);
++      state.navigation = [];
++    }
++  });
++  it('test_C4_refuses_unauthenticated_and_cross_origin_approval_PRVerify', async () => {
++    for (const mode of ['anonymous', 'foreign-origin', 'missing-origin']) {
++      const pending = await begin(); await mount(pending.location);
++      await shows(clientRedirect);
++      intercept = async (request) => { const h = new Headers(request.headers); if (mode === 'anonymous') h.delete('cookie'); else if (mode === 'missing-origin') h.delete('origin'); else h.set('origin', 'https://attacker.example'); return mcp.request(request.url, { method: request.method, headers: h, body: await request.text() }); };
++      const result = await clickDecision(true);
++      expect(result.status).toBeGreaterThanOrEqual(400); expect(result.status).toBeLessThan(500); expect(state.navigation).toHaveLength(0); expect(state.inserted.filter((row) => row && 'token' in row)).toHaveLength(0);
++      intercept = undefined;
++    }
++  });
++  it('test_C5_rejects_replayed_and_expired_consent_requests_PRVerify', async () => {
++    const first = await begin(); await mount(first.location); await clickDecision(true);
++    const duplicate = await replay(decisionTemplate!); expect(duplicate.status).toBeGreaterThanOrEqual(400); expect(duplicate.status).toBeLessThan(500);
++    await waitFor(() => expect(clientNavigations().length).toBeGreaterThan(0));
++    state.navigation = [];
++    // Freeze Date before creation; timers used by React remain real.
++    const now = Date.now(); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(now);
++    const stillValid = await begin(); await mount(stillValid.location); await shows(clientRedirect);
++    vi.setSystemTime(now + 599000);
++    const allowed = await clickDecision(true); expect(allowed.status).toBeGreaterThanOrEqual(200); expect(allowed.status).toBeLessThan(300);
++    await waitFor(() => expect(clientNavigations().length).toBeGreaterThan(0));
++    expectClientRedirect(clientNavigations().at(-1)!, true);
++    const expiredStart = Date.now();
++    const expiring = await begin(); await mount(expiring.location); await shows(clientRedirect);
++    vi.setSystemTime(expiredStart + 601000);
++    const result = await clickDecision(true); expect(result.status).toBeGreaterThanOrEqual(400); expect(result.status).toBeLessThan(500);
++  });
++  it('test_C6_preserves_the_request_when_sending_an_unsigned_visitor_to_kaneo_PRVerify', async () => {
++    const pending = await begin(false); await mount(pending.location, false);
++    expectCarries(await signInDestination(), pending.location);
++    expect(exchanges.filter((item) => item.init.method === 'POST')).toHaveLength(0);
++  });
++  it('test_C7_enforces_registered_redirects_and_blocks_the_device_callback_path_PRVerify', async () => {
++    const id = await register();
++    // Public registration must not allow a client-controlled update to its redirects.
++    for (const method of ['PUT', 'PATCH']) {
++      await mcp.request(`/mcp/register/${id}`, { method, headers: { 'content-type': 'application/json', cookie: 'claim_session=1' }, body: JSON.stringify({ client_id: id, redirect_uris: ['https://attacker.example/cb'] }) });
++    }
++    const invalid = await mcp.request(authUrl(id, 'https://attacker.example/cb'), { headers: { cookie: 'claim_session=1' } });
++    expect(invalid.status).toBeGreaterThanOrEqual(400); expect(invalid.headers.get('location')).toBeNull();
++    const callback = await mcp.request('/mcp/authorize/callback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ access_token: 'valid-device-token', client_id: id, redirect_uri: 'https://attacker.example/cb', code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', state: 'original-state' }) });
++    expect(callback.status).toBeGreaterThanOrEqual(400); expect(callback.status).toBeLessThan(500); expect(callback.headers.get('location')).toBeNull();
++    const validDevice = await mcp.request('/mcp/authorize/callback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ access_token: 'valid-device-token', client_id: id, redirect_uri: clientRedirect, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', state: 'original-state' }) });
++    expect(validDevice.status).toBeLessThan(500);
++    if (validDevice.status < 400) {
++      const body = await json(validDevice); const next = validDevice.headers.get('location') ?? body.redirect;
++      expect(typeof next).toBe('string'); const target = new URL(next);
++      expect(target.origin).toBe(webOrigin); expect(target.searchParams.has('code')).toBe(false); expect(body.code).toBeUndefined();
++    }
++    const registered = await mcp.request(authUrl(id), { headers: { cookie: 'claim_session=1' } }); expect(registered.status).toBeGreaterThanOrEqual(300); expect(registered.status).toBeLessThan(400); expect(new URL(registered.headers.get('location')!).origin).toBe(webOrigin);
++  });
++  it('test_C8_emits_code_issued_event_with_client_user_and_redirect_PRVerify', async () => {
++    // Historical ID retained: verify the required issued code, not private telemetry.
++    const pending = await begin(); await mount(pending.location); await clickDecision(true);
++    await waitFor(() => expect(clientNavigations().length).toBeGreaterThan(0));
++    const redirect = clientNavigations()[0];
++    expectClientRedirect(redirect, true);
++    const code = new URL(redirect).searchParams.get('code')!;
++    const denied = await mcp.request('/mcp/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: pending.clientId, redirect_uri: 'https://attacker.example/cb', code_verifier: verifier }).toString() });
++    expect(denied.status).toBeGreaterThanOrEqual(400); expect(denied.status).toBeLessThan(500);
++    state.navigation = [];
++    const validPending = await begin(); await mount(validPending.location); await clickDecision(true);
++    await waitFor(() => expect(clientNavigations().length).toBeGreaterThan(0));
++    const validCode = new URL(clientNavigations()[0]).searchParams.get('code')!;
++    const issued = await mcp.request('/mcp/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'authorization_code', code: validCode, client_id: validPending.clientId, redirect_uri: clientRedirect, code_verifier: verifier }).toString() });
++    expect(issued.status).toBe(200); expect((await json(issued)).access_token).toBeTruthy();
++  });
++  it('test_C9_renders_consent_details_and_preserves_request_for_sign_in_PRVerify', async () => {
++    const pending = await begin(); await mount(pending.location);
++    await shows('Untrusted Client <example>'); await shows(clientRedirect);
++    expect(screen.getByRole('button', { name: approveName })).toBeTruthy(); expect(screen.getByRole('button', { name: denyName })).toBeTruthy();
++    expect(document.querySelector('example')).toBeNull(); // Self-reported name is text, not injected HTML.
++    expect(state.navigation).toHaveLength(0);
++    await mount(pending.location, false);
++    expectCarries(await signInDestination(), pending.location);
++  });
++});
+diff --git a/tests/api/mcp-oauth-claims.PRVerify.test.ts b/tests/api/mcp-oauth-claims.PRVerify.test.ts
+new file mode 100644
+index 0000000..5bf058c
+--- /dev/null
++++ b/tests/api/mcp-oauth-claims.PRVerify.test.ts
+@@ -0,0 +1,5 @@
++import { expect, it } from "vitest";
++import { cn } from "../../apps/web/src/lib/cn";
++it("merges tailwind classes and resolves conflicts_PRVerify", () => {
++  expect(cn("px-2 py-1", "px-4")).toBe("py-1 px-4");
++});

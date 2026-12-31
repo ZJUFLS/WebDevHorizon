@@ -1,0 +1,5 @@
+The server should report whether real-time transcoding is enabled as a server feature flag. When that flag is on, the web asset viewer should play videos through the HLS streaming player; when it's off, keep using direct playback of the original or transcoded file.
+
+The HLS player should choose playback quality automatically, starting at the lowest quality and adapting as network speed changes during playback. Let users override the level through a "Video quality" entry in the player settings menu. Only offer quality variants the viewer's browser can decode power-efficiently, and keep one variant per resolution.
+
+When scrubbing the timeline with the pointer or keyboard, issue a single seek once the user releases or pauses input rather than seeking continuously, but update the displayed playback time immediately while seeking. End the streaming session when the viewer switches assets, closes the viewer, or leaves the page. If a session has expired, transparently start a new one and resume from the current playback position.

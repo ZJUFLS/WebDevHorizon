@@ -1,0 +1,886 @@
+diff --git a/package.json b/package.json
+index 2bcb07b..1dde813 100644
+--- a/package.json
++++ b/package.json
+@@ -264,5 +264,6 @@
+         "webapp:build": "npm run clean-www && npm run prebuild -- --develop && ng build --configuration development",
+         "webapp:prod": "npm run clean-www && npm run prebuild && cross-env NG_BUILD_OPTIMIZE_CHUNKS=1 ng build --configuration production",
+         "sbom:generate": "npx @cyclonedx/cyclonedx-npm --ignore-npm-errors --package-lock-only --omit dev --output-file build/reports/client-sbom.json --output-format JSON --spec-version 1.6 2>/dev/null"
+-    }
++    },
++    "packageManager": "pnpm@10.25.0+sha512.5e82639027af37cf832061bcc6d639c219634488e0f2baebe785028a793de7b525ffcd3f7ff574f5e9860654e098fe852ba8ac5dd5cefe1767d23a020a92f501"
+ }
+diff --git a/src/main/webapp/app/exercise/exercise-detail-common-actions/non-programming-exercise-detail-common-actions.component.access.spec.ts b/src/main/webapp/app/exercise/exercise-detail-common-actions/non-programming-exercise-detail-common-actions.component.access.spec.ts
+new file mode 100644
+index 0000000..2c5051f
+--- /dev/null
++++ b/src/main/webapp/app/exercise/exercise-detail-common-actions/non-programming-exercise-detail-common-actions.component.access.spec.ts
+@@ -0,0 +1,183 @@
++import { ComponentFixture, TestBed } from '@angular/core/testing';
++import { ActivatedRoute, Router } from '@angular/router';
++import { FaIconComponent } from '@fortawesome/angular-fontawesome';
++import { TranslateService } from '@ngx-translate/core';
++import { UMLDiagramType } from '@ls1intum/apollon';
++import { MockComponent, MockDirective, MockProvider } from 'ng-mocks';
++
++import { Course } from 'app/core/course/shared/entities/course.model';
++import { ProfileInfo } from 'app/core/layouts/profiles/profile-info.model';
++import { ProfileService } from 'app/core/layouts/profiles/shared/profile.service';
++import { examManagementRoutes } from 'app/exam/manage/exam-management.route';
++import { ExerciseGroup } from 'app/exam/shared/entities/exercise-group.model';
++import { Exam } from 'app/exam/shared/entities/exam.model';
++import { NonProgrammingExerciseDetailCommonActionsComponent } from 'app/exercise/exercise-detail-common-actions/non-programming-exercise-detail-common-actions.component';
++import { ExternalSubmissionButtonComponent } from 'app/exercise/external-submission/external-submission-button.component';
++import { ExerciseType, exerciseTypes } from 'app/exercise/shared/entities/exercise/exercise.model';
++import { SubmissionExportButtonComponent } from 'app/exercise/submission-export/button/submission-export-button.component';
++import { FileUploadExerciseService } from 'app/fileupload/manage/services/file-upload-exercise.service';
++import { FileUploadExercise } from 'app/fileupload/shared/entities/file-upload-exercise.model';
++import { ModelingExerciseService } from 'app/modeling/manage/services/modeling-exercise.service';
++import { ModelingExercise } from 'app/modeling/shared/entities/modeling-exercise.model';
++import { Authority } from 'app/shared/constants/authority.constants';
++import { DeleteButtonDirective } from 'app/shared/delete-dialog/directive/delete-button.directive';
++import { TextExerciseService } from 'app/text/manage/text-exercise/service/text-exercise.service';
++import { TextExercise } from 'app/text/shared/entities/text-exercise.model';
++import { MockActivatedRoute } from 'test/helpers/mocks/activated-route/mock-activated-route';
++import { MockRouterLinkDirective } from 'test/helpers/mocks/directive/mock-router-link.directive';
++import { MockRouter } from 'test/helpers/mocks/mock-router';
++import { MockFileUploadExerciseService } from 'test/helpers/mocks/service/mock-file-upload-exercise.service';
++import { MockTranslateService } from 'test/helpers/mocks/service/mock-translate.service';
++
++describe('Exercise detail access actions', () => {
++    let comp: NonProgrammingExerciseDetailCommonActionsComponent;
++    let fixture: ComponentFixture<NonProgrammingExerciseDetailCommonActionsComponent>;
++
++    const course: Course = { id: 123 };
++
++    beforeEach(() => {
++        TestBed.configureTestingModule({
++            imports: [FaIconComponent],
++            declarations: [
++                NonProgrammingExerciseDetailCommonActionsComponent,
++                MockComponent(SubmissionExportButtonComponent),
++                MockDirective(DeleteButtonDirective),
++                MockComponent(ExternalSubmissionButtonComponent),
++                MockRouterLinkDirective,
++            ],
++            providers: [
++                MockProvider(TextExerciseService),
++                { provide: FileUploadExerciseService, useClass: MockFileUploadExerciseService },
++                MockProvider(ModelingExerciseService),
++                { provide: Router, useClass: MockRouter },
++                { provide: ActivatedRoute, useValue: new MockActivatedRoute() },
++                { provide: TranslateService, useClass: MockTranslateService },
++                MockProvider(ProfileService),
++            ],
++        }).compileComponents();
++        jest.spyOn(TestBed.inject(ProfileService), 'getProfileInfo').mockReturnValue({} as ProfileInfo);
++        fixture = TestBed.createComponent(NonProgrammingExerciseDetailCommonActionsComponent);
++        comp = fixture.componentInstance;
++    });
++
++    const isActionVisible = (translationKey: string): boolean => fixture.nativeElement.querySelector(`[jhiTranslate="${translationKey}"]`) !== null;
++
++    // Renders a fresh component for one exercise / role combination.
++    const render = (exercise: TextExercise, isExamExercise: boolean): void => {
++        fixture = TestBed.createComponent(NonProgrammingExerciseDetailCommonActionsComponent);
++        comp = fixture.componentInstance;
++        fixture.componentRef.setInput('exercise', exercise);
++        fixture.componentRef.setInput('course', course);
++        fixture.componentRef.setInput('isExamExercise', isExamExercise);
++        fixture.detectChanges();
++    };
++
++    const createExamExercise = (isAtLeastInstructor: boolean): TextExercise => {
++        const exam: Exam = { id: 2, course };
++        const exerciseGroup: ExerciseGroup = { id: 3, exam };
++        const exercise = new TextExercise(undefined, exerciseGroup);
++        exercise.id = 4;
++        exercise.isAtLeastTutor = true;
++        exercise.isAtLeastInstructor = isAtLeastInstructor;
++        return exercise;
++    };
++
++    const createCourseExercise = (): TextExercise => {
++        const exercise = new TextExercise(course, undefined);
++        exercise.id = 5;
++        exercise.isAtLeastTutor = true;
++        exercise.isAtLeastInstructor = false;
++        return exercise;
++    };
++
++    it('test_C1_hides_exam_links_but_keeps_course_links_PRVerify', () => {
++        // exam exercise, teaching assistant: links are hidden
++        render(createExamExercise(false), true);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible('entity.action.scores')).toBe(false);
++
++        // course exercise, teaching assistant: links stay visible
++        render(createCourseExercise(), false);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible('entity.action.scores')).toBe(true);
++
++        // exam exercise, instructor: links stay visible
++        render(createExamExercise(true), true);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible('entity.action.scores')).toBe(true);
++    });
++
++    // P2P from src/main/webapp/app/exercise/exercise-detail-common-actions/non-programming-exercise-detail-common-actions.component.spec.ts:60
++    it('test_P2P_component_can_render_PRVerify', () => {
++        fixture.componentRef.setInput('exercise', { type: ExerciseType.TEXT, id: 1 } as TextExercise);
++        fixture.componentRef.setInput('course', course);
++        fixture.detectChanges();
++        expect(comp).not.toBeNull();
++    });
++
++    it('test_H1_non_programming_exam_exercise_group_and_editor_restrictions', () => {
++        // exam exercise with editor permissions and isExamExercise=true: links must stay hidden
++        const examEditor = createExamExercise(false);
++        examEditor.isAtLeastEditor = true;
++        render(examEditor, true);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible('entity.action.scores')).toBe(false);
++
++        // exam exercise inferred solely from exercise.exerciseGroup (isExamExercise left false): links must stay hidden for TA/editor
++        const examGroupTutor = createExamExercise(false);
++        render(examGroupTutor, false);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible('entity.action.scores')).toBe(false);
++
++        const examGroupEditor = createExamExercise(false);
++        examGroupEditor.isAtLeastEditor = true;
++        render(examGroupEditor, false);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible('entity.action.scores')).toBe(false);
++
++        // exam exercise with exerciseGroup and instructor role: links remain visible
++        render(createExamExercise(true), false);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible('entity.action.scores')).toBe(true);
++
++        // course exercise without tutor permissions: links must stay hidden
++        const courseNonTutor = createCourseExercise();
++        courseNonTutor.isAtLeastTutor = false;
++        courseNonTutor.isAtLeastEditor = false;
++        courseNonTutor.isAtLeastInstructor = false;
++        render(courseNonTutor, false);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible('entity.action.scores')).toBe(false);
++    });
++
++    it('test_H2_exam_management_routes_require_instructor_for_scores_and_participations', () => {
++        for (const exerciseType of exerciseTypes) {
++            const scoresPath = `:examId/exercise-groups/:exerciseGroupId/${exerciseType}-exercises/:exerciseId/scores`;
++            const participationsPath = `:examId/exercise-groups/:exerciseGroupId/${exerciseType}-exercises/:exerciseId/participations`;
++
++            const scoresRoute = examManagementRoutes.find((route) => route.path === scoresPath);
++            const participationsRoute = examManagementRoutes.find((route) => route.path === participationsPath);
++
++            expect(scoresRoute).toBeDefined();
++            expect(participationsRoute).toBeDefined();
++
++            const scoresAuthorities: Authority[] = scoresRoute?.data?.authorities ?? [];
++            const participationsAuthorities: Authority[] = participationsRoute?.data?.authorities ?? [];
++
++            expect(scoresAuthorities).toContain(Authority.INSTRUCTOR);
++            expect(scoresAuthorities).toContain(Authority.ADMIN);
++            expect(scoresAuthorities).not.toContain(Authority.TUTOR);
++            expect(scoresAuthorities).not.toContain(Authority.EDITOR);
++
++            expect(participationsAuthorities).toContain(Authority.INSTRUCTOR);
++            expect(participationsAuthorities).toContain(Authority.ADMIN);
++            expect(participationsAuthorities).not.toContain(Authority.TUTOR);
++            expect(participationsAuthorities).not.toContain(Authority.EDITOR);
++        }
++    });
++
++    // Keep these model constructors covered by the same declarations used by the source precedent.
++    void FileUploadExercise;
++    void ModelingExercise;
++    void UMLDiagramType;
++});
+diff --git a/src/main/webapp/app/programming/manage/detail/programming-exercise-detail.component.access.prverify.spec.ts b/src/main/webapp/app/programming/manage/detail/programming-exercise-detail.component.access.prverify.spec.ts
+new file mode 100644
+index 0000000..6753e02
+--- /dev/null
++++ b/src/main/webapp/app/programming/manage/detail/programming-exercise-detail.component.access.prverify.spec.ts
+@@ -0,0 +1,291 @@
++import { HttpErrorResponse, HttpResponse, provideHttpClient } from '@angular/common/http';
++import { provideHttpClientTesting } from '@angular/common/http/testing';
++import { ComponentFixture, TestBed } from '@angular/core/testing';
++import { ActivatedRoute, Params, Router } from '@angular/router';
++import { OwlNativeDateTimeModule } from '@danielmoncada/angular-datetime-picker';
++import { NgbModal } from '@ng-bootstrap/ng-bootstrap';
++import { TranslateService } from '@ngx-translate/core';
++import { MockComponent, MockProvider } from 'ng-mocks';
++import { of, throwError } from 'rxjs';
++
++import { AccountService } from 'app/core/auth/account.service';
++import { Course } from 'app/core/course/shared/entities/course.model';
++import { ProfileInfo } from 'app/core/layouts/profiles/profile-info.model';
++import { ProfileService } from 'app/core/layouts/profiles/shared/profile.service';
++import { Exam } from 'app/exam/shared/entities/exam.model';
++import { ExerciseGroup } from 'app/exam/shared/entities/exercise-group.model';
++import { GradingService } from 'app/assessment/manage/grading/grading-service';
++import { ParticipationComponent } from 'app/exercise/participation/participation.component';
++import { ProgrammingExerciseInstructorSubmissionStateComponent } from 'app/programming/shared/actions/instructor-submission-state/programming-exercise-instructor-submission-state.component';
++import { DataTableComponent } from 'app/shared/data-table/data-table.component';
++import { ParticipationService } from 'app/exercise/participation/participation.service';
++import { ExerciseService } from 'app/exercise/services/exercise.service';
++import { StudentParticipation } from 'app/exercise/shared/entities/participation/student-participation.model';
++import { ConsistencyCheckService } from 'app/programming/manage/consistency-check/consistency-check.service';
++import { ProgrammingExerciseDetailComponent } from 'app/programming/manage/detail/programming-exercise-detail.component';
++import { ProgrammingExerciseGradingService } from 'app/programming/manage/services/programming-exercise-grading.service';
++import { ProgrammingExerciseService } from 'app/programming/manage/services/programming-exercise.service';
++import { ProgrammingExerciseSharingService } from 'app/programming/manage/services/programming-exercise-sharing.service';
++import { SubmissionPolicyService } from 'app/programming/manage/services/submission-policy.service';
++import { ProgrammingExercise } from 'app/programming/shared/entities/programming-exercise.model';
++import { AeolusService } from 'app/programming/shared/services/aeolus.service';
++import { ProgrammingLanguageFeatureService } from 'app/programming/shared/services/programming-language-feature/programming-language-feature.service';
++import { ProgrammingSubmissionService } from 'app/programming/shared/services/programming-submission.service';
++import { AlertService } from 'app/shared/service/alert.service';
++import { EventManager } from 'app/shared/service/event-manager.service';
++import { LocalStorageService } from 'app/shared/service/local-storage.service';
++import { ArtemisMarkdownService } from 'app/shared/service/markdown.service';
++import { SessionStorageService } from 'app/shared/service/session-storage.service';
++import { WebsocketService } from 'app/shared/service/websocket.service';
++import { StatisticsService } from 'app/shared/statistics-graph/service/statistics.service';
++import { MockActivatedRoute } from 'test/helpers/mocks/activated-route/mock-activated-route';
++import { MockRouter } from 'test/helpers/mocks/mock-router';
++import { MockAlertService } from 'test/helpers/mocks/service/mock-alert.service';
++import { MockResizeObserver } from 'test/helpers/mocks/service/mock-resize-observer';
++import { MockNgbModalService } from 'test/helpers/mocks/service/mock-ngb-modal.service';
++import { MockProfileService } from 'test/helpers/mocks/service/mock-profile.service';
++import { MockProgrammingExerciseService } from 'test/helpers/mocks/service/mock-programming-exercise.service';
++import { MockProgrammingSubmissionService } from 'test/helpers/mocks/service/mock-programming-submission.service';
++import { MockTranslateService } from 'test/helpers/mocks/service/mock-translate.service';
++import { MockWebsocketService } from 'test/helpers/mocks/service/mock-websocket.service';
++
++describe('Programming exercise detail participation access', () => {
++    let fixture: ComponentFixture<ProgrammingExerciseDetailComponent>;
++    let route: MockActivatedRoute;
++    let programmingExerciseService: ProgrammingExerciseService;
++
++    beforeEach(() => {
++        TestBed.configureTestingModule({
++            imports: [ProgrammingExerciseDetailComponent, OwlNativeDateTimeModule],
++            providers: [
++                { provide: ActivatedRoute, useValue: new MockActivatedRoute() },
++                { provide: NgbModal, useValue: new MockNgbModalService() },
++                { provide: ProfileService, useClass: MockProfileService },
++                { provide: ProgrammingExerciseService, useClass: MockProgrammingExerciseService },
++                { provide: Router, useClass: MockRouter },
++                { provide: TranslateService, useClass: MockTranslateService },
++                { provide: WebsocketService, useClass: MockWebsocketService },
++                LocalStorageService,
++                SessionStorageService,
++                MockProvider(AccountService, { isAdmin: () => false }),
++                MockProvider(AlertService),
++                MockProvider(AeolusService),
++                MockProvider(ConsistencyCheckService),
++                MockProvider(EventManager),
++                MockProvider(ArtemisMarkdownService),
++                MockProvider(ProgrammingLanguageFeatureService, {
++                    getProgrammingLanguageFeature: () => ({ auxiliaryRepositoriesSupported: false, plagiarismCheckSupported: false }),
++                }),
++                MockProvider(ProgrammingExerciseGradingService, { getTestCases: () => of([]) }),
++                MockProvider(ProgrammingExerciseSharingService, { isSharingEnabled: () => of(false) }),
++                MockProvider(StatisticsService, { getExerciseStatistics: () => of({}) }),
++                MockProvider(SubmissionPolicyService, { getSubmissionPolicyOfProgrammingExercise: () => of(undefined) }),
++                provideHttpClient(),
++                provideHttpClientTesting(),
++            ],
++        }).compileComponents();
++
++        global.ResizeObserver = jest.fn().mockImplementation((callback: ResizeObserverCallback) => new MockResizeObserver(callback));
++        fixture = TestBed.createComponent(ProgrammingExerciseDetailComponent);
++        route = TestBed.inject(ActivatedRoute) as MockActivatedRoute;
++        programmingExerciseService = TestBed.inject(ProgrammingExerciseService);
++        jest.spyOn(TestBed.inject(ProfileService), 'getProfileInfo').mockReturnValue({ activeModuleFeatures: [] } as unknown as ProfileInfo);
++    });
++
++    afterEach(() => {
++        fixture?.destroy();
++        jest.restoreAllMocks();
++    });
++
++    const isActionVisible = (translationKey: string): boolean =>
++        fixture.nativeElement.querySelector(`span[jhiTranslate="${translationKey}"]`) !== null;
++
++    const renderExercise = (isExamExercise: boolean, isInstructor: boolean, isEditor = false): void => {
++        const course = { id: 6 } as Course;
++        const exam = { id: 4, course } as Exam;
++        const exerciseGroup = { id: 9, exam } as ExerciseGroup;
++        const exercise = new ProgrammingExercise(isExamExercise ? undefined : course, isExamExercise ? exerciseGroup : undefined);
++        exercise.id = 123;
++        exercise.isAtLeastTutor = true;
++        exercise.isAtLeastEditor = isEditor;
++        exercise.isAtLeastInstructor = isInstructor;
++
++        route.data = of({ programmingExercise: exercise });
++        route.snapshot.data = { programmingExercise: exercise };
++        jest.spyOn(programmingExerciseService, 'findWithTemplateAndSolutionParticipationAndLatestResults').mockReturnValue(of(new HttpResponse({ body: exercise })));
++        jest.spyOn(programmingExerciseService, 'getTemplateRepositoryTestFilesWithContent').mockReturnValue(of(new Map()));
++        jest.spyOn(programmingExerciseService, 'getSolutionRepositoryTestFilesWithContent').mockReturnValue(of(new Map()));
++
++        fixture.detectChanges();
++    };
++
++    it('test_C3_programming_exam_links_are_hidden_from_teaching_assistant_PRVerify', () => {
++        renderExercise(true, false);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible('entity.action.scores')).toBe(false);
++    });
++
++    it('test_P2P_programming_course_links_remain_visible_to_teaching_assistant_PRVerify', () => {
++        renderExercise(false, false);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible('entity.action.scores')).toBe(true);
++    });
++
++    it('test_P2P_programming_exam_links_remain_visible_to_instructor_PRVerify', () => {
++        renderExercise(true, true);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible('entity.action.scores')).toBe(true);
++    });
++
++    it('test_H3_programming_exam_links_hidden_for_editor', () => {
++        renderExercise(true, false, true);
++        expect(isActionVisible('artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible('entity.action.scores')).toBe(false);
++    });
++});
++
++describe('Participation view exam access guards', () => {
++    const createParticipationFixture = (exerciseId: number) => {
++        TestBed.resetTestingModule();
++        TestBed.configureTestingModule({
++            imports: [ParticipationComponent],
++            providers: [
++                { provide: ActivatedRoute, useValue: { params: of({ exerciseId: String(exerciseId) } as Params) } as ActivatedRoute },
++                { provide: ProfileService, useClass: MockProfileService },
++                { provide: ProgrammingSubmissionService, useClass: MockProgrammingSubmissionService },
++                { provide: AlertService, useClass: MockAlertService },
++                LocalStorageService,
++                SessionStorageService,
++                MockProvider(AccountService, { isAdmin: () => false }),
++                MockProvider(ExerciseService),
++                MockProvider(ParticipationService),
++                MockProvider(GradingService, {
++                    findGradeStepsForCourse: () => of(new HttpResponse({ body: undefined })),
++                }),
++                { provide: TranslateService, useClass: MockTranslateService },
++                MockProvider(EventManager),
++                provideHttpClient(),
++                provideHttpClientTesting(),
++            ],
++        })
++            .overrideComponent(ParticipationComponent, {
++                remove: {
++                    imports: [ProgrammingExerciseInstructorSubmissionStateComponent, DataTableComponent],
++                },
++                add: {
++                    imports: [MockComponent(ProgrammingExerciseInstructorSubmissionStateComponent), MockComponent(DataTableComponent)],
++                },
++            })
++            .compileComponents();
++
++        const fixture = TestBed.createComponent(ParticipationComponent);
++        const component = fixture.componentInstance;
++        const exerciseService = TestBed.inject(ExerciseService);
++        const participationService = TestBed.inject(ParticipationService);
++        const submissionService = TestBed.inject(ProgrammingSubmissionService);
++        submissionService.getResultEtaInMs = jest.fn().mockReturnValue(of(0));
++        return { fixture, component, exerciseService, participationService, submissionService };
++    };
++
++    afterEach(() => {
++        jest.restoreAllMocks();
++    });
++
++    it('test_H4_participation_view_guards_exam_access_and_errors', () => {
++        const course = { id: 6 } as Course;
++        const exam = { id: 4, course } as Exam;
++        const exerciseGroup = { id: 9, exam } as ExerciseGroup;
++
++        // 1. Exam programming exercise with TA/editor (non-instructor): must skip API calls, clear loading, and hide Scores link
++        {
++            const { fixture, component, exerciseService, participationService, submissionService } = createParticipationFixture(101);
++            const examExercise = new ProgrammingExercise(undefined, exerciseGroup);
++            examExercise.id = 101;
++            examExercise.isAtLeastTutor = true;
++            examExercise.isAtLeastEditor = true;
++            examExercise.isAtLeastInstructor = false;
++
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: examExercise })));
++            const findParticipationsSpy = jest
++                .spyOn(participationService, 'findAllParticipationsByExercise')
++                .mockReturnValue(of(new HttpResponse({ body: [{ id: 1 } as StudentParticipation] })));
++            const submissionStateSpy = jest.spyOn(submissionService, 'getSubmissionStateOfExercise').mockReturnValue(of({}));
++
++            fixture.detectChanges();
++
++            expect(findParticipationsSpy).not.toHaveBeenCalled();
++            expect(submissionStateSpy).not.toHaveBeenCalled();
++            expect(component.participations).toEqual([]);
++            expect(component.isLoading).toBe(false);
++            expect(fixture.nativeElement.querySelector('span[jhiTranslate="entity.action.scores"]')).toBeNull();
++            fixture.destroy();
++        }
++
++        // 2. Exam exercise with instructor: loads participations and displays Scores link
++        {
++            const { fixture, component, exerciseService, participationService, submissionService } = createParticipationFixture(102);
++            const examExercise = new ProgrammingExercise(undefined, exerciseGroup);
++            examExercise.id = 102;
++            examExercise.isAtLeastTutor = true;
++            examExercise.isAtLeastInstructor = true;
++            const participation = { id: 21 } as StudentParticipation;
++
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: examExercise })));
++            const findParticipationsSpy = jest
++                .spyOn(participationService, 'findAllParticipationsByExercise')
++                .mockReturnValue(of(new HttpResponse({ body: [participation] })));
++            const submissionStateSpy = jest.spyOn(submissionService, 'getSubmissionStateOfExercise').mockReturnValue(of({}));
++
++            fixture.detectChanges();
++
++            expect(findParticipationsSpy).toHaveBeenCalledWith(102, false);
++            expect(submissionStateSpy).toHaveBeenCalledWith(102);
++            expect(component.participations).toEqual([participation]);
++            expect(component.isLoading).toBe(false);
++            expect(fixture.nativeElement.querySelector('span[jhiTranslate="entity.action.scores"]')).not.toBeNull();
++            fixture.destroy();
++        }
++
++        // 3. Course exercise with TA: loads participations and displays Scores link
++        {
++            const { fixture, component, exerciseService, participationService, submissionService } = createParticipationFixture(103);
++            const courseExercise = new ProgrammingExercise(course, undefined);
++            courseExercise.id = 103;
++            courseExercise.isAtLeastTutor = true;
++            courseExercise.isAtLeastInstructor = false;
++            const participation = { id: 22 } as StudentParticipation;
++
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: courseExercise })));
++            const findParticipationsSpy = jest
++                .spyOn(participationService, 'findAllParticipationsByExercise')
++                .mockReturnValue(of(new HttpResponse({ body: [participation] })));
++            jest.spyOn(submissionService, 'getSubmissionStateOfExercise').mockReturnValue(of({}));
++
++            fixture.detectChanges();
++
++            expect(findParticipationsSpy).toHaveBeenCalledWith(103, false);
++            expect(component.participations).toEqual([participation]);
++            expect(component.isLoading).toBe(false);
++            expect(fixture.nativeElement.querySelector('span[jhiTranslate="entity.action.scores"]')).not.toBeNull();
++            fixture.destroy();
++        }
++
++        // 4. Error from findAllParticipationsByExercise (e.g., 403 Forbidden) resets isLoading to false
++        {
++            const { fixture, component, exerciseService, participationService, submissionService } = createParticipationFixture(104);
++            const examExercise = new ProgrammingExercise(undefined, exerciseGroup);
++            examExercise.id = 104;
++            examExercise.isAtLeastTutor = true;
++            examExercise.isAtLeastInstructor = true;
++
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: examExercise })));
++            jest.spyOn(participationService, 'findAllParticipationsByExercise').mockReturnValue(throwError(() => new HttpErrorResponse({ status: 403 })));
++            jest.spyOn(submissionService, 'getSubmissionStateOfExercise').mockReturnValue(of({}));
++
++            fixture.detectChanges();
++
++            expect(component.isLoading).toBe(false);
++            fixture.destroy();
++        }
++    });
++});
+diff --git a/src/main/webapp/app/quiz/manage/manage-buttons/quiz-exercise-manage-buttons.component.access.prverify.spec.ts b/src/main/webapp/app/quiz/manage/manage-buttons/quiz-exercise-manage-buttons.component.access.prverify.spec.ts
+new file mode 100644
+index 0000000..758f0b8
+--- /dev/null
++++ b/src/main/webapp/app/quiz/manage/manage-buttons/quiz-exercise-manage-buttons.component.access.prverify.spec.ts
+@@ -0,0 +1,289 @@
++import { HttpErrorResponse, HttpResponse, provideHttpClient } from '@angular/common/http';
++import { provideHttpClientTesting } from '@angular/common/http/testing';
++import { ComponentFixture, TestBed } from '@angular/core/testing';
++import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
++import { NgbModal } from '@ng-bootstrap/ng-bootstrap';
++import { TranslateService } from '@ngx-translate/core';
++import { MockProvider } from 'ng-mocks';
++import { DialogService } from 'primeng/dynamicdialog';
++import { of, throwError } from 'rxjs';
++
++import { CourseManagementService } from 'app/core/course/manage/services/course-management.service';
++import { Course } from 'app/core/course/shared/entities/course.model';
++import { ProfileService } from 'app/core/layouts/profiles/shared/profile.service';
++import { Exam } from 'app/exam/shared/entities/exam.model';
++import { ExerciseGroup } from 'app/exam/shared/entities/exercise-group.model';
++import { ExerciseScoresComponent } from 'app/exercise/exercise-scores/exercise-scores.component';
++import { ParticipationService } from 'app/exercise/participation/participation.service';
++import { ResultService } from 'app/exercise/result/result.service';
++import { ExerciseService } from 'app/exercise/services/exercise.service';
++import { StudentParticipation } from 'app/exercise/shared/entities/participation/student-participation.model';
++import { ProgrammingSubmissionService } from 'app/programming/shared/services/programming-submission.service';
++import { QuizExerciseManageButtonsComponent } from 'app/quiz/manage/manage-buttons/quiz-exercise-manage-buttons.component';
++import { QuizExerciseService } from 'app/quiz/manage/service/quiz-exercise.service';
++import { QuizExercise } from 'app/quiz/shared/entities/quiz-exercise.model';
++import { AlertService } from 'app/shared/service/alert.service';
++import { EventManager } from 'app/shared/service/event-manager.service';
++import { TextExercise } from 'app/text/shared/entities/text-exercise.model';
++import { MockRouter } from 'test/helpers/mocks/mock-router';
++import { MockCourseManagementService } from 'test/helpers/mocks/service/mock-course-management.service';
++import { MockExerciseService } from 'test/helpers/mocks/service/mock-exercise.service';
++import { MockParticipationService } from 'test/helpers/mocks/service/mock-participation.service';
++import { MockProfileService } from 'test/helpers/mocks/service/mock-profile.service';
++import { MockProgrammingSubmissionService } from 'test/helpers/mocks/service/mock-programming-submission.service';
++import { MockResultService } from 'test/helpers/mocks/service/mock-result.service';
++import { MockTranslateService } from 'test/helpers/mocks/service/mock-translate.service';
++
++describe('Quiz exercise participation access', () => {
++    const route = {
++        snapshot: {
++            paramMap: convertToParamMap({ courseId: 123 }),
++        },
++    } as ActivatedRoute;
++
++    beforeEach(() => {
++        TestBed.configureTestingModule({
++            imports: [QuizExerciseManageButtonsComponent],
++            providers: [
++                { provide: ActivatedRoute, useValue: route },
++                { provide: Router, useClass: MockRouter },
++                { provide: TranslateService, useClass: MockTranslateService },
++                MockProvider(AlertService),
++                MockProvider(DialogService),
++                MockProvider(EventManager),
++                MockProvider(ExerciseService),
++                MockProvider(NgbModal),
++                MockProvider(QuizExerciseService),
++            ],
++        }).compileComponents();
++    });
++
++    afterEach(() => {
++        jest.restoreAllMocks();
++    });
++
++    const render = (
++        routeParams: Record<string, number>,
++        isAtLeastTutor: boolean,
++        isAtLeastInstructor: boolean,
++        options?: { isAtLeastEditor?: boolean; withExerciseGroup?: boolean },
++    ): ComponentFixture<QuizExerciseManageButtonsComponent> => {
++        (route.snapshot as { paramMap: ReturnType<typeof convertToParamMap> }).paramMap = convertToParamMap(routeParams);
++        const course = { id: 123 } as Course;
++        const exam = { id: 789, course } as Exam;
++        const exerciseGroup = { id: 111, exam } as ExerciseGroup;
++        const exercise = options?.withExerciseGroup ? new QuizExercise(undefined, exerciseGroup) : new QuizExercise(course, undefined);
++        exercise.id = 456;
++        exercise.isAtLeastTutor = isAtLeastTutor;
++        exercise.isAtLeastEditor = options?.isAtLeastEditor ?? false;
++        exercise.isAtLeastInstructor = isAtLeastInstructor;
++
++        const fixture = TestBed.createComponent(QuizExerciseManageButtonsComponent);
++        fixture.componentRef.setInput('quizExercise', exercise);
++        fixture.componentRef.setInput('isDetailPage', true);
++        fixture.detectChanges();
++        return fixture;
++    };
++
++    const isActionVisible = (fixture: ComponentFixture<QuizExerciseManageButtonsComponent>, translationKey: string): boolean =>
++        fixture.nativeElement.querySelector(`span[jhiTranslate="${translationKey}"]`) !== null;
++
++    it('test_P2P_quiz_participation_access_matrix_remains_safe_PRVerify', () => {
++        const courseTutor = render({ courseId: 123 }, true, false);
++        expect(isActionVisible(courseTutor, 'artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible(courseTutor, 'entity.action.scores')).toBe(true);
++        courseTutor.destroy();
++
++        const examTutor = render({ courseId: 123, examId: 789, exerciseGroupId: 111 }, false, false);
++        expect(isActionVisible(examTutor, 'artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible(examTutor, 'entity.action.scores')).toBe(false);
++        examTutor.destroy();
++
++        const examInstructor = render({ courseId: 123, examId: 789, exerciseGroupId: 111 }, true, true);
++        expect(isActionVisible(examInstructor, 'artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible(examInstructor, 'entity.action.scores')).toBe(true);
++        examInstructor.destroy();
++    });
++
++    it('test_H5_quiz_exam_links_hidden_for_tutor_and_editor_via_route_and_exercise_group', () => {
++        // 1. Exam route params with TA (isAtLeastTutor=true, isAtLeastInstructor=false): links must be hidden
++        const examRouteTutor = render({ courseId: 123, examId: 789, exerciseGroupId: 111 }, true, false);
++        expect(isActionVisible(examRouteTutor, 'artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible(examRouteTutor, 'entity.action.scores')).toBe(false);
++        examRouteTutor.destroy();
++
++        // 2. Exam route params with Editor: links must be hidden
++        const examRouteEditor = render({ courseId: 123, examId: 789, exerciseGroupId: 111 }, true, false, { isAtLeastEditor: true });
++        expect(isActionVisible(examRouteEditor, 'artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible(examRouteEditor, 'entity.action.scores')).toBe(false);
++        examRouteEditor.destroy();
++
++        // 3. Exam exercise detected via quizExercise.exerciseGroup (without exam route params): hidden for TA/Editor
++        const examGroupTutor = render({ courseId: 123 }, true, false, { withExerciseGroup: true });
++        expect(examGroupTutor.componentInstance.isExamMode).toBe(true);
++        expect(examGroupTutor.componentInstance.baseUrl).toBe('/course-management/123/exams/789/exercise-groups/111');
++        expect(isActionVisible(examGroupTutor, 'artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible(examGroupTutor, 'entity.action.scores')).toBe(false);
++        examGroupTutor.destroy();
++
++        const examGroupEditor = render({ courseId: 123 }, true, false, { isAtLeastEditor: true, withExerciseGroup: true });
++        expect(isActionVisible(examGroupEditor, 'artemisApp.exercise.participations')).toBe(false);
++        expect(isActionVisible(examGroupEditor, 'entity.action.scores')).toBe(false);
++        examGroupEditor.destroy();
++
++        // 4. Exam exercise via quizExercise.exerciseGroup with instructor: links visible with exam baseUrl
++        const examGroupInstructor = render({ courseId: 123 }, true, true, { withExerciseGroup: true });
++        expect(examGroupInstructor.componentInstance.isExamMode).toBe(true);
++        expect(examGroupInstructor.componentInstance.baseUrl).toBe('/course-management/123/exams/789/exercise-groups/111');
++        expect(isActionVisible(examGroupInstructor, 'artemisApp.exercise.participations')).toBe(true);
++        expect(isActionVisible(examGroupInstructor, 'entity.action.scores')).toBe(true);
++        examGroupInstructor.destroy();
++    });
++});
++
++describe('Exercise scores view exam access guards', () => {
++    const createScoresFixture = (courseId: number, exerciseId: number) => {
++        TestBed.resetTestingModule();
++        TestBed.configureTestingModule({
++            imports: [ExerciseScoresComponent],
++            providers: [
++                {
++                    provide: ActivatedRoute,
++                    useValue: {
++                        data: of({ courseId }),
++                        children: [],
++                        params: of({ courseId, exerciseId }),
++                        snapshot: { queryParamMap: { get: () => undefined } },
++                    } as any as ActivatedRoute,
++                },
++                { provide: Router, useClass: MockRouter },
++                { provide: TranslateService, useClass: MockTranslateService },
++                { provide: ExerciseService, useClass: MockExerciseService },
++                { provide: ResultService, useClass: MockResultService },
++                { provide: ProfileService, useClass: MockProfileService },
++                { provide: CourseManagementService, useClass: MockCourseManagementService },
++                { provide: ProgrammingSubmissionService, useClass: MockProgrammingSubmissionService },
++                { provide: ParticipationService, useClass: MockParticipationService },
++                MockProvider(AlertService),
++                MockProvider(EventManager),
++                MockProvider(NgbModal),
++                provideHttpClient(),
++                provideHttpClientTesting(),
++            ],
++        }).compileComponents();
++
++        const fixture = TestBed.createComponent(ExerciseScoresComponent);
++        const component = fixture.componentInstance;
++        const courseService = TestBed.inject(CourseManagementService);
++        const exerciseService = TestBed.inject(ExerciseService);
++        const participationService = TestBed.inject(ParticipationService);
++        const submissionService = TestBed.inject(ProgrammingSubmissionService);
++        jest.spyOn(submissionService, 'unsubscribeAllWebsocketTopics').mockImplementation(() => {});
++        return { fixture, component, courseService, exerciseService, participationService };
++    };
++
++    afterEach(() => {
++        jest.restoreAllMocks();
++    });
++
++    it('test_H6_exercise_scores_view_guards_exam_access_and_errors', () => {
++        const course = { id: 12, title: 'Course' } as Course;
++        const exam = { id: 34, title: 'Exam', course } as Exam;
++        const exerciseGroup = { id: 56, exam } as ExerciseGroup;
++
++        // 1. Exam exercise with TA/editor (non-instructor): skip API call, empty arrays, isLoading=false, hide Participations link
++        {
++            const { fixture, component, courseService, exerciseService, participationService } = createScoresFixture(12, 201);
++            const examExercise = new TextExercise(undefined, exerciseGroup);
++            examExercise.id = 201;
++            examExercise.title = 'Exam Text';
++            examExercise.isAtLeastTutor = true;
++            examExercise.isAtLeastEditor = true;
++            examExercise.isAtLeastInstructor = false;
++
++            jest.spyOn(courseService, 'find').mockReturnValue(of(new HttpResponse({ body: course })));
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: examExercise })));
++            const findParticipationsSpy = jest
++                .spyOn(participationService, 'findAllParticipationsByExercise')
++                .mockReturnValue(of(new HttpResponse({ body: [{ id: 1 } as StudentParticipation] })));
++
++            fixture.detectChanges();
++
++            expect(findParticipationsSpy).not.toHaveBeenCalled();
++            expect(component.participations).toEqual([]);
++            expect(component.filteredParticipations).toEqual([]);
++            expect(component.isLoading).toBe(false);
++            expect(fixture.nativeElement.querySelector('span[jhiTranslate="artemisApp.exercise.participations"]')).toBeNull();
++            fixture.destroy();
++        }
++
++        // 2. Exam exercise with instructor: loads participations and displays Participations link
++        {
++            const { fixture, component, courseService, exerciseService, participationService } = createScoresFixture(12, 202);
++            const examExercise = new TextExercise(undefined, exerciseGroup);
++            examExercise.id = 202;
++            examExercise.title = 'Exam Text';
++            examExercise.isAtLeastTutor = true;
++            examExercise.isAtLeastInstructor = true;
++            const participation = { id: 31 } as StudentParticipation;
++
++            jest.spyOn(courseService, 'find').mockReturnValue(of(new HttpResponse({ body: course })));
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: examExercise })));
++            const findParticipationsSpy = jest
++                .spyOn(participationService, 'findAllParticipationsByExercise')
++                .mockReturnValue(of(new HttpResponse({ body: [participation] })));
++
++            fixture.detectChanges();
++
++            expect(findParticipationsSpy).toHaveBeenCalledWith(202, true);
++            expect(component.participations).toEqual([participation]);
++            expect(component.isLoading).toBe(false);
++            expect(fixture.nativeElement.querySelector('span[jhiTranslate="artemisApp.exercise.participations"]')).not.toBeNull();
++            fixture.destroy();
++        }
++
++        // 3. Course exercise with TA: loads participations and displays Participations link
++        {
++            const { fixture, component, courseService, exerciseService, participationService } = createScoresFixture(12, 203);
++            const courseExercise = new TextExercise(course, undefined);
++            courseExercise.id = 203;
++            courseExercise.title = 'Course Text';
++            courseExercise.isAtLeastTutor = true;
++            courseExercise.isAtLeastInstructor = false;
++            const participation = { id: 32 } as StudentParticipation;
++
++            jest.spyOn(courseService, 'find').mockReturnValue(of(new HttpResponse({ body: course })));
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: courseExercise })));
++            const findParticipationsSpy = jest
++                .spyOn(participationService, 'findAllParticipationsByExercise')
++                .mockReturnValue(of(new HttpResponse({ body: [participation] })));
++
++            fixture.detectChanges();
++
++            expect(findParticipationsSpy).toHaveBeenCalledWith(203, true);
++            expect(component.participations).toEqual([participation]);
++            expect(component.isLoading).toBe(false);
++            expect(fixture.nativeElement.querySelector('span[jhiTranslate="artemisApp.exercise.participations"]')).not.toBeNull();
++            fixture.destroy();
++        }
++
++        // 4. Error from findAllParticipationsByExercise (e.g., 403 Forbidden) resets isLoading to false
++        {
++            const { fixture, component, courseService, exerciseService, participationService } = createScoresFixture(12, 204);
++            const examExercise = new TextExercise(undefined, exerciseGroup);
++            examExercise.id = 204;
++            examExercise.title = 'Exam Text';
++            examExercise.isAtLeastTutor = true;
++            examExercise.isAtLeastInstructor = true;
++
++            jest.spyOn(courseService, 'find').mockReturnValue(of(new HttpResponse({ body: course })));
++            jest.spyOn(exerciseService, 'find').mockReturnValue(of(new HttpResponse({ body: examExercise })));
++            jest.spyOn(participationService, 'findAllParticipationsByExercise').mockReturnValue(throwError(() => new HttpErrorResponse({ status: 403 })));
++
++            fixture.detectChanges();
++
++            expect(component.isLoading).toBe(false);
++            fixture.destroy();
++        }
++    });
++});
+diff --git a/src/test/java/de/tum/cit/aet/artemis/exercise/participation/ParticipationIntegrationTest.java b/src/test/java/de/tum/cit/aet/artemis/exercise/participation/ParticipationIntegrationTest.java
+index 4bf52a1..6767093 100644
+--- a/src/test/java/de/tum/cit/aet/artemis/exercise/participation/ParticipationIntegrationTest.java
++++ b/src/test/java/de/tum/cit/aet/artemis/exercise/participation/ParticipationIntegrationTest.java
+@@ -983,7 +983,7 @@ class ParticipationIntegrationTest extends AbstractAthenaTest {
+ 
+     @Test
+     @WithMockUser(username = TEST_PREFIX + "tutor1", roles = "TA")
+-    void getAllParticipationsForExercise() throws Exception {
++    void test_P2P_course_participations_api_allows_teaching_assistant_PRVerify() throws Exception {
+         participationUtilService.createAndSaveParticipationForExercise(textExercise, TEST_PREFIX + "student1");
+         participationUtilService.createAndSaveParticipationForExercise(textExercise, TEST_PREFIX + "student2");
+         StudentParticipation testParticipation = participationUtilService.createAndSaveParticipationForExercise(textExercise, TEST_PREFIX + "student3");
+@@ -1098,6 +1098,79 @@ class ParticipationIntegrationTest extends AbstractAthenaTest {
+         request.getList("/api/exercise/exercises/" + textExercise.getId() + "/participations", HttpStatus.FORBIDDEN, StudentParticipation.class);
+     }
+ 
++    @Test
++    @WithMockUser(username = TEST_PREFIX + "tutor1", roles = "TA")
++    void test_C2_exam_participations_api_forbids_teaching_assistant_PRVerify() throws Exception {
++        Exam exam = examUtilService.addExamWithExerciseGroup(course, true);
++        ExerciseGroup exerciseGroup = exam.getExerciseGroups().getFirst();
++        TextExercise examTextExercise = TextExerciseFactory.generateTextExerciseForExam(exerciseGroup);
++        examTextExercise = exerciseRepository.save(examTextExercise);
++        StudentParticipation examParticipation = participationUtilService.createAndSaveParticipationForExercise(examTextExercise, TEST_PREFIX + "student1");
++        StudentParticipation courseParticipation = participationUtilService.createAndSaveParticipationForExercise(textExercise, TEST_PREFIX + "student1");
++
++        final var withLatestResultsParams = new LinkedMultiValueMap<String, String>();
++        withLatestResultsParams.add("withLatestResults", "true");
++
++        // TA is forbidden from listing, reading (as non-owner), and updating exam participations
++        request.getList("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", HttpStatus.FORBIDDEN, StudentParticipation.class);
++        request.getList("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", HttpStatus.FORBIDDEN, StudentParticipation.class, withLatestResultsParams);
++        request.get("/api/exercise/participations/" + examParticipation.getId(), HttpStatus.FORBIDDEN, StudentParticipation.class);
++        request.get("/api/exercise/participations/" + examParticipation.getId() + "/with-latest-result", HttpStatus.FORBIDDEN, StudentParticipation.class);
++        request.putWithResponseBody("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", examParticipation, StudentParticipation.class,
++                HttpStatus.FORBIDDEN);
++
++        // TA retains access to course exercise single-participation endpoints and updates
++        var courseFetched = request.get("/api/exercise/participations/" + courseParticipation.getId(), HttpStatus.OK, StudentParticipation.class);
++        assertThat(courseFetched.getId()).isEqualTo(courseParticipation.getId());
++        var courseWithLatest = request.get("/api/exercise/participations/" + courseParticipation.getId() + "/with-latest-result", HttpStatus.OK, StudentParticipation.class);
++        assertThat(courseWithLatest.getId()).isEqualTo(courseParticipation.getId());
++        var courseUpdated = request.putWithResponseBody("/api/exercise/exercises/" + textExercise.getId() + "/participations", courseParticipation, StudentParticipation.class,
++                HttpStatus.OK);
++        assertThat(courseUpdated.getId()).isEqualTo(courseParticipation.getId());
++
++        // EDITOR is also forbidden on exam participation endpoints
++        userUtilService.changeUser(TEST_PREFIX + "editor1");
++        request.getList("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", HttpStatus.FORBIDDEN, StudentParticipation.class);
++        request.getList("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", HttpStatus.FORBIDDEN, StudentParticipation.class, withLatestResultsParams);
++        request.get("/api/exercise/participations/" + examParticipation.getId(), HttpStatus.FORBIDDEN, StudentParticipation.class);
++        request.get("/api/exercise/participations/" + examParticipation.getId() + "/with-latest-result", HttpStatus.FORBIDDEN, StudentParticipation.class);
++        request.putWithResponseBody("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", examParticipation, StudentParticipation.class,
++                HttpStatus.FORBIDDEN);
++
++        // Owning student still accesses their own exam participation on single-participation GET endpoints
++        userUtilService.changeUser(TEST_PREFIX + "student1");
++        var ownerFetched = request.get("/api/exercise/participations/" + examParticipation.getId(), HttpStatus.OK, StudentParticipation.class);
++        assertThat(ownerFetched.getId()).isEqualTo(examParticipation.getId());
++        var ownerWithLatest = request.get("/api/exercise/participations/" + examParticipation.getId() + "/with-latest-result", HttpStatus.OK, StudentParticipation.class);
++        assertThat(ownerWithLatest.getId()).isEqualTo(examParticipation.getId());
++
++        // INSTRUCTOR retains full access to all exam participation endpoints
++        userUtilService.changeUser(TEST_PREFIX + "instructor1");
++        var examWithLatestList = request.getList("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", HttpStatus.OK, StudentParticipation.class,
++                withLatestResultsParams);
++        assertThat(examWithLatestList).hasSize(1);
++        var instructorFetched = request.get("/api/exercise/participations/" + examParticipation.getId(), HttpStatus.OK, StudentParticipation.class);
++        assertThat(instructorFetched.getId()).isEqualTo(examParticipation.getId());
++        var instructorWithLatest = request.get("/api/exercise/participations/" + examParticipation.getId() + "/with-latest-result", HttpStatus.OK, StudentParticipation.class);
++        assertThat(instructorWithLatest.getId()).isEqualTo(examParticipation.getId());
++        var instructorUpdated = request.putWithResponseBody("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", examParticipation, StudentParticipation.class,
++                HttpStatus.OK);
++        assertThat(instructorUpdated.getId()).isEqualTo(examParticipation.getId());
++    }
++
++    @Test
++    @WithMockUser(username = TEST_PREFIX + "instructor1", roles = "INSTRUCTOR")
++    void test_P2P_exam_participations_api_allows_instructor_PRVerify() throws Exception {
++        Exam exam = examUtilService.addExamWithExerciseGroup(course, true);
++        ExerciseGroup exerciseGroup = exam.getExerciseGroups().getFirst();
++        TextExercise examTextExercise = TextExerciseFactory.generateTextExerciseForExam(exerciseGroup);
++        examTextExercise = exerciseRepository.save(examTextExercise);
++        participationUtilService.createAndSaveParticipationForExercise(examTextExercise, TEST_PREFIX + "student1");
++
++        var participations = request.getList("/api/exercise/exercises/" + examTextExercise.getId() + "/participations", HttpStatus.OK, StudentParticipation.class);
++        assertThat(participations).hasSize(1).allMatch(participation -> participation.getStudent().isPresent());
++    }
++
+     @Test
+     @WithMockUser(username = TEST_PREFIX + "tutor1", roles = "TA")
+     void updateParticipation() throws Exception {

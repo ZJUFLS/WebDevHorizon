@@ -1,0 +1,29 @@
+{
+  "fail_to_pass": [
+    "test_C1_clears_previous_team_tasks_on_switch_PRVerify",
+    "test_C1_ignores_cached_active_task_from_another_team_PRVerify",
+    "test_C1_user_active_id_does_not_restore_server_task_from_other_team_PRVerify",
+    "test_R5_api_team_tasks_and_task_detail_enforce_team_scoping_PRVerify",
+    "test_R5_api_active_task_route_rejects_cross_team_task_and_allows_clear_PRVerify",
+    "test_R5_api_rejects_malformed_requests_before_upstream_PRVerify",
+    "test_R5_api_propagates_upstream_errors_without_followup_writes_or_refetch_PRVerify",
+    "test_R5_api_active_task_serializes_same_member_writes_and_recovers_after_failure_PRVerify",
+    "test_R5_team_switch_clears_all_stale_task_state_and_cookies_PRVerify",
+    "test_R5_reselecting_same_team_preserves_tasks_and_active_task_PRVerify",
+    "test_R5_tasks_by_team_atom_and_public_fallback_exclude_other_team_tasks_PRVerify",
+    "test_R5_stale_cross_team_atom_does_not_block_current_team_restoration_PRVerify",
+    "test_R5_falls_back_to_last_worked_task_when_active_task_id_belongs_to_other_team_PRVerify",
+    "test_R5_rapid_team_switch_ignores_late_fetch_from_previous_team_PRVerify",
+    "test_R5_set_active_task_rejects_cross_team_and_isolates_rollback_across_switches_and_overlap_PRVerify"
+  ],
+  "instance_id": "t-6d198a5550a35745a461",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "handles connection errors_PRVerify",
+    "restores_server_active_task_belonging_to_current_team_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/core/hooks/organizations/teams/team-switching.spec.tsx",
+    "apps/web/core/hooks/organizations/teams/active-task-restoration.prverify.spec.tsx"
+  ]
+}

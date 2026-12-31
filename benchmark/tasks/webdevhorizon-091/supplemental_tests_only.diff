@@ -1,0 +1,492 @@
+diff --git a/app/scenes/Login/OAuthScopeHelper.prverify.test.ts b/app/scenes/Login/OAuthScopeHelper.prverify.test.ts
+new file mode 100644
+index 0000000..a855121
+--- /dev/null
++++ b/app/scenes/Login/OAuthScopeHelper.prverify.test.ts
+@@ -0,0 +1,42 @@
++import type { TFunction } from "i18next";
++import { OAuthScopeHelper } from "./OAuthScopeHelper";
++
++const t = ((key: string) => key) as unknown as TFunction;
++
++describe("OAuth authorization scope presentation", () => {
++  it("test_C4_describes_and_deduplicates_requested_scopes_PRVerify", () => {
++    expect(OAuthScopeHelper.normalizeScopes(["*"], t)).toEqual([
++      "Full access",
++    ]);
++    expect(OAuthScopeHelper.normalizeScopes(["/api/*.*"], t)).toEqual([
++      "Full access",
++    ]);
++    expect(OAuthScopeHelper.normalizeScopes(["create"], t)).toEqual([
++      "Create all data",
++    ]);
++    expect(
++      OAuthScopeHelper.normalizeScopes(
++        ["/api/documents.list", "/api/documents.info", "documents:read"],
++        t
++      )
++    ).toEqual(["Read documents"]);
++  });
++
++  it("test_C5_labels_namespaced_and_route_create_scopes_as_create_PRVerify", () => {
++    expect(OAuthScopeHelper.normalizeScopes(["documents:create"], t)).toEqual([
++      "Create documents",
++    ]);
++    expect(
++      OAuthScopeHelper.normalizeScopes(["/api/documents.create"], t)
++    ).toEqual(["Create documents"]);
++    expect(OAuthScopeHelper.normalizeScopes(["/api/*.create"], t)).toEqual([
++      "Create workspace",
++    ]);
++    expect(
++      OAuthScopeHelper.normalizeScopes(
++        ["documents:create", "/api/documents.create", "documents:write"],
++        t
++      )
++    ).toEqual(["Create documents", "Write documents"]);
++  });
++});
+diff --git a/app/scenes/Login/OAuthScopeHelper.test.ts b/app/scenes/Login/OAuthScopeHelper.test.ts
+new file mode 100644
+index 0000000..d95a2d4
+--- /dev/null
++++ b/app/scenes/Login/OAuthScopeHelper.test.ts
+@@ -0,0 +1,98 @@
++import type { TFunction } from "i18next";
++import { OAuthScopeHelper } from "./OAuthScopeHelper";
++
++const t = ((key: string) => key) as unknown as TFunction;
++
++describe("OAuthScopeHelper", () => {
++  describe("normalizeScopes", () => {
++    it("renders the full wildcard as Full access", () => {
++      expect(OAuthScopeHelper.normalizeScopes(["*"], t)).toEqual([
++        "Full access",
++      ]);
++    });
++
++    it("renders the equivalent /api/*.* route scope as Full access", () => {
++      expect(OAuthScopeHelper.normalizeScopes(["/api/*.*"], t)).toEqual([
++        "Full access",
++      ]);
++    });
++
++    it("renders global access scopes", () => {
++      expect(OAuthScopeHelper.normalizeScopes(["read"], t)).toEqual([
++        "Read all data",
++      ]);
++      expect(OAuthScopeHelper.normalizeScopes(["write"], t)).toEqual([
++        "Write all data",
++      ]);
++      expect(OAuthScopeHelper.normalizeScopes(["create"], t)).toEqual([
++        "Create all data",
++      ]);
++    });
++
++    it("renders route scopes with both namespace and method", () => {
++      expect(
++        OAuthScopeHelper.normalizeScopes(["/api/documents.list"], t)
++      ).toEqual(["Read documents"]);
++      expect(
++        OAuthScopeHelper.normalizeScopes(["/api/documents.create"], t)
++      ).toEqual(["Create documents"]);
++      expect(
++        OAuthScopeHelper.normalizeScopes(["/api/collections.update"], t)
++      ).toEqual(["Write collections"]);
++    });
++
++    it("renders wildcard methods", () => {
++      expect(OAuthScopeHelper.normalizeScopes(["/api/documents.*"], t)).toEqual(
++        ["Read and write documents"]
++      );
++    });
++
++    it("renders wildcard namespaces", () => {
++      expect(OAuthScopeHelper.normalizeScopes(["/api/*.list"], t)).toEqual([
++        "Read workspace",
++      ]);
++    });
++
++    it("renders namespaced access scopes", () => {
++      expect(OAuthScopeHelper.normalizeScopes(["documents:read"], t)).toEqual([
++        "Read documents",
++      ]);
++      expect(OAuthScopeHelper.normalizeScopes(["documents:write"], t)).toEqual([
++        "Write documents",
++      ]);
++    });
++
++    it("translates known namespaces", () => {
++      // `capitalize` lowercases the rest of the string, so "API keys" becomes
++      // "api keys" after composition with the verb. This matches what users
++      // see today.
++      expect(
++        OAuthScopeHelper.normalizeScopes(["/api/apiKeys.list"], t)
++      ).toEqual(["Read api keys"]);
++    });
++
++    it("falls back to the raw namespace when unknown", () => {
++      expect(
++        OAuthScopeHelper.normalizeScopes(["/api/widgets.list"], t)
++      ).toEqual(["Read widgets"]);
++    });
++
++    it("deduplicates equivalent scopes", () => {
++      expect(
++        OAuthScopeHelper.normalizeScopes(
++          ["/api/documents.list", "/api/documents.info", "documents:read"],
++          t
++        )
++      ).toEqual(["Read documents"]);
++    });
++
++    it("renders legacy malformed mixed scopes by their wildcard prefix", () => {
++      // These scopes can no longer be saved but may exist in older rows.
++      // The trailing access level is dropped and the result reflects the
++      // effective `*.*` access that enforcement granted.
++      expect(OAuthScopeHelper.normalizeScopes(["/api/*.*:read"], t)).toEqual([
++        "Read and write workspace",
++      ]);
++    });
++  });
++});
+diff --git a/server/utils/scopeValidation.prverify.test.ts b/server/utils/scopeValidation.prverify.test.ts
+new file mode 100644
+index 0000000..d76c972
+--- /dev/null
++++ b/server/utils/scopeValidation.prverify.test.ts
+@@ -0,0 +1,334 @@
++import { Scope } from "@shared/types";
++import AuthenticationHelper from "@shared/helpers/AuthenticationHelper";
++import {
++  ApiKey,
++  OAuthAuthentication,
++  OAuthAuthorizationCode,
++} from "@server/models";
++import { sequelize } from "@server/storage/database";
++import { OAuthInterface } from "./oauth/OAuthInterface";
++import {
++  buildApiKey,
++  buildOAuthAuthentication,
++  buildOAuthAuthorizationCode,
++  buildOAuthClient,
++  buildUser,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++/**
++ * Simulates a row written before scope validation existed by writing the
++ * scope column directly, bypassing model validation.
++ */
++async function storeLegacyScope(table: string, id: string, scope: string[]) {
++  await sequelize.query(
++    `UPDATE "${table}" SET scope = CAST(ARRAY[:scope] AS varchar[]) WHERE id = :id`,
++    { replacements: { scope, id } }
++  );
++}
++
++describe("scope validation", () => {
++  it("test_C1_rejects_malformed_scope_when_saving_an_api_key_or_oauth_authentication_PRVerify", async () => {
++    const malformedScopes = [
++      "/api/*.*:read",
++      "/api/documents",
++      "/api/.list",
++      "/api/documents.",
++      "documents.list",
++      "documents:unknown",
++      "",
++    ];
++
++    const user = await buildUser();
++    // Exercise all three real persistence paths; no validator or database mocks.
++    for (const scope of malformedScopes) {
++      await expect(
++        buildApiKey({ name: "Malformed scope", scope: [scope] })
++      ).rejects.toThrow(/scope/i);
++      await expect(
++        buildOAuthAuthentication({ user, scope: [scope] })
++      ).rejects.toThrow(/scope/i);
++      await expect(
++        buildOAuthAuthorizationCode({ userId: user.id, scope: [scope] })
++      ).rejects.toThrow(/scope/i);
++    }
++
++    const validScopes = [
++      "*", "read", "write", "create", "documents:read",
++      "/api/documents.list", "/api/documents.*", "/api/*.list", "/api/*.*",
++    ];
++    const apiKey = await buildApiKey({ name: "Valid scopes", scope: validScopes });
++    const authentication = await buildOAuthAuthentication({ user, scope: validScopes });
++    const authorizationCode = await buildOAuthAuthorizationCode({
++      userId: user.id, scope: validScopes,
++    });
++    // Reload persisted rows so an implementation that merely rejects every save
++    // cannot satisfy the rejection cases above.
++    expect((await apiKey.reload()).scope).toEqual(validScopes);
++    expect((await authentication.reload()).scope).toEqual(validScopes);
++    expect((await authorizationCode.reload()).scope).toEqual(validScopes);
++    const unscopedApiKey = await buildApiKey({ name: "Unscoped API key", scope: null });
++    expect((await unscopedApiKey.reload()).scope).toBeNull();
++  });
++
++  it("test_C2_denies_malformed_scope_but_honors_valid_scope_PRVerify", () => {
++    expect(
++      AuthenticationHelper.canAccess("/api/documents.list", [
++        "/api/*.*:read",
++      ])
++    ).toBe(false);
++
++    expect(
++      AuthenticationHelper.canAccess("/api/documents.list", [
++        "/api/*.*:read",
++        "/api/documents.list",
++      ])
++    ).toBe(true);
++  });
++
++  it("test_C3_rejects_unrestricted_oauth_scopes_and_accepts_single_dimension_wildcards_PRVerify", async () => {
++    const user = { id: "test-user" };
++    const client = {
++      id: "test-client",
++      grants: ["authorization_code", "refresh_token"],
++      redirectUris: ["https://example.com/callback"],
++    };
++
++    await expect(
++      OAuthInterface.validateScope(user, client, ["*"])
++    ).resolves.toBe(false);
++    await expect(
++      OAuthInterface.validateScope(user, client, ["/api/*.*"])
++    ).resolves.toBe(false);
++    await expect(
++      OAuthInterface.validateScope(user, client, ["/api/*.list"])
++    ).resolves.toEqual(["/api/*.list"]);
++    await expect(
++      OAuthInterface.validateScope(user, client, ["/api/documents.*"])
++    ).resolves.toEqual(["/api/documents.*"]);
++  });
++
++  // P2P from server/models/oauth/OAuthAuthentication.test.ts:6
++  it("should allow MCP access for scoped tokens_PRVerify", async () => {
++    const user = await buildUser();
++    const authentication = await buildOAuthAuthentication({
++      user,
++      scope: [Scope.Read],
++    });
++
++    expect(authentication.canAccess("/mcp")).toBe(true);
++    expect(authentication.canAccess("/mcp/")).toBe(true);
++  });
++
++  // P2P from server/models/oauth/OAuthAuthentication.test.ts:17
++  it("should deny MCP access for tokens with empty scope_PRVerify", async () => {
++    const user = await buildUser();
++    const authentication = await buildOAuthAuthentication({
++      user,
++      scope: [],
++    });
++
++    expect(authentication.canAccess("/mcp")).toBe(false);
++  });
++
++  // P2P from server/routes/api/apiKeys/apiKeys.test.ts:47
++  it("should allow creating an api key with scopes_PRVerify", async () => {
++    const user = await buildUser();
++
++    const res = await server.post("/api/apiKeys.create", user, {
++      body: {
++        name: "My API Key",
++        scope: [
++          "/api/documents.list",
++          "/revisions.list",
++          "*.info",
++          "users.*",
++          "collections:read",
++          "read",
++          "write",
++        ],
++      },
++    });
++    const body = await res.json();
++
++    expect(res.status).toEqual(200);
++    expect(body.data.name).toEqual("My API Key");
++    expect(body.data.scope).toEqual([
++      "/api/documents.list",
++      "/api/revisions.list",
++      "/api/*.info",
++      "/api/users.*",
++      "collections:read",
++      "read",
++      "write",
++    ]);
++  });
++
++  it("test_C6_stored_credentials_without_a_valid_scope_get_no_mcp_access_PRVerify", async () => {
++    const user = await buildUser();
++    const allMalformed = ["/api/*.*:read", "documents.list"];
++
++    const badKey = await buildApiKey({ name: "Legacy key", scope: ["read"] });
++    await storeLegacyScope("apiKeys", badKey.id, allMalformed);
++    const storedBadKey = await ApiKey.findByPk(badKey.id, {
++      rejectOnEmpty: true,
++    });
++    expect(storedBadKey.scope).toEqual(allMalformed);
++    expect(storedBadKey.canAccess("/mcp")).toBe(false);
++    expect(storedBadKey.canAccess("/mcp/")).toBe(false);
++
++    const mixedKey = await buildApiKey({ name: "Mixed key", scope: ["read"] });
++    await storeLegacyScope("apiKeys", mixedKey.id, ["/api/*.*:read", "read"]);
++    const storedMixedKey = await ApiKey.findByPk(mixedKey.id, {
++      rejectOnEmpty: true,
++    });
++    expect(storedMixedKey.canAccess("/mcp")).toBe(true);
++
++    const unscopedKey = await buildApiKey({ name: "Unscoped", scope: null });
++    const storedUnscopedKey = await ApiKey.findByPk(unscopedKey.id, {
++      rejectOnEmpty: true,
++    });
++    expect(storedUnscopedKey.canAccess("/mcp")).toBe(true);
++
++    const badToken = await buildOAuthAuthentication({
++      user,
++      scope: [Scope.Read],
++    });
++    await storeLegacyScope("oauth_authentications", badToken.id, allMalformed);
++    const storedBadToken = await OAuthAuthentication.findByPk(badToken.id, {
++      rejectOnEmpty: true,
++    });
++    expect(storedBadToken.scope).toEqual(allMalformed);
++    expect(storedBadToken.canAccess("/mcp")).toBe(false);
++
++    const mixedToken = await buildOAuthAuthentication({
++      user,
++      scope: [Scope.Read],
++    });
++    await storeLegacyScope("oauth_authentications", mixedToken.id, [
++      "documents.list",
++      "documents:read",
++    ]);
++    const storedMixedToken = await OAuthAuthentication.findByPk(
++      mixedToken.id,
++      { rejectOnEmpty: true }
++    );
++    expect(storedMixedToken.canAccess("/mcp")).toBe(true);
++  });
++
++  it("test_C7_oauth_authorize_reports_rejected_scopes_as_invalid_scope_PRVerify", async () => {
++    const user = await buildUser();
++    const client = await buildOAuthClient({ teamId: user.teamId });
++    const redirectUri = client.redirectUris[0];
++
++    const authorize = (scope: string) =>
++      server.post("/oauth/authorize", user, {
++        headers: { "Content-Type": "application/x-www-form-urlencoded" },
++        body: new URLSearchParams({
++          client_id: client.clientId,
++          redirect_uri: redirectUri,
++          response_type: "code",
++          state: "state-123",
++          scope,
++        }).toString(),
++        redirect: "manual",
++      });
++
++    for (const scope of ["/api/*.*:read", "/api/*.*"]) {
++      const res = await authorize(scope);
++      expect(res.status).toEqual(400);
++      const body = await res.json();
++      expect(body.error).toEqual("invalid_scope");
++      expect(typeof body.error_description).toEqual("string");
++      expect(body.error_description.length).toBeGreaterThan(0);
++    }
++    expect(
++      await OAuthAuthorizationCode.count({ where: { userId: user.id } })
++    ).toEqual(0);
++
++    const ok = await authorize("/api/documents.* read");
++    expect(ok.status).toEqual(302);
++    const location = new URL(ok.headers.get("location") ?? "");
++    expect(`${location.origin}${location.pathname}`).toEqual(redirectUri);
++    expect(location.searchParams.get("state")).toEqual("state-123");
++    expect(location.searchParams.get("code")).toBeTruthy();
++
++    const codes = await OAuthAuthorizationCode.findAll({
++      where: { userId: user.id },
++    });
++    expect(codes).toHaveLength(1);
++    expect(codes[0].scope).toEqual(["/api/documents.*", "read"]);
++  });
++
++  it("test_C8_api_key_create_rejects_malformed_scopes_with_validation_error_PRVerify", async () => {
++    const user = await buildUser();
++
++    for (const scope of [
++      ["/api/*.*:read"],
++      ["documents.list:read"],
++      ["read", "documents:unknown"],
++    ]) {
++      const res = await server.post("/api/apiKeys.create", user, {
++        body: { name: "Bad scope", scope },
++      });
++      expect(res.status).toEqual(400);
++    }
++    expect(await ApiKey.count({ where: { userId: user.id } })).toEqual(0);
++
++    const res = await server.post("/api/apiKeys.create", user, {
++      body: {
++        name: "Shorthand",
++        scope: ["/revisions.list", "*.info", "users.*"],
++      },
++    });
++    expect(res.status).toEqual(200);
++    const body = await res.json();
++    expect(body.data.scope).toEqual([
++      "/api/revisions.list",
++      "/api/*.info",
++      "/api/users.*",
++    ]);
++    expect(await ApiKey.count({ where: { userId: user.id } })).toEqual(1);
++  });
++
++  it("test_C9_api_key_create_keeps_explicit_scopes_and_rejects_empty_list_PRVerify", async () => {
++    const user = await buildUser();
++
++    const full = await server.post("/api/apiKeys.create", user, {
++      body: { name: "Full", scope: ["*"] },
++    });
++    expect(full.status).toEqual(200);
++    const fullBody = await full.json();
++    expect(fullBody.data.scope).toEqual(["*"]);
++    const storedFull = await ApiKey.findByPk(fullBody.data.id, {
++      rejectOnEmpty: true,
++    });
++    expect(storedFull.scope).toEqual(["*"]);
++    expect(storedFull.canAccess("/api/documents.delete")).toBe(true);
++
++    const route = await server.post("/api/apiKeys.create", user, {
++      body: { name: "Route", scope: ["/api/*.*", "documents:read"] },
++    });
++    expect(route.status).toEqual(200);
++    expect((await route.json()).data.scope).toEqual([
++      "/api/*.*",
++      "documents:read",
++    ]);
++
++    const empty = await server.post("/api/apiKeys.create", user, {
++      body: { name: "Empty", scope: [] },
++    });
++    expect(empty.status).toEqual(400);
++    expect(
++      await ApiKey.count({ where: { userId: user.id, name: "Empty" } })
++    ).toEqual(0);
++
++    const unrestricted = await server.post("/api/apiKeys.create", user, {
++      body: { name: "Unrestricted" },
++    });
++    expect(unrestricted.status).toEqual(200);
++    expect((await unrestricted.json()).data.scope).toBeNull();
++  });
++});

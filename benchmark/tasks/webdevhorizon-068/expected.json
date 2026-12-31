@@ -1,0 +1,19 @@
+{
+  "fail_to_pass": [
+    "test_C1_shows_all_deletion_summary_counts_PRVerify",
+    "test_C2_names_course_and_course_type_for_single_and_multiple_prompts_PRVerify",
+    "test_C3_shows_summary_and_course_context_in_detail_and_exam_entry_points_PRVerify",
+    "test_C4_aggregates_deletion_summary_for_multiple_selected_exercises_PRVerify",
+    "test_C5_handles_summary_fetch_failure_gracefully_without_bypassing_confirmation_PRVerify"
+  ],
+  "instance_id": "t-e30be73fd8a36a413b95",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should return exercise id",
+    "should add selected exercise to list_PRVerify",
+    "should remove selected exercise to list_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/main/webapp/app/programming/manage/delete-programming-exercise.spec.ts"
+  ]
+}

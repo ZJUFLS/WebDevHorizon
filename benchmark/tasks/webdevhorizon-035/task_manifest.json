@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-035",
+  "ordinal": 35,
+  "instance_id": "ever-co_ever-gauzy_v69.0.1_t14",
+  "source_task_key": "t-1049cc547e726664d635",
+  "repository": "ever-co/ever-gauzy",
+  "upstream_url": "https://github.com/ever-co/ever-gauzy",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "227aaa68eb9c796437c95b233b5f8d5a58c6ea1e",
+  "release_tag": "v69.0.1",
+  "release_date": "2026-02-15",
+  "release_url": "https://github.com/ever-co/ever-gauzy/releases/tag/v69.0.1",
+  "pr_urls": [
+    "https://github.com/ever-co/ever-gauzy/pull/9412"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Interface & visualization",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 696,
+  "reference_patch_files_nontest": 8,
+  "reference_patch_lines_nontest": 978,
+  "target_check_count": 12,
+  "regression_check_count": 4,
+  "log_parser": "jest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

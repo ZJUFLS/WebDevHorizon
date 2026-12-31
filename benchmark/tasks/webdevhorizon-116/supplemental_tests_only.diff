@@ -1,0 +1,1026 @@
+diff --git a/packages/twenty-front/src/modules/object-record/record-filter/utils/__tests__/relation-filter.PRVerify.test.ts b/packages/twenty-front/src/modules/object-record/record-filter/utils/__tests__/relation-filter.PRVerify.test.ts
+new file mode 100644
+index 0000000..b493664
+--- /dev/null
++++ b/packages/twenty-front/src/modules/object-record/record-filter/utils/__tests__/relation-filter.PRVerify.test.ts
+@@ -0,0 +1,549 @@
++import { gql, InMemoryCache } from '@apollo/client';
++import { triggerCreateRecordsOptimisticEffect } from '@/apollo/optimistic-effect/utils/triggerCreateRecordsOptimisticEffect';
++import { triggerDestroyRecordsOptimisticEffect } from '@/apollo/optimistic-effect/utils/triggerDestroyRecordsOptimisticEffect';
++import { triggerUpdateRecordOptimisticEffect } from '@/apollo/optimistic-effect/utils/triggerUpdateRecordOptimisticEffect';
++import {
++  FieldMetadataType,
++  type RecordGqlOperationFilter,
++} from 'twenty-shared/types';
++import { combineFilters } from 'twenty-shared/utils';
++import { mockedCompanyRecords } from '~/testing/mock-data/generated/data/companies/mock-companies-data';
++import { getTestEnrichedObjectMetadataItemsMock } from '~/testing/utils/getTestEnrichedObjectMetadataItemsMock';
++
++import { type Company } from '@/companies/types/Company';
++import { type EnrichedObjectMetadataItem } from '@/object-metadata/types/EnrichedObjectMetadataItem';
++import { getRecordFromRecordNode } from '@/object-record/cache/utils/getRecordFromRecordNode';
++import { isRecordMatchingFilter } from '@/object-record/record-filter/utils/isRecordMatchingFilter';
++
++// Isolate reverse-relation and group-by propagation, not this list's cache or matcher.
++jest.mock('@/apollo/optimistic-effect/utils/triggerUpdateRelationsOptimisticEffect', () => ({
++  triggerUpdateRelationsOptimisticEffect: jest.fn(),
++}));
++jest.mock('@/apollo/optimistic-effect/group-by/utils/triggerUpdateGroupByQueriesOptimisticEffect', () => ({
++  triggerUpdateGroupByQueriesOptimisticEffect: jest.fn(),
++}));
++
++const companiesMock = mockedCompanyRecords.map((record) =>
++  getRecordFromRecordNode<Company>({ recordNode: record }),
++);
++
++const allObjectMetadataItemsMock = getTestEnrichedObjectMetadataItemsMock();
++
++const companyMockObjectMetadataItem = allObjectMetadataItemsMock.find(
++  (item) => item.nameSingular === 'company',
++)!;
++
++const timelineActivityMockObjectMetadataItem = allObjectMetadataItemsMock.find(
++  (item) => item.nameSingular === 'timelineActivity',
++)!;
++
++const safelyMatchRecord = ({
++  record,
++  filter,
++  objectMetadataItem = companyMockObjectMetadataItem,
++}: {
++  record: Record<string, unknown>;
++  filter: RecordGqlOperationFilter;
++  objectMetadataItem?: EnrichedObjectMetadataItem;
++}) => {
++  try {
++    return {
++      matched: isRecordMatchingFilter({
++        record,
++        filter,
++        objectMetadataItem,
++      }),
++      error: null,
++    };
++  } catch (error) {
++    return {
++      matched: undefined,
++      error,
++    };
++  }
++};
++
++describe('relation filters used by optimistic record mutations', () => {
++  test('test_C1_mutations_match_relation_id_PRVerify', () => {
++    const accountOwnerId = '20202020-0687-4c41-b707-ed1bfca972a7';
++    const companyWithAccountOwner = {
++      ...companiesMock[0],
++      accountOwner: { id: accountOwnerId },
++      accountOwnerId,
++    };
++    const companyWithoutAccountOwner = {
++      ...companyWithAccountOwner,
++      accountOwner: null,
++      accountOwnerId: null,
++    };
++
++    const cache = new InMemoryCache();
++    const query = gql`
++      query PRVerifyRelationCache($filter: CompanyFilterInput) {
++        companies(filter: $filter) {
++          __typename
++          edges { __typename cursor node { __typename id } }
++          totalCount
++        }
++      }
++    `;
++    const variables = { filter: { accountOwner: { is: 'NOT_NULL' } } };
++    const currentRecord = { ...companyWithAccountOwner, __typename: 'Company' };
++    const updatedRecord = { ...companyWithoutAccountOwner, __typename: 'Company' };
++    cache.writeQuery({ query, variables, data: {
++      companies: { __typename: 'CompanyConnection', totalCount: 1, edges: [
++        { __typename: 'CompanyEdge', cursor: 'current', node: currentRecord },
++      ] },
++    } });
++    expect(cache.readQuery<any>({ query, variables }).companies.edges).toHaveLength(1);
++    expect(() => triggerUpdateRecordOptimisticEffect({
++      cache,
++      objectMetadataItem: companyMockObjectMetadataItem,
++      currentRecord,
++      updatedRecord,
++      objectMetadataItems: getTestEnrichedObjectMetadataItemsMock(),
++      objectPermissionsByObjectMetadataId: {},
++      upsertRecordsInStore: jest.fn(),
++    })).not.toThrow();
++    const afterMutation = cache.readQuery<any>({ query, variables });
++    expect(afterMutation.companies.edges).toEqual([]);
++    expect(afterMutation.companies.totalCount).toBe(0);
++
++    const mutationFilterEvaluations = [
++      safelyMatchRecord({
++        record: companyWithAccountOwner,
++        filter: { accountOwner: { is: 'NOT_NULL' } },
++      }),
++      safelyMatchRecord({
++        record: companyWithoutAccountOwner,
++        filter: { accountOwner: { is: 'NULL' } },
++      }),
++      safelyMatchRecord({
++        record: companyWithAccountOwner,
++        filter: { accountOwner: { in: [accountOwnerId] } },
++      }),
++      safelyMatchRecord({
++        record: companyWithoutAccountOwner,
++        filter: { accountOwner: { is: 'NOT_NULL' } },
++      }),
++      safelyMatchRecord({
++        record: companyWithAccountOwner,
++        filter: { accountOwner: { is: 'NULL' } },
++      }),
++      safelyMatchRecord({
++        record: companyWithAccountOwner,
++        filter: { accountOwner: { in: ['unknown-id'] } },
++      }),
++    ];
++
++    expect(mutationFilterEvaluations.map(({ error }) => error)).toEqual([
++      null,
++      null,
++      null,
++      null,
++      null,
++      null,
++    ]);
++    expect(mutationFilterEvaluations.map(({ matched }) => matched)).toEqual([
++      true,
++      true,
++      true,
++      false,
++      false,
++      false,
++    ]);
++  });
++
++  test('test_C3_resolves_unhydrated_join_column_and_nested_id_filters_PRVerify', () => {
++    const accountOwnerId = '20202020-0687-4c41-b707-ed1bfca972a7';
++    const otherOwnerId = '20202020-0687-4c41-b707-ed1bfca972a8';
++
++    const unhydratedCompany = {
++      ...companiesMock[0],
++      accountOwner: undefined,
++      accountOwnerId,
++    };
++    const nullRelationCompany = {
++      ...companiesMock[0],
++      accountOwner: null,
++      accountOwnerId: null,
++    };
++
++    const customJoinColumnObjectMetadataItem: EnrichedObjectMetadataItem = {
++      ...companyMockObjectMetadataItem,
++      fields: [
++        ...companyMockObjectMetadataItem.fields,
++        {
++          ...companyMockObjectMetadataItem.fields.find(
++            (field) => field.name === 'accountOwner',
++          )!,
++          id: 'custom-sponsor-field-id',
++          name: 'sponsor',
++          type: FieldMetadataType.RELATION,
++          settings: {
++            joinColumnName: 'primarySponsorUuid',
++          },
++        },
++      ],
++    };
++
++    const unhydratedCustomFkRecord = {
++      ...companiesMock[0],
++      sponsor: undefined,
++      primarySponsorUuid: accountOwnerId,
++    };
++    const emptyCustomFkRecord = {
++      ...companiesMock[0],
++      sponsor: null,
++      primarySponsorUuid: null,
++    };
++
++    const evaluations = [
++      // Unhydrated default FK fallback with direct operators & nested id filters
++      safelyMatchRecord({
++        record: unhydratedCompany,
++        filter: { accountOwner: { eq: accountOwnerId } },
++      }),
++      safelyMatchRecord({
++        record: unhydratedCompany,
++        filter: { accountOwner: { in: [accountOwnerId] } },
++      }),
++      safelyMatchRecord({
++        record: unhydratedCompany,
++        filter: { accountOwner: { is: 'NOT_NULL' } },
++      }),
++      safelyMatchRecord({
++        record: unhydratedCompany,
++        filter: { accountOwner: { id: { eq: accountOwnerId } } } as RecordGqlOperationFilter,
++      }),
++      safelyMatchRecord({
++        record: unhydratedCompany,
++        filter: { accountOwner: { id: { in: [accountOwnerId, otherOwnerId] } } } as RecordGqlOperationFilter,
++      }),
++      safelyMatchRecord({
++        record: unhydratedCompany,
++        filter: { accountOwner: { id: { neq: accountOwnerId } } } as RecordGqlOperationFilter,
++      }),
++      // Empty nested id filter is a no-op match
++      safelyMatchRecord({
++        record: nullRelationCompany,
++        filter: { accountOwner: { id: {} } } as RecordGqlOperationFilter,
++      }),
++      // Null relation semantics: eq/in -> false, neq/is:NULL -> true
++      safelyMatchRecord({
++        record: nullRelationCompany,
++        filter: { accountOwner: { eq: accountOwnerId } },
++      }),
++      safelyMatchRecord({
++        record: nullRelationCompany,
++        filter: { accountOwner: { in: [accountOwnerId] } },
++      }),
++      safelyMatchRecord({
++        record: nullRelationCompany,
++        filter: { accountOwner: { neq: accountOwnerId } },
++      }),
++      safelyMatchRecord({
++        record: nullRelationCompany,
++        filter: { accountOwner: { id: { is: 'NULL' } } } as RecordGqlOperationFilter,
++      }),
++      // Custom settings.joinColumnName fallback and direct join-column filter
++      safelyMatchRecord({
++        record: unhydratedCustomFkRecord,
++        filter: { sponsor: { eq: accountOwnerId } },
++        objectMetadataItem: customJoinColumnObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: unhydratedCustomFkRecord,
++        filter: { sponsor: { id: { in: [accountOwnerId] } } } as RecordGqlOperationFilter,
++        objectMetadataItem: customJoinColumnObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: unhydratedCustomFkRecord,
++        filter: { primarySponsorUuid: { eq: accountOwnerId } },
++        objectMetadataItem: customJoinColumnObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: emptyCustomFkRecord,
++        filter: { sponsor: { is: 'NULL' } },
++        objectMetadataItem: customJoinColumnObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: emptyCustomFkRecord,
++        filter: { primarySponsorUuid: { neq: accountOwnerId } },
++        objectMetadataItem: customJoinColumnObjectMetadataItem,
++      }),
++    ];
++
++    expect(evaluations.map(({ error }) => error)).toEqual(
++      Array(evaluations.length).fill(null),
++    );
++    expect(evaluations.map(({ matched }) => matched)).toEqual([
++      true,
++      true,
++      true,
++      true,
++      true,
++      false,
++      true,
++      false,
++      false,
++      true,
++      true,
++      true,
++      true,
++      true,
++      true,
++      true,
++    ]);
++
++    // Computed MORPH_RELATION GQL field names (e.g. targetCompany / targetOpportunity on timelineActivity)
++    const targetCompanyId = '20202020-1111-4c41-b707-ed1bfca972a7';
++    const targetOpportunityId = '20202020-2222-4c41-b707-ed1bfca972a7';
++
++    const hydratedMorphActivity = {
++      id: 'activity-1',
++      deletedAt: null,
++      targetCompany: { id: targetCompanyId },
++      targetCompanyId,
++      targetOpportunity: null,
++      targetOpportunityId: null,
++    };
++    const unhydratedMorphActivity = {
++      id: 'activity-2',
++      deletedAt: null,
++      targetCompany: undefined,
++      targetCompanyId,
++      targetOpportunity: undefined,
++      targetOpportunityId: null,
++    };
++
++    const morphEvaluations = [
++      safelyMatchRecord({
++        record: hydratedMorphActivity,
++        filter: { targetCompany: { eq: targetCompanyId } },
++        objectMetadataItem: timelineActivityMockObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: unhydratedMorphActivity,
++        filter: { targetCompany: { id: { in: [targetCompanyId] } } } as RecordGqlOperationFilter,
++        objectMetadataItem: timelineActivityMockObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: unhydratedMorphActivity,
++        filter: { targetOpportunity: { is: 'NULL' } },
++        objectMetadataItem: timelineActivityMockObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: unhydratedMorphActivity,
++        filter: { targetOpportunity: { eq: targetOpportunityId } },
++        objectMetadataItem: timelineActivityMockObjectMetadataItem,
++      }),
++      safelyMatchRecord({
++        record: unhydratedMorphActivity,
++        filter: { targetCompanyId: { eq: targetCompanyId } },
++        objectMetadataItem: timelineActivityMockObjectMetadataItem,
++      }),
++    ];
++
++    expect(morphEvaluations.map(({ error }) => error)).toEqual([
++      null,
++      null,
++      null,
++      null,
++      null,
++    ]);
++    expect(morphEvaluations.map(({ matched }) => matched)).toEqual([
++      true,
++      true,
++      true,
++      false,
++      true,
++    ]);
++  });
++
++  test('test_C4_handles_compound_relation_filters_across_create_update_delete_PRVerify', () => {
++    const accountOwnerId = '20202020-0687-4c41-b707-ed1bfca972a7';
++    const otherOwnerId = '20202020-0687-4c41-b707-ed1bfca972a9';
++
++    const cache = new InMemoryCache();
++    const query = gql`
++      query PRVerifyCompoundRelationCache($filter: CompanyFilterInput) {
++        companies(filter: $filter) {
++          __typename
++          edges {
++            __typename
++            cursor
++            node {
++              __typename
++              id
++            }
++          }
++          totalCount
++        }
++      }
++    `;
++
++    const compoundFilter = {
++      and: [
++        {
++          or: [
++            { accountOwner: { in: [accountOwnerId] } },
++            { accountOwner: { id: { eq: otherOwnerId } } },
++          ],
++        },
++        { not: { accountOwner: { is: 'NULL' } } },
++      ],
++    };
++    const variables = { filter: compoundFilter };
++
++    cache.writeQuery({
++      query,
++      variables,
++      data: {
++        companies: {
++          __typename: 'CompanyConnection',
++          totalCount: 0,
++          edges: [],
++        },
++      },
++    });
++
++    const createdMatchingRecord = {
++      ...companiesMock[0],
++      __typename: 'Company',
++      id: 'company-created-matching',
++      deletedAt: null,
++      accountOwner: undefined,
++      accountOwnerId,
++    };
++    const createdNonMatchingRecord = {
++      ...companiesMock[1],
++      __typename: 'Company',
++      id: 'company-created-non-matching',
++      deletedAt: null,
++      accountOwner: null,
++      accountOwnerId: null,
++    };
++
++    cache.writeFragment({
++      id: cache.identify(createdMatchingRecord),
++      fragment: gql`
++        fragment CreatedMatchingCompany on Company {
++          id
++          __typename
++        }
++      `,
++      data: { id: createdMatchingRecord.id, __typename: 'Company' },
++    });
++    cache.writeFragment({
++      id: cache.identify(createdNonMatchingRecord),
++      fragment: gql`
++        fragment CreatedNonMatchingCompany on Company {
++          id
++          __typename
++        }
++      `,
++      data: { id: createdNonMatchingRecord.id, __typename: 'Company' },
++    });
++
++    // 1. CREATE: only matching unhydrated record is inserted
++    expect(() =>
++      triggerCreateRecordsOptimisticEffect({
++        cache,
++        objectMetadataItem: companyMockObjectMetadataItem,
++        recordsToCreate: [createdMatchingRecord, createdNonMatchingRecord],
++        objectMetadataItems: allObjectMetadataItemsMock,
++        shouldMatchRootQueryFilter: true,
++        objectPermissionsByObjectMetadataId: {},
++        upsertRecordsInStore: jest.fn(),
++      }),
++    ).not.toThrow();
++
++    const afterCreate = cache.readQuery<any>({ query, variables });
++    expect(afterCreate.companies.edges.map((e: any) => e.node.id)).toEqual([
++      'company-created-matching',
++    ]);
++    expect(afterCreate.companies.totalCount).toBe(1);
++
++    // 2. UPDATE: updating non-matching record to match via nested id branch adds it
++    const updatedToMatchRecord = {
++      ...createdNonMatchingRecord,
++      accountOwner: { id: otherOwnerId },
++      accountOwnerId: otherOwnerId,
++    };
++
++    expect(() =>
++      triggerUpdateRecordOptimisticEffect({
++        cache,
++        objectMetadataItem: companyMockObjectMetadataItem,
++        currentRecord: createdNonMatchingRecord,
++        updatedRecord: updatedToMatchRecord,
++        objectMetadataItems: allObjectMetadataItemsMock,
++        objectPermissionsByObjectMetadataId: {},
++        upsertRecordsInStore: jest.fn(),
++      }),
++    ).not.toThrow();
++
++    const afterUpdateAdd = cache.readQuery<any>({ query, variables });
++    expect(afterUpdateAdd.companies.edges.map((e: any) => e.node.id)).toEqual([
++      'company-created-matching',
++      'company-created-non-matching',
++    ]);
++    expect(afterUpdateAdd.companies.totalCount).toBe(2);
++
++    // 3. UPDATE: clearing relation on first record removes it
++    const updatedToUnmatchRecord = {
++      ...createdMatchingRecord,
++      accountOwner: null,
++      accountOwnerId: null,
++    };
++
++    expect(() =>
++      triggerUpdateRecordOptimisticEffect({
++        cache,
++        objectMetadataItem: companyMockObjectMetadataItem,
++        currentRecord: createdMatchingRecord,
++        updatedRecord: updatedToUnmatchRecord,
++        objectMetadataItems: allObjectMetadataItemsMock,
++        objectPermissionsByObjectMetadataId: {},
++        upsertRecordsInStore: jest.fn(),
++      }),
++    ).not.toThrow();
++
++    const afterUpdateRemove = cache.readQuery<any>({ query, variables });
++    expect(
++      afterUpdateRemove.companies.edges.map((e: any) => e.node.id),
++    ).toEqual(['company-created-non-matching']);
++    expect(afterUpdateRemove.companies.totalCount).toBe(1);
++
++    // 4. DELETE: destroying remaining matching record removes it and decrements totalCount to 0
++    expect(() =>
++      triggerDestroyRecordsOptimisticEffect({
++        cache,
++        objectMetadataItem: companyMockObjectMetadataItem,
++        recordsToDestroy: [updatedToMatchRecord],
++        objectMetadataItems: allObjectMetadataItemsMock,
++        objectPermissionsByObjectMetadataId: {},
++        upsertRecordsInStore: jest.fn(),
++      }),
++    ).not.toThrow();
++
++    const afterDelete = cache.readQuery<any>({ query, variables });
++    expect(afterDelete.companies.edges).toEqual([]);
++    expect(afterDelete.companies.totalCount).toBe(0);
++  });
++
++  // P2P from packages/twenty-front/src/modules/object-record/record-filter/utils/__tests__/combineFilters.test.ts:5
++  it('should return empty object when all filters are empty_PRVerify', () => {
++    const result = combineFilters([{}, {}, {}]);
++    expect(result).toEqual({});
++  });
++
++  it('should return empty object when there are no filters_PRVerify', () => {
++    expect(combineFilters([])).toEqual({});
++  });
++
++  it('should return empty object when one filter is empty_PRVerify', () => {
++    expect(combineFilters([{}])).toEqual({});
++  });
++});
+diff --git a/packages/twenty-server/src/engine/twenty-orm/utils/__tests__/relation-rls-predicate.PRVerify.spec.ts b/packages/twenty-server/src/engine/twenty-orm/utils/__tests__/relation-rls-predicate.PRVerify.spec.ts
+new file mode 100644
+index 0000000..d9a2d89
+--- /dev/null
++++ b/packages/twenty-server/src/engine/twenty-orm/utils/__tests__/relation-rls-predicate.PRVerify.spec.ts
+@@ -0,0 +1,465 @@
++import {
++  FieldMetadataType,
++  type ObjectRecord,
++  type RecordGqlOperationFilter,
++} from 'twenty-shared/types';
++
++import { type FlatEntityMaps } from 'src/engine/metadata-modules/flat-entity/types/flat-entity-maps.type';
++import { type FlatFieldMetadata } from 'src/engine/metadata-modules/flat-field-metadata/types/flat-field-metadata.type';
++import { type FlatObjectMetadata } from 'src/engine/metadata-modules/flat-object-metadata/types/flat-object-metadata.type';
++import { isRecordMatchingRLSRowLevelPermissionPredicate } from 'src/engine/twenty-orm/utils/is-record-matching-rls-row-level-permission-predicate.util';
++
++const createMockFlatObjectMetadata = (
++  fieldIds: string[],
++): FlatObjectMetadata =>
++  ({
++    id: 'test-object-id',
++    nameSingular: 'test',
++    namePlural: 'tests',
++    labelSingular: 'Test',
++    labelPlural: 'Tests',
++    icon: 'IconTest',
++    color: null,
++    targetTableName: 'test',
++    isRemote: false,
++    isActive: true,
++    isSystem: false,
++    isAuditLogged: false,
++    isSearchable: false,
++    workspaceId: 'test-workspace-id',
++    universalIdentifier: 'test-object-id',
++    indexMetadataIds: [],
++    objectPermissionIds: [],
++    fieldPermissionIds: [],
++    fieldIds,
++    viewIds: [],
++    applicationId: 'test-application-id',
++    isLabelSyncedWithName: false,
++    createdAt: new Date().toISOString(),
++    updatedAt: new Date().toISOString(),
++    shortcut: null,
++    description: null,
++    standardOverrides: null,
++    isUIReadOnly: false,
++    labelIdentifierFieldMetadataId: null,
++    imageIdentifierFieldMetadataId: null,
++    duplicateCriteria: null,
++    applicationUniversalIdentifier: 'test-application-id',
++    fieldUniversalIdentifiers: fieldIds,
++    objectPermissionUniversalIdentifiers: [],
++    fieldPermissionUniversalIdentifiers: [],
++    viewUniversalIdentifiers: [],
++    indexMetadataUniversalIdentifiers: [],
++    labelIdentifierFieldMetadataUniversalIdentifier: null,
++    imageIdentifierFieldMetadataUniversalIdentifier: null,
++  }) as FlatObjectMetadata;
++
++const createMockFlatFieldMetadata = (
++  id: string,
++  name: string,
++  type: FieldMetadataType,
++  settings?: Record<string, unknown>,
++): FlatFieldMetadata =>
++  ({
++    id,
++    name,
++    type,
++    label: name,
++    objectMetadataId: 'test-object-id',
++    isLabelSyncedWithName: true,
++    isNullable: true,
++    createdAt: new Date(),
++    updatedAt: new Date(),
++    universalIdentifier: id,
++    viewFieldIds: [],
++    viewFilterIds: [],
++    kanbanAggregateOperationViewIds: [],
++    calendarViewIds: [],
++    mainGroupByFieldMetadataViewIds: [],
++    applicationId: null,
++    settings,
++  }) as unknown as FlatFieldMetadata;
++
++const buildFlatFieldMetadataMaps = (
++  fields: FlatFieldMetadata[],
++): FlatEntityMaps<FlatFieldMetadata> => ({
++  byUniversalIdentifier: fields.reduce(
++    (accumulator, field) => {
++      accumulator[field.universalIdentifier] = field;
++
++      return accumulator;
++    },
++    {} as Record<string, FlatFieldMetadata>,
++  ),
++  universalIdentifierById: fields.reduce(
++    (accumulator, field) => {
++      accumulator[field.id] = field.universalIdentifier;
++
++      return accumulator;
++    },
++    {} as Record<string, string>,
++  ),
++  universalIdentifiersByApplicationId: {},
++});
++
++const safelyEvaluatePredicate = (evaluation: () => boolean) => {
++  try {
++    return { matched: evaluation(), error: null };
++  } catch (error) {
++    return { matched: undefined, error };
++  }
++};
++
++describe('relation row-level permission predicates', () => {
++  const fieldMetadata = [
++    createMockFlatFieldMetadata(
++      'job-title-id',
++      'jobTitle',
++      FieldMetadataType.TEXT,
++    ),
++    createMockFlatFieldMetadata(
++      'company-id',
++      'company',
++      FieldMetadataType.RELATION,
++      { joinColumnName: 'companyId' },
++    ),
++    createMockFlatFieldMetadata(
++      'target-morph-id',
++      'target',
++      FieldMetadataType.MORPH_RELATION,
++      { joinColumnName: 'targetOpportunityId' },
++    ),
++    createMockFlatFieldMetadata(
++      'sponsor-id',
++      'sponsor',
++      FieldMetadataType.RELATION,
++      { joinColumnName: 'primarySponsorUuid' },
++    ),
++  ];
++
++  const flatObjectMetadata = createMockFlatObjectMetadata(
++    fieldMetadata.map((field) => field.id),
++  );
++  const flatFieldMetadataMaps = buildFlatFieldMetadataMaps(fieldMetadata);
++
++  const baseRecord = {
++    id: 'record-1',
++    jobTitle: 'Engineer',
++    companyId: 'company-1',
++    deletedAt: null,
++    createdAt: new Date().toISOString(),
++    updatedAt: new Date().toISOString(),
++  } as ObjectRecord;
++
++  test('test_C2_rls_relation_predicates_match_related_id_PRVerify', () => {
++    const evaluations = [
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: {
++            ...baseRecord,
++            company: { id: 'company-1' },
++          } as ObjectRecord,
++          filter: { company: { is: 'NOT_NULL' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: { ...baseRecord, company: null, companyId: null } as ObjectRecord,
++          filter: { company: { is: 'NULL' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: {
++            ...baseRecord,
++            company: { id: 'company-1' },
++          } as ObjectRecord,
++          filter: { company: { in: ['company-1'] } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: { ...baseRecord, company: null, companyId: null } as ObjectRecord,
++          filter: { company: { is: 'NOT_NULL' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: {
++            ...baseRecord,
++            company: { id: 'company-1' },
++          } as ObjectRecord,
++          filter: { company: { is: 'NULL' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: {
++            ...baseRecord,
++            company: { id: 'company-1' },
++          } as ObjectRecord,
++          filter: { company: { in: ['company-2'] } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++    ];
++
++    expect(evaluations.map(({ error }) => error)).toEqual([
++      null,
++      null,
++      null,
++      null,
++      null,
++      null,
++    ]);
++    expect(evaluations.map(({ matched }) => matched)).toEqual([
++      true,
++      true,
++      true,
++      false,
++      false,
++      false,
++    ]);
++  });
++
++  test('test_C5_server_rls_handles_unhydrated_fk_nested_id_morph_and_compound_PRVerify', () => {
++    const unhydratedCompanyRecord = {
++      ...baseRecord,
++      company: undefined,
++      companyId: 'company-1',
++    } as ObjectRecord;
++
++    const nullCompanyRecord = {
++      ...baseRecord,
++      company: null,
++      companyId: null,
++    } as ObjectRecord;
++
++    const unhydratedMorphRecord = {
++      ...baseRecord,
++      target: undefined,
++      targetOpportunityId: 'opp-42',
++    } as ObjectRecord;
++
++    const hydratedMorphRecord = {
++      ...baseRecord,
++      target: { id: 'opp-42' },
++      targetOpportunityId: 'opp-42',
++    } as ObjectRecord;
++
++    const nullMorphRecord = {
++      ...baseRecord,
++      target: null,
++      targetOpportunityId: null,
++    } as ObjectRecord;
++
++    const unhydratedCustomSponsorRecord = {
++      ...baseRecord,
++      sponsor: undefined,
++      primarySponsorUuid: 'sponsor-99',
++    } as ObjectRecord;
++
++    const evaluations = [
++      // 1. Unhydrated FK fallback on standard relation
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedCompanyRecord,
++          filter: { company: { eq: 'company-1' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedCompanyRecord,
++          filter: { company: { is: 'NOT_NULL' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      // 2. Nested id filter shapes (eq, in, neq, is:NULL, empty {})
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedCompanyRecord,
++          filter: { company: { id: { eq: 'company-1' } } } as RecordGqlOperationFilter,
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedCompanyRecord,
++          filter: { company: { id: { in: ['company-1', 'company-2'] } } } as RecordGqlOperationFilter,
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullCompanyRecord,
++          filter: { company: { id: {} } } as RecordGqlOperationFilter,
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      // 3. Consistent null semantics for neq / eq / in on direct, nested, and join-column filters
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullCompanyRecord,
++          filter: { company: { neq: 'company-1' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullCompanyRecord,
++          filter: { company: { id: { neq: 'company-1' } } } as RecordGqlOperationFilter,
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullCompanyRecord,
++          filter: { companyId: { neq: 'company-1' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullCompanyRecord,
++          filter: { company: { eq: 'company-1' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullCompanyRecord,
++          filter: { company: { in: ['company-1'] } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      // 4. MORPH_RELATION & custom settings.joinColumnName fallback and join-column lookup
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedMorphRecord,
++          filter: { target: { eq: 'opp-42' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: hydratedMorphRecord,
++          filter: { target: { id: { in: ['opp-42'] } } } as RecordGqlOperationFilter,
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedMorphRecord,
++          filter: { targetOpportunityId: { eq: 'opp-42' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullMorphRecord,
++          filter: { target: { is: 'NULL' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedCustomSponsorRecord,
++          filter: { sponsor: { eq: 'sponsor-99' } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedCustomSponsorRecord,
++          filter: { primarySponsorUuid: { in: ['sponsor-99'] } },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      // 5. Compound logical filters (and / or / not)
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: unhydratedMorphRecord,
++          filter: {
++            and: [
++              {
++                or: [
++                  { target: { id: { eq: 'opp-42' } } } as RecordGqlOperationFilter,
++                  { company: { eq: 'company-other' } },
++                ],
++              },
++              { not: { target: { is: 'NULL' } } },
++              { company: { in: ['company-1'] } },
++            ],
++          },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++      safelyEvaluatePredicate(() =>
++        isRecordMatchingRLSRowLevelPermissionPredicate({
++          record: nullMorphRecord,
++          filter: {
++            and: [
++              { target: { neq: 'opp-42' } },
++              { not: { company: { eq: 'company-1' } } },
++            ],
++          },
++          flatObjectMetadata,
++          flatFieldMetadataMaps,
++        }),
++      ),
++    ];
++
++    expect(evaluations.map(({ error }) => error)).toEqual(
++      Array(evaluations.length).fill(null),
++    );
++    expect(evaluations.map(({ matched }) => matched)).toEqual([
++      true,
++      true,
++      true,
++      true,
++      true,
++      true,
++      true,
++      true,
++      false,
++      false,
++      true,
++      true,
++      true,
++      true,
++      true,
++      true,
++      true,
++      false,
++    ]);
++  });
++});

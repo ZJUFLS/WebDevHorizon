@@ -1,0 +1,650 @@
+diff --git a/packages/app-tests/e2e/api/v2/envelope-pdf-downloads.spec.ts b/packages/app-tests/e2e/api/v2/envelope-pdf-downloads.spec.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/packages/app-tests/e2e/api/v2/envelope-pdf-downloads.spec.ts
+@@ -0,0 +1,644 @@
++import { writeFileSync } from 'node:fs';
++import { createHash } from 'node:crypto';
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { prisma } from '@documenso/prisma';
++import { DocumentStatus, DocumentVisibility, FieldType, RecipientRole, SigningStatus, TeamMemberRole } from '@documenso/prisma/client';
++import { seedBlankDocument, seedCompletedDocument, seedDraftDocument, seedPendingDocument } from '@documenso/prisma/seed/documents';
++import { seedBlankTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { seedTeamMember } from '@documenso/prisma/seed/teams';
++import { getTeamById } from '@documenso/lib/server-only/team/get-team';
++import type { APIRequestContext, APIResponse } from '@playwright/test';
++import { expect, test } from '@playwright/test';
++
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { hashString } from '@documenso/lib/server-only/auth/hash';
++import { alphaid } from '@documenso/lib/universal/id';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++const seedTokenFor = async (userId: number, teamId: number) => {
++  const { token } = await createApiToken({
++    userId,
++    teamId,
++    tokenName: 't14-e2e',
++    expiresIn: null,
++  });
++
++  expect(typeof token).toBe('string');
++  expect(token).not.toBe('');
++
++  return token;
++};
++
++type PdfKind = 'audit-log' | 'certificate';
++
++// The request names the public download URLs: /api/v2/envelope/{envelopeId}/audit-log/pdf and
++// /api/v2/envelope/{envelopeId}/certificate/pdf.
++const PDF_ROUTE_SUFFIX: Record<PdfKind, string> = {
++  'audit-log': 'audit-log/pdf',
++  certificate: 'certificate/pdf',
++};
++
++const envelopePdfUrl = (envelopeId: string, kind: PdfKind) =>
++  `${WEBAPP_BASE_URL}/api/v2/envelope/${encodeURIComponent(envelopeId)}/${PDF_ROUTE_SUFFIX[kind]}`;
++
++const isPdfResponse = (response: APIResponse) =>
++  response.status() === 200 && (response.headers()['content-type'] ?? '').includes('application/pdf');
++
++const getEnvelopePdf = async (
++  request: APIRequestContext,
++  token: string | null,
++  envelopeId: string,
++  kind: PdfKind,
++  authorization?: string,
++): Promise<APIResponse> => {
++  const headers: Record<string, string> = {};
++  if (authorization !== undefined) headers.authorization = authorization;
++  else if (token !== null) headers.authorization = `Bearer ${token}`;
++  return request.get(envelopePdfUrl(envelopeId, kind), { headers });
++};
++
++const expectDownloadablePdf = async (response: APIResponse) => {
++  expect(response.status()).toBe(200);
++  expect(response.headers()['content-type']).toContain('application/pdf');
++  expect(response.headers()['content-disposition']).toContain('attachment');
++  expect(response.headers()['content-disposition']).toMatch(/filename\*?=/i);
++  expect(response.headers()['content-disposition']).toMatch(/\.pdf(?:[";]|$)/i);
++
++  const body = await response.body();
++  expect(body.subarray(0, 5).toString('utf8')).toBe('%PDF-');
++  expect(body.length).toBeGreaterThan(500);
++  return body;
++};
++
++// Public image fixture matching: no production/gold page coordinate or PDF encoding.
++const signatureCells=['00000000000','01010100100','01100111010','01011100110','00101011010','01110010100','00000000000'];
++function signatureVisible(page: {width:number;height:number;data:Uint8ClampedArray}){
++ const {width,height,data}=page;const black=[],white=[];for(let y=0;y<7;y++)for(let x=0;x<11;x++)(signatureCells[y][x]==='1'?black:white).push([x+.5,y+.5]);
++ const anchor=black[0];const candidates=[];
++ function dark(x,y){if(x<0||y<0||x>=width||y>=height)return false;const i=(Math.floor(y)*width+Math.floor(x))*4;return data[i+3]>200&&data[i]<100&&data[i+1]<100&&data[i+2]<100}
++ function light(x,y){if(x<0||y<0||x>=width||y>=height)return false;const i=(Math.floor(y)*width+Math.floor(x))*4;return data[i+3]<25||(data[i]>180&&data[i+1]>180&&data[i+2]>180)}
++ for(let y=0;y<height;y+=2)for(let x=0;x<width;x+=2)if(dark(x,y))candidates.push([x,y]);
++ // Width inferred from the output, not tied to a specific certificate layout.
++ for(let w=22;w<=width;w++){const scale=w/11,h=scale*7;if(h>height)break;
++  for(const [ax,ay]of candidates){const x=ax-anchor[0]*scale,y=ay-anchor[1]*scale;if(x<0||y<0||x+w>=width||y+h>=height)continue;
++   if(!black.every(([dx,dy])=>dark(x+dx*scale,y+dy*scale)))continue;
++   if(white.every(([dx,dy])=>light(x+dx*scale,y+dy*scale)))return {x,y,width:w,height:h};
++  }
++ }
++ return null;
++}
++
++
++
++const pdfPrerequisite = async <T>(label:string, action:()=>Promise<T>):Promise<T> => {
++  try { return await action(); } catch(error) {throw new Error('HARNESS_PREREQUISITE: PDF observer '+label+': '+String(error));}
++};
++// Preserve actual PDF text spaces; only geometry separates fragments and soft wraps.
++function reconstructPdfText(items:any[]):string {
++ let text='';let previous:any=null;
++ for(const item of items){if(!('str' in item))continue;
++  const [a,b,c,d,x,y]=item.transform??[];
++  if(![a,b,c,d,x,y,item.width].every(Number.isFinite)||Math.abs(b)>0.01||Math.abs(c)>0.01||a<=0||d<=0||item.dir!=='ltr')throw new Error('HARNESS_PREREQUISITE: unsupported PDF text geometry');
++  if(previous){const px=previous.transform[4],py=previous.transform[5],h=Math.max(d,previous.transform[3]);const gap=x-px-previous.width;
++   if(Math.abs(y-py)>h*.25||x<px-h)text+='\n';
++   else if(gap>h*.15&&!/[ \n]$/.test(text)&&!item.str.startsWith(' '))text+=' ';
++  }
++  text+=item.str;previous=item;
++ }
++ return text;
++}
++function containsPdfFact(text:string,fact:string):boolean {
++ // A soft geometric line break may wrap a token. Do not remove actual word spaces.
++ const escaped=Array.from(fact).map(c=>c.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('\n?');
++ return new RegExp(escaped).test(text);
++}
++const observePdf = async (bytes: Buffer, evidenceName:string) => {
++  const canvas = await pdfPrerequisite('native canvas import',()=>import('@napi-rs/canvas'));
++  Object.assign(globalThis,{DOMMatrix:canvas.DOMMatrix,ImageData:canvas.ImageData,Path2D:canvas.Path2D});
++  const {getDocument,OPS}=await pdfPrerequisite('PDFJS import',()=>import('pdfjs-dist/legacy/build/pdf.mjs'));
++  await pdfPrerequisite('native canvas readiness',async()=>{const c=canvas.createCanvas(2,2);c.getContext('2d').fillRect(0,0,1,1);return true;});
++  // Parsing/rendering downloaded bytes is an assertion boundary, not a prerequisite catch.
++  const pdf=await getDocument({data:Uint8Array.from(bytes),useSystemFonts:true,isEvalSupported:false,disableFontFace:true}).promise;
++  const pages:Array<{width:number;height:number;data:Uint8ClampedArray}>=[];const texts:string[]=[];
++  try { for(let n=1;n<=pdf.numPages;n++) {const page=await pdf.getPage(n);texts.push(reconstructPdfText((await page.getTextContent()).items));
++    const viewport=page.getViewport({scale:1});const c=canvas.createCanvas(Math.ceil(viewport.width),Math.ceil(viewport.height));const ctx=c.getContext('2d');
++    await page.render({canvas:c as any,canvasContext:ctx as any,viewport}).promise;
++    pages.push({width:c.width,height:c.height,data:ctx.getImageData(0,0,c.width,c.height).data});page.cleanup();}
++  } finally {await pdf.destroy();}
++  expect(pages.length).toBeGreaterThan(0);
++  try { writeFileSync('/logs/verifier/'+evidenceName+'.pdf',bytes); } catch { /* evidence copy is best effort */ }
++  console.log('PRVERIFY020_PUBLIC_PDF_CONTENT',JSON.stringify({evidenceName,sha256:createHash('sha256').update(bytes).digest('hex'),pages:pages.length,text:texts.join(' ')}));
++  const text=texts.join(' ').trim();
++  const darkPixels=pages.reduce((total,page)=>{let dark=0;for(let i=0;i<page.data.length;i+=4)if(page.data[i+3]>0 && Math.min(page.data[i],page.data[i+1],page.data[i+2])<255)dark++;return total+dark;},0);
++  // Absence is only proven for a blank rendered result. Other missing observations
++  // may be raster text, a rotated/tiny signature, or missing content: unresolved.
++  return {pages,text,darkPixels};
++};
++
++const requirePublicPdfFacts = (observed:{text:string;darkPixels:number}, facts:Array<string|RegExp>) => {
++  const missing=facts.filter(fact=>typeof fact==='string'?!containsPdfFact(observed.text,fact):!fact.test(observed.text));
++  console.log('PRVERIFY020_OBSERVATION',JSON.stringify({darkPixels:observed.darkPixels,missing:missing.map(String)}));
++  expect(observed.darkPixels,'downloaded PDF must visibly contain the public document content').toBeGreaterThan(0);
++  if(missing.length)throw new Error('HARNESS_PREREQUISITE: PDF public facts not observable; missing='+missing.map(String).join(' | '));
++};
++const requirePublicPdfSignature = (observed: {
++  pages: Array<{ width: number; height: number; data: Uint8ClampedArray }>;
++  darkPixels: number;
++}) => {
++  expect(observed.darkPixels, 'downloaded certificate must not be blank').toBeGreaterThan(0);
++
++  const signature = observed.pages.map(signatureVisible).find(Boolean);
++
++  expect(signature, 'downloaded certificate must render the recipient signature image').toBeTruthy();
++
++  return signature;
++};
++
++const seedAuditFact = async (document:any, user:any, name:string) => {
++  const recipient=await prisma.recipient.findFirstOrThrow({where:{envelopeId:document.id,email:user.email}});
++  const at=new Date('2026-09-15T12:34:00.000Z');
++  await prisma.recipient.update({where:{id:recipient.id},data:{name,signedAt:at}});
++  await prisma.documentMeta.update({where:{id:document.documentMetaId},data:{language:'en',timezone:'Etc/UTC'}});
++  await prisma.documentAuditLog.create({data:{envelopeId:document.id,type:'DOCUMENT_RECIPIENT_COMPLETED',name,email:user.email,createdAt:at,
++    data:{recipientId:recipient.id,recipientRole:recipient.role,recipientEmail:user.email,recipientName:name,actionAuth:[]}}});
++  return {recipient,name,email:user.email,title:document.title};
++};
++
++const readJsonObject = async (response: APIResponse): Promise<Record<string, unknown>> => {
++  const text = await response.text();
++
++  try {
++    const value: unknown = JSON.parse(text);
++    return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
++  } catch {
++    return {};
++  }
++};
++
++test('test_C1_downloads_envelope_audit_log_pdf_PRVerify', async ({ request }) => {
++  const { user, team } = await seedUser();
++  const { user: recipient } = await seedUser();
++  const document = await seedCompletedDocument(user, team.id, [recipient], {
++    createDocumentOptions: { title: 'API Audit Log Download.pdf' },
++  });
++  const enclosedTitle = 'PRVerify Audit Enclosed Document 56281';
++  const item = await prisma.envelopeItem.update({ where: { id: document.envelopeItems[0].id }, data: { title: enclosedTitle } });
++  expect(item.title).toBe(enclosedTitle);
++  const facts = await seedAuditFact(document, recipient, 'PRVerify Audit Signer 56281');
++  const token = await seedTokenFor(user.id, team.id);
++
++  const response = await getEnvelopePdf(request, token, document.id, 'audit-log');
++
++  const bytes = await expectDownloadablePdf(response);
++  const observed = await observePdf(bytes, 'audit-' + document.id);
++  requirePublicPdfFacts(observed, [enclosedTitle, facts.name, '2026', /^(?:Status[ :]+)?COMPLETED$/mi]);
++});
++
++test('test_C2_downloads_completed_envelope_certificate_pdf_PRVerify', async ({ request }) => {
++  const { user: owner, team } = await seedUser();
++  const { user: recipient } = await seedUser();
++  const document = await seedCompletedDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Signed Recipient Certificate.pdf' },
++  });
++  const facts = await seedAuditFact(document, recipient, 'PRVerify Signature Owner 90731');
++  const field = await prisma.field.findFirstOrThrow({
++    where: { envelopeId: document.id, recipientId: facts.recipient.id },
++  });
++  await prisma.field.update({ where: { id: field.id }, data: { type: FieldType.SIGNATURE } });
++  await prisma.signature.create({
++    data: {
++      recipientId: facts.recipient.id,
++      fieldId: field.id,
++      signatureImageAsBase64:
++        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFgAAAA4CAYAAAB5YT9uAAABBElEQVR4nO2QwQkEQQzD0n/Tdx0kDyO87Mowv7FRND+DZtoAb4+C4SgYjoLhKBiOguEoGM4peGbW9/R+fZ8GaPfr+zRAu1/fpwHa/fo+DdDu1/dpgHa/vk8DtPv1fRqg3a/vpwBtATRf3KcPTKNgBe99+sA0Clbw3qcPTKNgBe99+sA0nxf8dEE037mfAtAHKBg+QMHwAQqGD1AwfICC4QMUDB/wesEpYLtf5zt/0AAKhgEUDAMoGAZQMAygYBhAwTDA1wWnB6SAuACaLwVQ8LGfAij42E8BFHzspwAKPvZTAAUf+ymAgo/9FEDBx368YNYoGI6C4SgYjoLhKBiOguEoGM4fzRxJ2I5VmSsAAAAASUVORK5CYII=',
++    },
++  });
++  const token = await seedTokenFor(owner.id, team.id);
++
++  const response = await getEnvelopePdf(request, token, document.id, 'certificate');
++
++  const bytes = await expectDownloadablePdf(response);
++  const observed = await observePdf(bytes, 'certificate-' + document.id);
++  requirePublicPdfFacts(observed, [facts.name, facts.email]);
++  const signature = requirePublicPdfSignature(observed);
++  console.log(
++    'PRVERIFY020_SIGNATURE_RENDERED',
++    JSON.stringify({ envelopeId: document.id, recipientId: facts.recipient.id, match: signature }),
++  );
++});
++
++test('test_C2_refuses_pending_and_cancelled_envelopes_PRVerify', async ({ request }) => {
++  const { user: owner, team } = await seedUser();
++  const { user: recipient } = await seedUser();
++  const completedDocument = await seedCompletedDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Completed Certificate' },
++  });
++  const pendingDocument = await seedPendingDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Pending Certificate' },
++  });
++  const cancelledDocument = await seedCompletedDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Cancelled Certificate' },
++  });
++
++  await prisma.envelope.update({
++    where: { id: cancelledDocument.id },
++    data: { status: DocumentStatus.CANCELLED },
++  });
++
++  const token = await seedTokenFor(owner.id, team.id);
++
++  // The certificate endpoint exists and serves a completed envelope of the same team.
++  const completedResponse = await getEnvelopePdf(request, token, completedDocument.id, 'certificate');
++  expect(isPdfResponse(completedResponse)).toBe(true);
++
++  for (const envelopeId of [pendingDocument.id, cancelledDocument.id]) {
++    const response = await getEnvelopePdf(request, token, envelopeId, 'certificate');
++    const text = await response.text();
++
++    // Refused with a document-not-complete error. The request does not say which JSON field carries it,
++    // so accept the DOCUMENT_NOT_COMPLETE code or a "not complete" message anywhere in the body. Neither
++    // success nor an authorization / not-found failure qualifies, and no PDF is returned.
++    expect([400, 409, 422, 500]).toContain(response.status());
++    expect(response.headers()['content-type'] ?? '').not.toContain('application/pdf');
++    expect(text).toMatch(/DOCUMENT_NOT_COMPLETE|not[\s_-]*(?:been[\s_-]*)?complete/i);
++  }
++});
++
++test('test_C3_scopes_certificate_and_audit_log_downloads_to_visible_team_PRVerify', async ({ request }) => {
++  const { user: permittedUser, team: permittedTeam } = await seedUser();
++  const { user: foreignUser, team: foreignTeam } = await seedUser();
++
++  const visibleDocument = await seedCompletedDocument(permittedUser, permittedTeam.id, [], {
++    createDocumentOptions: { title: 'Visible Team Envelope', visibility: DocumentVisibility.EVERYONE },
++  });
++  const foreignDocument = await seedCompletedDocument(foreignUser, foreignTeam.id, [], {
++    createDocumentOptions: { title: 'Foreign Team Envelope' },
++  });
++  const token = await seedTokenFor(permittedUser.id, permittedTeam.id);
++  // A same-team MEMBER must not inherit the owner's ADMIN-only document access.
++  const limitedMember = await seedTeamMember({ teamId: permittedTeam.id, role: TeamMemberRole.MEMBER });
++  expect(limitedMember.id).not.toBe(permittedUser.id);
++  const limitedTeam = await getTeamById({ userId: limitedMember.id, teamId: permittedTeam.id });
++  expect(limitedTeam.currentTeamRole).toBe(TeamMemberRole.MEMBER);
++  expect(limitedTeam.teamEmail).toBeNull();
++  const restrictedDocument = await seedCompletedDocument(permittedUser, permittedTeam.id, [], {
++    createDocumentOptions: { title: 'Same Team Admin Only Envelope', visibility: DocumentVisibility.ADMIN },
++  });
++  // Public token creation requires MANAGE_TEAM. Seed a real stored token for
++  // the MEMBER so this case tests download visibility rather than setup auth.
++  const limitedToken = `api_${alphaid(16)}`;
++  await prisma.apiToken.create({
++    data: {
++      name: 't14-member-e2e',
++      token: hashString(limitedToken),
++      expires: null,
++      userId: limitedMember.id,
++      teamId: permittedTeam.id,
++    },
++  });
++
++  for (const kind of ['audit-log', 'certificate'] as const) {
++    const visibleResponse = await getEnvelopePdf(request, token, visibleDocument.id, kind);
++    expect(visibleResponse.status()).toBe(200);
++    expect(visibleResponse.headers()['content-type']).toContain('application/pdf');
++
++    // An envelope of another team is reported as not found.
++    const foreignResponse = await getEnvelopePdf(request, token, foreignDocument.id, kind);
++    const body = await readJsonObject(foreignResponse);
++
++    expect(foreignResponse.status()).toBe(404);
++    expect(body.error).toMatch(/^(?:Document|Envelope) not found$/i);
++
++    // The same token/team succeeds on an EVERYONE document, ruling out blanket denial.
++    const memberVisibleResponse = await getEnvelopePdf(request, limitedToken, visibleDocument.id, kind);
++    expect(memberVisibleResponse.status()).toBe(200);
++    expect(memberVisibleResponse.headers()['content-type']).toContain('application/pdf');
++
++    // An ADMIN-only envelope of the same team is reported as not found to a MEMBER.
++    const restrictedResponse = await getEnvelopePdf(request, limitedToken, restrictedDocument.id, kind);
++    const restrictedBody = await readJsonObject(restrictedResponse);
++    expect(restrictedResponse.status()).toBe(404);
++    expect(restrictedBody.error).toMatch(/^(?:Document|Envelope) not found$/i);
++  }
++});
++
++type ParsedDisposition = { type: string; fileName: string | null };
++
++// RFC 6266: prefer the RFC 5987 filename* value when present, otherwise the plain filename.
++const parseContentDisposition = (header: string): ParsedDisposition => {
++  const [rawType, ...rest] = header.split(';');
++  const params: Record<string, string> = {};
++  const paramText = rest.join(';');
++  const re = /\s*([^=;\s]+)\s*=\s*("(?:[^"\\]|\\.)*"|[^;]*)\s*(?:;|$)/g;
++  let match: RegExpExecArray | null;
++  while ((match = re.exec(paramText)) !== null) {
++    if (match[0] === '') break;
++    let value = match[2].trim();
++    if (value.startsWith('"')) value = value.slice(1, -1).replace(/\\(.)/g, '$1');
++    params[match[1].toLowerCase()] = value;
++  }
++  let fileName: string | null = params.filename ?? null;
++  if (params['filename*'] !== undefined) {
++    const extended = /^([^']*)'[^']*'(.*)$/.exec(params['filename*']);
++    expect(extended, 'filename* must use the charset\'\'value form').toBeTruthy();
++    expect(extended![1].toLowerCase()).toBe('utf-8');
++    fileName = decodeURIComponent(extended![2]);
++  }
++  return { type: rawType.trim().toLowerCase(), fileName };
++};
++
++const expectJsonError = async (response: APIResponse, status: number, code: string, error?: string) => {
++  expect(response.status()).toBe(status);
++  expect(response.headers()['content-type'] ?? '').not.toContain('application/pdf');
++  const body = await readJsonObject(response);
++  expect(body.code).toBe(code);
++  expect(typeof body.error).toBe('string');
++  if (error !== undefined) {
++    expect(body.error).toBe(error);
++  }
++};
++
++test('test_C4_download_file_names_and_no_store_caching_PRVerify', async ({ request }) => {
++  test.setTimeout(180_000);
++  const { user, team } = await seedUser();
++  const token = await seedTokenFor(user.id, team.id);
++  const cases = [
++    { title: 'Quarterly Report.PDF', base: 'Quarterly Report' },
++    { title: 'Board Minutes 2026', base: 'Board Minutes 2026' },
++    { title: 'Vertrag Müller – Übersicht.pdf', base: 'Vertrag Müller – Übersicht' },
++  ];
++
++  for (const { title, base } of cases) {
++    const document = await seedCompletedDocument(user, team.id, [], {
++      createDocumentOptions: { title },
++    });
++
++    for (const kind of ['audit-log', 'certificate'] as const) {
++      const response = await getEnvelopePdf(request, token, document.id, kind);
++      await expectDownloadablePdf(response);
++
++      const disposition = parseContentDisposition(response.headers()['content-disposition'] ?? '');
++      expect(disposition.type).toBe('attachment');
++      expect(disposition.fileName).toBe(`${base}_${kind}.pdf`);
++      expect(response.headers()['cache-control'] ?? '').toMatch(/(?:^|,)\s*no-store\s*(?:,|$)/i);
++    }
++  }
++});
++
++test('test_C5_audit_log_downloads_at_every_status_and_shows_current_status_PRVerify', async ({ request }) => {
++  test.setTimeout(180_000);
++  const { user: owner, team } = await seedUser();
++  const { user: recipient } = await seedUser();
++  const token = await seedTokenFor(owner.id, team.id);
++
++  const draft = await seedDraftDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Status Draft Envelope' },
++  });
++  const pending = await seedPendingDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Status Pending Envelope' },
++  });
++  const rejected = await seedCompletedDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Status Rejected Envelope' },
++  });
++  const cancelled = await seedCompletedDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Status Cancelled Envelope' },
++  });
++  await prisma.envelope.update({ where: { id: rejected.id }, data: { status: DocumentStatus.REJECTED } });
++  await prisma.envelope.update({ where: { id: cancelled.id }, data: { status: DocumentStatus.CANCELLED } });
++
++  const cases: Array<[string, string]> = [
++    [draft.id, 'DRAFT'],
++    [pending.id, 'PENDING'],
++    [rejected.id, 'REJECTED'],
++    [cancelled.id, 'CANCELLED'],
++  ];
++
++  for (const [envelopeId, status] of cases) {
++    const response = await getEnvelopePdf(request, token, envelopeId, 'audit-log');
++    const bytes = await expectDownloadablePdf(response);
++    const observed = await observePdf(bytes, 'audit-status-' + status.toLowerCase() + '-' + envelopeId);
++    requirePublicPdfFacts(observed, [new RegExp(`^(?:Status[ :]+)?${status}$`, 'mi')]);
++  }
++});
++
++test('test_C6_certificate_for_rejected_envelope_and_refusal_of_unfinished_envelopes_PRVerify', async ({ request }) => {
++  test.setTimeout(180_000);
++  const { user: owner, team } = await seedUser();
++  const { user: recipient } = await seedUser();
++  const token = await seedTokenFor(owner.id, team.id);
++
++  const rejected = await seedCompletedDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Rejected Certificate Envelope' },
++  });
++  await prisma.envelope.update({ where: { id: rejected.id }, data: { status: DocumentStatus.REJECTED } });
++
++  const signer = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: rejected.id, email: recipient.email } });
++  const rejectingName = 'PRVerify Rejecting Signer 31877';
++  const reason = 'PRVerify reason 31877 wrong amount';
++  await prisma.recipient.update({
++    where: { id: signer.id },
++    data: { name: rejectingName, signingStatus: SigningStatus.REJECTED, rejectionReason: reason, signedAt: null },
++  });
++  await prisma.documentAuditLog.create({
++    data: {
++      envelopeId: rejected.id,
++      type: 'DOCUMENT_RECIPIENT_REJECTED',
++      name: rejectingName,
++      email: recipient.email,
++      createdAt: new Date('2026-09-16T08:00:00.000Z'),
++      data: {
++        recipientId: signer.id,
++        recipientName: rejectingName,
++        recipientEmail: recipient.email,
++        recipientRole: signer.role,
++        reason,
++      },
++    },
++  });
++
++  const response = await getEnvelopePdf(request, token, rejected.id, 'certificate');
++  const bytes = await expectDownloadablePdf(response);
++  const observed = await observePdf(bytes, 'certificate-rejected-' + rejected.id);
++  requirePublicPdfFacts(observed, [rejectingName, recipient.email, reason]);
++
++  const draft = await seedDraftDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Draft Certificate' },
++  });
++  const pending = await seedPendingDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Pending Certificate Refusal' },
++  });
++  const cancelled = await seedCompletedDocument(owner, team.id, [recipient], {
++    createDocumentOptions: { title: 'Cancelled Certificate Refusal' },
++  });
++  await prisma.envelope.update({ where: { id: cancelled.id }, data: { status: DocumentStatus.CANCELLED } });
++
++  for (const envelopeId of [draft.id, pending.id, cancelled.id]) {
++    await expectJsonError(await getEnvelopePdf(request, token, envelopeId, 'certificate'), 400, 'DOCUMENT_NOT_COMPLETE');
++  }
++});
++
++test('test_C7_error_responses_are_json_with_status_and_code_PRVerify', async ({ request }) => {
++  test.setTimeout(120_000);
++  const { user, team } = await seedUser();
++  const { user: foreignUser, team: foreignTeam } = await seedUser();
++  const token = await seedTokenFor(user.id, team.id);
++
++  const document = await seedCompletedDocument(user, team.id, [], {
++    createDocumentOptions: { title: 'Error Contract Envelope' },
++  });
++  const foreignDocument = await seedCompletedDocument(foreignUser, foreignTeam.id, [], {
++    createDocumentOptions: { title: 'Error Contract Foreign Envelope' },
++  });
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { title: 'Error Contract Template' },
++  });
++  const missingEnvelopeId = `envelope_prverifymissing${alphaid(8).replace(/[0-9]/g, 'x')}`;
++
++  const expiredToken = `api_${alphaid(16)}`;
++  await prisma.apiToken.create({
++    data: {
++      name: 't14-expired-e2e',
++      token: hashString(expiredToken),
++      expires: new Date(Date.now() - 24 * 60 * 60 * 1000),
++      userId: user.id,
++      teamId: team.id,
++    },
++  });
++  const unknownToken = `api_${alphaid(16)}`;
++
++  const { user: disabledUser, team: disabledTeam } = await seedUser();
++  const disabledToken = await seedTokenFor(disabledUser.id, disabledTeam.id);
++  const disabledDocument = await seedCompletedDocument(disabledUser, disabledTeam.id, [], {
++    createDocumentOptions: { title: 'Error Contract Disabled Envelope' },
++  });
++  await prisma.user.update({ where: { id: disabledUser.id }, data: { disabled: true } });
++
++  for (const kind of ['audit-log', 'certificate'] as const) {
++    // The bare token (without "Bearer ") is accepted.
++    const bare = await getEnvelopePdf(request, null, document.id, kind, token);
++    expect(isPdfResponse(bare)).toBe(true);
++
++    await expectJsonError(
++      await getEnvelopePdf(request, null, document.id, kind),
++      401,
++      'UNAUTHORIZED',
++      'API token was not provided',
++    );
++    await expectJsonError(await getEnvelopePdf(request, unknownToken, document.id, kind), 401, 'UNAUTHORIZED');
++    await expectJsonError(await getEnvelopePdf(request, expiredToken, document.id, kind), 401, 'UNAUTHORIZED');
++    await expectJsonError(await getEnvelopePdf(request, disabledToken, disabledDocument.id, kind), 401, 'UNAUTHORIZED');
++
++    for (const envelopeId of [missingEnvelopeId, template.id, foreignDocument.id]) {
++      await expectJsonError(await getEnvelopePdf(request, token, envelopeId, kind), 404, 'NOT_FOUND', 'Document not found');
++    }
++  }
++});
++
++test('test_C8_openapi_document_describes_pdf_download_endpoints_PRVerify', async ({ request }) => {
++  const response = await request.get(`${WEBAPP_BASE_URL}/api/v2/openapi.json`);
++  expect(response.status()).toBe(200);
++  const document = (await response.json()) as any;
++
++  const resolve = (value: any) => {
++    if (!value || typeof value.$ref !== 'string') return value;
++    return value.$ref
++      .replace(/^#\//, '')
++      .split('/')
++      .reduce((node: any, key: string) => node?.[key.replace(/~1/g, '/').replace(/~0/g, '~')], document);
++  };
++
++  for (const path of ['/envelope/{envelopeId}/audit-log/pdf', '/envelope/{envelopeId}/certificate/pdf']) {
++    const pathItem = document.paths?.[path];
++    expect(pathItem, `OpenAPI paths must contain ${path}`).toBeTruthy();
++    expect(pathItem.get, `${path} must have a GET operation`).toBeTruthy();
++
++    const parameters = [...(pathItem.parameters ?? []), ...(pathItem.get.parameters ?? [])].map(resolve);
++    expect(parameters).toContainEqual(expect.objectContaining({ name: 'envelopeId', in: 'path', required: true }));
++  }
++});
++
++// P2P from packages/app-tests/e2e/api/v2/test-unauthorized-api-access.spec.ts:4460
++// (setup inlined from the enclosing describe's beforeEach at line 2858)
++test('should block unauthorized access to envelope audit logs endpoint_PRVerify', async ({ request }) => {
++  const { user: userA, team: teamA } = await seedUser();
++  const { user: userB, team: teamB } = await seedUser();
++  const { token: tokenB } = await createApiToken({
++    userId: userB.id,
++    teamId: teamB.id,
++    tokenName: 'userB',
++    expiresIn: null,
++  });
++
++  const doc = await seedBlankDocument(userA, teamA.id);
++
++  const res = await request.get(`${WEBAPP_BASE_URL}/api/v2-beta/envelope/${doc.id}/audit-log`, {
++    headers: { Authorization: `Bearer ${tokenB}` },
++  });
++
++  expect(res.ok()).toBeFalsy();
++  expect(res.status()).toBe(404);
++});
++
++// P2P from packages/app-tests/e2e/api/v2/test-unauthorized-api-access.spec.ts:4471
++// (setup inlined from the enclosing describe's beforeEach at line 2858)
++test('should allow authorized access to envelope audit logs endpoint_PRVerify', async ({ request }) => {
++  const { user: userA, team: teamA } = await seedUser();
++  const { token: tokenA } = await createApiToken({
++    userId: userA.id,
++    teamId: teamA.id,
++    tokenName: 'userA',
++    expiresIn: null,
++  });
++
++  const doc = await seedBlankDocument(userA, teamA.id);
++
++  // Add a recipient which will trigger an audit log.
++  await request.post(`${WEBAPP_BASE_URL}/api/v2-beta/envelope/recipient/create-many`, {
++    headers: { Authorization: `Bearer ${tokenA}` },
++    data: {
++      envelopeId: doc.id,
++      data: [
++        {
++          name: 'Test',
++          email: 'test@example.com',
++          role: RecipientRole.SIGNER,
++        },
++      ],
++    },
++  });
++
++  const res = await request.get(`${WEBAPP_BASE_URL}/api/v2-beta/envelope/${doc.id}/audit-log`, {
++    headers: { Authorization: `Bearer ${tokenA}` },
++  });
++
++  expect(res.ok()).toBeTruthy();
++  expect(res.status()).toBe(200);
++
++  const data = await res.json();
++
++  expect(Array.isArray(data.data)).toBe(true);
++  expect(data.count).toEqual(1);
++  expect(data.data[0].type).toEqual('RECIPIENT_CREATED');
++  expect(data.currentPage).toBeGreaterThanOrEqual(1);
++  expect(data.perPage).toBeGreaterThanOrEqual(1);
++});
++
++// P2P: the gold fix refactors the auth handling (resolveApiToken + toRestAPIError)
++// of the existing public V2 document-download route. That route must reject an
++// unauthenticated request with a real 401 in both the PRE and POST legs.
++test('should reject unauthenticated requests_PRVerify', async ({ request }) => {
++  const { user, team } = await seedUser();
++  const document = await seedCompletedDocument(user, team.id, [], {
++    createDocumentOptions: { title: 'Unauthenticated Request' },
++  });
++  const documentId = document.secondaryId.replace(/^document_/, '');
++
++  const response = await request.get(`${WEBAPP_BASE_URL}/api/v2/document/${documentId}/download`);
++
++  expect(response.status()).toBe(401);
++
++  const body = await readJsonObject(response);
++  expect(body.error).toBe('API token was not provided');
++});

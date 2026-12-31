@@ -1,0 +1,38 @@
+{
+  "fail_to_pass": [
+    "TestWorkoutChartDataJSON_PRVerify/test_C1_omits_extra_metric_distance_series_PRVerify",
+    "TestWorkoutChartDataJSON_PRVerify/test_C2_protects_all_native_series_and_removes_unused_climb",
+    "TestWorkoutChartDataJSON_PRVerify/test_C3_converts_elevation_to_viewer_preferred_units",
+    "TestWorkoutChartDataJSON_PRVerify/test_C4_labels_known_and_custom_extra_metrics_and_ignores_empty_key",
+    "TestWorkoutChartDataJSON_PRVerify/test_C5_handles_nil_workout_data_and_non_finite_floats_safely",
+    "TestWorkoutChartDataJSON_PRVerify/test_C6_distance_series_is_numeric_in_viewer_distance_unit",
+    "TestWorkoutChartDataJSON_PRVerify/test_C7_speed_is_null_when_unknown_and_zero_when_stopped",
+    "TestWorkoutChartDataJSON_PRVerify/test_C8_repeated_extra_metric_is_emitted_once_with_one_value_per_point",
+    "TestWorkoutChartDataJSON_PRVerify/test_C9_point_without_timestamp_has_null_time",
+    "TestWorkoutChartDataJSON_PRVerify/test_C10_non_finite_native_values_are_null",
+    "TestWorkoutChartDataJSON_PRVerify/test_C11_signed_in_viewer_on_share_page_uses_own_units_and_language",
+    "TestWorkoutChartDataJSON_PRVerify/test_C12_share_page_falls_back_to_anonymous_on_invalid_or_deactivated_cookie",
+    "TestWorkoutChartDataJSON_PRVerify/test_C13_language_precedence_with_browser_profile_and_query_override",
+    "TestWorkoutChartDataJSON_PRVerify/test_C14_profile_unit_and_language_updates_propagate_across_all_views",
+    "TestWorkoutChartDataJSON_PRVerify/test_C15_map_config_matches_viewer_units_on_detail_and_share_pages",
+    "TestWorkoutChartDataJSON_PRVerify/test_C16_map_config_handles_mixed_units_and_zero_speed",
+    "TestWorkoutChartDataJSON_PRVerify/test_C17_map_component_handles_nil_and_non_finite_values_safely",
+    "TestWorkoutChartDataJSON_PRVerify/test_C18_breakdown_api_defaults_to_viewer_unit_and_localizes_mixed_units",
+    "TestWorkoutChartDataJSON_PRVerify/test_C19_breakdown_api_updates_after_preferred_units_change",
+    "TestWorkoutChartDataJSON_PRVerify/test_C20_workout_api_enforces_ownership_and_validates_breakdown_params",
+    "TestWorkoutChartDataJSON_PRVerify/test_C21_deactivated_user_denied_api_access_with_existing_cookie_or_key"
+  ],
+  "instance_id": "t-a7b7aa79d756288c91dd",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "TestBoolToHTML_PRVerify",
+    "TestApp_NewApp_PRVerify",
+    "TestApp_NewLogger_PRVerify",
+    "TestWorkoutChartDataJSON_PRVerify/TestRoute_UserRender_PRVerify",
+    "TestWorkoutChartDataJSON_PRVerify/TestRoute_NoUserRedirect_PRVerify",
+    "TestWorkoutChartDataJSON_PRVerify/TestRoute_UserRenderLang_PRVerify"
+  ],
+  "scoped_test_files": [
+    "pkg/app/workout_chart_prverify_test.go"
+  ]
+}

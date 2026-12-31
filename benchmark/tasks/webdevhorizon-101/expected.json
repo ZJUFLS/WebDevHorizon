@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "tests/test_email_template_rendering.py::test_C1_dynamic_values_render_inside_html_PRVerify",
+    "tests/test_email_template_rendering.py::test_C2_affected_templates_preserve_intended_dynamic_markup_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_all_email_templates_render_structural_html_without_escaped_tags_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_dynamic_values_escaped_across_all_transactional_templates_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_unsafe_url_schemes_blocked_in_buttons_and_links_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_optional_raw_url_omitted_when_link_missing_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_partner_vs_simplelogin_branding_in_rendered_emails_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_explicit_user_overrides_logged_in_session_branding_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_send_email_sanitizes_header_injection_and_preserves_multipart_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_newsletter_delivery_escapes_html_preserves_plaintext_and_branding_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_admin_email_preview_access_control_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_admin_email_preview_render_api_and_partner_isolation_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_admin_email_preview_rejects_traversal_internal_and_invalid_inputs_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_admin_email_preview_html_page_sandboxes_preview_and_preserves_inputs_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_e2e_onboarding_and_account_email_change_web_flows_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_e2e_mailbox_change_and_invalid_mfa_flows_PRVerify",
+    "tests/test_email_template_rendering.py::test_R5_admin_newsletter_list_escapes_stored_html_and_plaintext_PRVerify"
+  ],
+  "instance_id": "t-6a04f290c5122dcde3b2",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "tests/test_email_template_rendering.py::test_plain_dynamic_values_render_normally_PRVerify",
+    "tests/test_email_template_rendering.py::test_delete_header_PRVerify",
+    "tests/test_email_template_rendering.py::test_add_or_replace_header_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/test_email_template_rendering.py"
+  ]
+}

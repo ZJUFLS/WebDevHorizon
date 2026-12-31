@@ -1,0 +1,637 @@
+diff --git a/tests/test_maintenance_mode.py b/tests/test_maintenance_mode.py
+new file mode 100644
+index 0000000..0dc63f4
+--- /dev/null
++++ b/tests/test_maintenance_mode.py
+@@ -0,0 +1,631 @@
++import importlib
++import json
++import os
++import re
++import subprocess
++import sys
++import textwrap
++from html.parser import HTMLParser
++from urllib.parse import urljoin, urlsplit
++
++import pytest
++from sqlalchemy.exc import OperationalError
++
++from flask import url_for
++
++from app import config
++from app.config import EMAIL_DOMAIN
++from app.db import Session
++from app.models import (
++    AliasGeneratorEnum,
++    SenderFormatEnum,
++    EmailLog,
++    Alias,
++    Contact,
++    User,
++)
++from tests.api.utils import get_new_user_and_api_key
++from tests.utils import create_new_user, login
++
++
++def communicates_maintenance(value):
++    normalized = " ".join(str(value).split()).lower()
++    return bool(re.search(r"\bmaintenance\b", normalized))
++
++
++def json_strings(value):
++    if isinstance(value, str):
++        return [value]
++    if isinstance(value, dict):
++        return [text for item in value.values() for text in json_strings(item)]
++    if isinstance(value, list):
++        return [text for item in value for text in json_strings(item)]
++    return []
++
++
++class MaintenancePageParser(HTMLParser):
++    _VOID_TAGS = {
++        "area",
++        "base",
++        "br",
++        "col",
++        "embed",
++        "hr",
++        "img",
++        "input",
++        "link",
++        "meta",
++        "param",
++        "source",
++        "track",
++        "wbr",
++    }
++    _NONVISIBLE_TAGS = {"script", "style", "template", "noscript"}
++
++    def __init__(self):
++        super().__init__()
++        self.in_body = False
++        self.body_text = []
++        self.actions = []
++        self.current_action = None
++        self.visibility_stack = []
++        self.form_stack = []
++
++    def _hidden(self, tag, attributes):
++        style = attributes.get("style", "").replace(" ", "").lower()
++        return (
++            tag in self._NONVISIBLE_TAGS
++            or "hidden" in attributes
++            or attributes.get("aria-hidden", "").strip().lower() == "true"
++            or attributes.get("type", "").lower() == "hidden"
++            or "display:none" in style
++            or "visibility:hidden" in style
++        )
++
++    def _disabled(self, attributes):
++        return (
++            "disabled" in attributes
++            or attributes.get("aria-disabled", "").strip().lower() == "true"
++        )
++
++    def _visible(self):
++        return not self.visibility_stack or not self.visibility_stack[-1]
++
++    def _new_action(self, tag, attributes):
++        return {
++            "tag": tag,
++            "attributes": attributes,
++            "text": [],
++            "semantic": [
++                attributes.get("aria-label", ""),
++                attributes.get("title", ""),
++                attributes.get("alt", ""),
++                attributes.get("value", ""),
++            ],
++            "form": self.form_stack[-1] if self.form_stack else None,
++        }
++
++    def handle_starttag(self, tag, attrs):
++        attributes = dict(attrs)
++        hidden = bool(self.visibility_stack and self.visibility_stack[-1]) or self._hidden(
++            tag, attributes
++        )
++        if tag not in self._VOID_TAGS:
++            self.visibility_stack.append(hidden)
++        if tag == "body":
++            self.in_body = True
++        if tag == "form":
++            self.form_stack.append(attributes)
++        if (
++            tag in ("a", "button")
++            and self.current_action is None
++            and self.in_body
++            and not hidden
++            and not self._disabled(attributes)
++        ):
++            self.current_action = self._new_action(tag, attributes)
++        elif (
++            tag == "input"
++            and self.in_body
++            and not hidden
++            and not self._disabled(attributes)
++            and attributes.get("type", "").lower() in ("submit", "button", "image")
++        ):
++            self.actions.append(self._new_action(tag, attributes))
++
++    def handle_startendtag(self, tag, attrs):
++        self.handle_starttag(tag, attrs)
++        if tag not in self._VOID_TAGS:
++            self.handle_endtag(tag)
++
++    def handle_data(self, data):
++        if self.in_body and self._visible():
++            self.body_text.append(data)
++            if self.current_action is not None:
++                self.current_action["text"].append(data)
++
++    def handle_endtag(self, tag):
++        if self.current_action is not None and tag == self.current_action["tag"]:
++            self.actions.append(self.current_action)
++            self.current_action = None
++        if tag == "form" and self.form_stack:
++            self.form_stack.pop()
++        if tag == "body":
++            self.in_body = False
++        if tag not in self._VOID_TAGS and self.visibility_stack:
++            self.visibility_stack.pop()
++
++    @property
++    def visible_body_text(self):
++        return " ".join(self.body_text)
++
++
++def _is_same_page_target(raw_target, page_url, allow_missing=False):
++    # A target refreshes the page when it resolves to the page that was served:
++    # relative ("", "/", "?x"), or an absolute URL of the same host and path.
++    if raw_target is None:
++        return allow_missing
++    target = raw_target.strip()
++    if target.startswith("#"):
++        return False
++    page = urlsplit(page_url)
++    resolved = urlsplit(urljoin(page_url, target))
++    return (
++        resolved.scheme in ("http", "https")
++        and resolved.netloc == page.netloc
++        and resolved.path in (page.path, "")
++    )
++
++
++def _has_refresh_semantics(action):
++    description = " ".join(action["text"] + action["semantic"])
++    return bool(
++        re.search(
++            r"\b(?:refresh|reload|retry|repeat|again|try\s+again)\b",
++            description,
++            re.IGNORECASE,
++        )
++    )
++
++
++def _has_explicit_same_page_behavior(attributes):
++    behavior = " ".join(
++        attributes.get(name, "") for name in ("href", "onclick", "formaction")
++    )
++    if re.search(r"\blocation\s*\.\s*reload\s*\(", behavior, re.IGNORECASE):
++        return True
++    if re.search(
++        r"\bhistory\s*\.\s*go\s*\(\s*0\s*\)", behavior, re.IGNORECASE
++    ):
++        return True
++    if re.search(
++        r"\blocation\s*\.\s*(?:assign|replace)\s*\(\s*['\"](?:/|\?)[^'\"]*['\"]",
++        behavior,
++        re.IGNORECASE,
++    ):
++        return True
++    return bool(
++        re.search(
++            r"\blocation(?:\s*\.\s*href)?\s*=\s*['\"](?:/|\?)[^'\"]*['\"]",
++            behavior,
++            re.IGNORECASE,
++        )
++    )
++
++
++def _is_actionable_same_page(action, page_url):
++    attributes = action["attributes"]
++    if _has_explicit_same_page_behavior(attributes):
++        return True
++    if action["tag"] == "a":
++        return _is_same_page_target(attributes.get("href"), page_url)
++    if "formaction" in attributes:
++        return _is_same_page_target(attributes.get("formaction"), page_url)
++    action_type = attributes.get("type", "").lower()
++    is_submit = action_type == "submit" or (
++        action["tag"] == "button" and action_type in ("", "submit")
++    )
++    if is_submit and action["form"] is not None:
++        return _is_same_page_target(
++            action["form"].get("action"), page_url, allow_missing=True
++        )
++    return False
++
++
++PAGE_PATH = "/"
++PAGE_URL = "http://localhost/"
++# API paths: an existing base route and a path that does not exist at base.
++API_PATHS = ["/api/user_info", "/api/example"]
++# Static paths: an existing base file and a missing one.
++STATIC_PATHS = ["/static/favicon.ico", "/static/missing-resource.css"]
++
++
++@pytest.fixture
++def maintenance_client(monkeypatch):
++    previous_value = os.environ.get("MAINTENANCE_MODE")
++    monkeypatch.setenv("MAINTENANCE_MODE", "1")
++    importlib.reload(config)
++    import server
++
++    importlib.reload(server)
++    app = server.create_app()
++    try:
++        yield app.test_client()
++    finally:
++        if previous_value is None:
++            os.environ.pop("MAINTENANCE_MODE", None)
++        else:
++            os.environ["MAINTENANCE_MODE"] = previous_value
++        importlib.reload(config)
++        importlib.reload(server)
++
++
++def test_C1_maintenance_page_and_api_PRVerify(maintenance_client):
++    page_response = maintenance_client.get(PAGE_PATH)
++    assert page_response.status_code == 503
++
++    parser = MaintenancePageParser()
++    parser.feed(page_response.get_data(as_text=True))
++    assert communicates_maintenance(parser.visible_body_text)
++
++    refresh_controls = [
++        action for action in parser.actions if _has_refresh_semantics(action)
++    ]
++    assert refresh_controls
++    assert any(
++        _is_actionable_same_page(action, PAGE_URL) for action in refresh_controls
++    )
++
++    for api_path in API_PATHS:
++        api_response = maintenance_client.get(api_path)
++        assert api_response.status_code == 503
++        assert api_response.is_json
++        api_payload = api_response.get_json(silent=True)
++        assert api_payload is not None
++        assert any(
++            communicates_maintenance(message) for message in json_strings(api_payload)
++        )
++
++
++def test_C2_health_static_and_admin_exemptions_PRVerify(maintenance_client):
++    for api_path in API_PATHS:
++        assert maintenance_client.get(api_path).status_code == 503
++
++    health_response = maintenance_client.get("/health")
++    assert 200 <= health_response.status_code < 300
++
++    for static_path in STATIC_PATHS:
++        static_response = maintenance_client.get(static_path)
++        assert static_response.status_code != 503
++
++    admin_response = maintenance_client.get("/admin")
++    assert admin_response.status_code != 503
++
++
++COLD_START_SCRIPT = textwrap.dedent(
++    """
++    import sqlalchemy
++    from sqlalchemy.exc import OperationalError
++    import os
++
++    # The database configured for this process is genuinely unreachable.
++    try:
++        sqlalchemy.create_engine(os.environ["DB_URI"]).connect()
++    except OperationalError:
++        pass
++    else:
++        raise AssertionError("database is reachable")
++
++    import server
++
++    client = server.create_app().test_client()
++    assert client.get("%(page)s").status_code == 503
++    api = client.get("%(api)s")
++    assert api.status_code == 503 and api.is_json
++    api2 = client.get("%(api2)s")
++    assert api2.status_code == 503 and api2.is_json
++    assert 200 <= client.get("/health").status_code < 300
++    assert client.get("%(static)s").status_code != 503
++    assert client.get("%(static2)s").status_code != 503
++    assert client.get("/admin").status_code != 503
++    print("MAINTENANCE_COLD_START_WITHOUT_DATABASE_OK")
++    """
++) % {
++    "page": PAGE_PATH,
++    "api": API_PATHS[0],
++    "api2": API_PATHS[1],
++    "static": STATIC_PATHS[0],
++    "static2": STATIC_PATHS[1],
++}
++
++
++def test_C3_maintenance_survives_database_unavailable_PRVerify():
++    # Nothing listens on 127.0.0.1:1, so every database connection is refused.
++    unreachable_db = "postgresql://test:test@127.0.0.1:1/test"
++    env = dict(
++        os.environ,
++        MAINTENANCE_MODE="1",
++        DB_URI=unreachable_db,
++        EVENT_LISTENER_DB_URI=unreachable_db,
++    )
++    result = subprocess.run(
++        [sys.executable, "-c", COLD_START_SCRIPT],
++        capture_output=True,
++        text=True,
++        timeout=60,
++        env=env,
++    )
++    assert result.returncode == 0, result.stdout + "\n" + result.stderr
++    assert "MAINTENANCE_COLD_START_WITHOUT_DATABASE_OK" in result.stdout
++
++
++_SWITCH_VARIABLES = ("MAINTENANCE_MODE", "MAINTENANCE_RETRY_AFTER")
++
++
++@pytest.fixture
++def app_with_env():
++    # Builds a fresh application with the given startup environment and
++    # restores the original environment and modules afterwards.
++    previous = {name: os.environ.get(name) for name in _SWITCH_VARIABLES}
++
++    def build(**variables):
++        for name in _SWITCH_VARIABLES:
++            value = variables.get(name)
++            if value is None:
++                os.environ.pop(name, None)
++            else:
++                os.environ[name] = value
++        importlib.reload(config)
++        import server
++
++        importlib.reload(server)
++        return server.create_app().test_client()
++
++    try:
++        yield build
++    finally:
++        for name, value in previous.items():
++            if value is None:
++                os.environ.pop(name, None)
++            else:
++                os.environ[name] = value
++        importlib.reload(config)
++        import server
++
++        importlib.reload(server)
++
++
++SWITCH_ON_VALUES = ["1", "true", "yes", "on", " TRUE "]
++SWITCH_OFF_VALUES = ["0", "false", "FALSE", "no", "Off", "", " 0 "]
++
++
++def test_C4_maintenance_switch_values_PRVerify(app_with_env):
++    for value in SWITCH_ON_VALUES:
++        client = app_with_env(MAINTENANCE_MODE=value)
++        assert client.get(PAGE_PATH).status_code == 503, repr(value)
++        assert client.get(API_PATHS[0]).status_code == 503, repr(value)
++
++    for value in SWITCH_OFF_VALUES:
++        client = app_with_env(MAINTENANCE_MODE=value)
++        # Normal service: anonymous visitors are redirected, the API asks for a key.
++        assert client.get(PAGE_PATH).status_code == 302, repr(value)
++        assert client.get(API_PATHS[0]).status_code == 401, repr(value)
++
++
++# Paths that only share leading characters with an exempt path.
++LOOKALIKE_PAGE_PATHS = [
++    "/healthcheck",
++    "/administrator",
++    "/admin-tools",
++    "/staticfiles/app.css",
++    "/static-old/app.js",
++]
++LOOKALIKE_API_PATHS = ["/api/health", "/api/admin", "/api/static/app.js"]
++EXEMPT_PATHS = ["/health", "/admin", "/admin/", "/static/favicon.ico"]
++
++
++def test_C5_exemptions_match_whole_path_segments_PRVerify(maintenance_client):
++    for path in LOOKALIKE_PAGE_PATHS:
++        response = maintenance_client.get(path)
++        assert response.status_code == 503, path
++        assert not response.is_json, path
++        parser = MaintenancePageParser()
++        parser.feed(response.get_data(as_text=True))
++        assert communicates_maintenance(parser.visible_body_text), path
++
++    for path in LOOKALIKE_API_PATHS:
++        response = maintenance_client.get(path)
++        assert response.status_code == 503, path
++        assert response.is_json, path
++
++    for path in EXEMPT_PATHS:
++        assert maintenance_client.get(path).status_code != 503, path
++
++
++def test_C6_retry_after_and_no_store_headers_PRVerify(app_with_env):
++    client = app_with_env(MAINTENANCE_MODE="1", MAINTENANCE_RETRY_AFTER="120")
++    for path in (PAGE_PATH, API_PATHS[0], API_PATHS[1]):
++        response = client.get(path)
++        assert response.status_code == 503, path
++        assert response.headers.get("Retry-After") == "120", path
++        cache_control = response.headers.get("Cache-Control", "").lower()
++        assert "no-store" in cache_control, path
++
++    for configured in (None, "soon", "0", "-5"):
++        client = app_with_env(MAINTENANCE_MODE="1", MAINTENANCE_RETRY_AFTER=configured)
++        for path in (PAGE_PATH, API_PATHS[0]):
++            response = client.get(path)
++            assert response.status_code == 503, (configured, path)
++            assert response.headers.get("Retry-After") == "300", (configured, path)
++
++
++CORS_ORIGIN = "https://extension.example"
++
++
++def test_C7_api_maintenance_is_readable_cross_origin_PRVerify(maintenance_client):
++    for api_path in API_PATHS:
++        response = maintenance_client.get(api_path, headers={"Origin": CORS_ORIGIN})
++        assert response.status_code == 503, api_path
++        assert response.is_json, api_path
++        assert response.headers.get("Access-Control-Allow-Origin") in (
++            "*",
++            CORS_ORIGIN,
++        ), api_path
++
++    for api_path, method in (("/api/setting", "PATCH"), ("/api/user_info", "GET")):
++        preflight = maintenance_client.open(
++            api_path,
++            method="OPTIONS",
++            headers={
++                "Origin": CORS_ORIGIN,
++                "Access-Control-Request-Method": method,
++            },
++        )
++        assert 200 <= preflight.status_code < 300, api_path
++        assert preflight.headers.get("Access-Control-Allow-Origin") in (
++            "*",
++            CORS_ORIGIN,
++        ), api_path
++        allowed = [
++            item.strip().upper()
++            for item in preflight.headers.get("Access-Control-Allow-Methods", "").split(",")
++        ]
++        assert method in allowed, api_path
++
++
++def test_C8_writes_are_rejected_without_side_effects_PRVerify(
++    flask_client, maintenance_client
++):
++    user, api_key = get_new_user_and_api_key()
++    user_id = user.id
++    assert user.notification
++    alias_count = Alias.filter_by(user_id=user_id).count()
++
++    response = maintenance_client.patch(
++        "/api/setting",
++        json={"notification": False},
++        headers={"Authentication": api_key.code},
++    )
++    assert response.status_code == 503
++    assert response.is_json
++    assert any(
++        communicates_maintenance(message)
++        for message in json_strings(response.get_json(silent=True))
++    )
++
++    response = maintenance_client.post(
++        "/api/alias/random/new",
++        json={"note": "created during maintenance"},
++        headers={"Authentication": api_key.code},
++    )
++    assert response.status_code == 503
++    assert response.is_json
++
++    page = maintenance_client.post(
++        "/auth/login", data={"email": user.email, "password": "password"}
++    )
++    assert page.status_code == 503
++    parser = MaintenancePageParser()
++    parser.feed(page.get_data(as_text=True))
++    assert communicates_maintenance(parser.visible_body_text)
++
++    Session.expire_all()
++    assert User.get(user_id).notification is True
++    assert Alias.filter_by(user_id=user_id).count() == alias_count
++
++
++# P2P from tests/api/test_email_log.py:5
++def test_email_log_message_id_cap_PRVerify(flask_client):
++    user = create_new_user()
++    alias = Alias.create_new_random(user)
++    c0 = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email="c0@example.com",
++        reply_email="re0@SL",
++        flush=True,
++    )
++    crap = "a" * 300
++    e = EmailLog.create(
++        user_id=user.id,
++        message_id=crap,
++        alias_id=alias.id,
++        contact_id=c0.id,
++        flush=True,
++    )
++    assert e.message_id == crap[:250]
++
++
++# P2P from tests/api/test_setting.py:10
++def test_get_setting_PRVerify(flask_client):
++    login(flask_client)
++
++    r = flask_client.get("/api/setting")
++    assert r.status_code == 200
++    assert r.json == {
++        "alias_generator": "word",
++        "notification": True,
++        "random_alias_default_domain": "sl.lan",
++        "sender_format": "AT",
++        "random_alias_suffix": "word",
++    }
++
++
++# P2P from tests/api/test_setting.py:24
++def test_update_settings_notification_PRVerify(flask_client):
++    user = login(flask_client)
++    assert user.notification
++
++    r = flask_client.patch("/api/setting", json={"notification": False})
++    assert r.status_code == 200
++    assert not user.notification
++
++
++# P2P from tests/api/test_setting.py:33
++def test_update_settings_alias_generator_PRVerify(flask_client):
++    user = login(flask_client)
++    assert user.alias_generator == AliasGeneratorEnum.word.value
++
++    r = flask_client.patch("/api/setting", json={"alias_generator": "invalid"})
++    assert r.status_code == 400
++
++    r = flask_client.patch("/api/setting", json={"alias_generator": "uuid"})
++    assert r.status_code == 200
++    assert user.alias_generator == AliasGeneratorEnum.uuid.value
++
++
++# P2P from tests/api/test_setting.py:70
++def test_update_settings_sender_format_PRVerify(flask_client):
++    user = login(flask_client)
++    assert user.sender_format == SenderFormatEnum.AT.value
++
++    r = flask_client.patch("/api/setting", json={"sender_format": "invalid"})
++    assert r.status_code == 400
++
++    r = flask_client.patch("/api/setting", json={"sender_format": "A"})
++    assert r.status_code == 200
++    assert user.sender_format == SenderFormatEnum.A.value
++
++    r = flask_client.patch("/api/setting", json={"sender_format": "NAME_ONLY"})
++    assert r.status_code == 200
++    assert user.sender_format == SenderFormatEnum.NAME_ONLY.value
++
++
++# P2P from tests/test_server.py:4
++def test_redirect_login_page_PRVerify(flask_client):
++    """Start with a blank database."""
++
++    rv = flask_client.get("/")
++    assert rv.status_code == 302
++    assert rv.location == f"http://{EMAIL_DOMAIN}/auth/login"
++
++
++# P2P from tests/api/test_user_info.py:77
++def test_wrong_api_key_PRVerify(flask_client):
++    r = flask_client.get(
++        url_for("api.user_info"), headers={"Authentication": "Invalid code"}
++    )
++
++    assert r.status_code == 401
++
++    assert r.json == {"error": "Wrong api key"}

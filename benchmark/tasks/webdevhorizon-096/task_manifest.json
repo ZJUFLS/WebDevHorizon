@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-096",
+  "ordinal": 96,
+  "instance_id": "securo-finance_securo_v0.9.0_t6",
+  "source_task_key": "t-252bd2e0385d8e04dba1",
+  "repository": "securo-finance/securo",
+  "upstream_url": "https://github.com/securo-finance/securo",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "332e827be533539e2ee0cb1ea794d5735116c443",
+  "release_tag": "v0.9.0",
+  "release_date": "2026-04-21",
+  "release_url": "https://github.com/securo-finance/securo/releases/tag/v0.9.0",
+  "pr_urls": [
+    "https://github.com/securo-finance/securo/pull/103"
+  ],
+  "domain": "Personal applications",
+  "primary_intent": "Interface & visualization",
+  "behavior_categories": "CELU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": false,
+  "request_words": 372,
+  "reference_patch_files_nontest": 11,
+  "reference_patch_lines_nontest": 108,
+  "target_check_count": 13,
+  "regression_check_count": 3,
+  "log_parser": "pytest_playwright",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

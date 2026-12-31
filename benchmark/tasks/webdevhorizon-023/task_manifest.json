@@ -1,0 +1,37 @@
+{
+  "task_id": "webdevhorizon-023",
+  "ordinal": 23,
+  "instance_id": "documenso_documenso_v2.7.0_t1",
+  "source_task_key": "t-ae9310213751be46cf35",
+  "repository": "documenso/documenso",
+  "upstream_url": "https://github.com/documenso/documenso",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "006b1d0a579e36448983b0a4d624805d7230ef4e",
+  "release_tag": "v2.7.0",
+  "release_date": "2026-03-03",
+  "release_url": "https://github.com/documenso/documenso/releases/tag/v2.7.0",
+  "pr_urls": [
+    "https://github.com/documenso/documenso/pull/2520"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "db",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 471,
+  "reference_patch_files_nontest": 24,
+  "reference_patch_lines_nontest": 1369,
+  "target_check_count": 19,
+  "regression_check_count": 1,
+  "log_parser": "playwright",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

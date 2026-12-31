@@ -1,0 +1,1161 @@
+diff --git a/cms/tests/test_menu.py b/cms/tests/test_menu.py
+index 2982543..4458d15 100644
+--- a/cms/tests/test_menu.py
++++ b/cms/tests/test_menu.py
+@@ -1208,6 +1208,55 @@ class MenuTests(BaseMenuTest):
+         expected_language = get_default_language_for_site(site.pk)
+         self.assertEqual(renderer.request_language, expected_language)
+ 
++    def test_cmsnavigationnode_attr(self):
++        """
++        Test population of the attr object of the CMSNavigationNode from pages
++        """
++        page_defaults = {
++            "template": "nav_playground.html",
++            "language": "en",
++        }
++        home = create_page("Normal Page", in_navigation=True, reverse_id="normal-page", **page_defaults)
++        home.set_as_homepage()
++        create_page("Redirected Page", in_navigation=True, reverse_id="redirected-page", redirect='https://redirect.example.com', **page_defaults)
++
++        request = self.get_request("/en/")
++        context = Context()
++        context["request"] = request
++        tpl = Template("{% load menu_tags %}{% show_menu 0 100 100 100 %}")
++        tpl.render(context)
++        nodes = context["children"]
++
++        expected_normal_attr = {
++            "is_page": True,
++            "soft_root": False,
++            "redirect_url": None,
++            "auth_required": False,
++            "reverse_id": "normal-page",
++            "is_home": True,
++            "visible_for_authenticated": True,
++            "visible_for_anonymous": True,
++            "navigation_extenders": [],
++        }
++
++        expected_redirect_attr = {
++            "is_page": True,
++            "soft_root": False,
++            "redirect_url": "https://redirect.example.com",
++            "auth_required": False,
++            "reverse_id": "redirected-page",
++            "is_home": False,
++            "visible_for_authenticated": True,
++            "visible_for_anonymous": True,
++            "navigation_extenders": [],
++        }
++
++        self.assertEqual(2, len(nodes))
++        self.assertEqual(nodes[0].attr["redirect_url"], "")
++        actual_normal_attr = dict(nodes[0].attr, redirect_url=None)
++        self.assertEqual(expected_normal_attr, actual_normal_attr)
++        self.assertEqual(expected_redirect_attr, nodes[1].attr)
++
+ 
+ @override_settings(CMS_PERMISSION=False)
+ class AdvancedSoftrootTests(SoftrootFixture, CMSTestCase):
+diff --git a/cms/tests/test_menu_redirect_attributes.py b/cms/tests/test_menu_redirect_attributes.py
+new file mode 100644
+index 0000000..9a580d7
+--- /dev/null
++++ b/cms/tests/test_menu_redirect_attributes.py
+@@ -0,0 +1,1095 @@
++import copy
++
++from django.conf import settings
++from django.core.cache import cache
++from django.template import Context, Template
++from django.test.utils import override_settings
++
++from cms.api import create_page, create_page_content
++from cms.models import PageContent, PagePermission
++from cms.test_utils.testcases import CMSTestCase
++from cms.test_utils.util.mock import AttributeObject
++from cms.toolbar.utils import get_object_edit_url, get_object_preview_url
++from cms.utils import urlutils
++from cms.utils.i18n import get_language_list
++from cms.views import details
++from menus.menu_pool import menu_pool
++from menus.utils import DefaultLanguageChanger, find_selected
++
++
++class NavigationNodeRedirectAttributeTests(CMSTestCase):
++    def _render_menu(self, path, language=None):
++        request = self.get_request(path, language=language)
++        context = Context()
++        context["request"] = request
++        rendered = Template("{% load menu_tags %}{% show_menu 0 100 100 100 %}").render(
++            context
++        )
++        return context.get("children"), rendered
++
++    def _by_reverse_id(self, nodes):
++        return {node.attr.get("reverse_id"): node for node in nodes}
++
++    def test_C1_navigation_nodes_expose_redirect_targets_PRVerify(self):
++        page_defaults = {
++            "template": "nav_playground.html",
++            "language": "en",
++        }
++        home = create_page(
++            "Normal Page", in_navigation=True, reverse_id="normal-page", **page_defaults
++        )
++        home.set_as_homepage()
++        create_page(
++            "Redirected Page",
++            in_navigation=True,
++            reverse_id="redirected-page",
++            redirect="https://redirect.example.com",
++            **page_defaults,
++        )
++
++        nodes, _rendered = self._render_menu("/en/")
++
++        self.assertIsNotNone(nodes)
++        self.assertEqual(len(nodes), 2)
++
++        found = self._by_reverse_id(nodes)
++        normal_attr = getattr(found["normal-page"], "attr", None)
++        redirected_attr = getattr(found["redirected-page"], "attr", None)
++        self.assertIsNotNone(normal_attr)
++        self.assertIsNotNone(redirected_attr)
++        self.assertIn("redirect_url", normal_attr)
++        self.assertEqual(normal_attr["redirect_url"], "")
++        self.assertIn("redirect_url", redirected_attr)
++        self.assertEqual(
++            redirected_attr.get("redirect_url"), "https://redirect.example.com"
++        )
++        # Existing attributes stay in place.
++        self.assertTrue(normal_attr.get("is_page"))
++        self.assertTrue(normal_attr.get("is_home"))
++        self.assertEqual(normal_attr.get("reverse_id"), "normal-page")
++        self.assertFalse(redirected_attr.get("is_home"))
++        self.assertEqual(redirected_attr.get("reverse_id"), "redirected-page")
++
++    def test_C2_empty_whitespace_and_relative_redirects_PRVerify(self):
++        page_defaults = {
++            "template": "nav_playground.html",
++            "language": "en",
++            "in_navigation": True,
++        }
++        create_page("Blank", reverse_id="blank-page", redirect="", **page_defaults)
++        create_page(
++            "Spaces", reverse_id="spaces-page", redirect="   ", **page_defaults
++        )
++        create_page(
++            "Relative",
++            reverse_id="relative-page",
++            redirect="/go/elsewhere/",
++            **page_defaults,
++        )
++
++        nodes, _rendered = self._render_menu("/en/")
++        found = self._by_reverse_id(nodes)
++
++        self.assertEqual(found["blank-page"].attr.get("redirect_url"), "")
++        self.assertEqual(found["spaces-page"].attr.get("redirect_url"), "")
++        self.assertEqual(found["relative-page"].attr.get("redirect_url"), "/go/elsewhere/")
++
++    def test_C3_redirect_follows_the_rendered_language_PRVerify(self):
++        en_page = create_page(
++            "English page",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="lang-page",
++            redirect="https://example.com/en",
++        )
++        create_page_content(
++            "fr",
++            "Page française",
++            en_page,
++            in_navigation=True,
++            redirect="https://example.com/fr",
++        )
++        # German content exists but does not redirect. The menu must not borrow
++        # the English or French redirect for it.
++        create_page_content(
++            "de",
++            "Deutsche Seite",
++            en_page,
++            in_navigation=True,
++            redirect=None,
++        )
++
++        en_nodes, _en_html = self._render_menu("/en/", language="en")
++        fr_nodes, _fr_html = self._render_menu("/fr/", language="fr")
++        de_nodes, _de_html = self._render_menu("/de/", language="de")
++
++        self.assertEqual(len(en_nodes), 1)
++        self.assertEqual(en_nodes[0].attr.get("redirect_url"), "https://example.com/en")
++        self.assertEqual(len(fr_nodes), 1)
++        self.assertEqual(fr_nodes[0].attr.get("redirect_url"), "https://example.com/fr")
++        self.assertEqual(len(de_nodes), 1)
++        self.assertEqual(de_nodes[0].attr.get("redirect_url"), "")
++
++    def _all_nodes(self, nodes):
++        found = {}
++
++        def walk(items):
++            for node in items or []:
++                key = node.attr.get("reverse_id")
++                if key:
++                    found[key] = node
++                walk(node.children)
++
++        walk(nodes)
++        return found
++
++    def test_C4_child_redirects_are_independent_and_hidden_pages_kept_PRVerify(self):
++        parent = create_page(
++            "Parent",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="parent-page",
++            redirect="https://example.com/parent",
++        )
++        create_page(
++            "Child",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            parent=parent,
++            reverse_id="child-page",
++            redirect="/child-target/",
++        )
++        create_page(
++            "Hidden",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=False,
++            reverse_id="hidden-page",
++            redirect="https://example.com/hidden",
++        )
++
++        nodes, rendered = self._render_menu("/en/")
++        found = self._all_nodes(nodes)
++        self.assertIn("parent-page", found)
++        parent_node = found["parent-page"]
++        self.assertEqual(
++            parent_node.attr.get("redirect_url"), "https://example.com/parent"
++        )
++        child_nodes = [
++            child
++            for child in parent_node.children
++            if child.attr.get("reverse_id") == "child-page"
++        ]
++        self.assertEqual(len(child_nodes), 1)
++        self.assertEqual(child_nodes[0].attr.get("redirect_url"), "/child-target/")
++        # A page that is not in navigation is still built, with its own redirect,
++        # and stays hidden. It is not attached as a menu child and is not linked.
++        request = self.get_request("/en/")
++        built = menu_pool.get_renderer(request).get_nodes()
++        hidden = [
++            node for node in built if node.attr.get("reverse_id") == "hidden-page"
++        ]
++        self.assertEqual(len(hidden), 1)
++        self.assertEqual(hidden[0].attr.get("redirect_url"), "https://example.com/hidden")
++        self.assertFalse(hidden[0].visible)
++        self.assertNotIn("https://example.com/hidden", rendered)
++        self.assertIn('href="https://example.com/parent"', rendered)
++        self.assertIn('href="/child-target/"', rendered)
++
++    def test_C6_soft_root_keeps_each_child_redirect_PRVerify(self):
++        """A soft root drops its ancestors. Children below it keep their own redirect."""
++        top = create_page(
++            "Top",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="top-page",
++        )
++        root = create_page(
++            "Root",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            parent=top,
++            reverse_id="root-page",
++            soft_root=True,
++            redirect="https://example.com/root",
++        )
++        create_page(
++            "Below",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            parent=root,
++            reverse_id="below-page",
++            redirect="",
++        )
++
++        # Above the soft root the menu still shows the soft root, and that
++        # entry links to its own redirect rather than its page URL.
++        above, rendered_above = self._render_menu("/en/")
++        above_found = self._all_nodes(above)
++        self.assertIn("top-page", above_found)
++        self.assertIn("root-page", above_found)
++        self.assertEqual(
++            above_found["root-page"].attr.get("redirect_url"), "https://example.com/root"
++        )
++        self.assertIn('href="https://example.com/root"', rendered_above)
++        self.assertNotIn(f'href="{root.get_absolute_url()}"', rendered_above)
++
++        # On the soft root, that page is the menu root and its child appears.
++        nodes, rendered = self._render_menu(root.get_absolute_url())
++        found = self._all_nodes(nodes)
++        self.assertIn("root-page", found)
++        root_node = found["root-page"]
++        self.assertEqual(root_node.attr.get("redirect_url"), "https://example.com/root")
++        below = [child for child in root_node.children if child.attr.get("reverse_id") == "below-page"]
++        self.assertEqual(len(below), 1)
++        self.assertEqual(below[0].attr.get("redirect_url"), "")
++        self.assertIn('href="https://example.com/root"', rendered)
++        self.assertIn(f'href="{below[0].get_absolute_url()}"', rendered)
++        self.assertNotIn('href=""', rendered)
++
++    def test_C5_menu_links_redirect_target_and_updates_after_save_PRVerify(self):
++        page = create_page(
++            "Linked",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="linked-page",
++            redirect="https://example.com/first",
++        )
++        menu_pool.clear(all=True)
++
++        nodes, rendered = self._render_menu("/en/")
++        self.assertEqual(nodes[0].attr.get("redirect_url"), "https://example.com/first")
++        self.assertIn('href="https://example.com/first"', rendered)
++        self.assertNotIn(nodes[0].get_absolute_url(), rendered)
++
++        content = PageContent.objects.get(page=page, language="en")
++        content.redirect = ""
++        content.save()
++
++        nodes, rendered = self._render_menu("/en/")
++        self.assertEqual(nodes[0].attr.get("redirect_url"), "")
++        self.assertIn(f'href="{nodes[0].get_absolute_url()}"', rendered)
++        self.assertNotIn("https://example.com/first", rendered)
++
++        content.redirect = "/second-stop/"
++        content.save()
++
++        nodes, rendered = self._render_menu("/en/")
++        self.assertEqual(nodes[0].attr.get("redirect_url"), "/second-stop/")
++        self.assertIn('href="/second-stop/"', rendered)
++
++    def test_C7_unsafe_redirect_schemes_are_not_linked_PRVerify(self):
++        page_defaults = {
++            "template": "nav_playground.html",
++            "language": "en",
++            "in_navigation": True,
++        }
++        unsafe = {
++            "script-page": "javascript:alert(1)",
++            "mixed-case-page": "JavaScript:alert(document.cookie)",
++            "data-page": "data:text/html,<b>boom</b>",
++        }
++        for reverse_id, redirect in unsafe.items():
++            create_page(reverse_id.title(), reverse_id=reverse_id, redirect=redirect, **page_defaults)
++        create_page(
++            "Safe", reverse_id="safe-page", redirect="https://example.com/safe", **page_defaults
++        )
++
++        nodes, rendered = self._render_menu("/en/")
++        found = self._by_reverse_id(nodes)
++
++        for reverse_id, redirect in unsafe.items():
++            node = found[reverse_id]
++            # The attribute still carries the configured value.
++            self.assertEqual(node.attr.get("redirect_url"), redirect)
++            # The rendered entry links to the page itself instead.
++            self.assertIn(f'href="{node.get_absolute_url()}"', rendered)
++        self.assertNotIn("javascript:", rendered.lower())
++        self.assertNotIn("data:text", rendered)
++        self.assertIn('href="https://example.com/safe"', rendered)
++        self.assertNotIn(f'href="{found["safe-page"].get_absolute_url()}"', rendered)
++
++    def test_C8_edit_and_preview_mode_link_entries_to_their_own_url_PRVerify(self):
++        home = create_page(
++            "Home",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="home-page",
++        )
++        home.set_as_homepage()
++        create_page(
++            "Away",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="away-page",
++            redirect="https://example.com/away",
++        )
++        home_content = PageContent.objects.get(page=home, language="en")
++        superuser = self.get_superuser()
++
++        for endpoint in (get_object_edit_url(home_content), get_object_preview_url(home_content)):
++            request = self.get_page_request(home, superuser, path=endpoint)
++            context = Context()
++            context["request"] = request
++            rendered = Template("{% load menu_tags %}{% show_menu 0 100 100 100 %}").render(context)
++            found = self._by_reverse_id(context.get("children"))
++            away = found["away-page"]
++            self.assertEqual(away.attr.get("redirect_url"), "https://example.com/away")
++            self.assertIn(f'href="{away.get_absolute_url()}"', rendered)
++            self.assertNotIn('href="https://example.com/away"', rendered)
++
++        # The same pages through HTTP: editors see the page link, visitors the redirect.
++        with self.login_user_context(superuser):
++            response = self.client.get(get_object_edit_url(home_content))
++        self.assertEqual(response.status_code, 200)
++        self.assertNotContains(response, 'href="https://example.com/away"')
++
++        self.client.logout()
++        response = self.client.get(home.get_absolute_url())
++        self.assertEqual(response.status_code, 200)
++        self.assertContains(response, 'href="https://example.com/away"')
++
++    def test_C9_adding_and_removing_a_language_version_refreshes_redirect_PRVerify(self):
++        page = create_page(
++            "Seulement en francais",
++            template="nav_playground.html",
++            language="fr",
++            in_navigation=True,
++            reverse_id="switch-page",
++            redirect="https://example.com/fr-only",
++        )
++        menu_pool.clear(all=True)
++
++        # No English content yet: the English menu falls back to French.
++        nodes, rendered = self._render_menu("/en/", language="en")
++        self.assertEqual(len(nodes), 1)
++        self.assertEqual(nodes[0].attr.get("redirect_url"), "https://example.com/fr-only")
++        self.assertIn('href="https://example.com/fr-only"', rendered)
++
++        create_page_content(
++            "en",
++            "English now",
++            page,
++            in_navigation=True,
++            redirect="https://example.com/en-new",
++        )
++        nodes, rendered = self._render_menu("/en/", language="en")
++        self.assertEqual(len(nodes), 1)
++        self.assertEqual(nodes[0].attr.get("redirect_url"), "https://example.com/en-new")
++        self.assertIn('href="https://example.com/en-new"', rendered)
++        self.assertNotIn("https://example.com/fr-only", rendered)
++
++        PageContent.objects.get(page=page, language="en").delete()
++        nodes, rendered = self._render_menu("/en/", language="en")
++        self.assertEqual(len(nodes), 1)
++        self.assertEqual(nodes[0].attr.get("redirect_url"), "https://example.com/fr-only")
++        self.assertIn('href="https://example.com/fr-only"', rendered)
++        self.assertNotIn("https://example.com/en-new", rendered)
++
++    def test_C10_other_menu_tags_follow_the_same_link_rule_PRVerify(self):
++        section = create_page(
++            "Section",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="section-page",
++        )
++        child_defaults = {
++            "template": "nav_playground.html",
++            "language": "en",
++            "in_navigation": True,
++            "parent": section,
++        }
++        create_page("Out", reverse_id="out-page", redirect="https://example.com/out", **child_defaults)
++        create_page("Plain", reverse_id="plain-page", redirect="   ", **child_defaults)
++        create_page("Bad", reverse_id="bad-page", redirect="javascript:alert(2)", **child_defaults)
++
++        templates = {
++            "below_id": '{% load menu_tags %}{% show_menu_below_id "section-page" %}',
++            "sub_menu": "{% load menu_tags %}{% show_sub_menu 1 %}",
++        }
++        for label, source in templates.items():
++            request = self.get_request(section.get_absolute_url(), language="en", page=section)
++            context = Context()
++            context["request"] = request
++            rendered = Template(source).render(context)
++            found = self._all_nodes(context.get("children"))
++            self.assertIn("out-page", found, label)
++            self.assertIn('href="https://example.com/out"', rendered, label)
++            self.assertIn(f'href="{found["plain-page"].get_absolute_url()}"', rendered, label)
++            self.assertIn(f'href="{found["bad-page"].get_absolute_url()}"', rendered, label)
++            self.assertNotIn("javascript:", rendered, label)
++            self.assertNotIn('href="   "', rendered, label)
++
++    def _page_cache_overrides(self):
++        exclude = {
++            "django.middleware.cache.UpdateCacheMiddleware",
++            "django.middleware.cache.FetchFromCacheMiddleware",
++        }
++        return {
++            "CMS_PAGE_CACHE": True,
++            "MIDDLEWARE": [mw for mw in settings.MIDDLEWARE if mw not in exclude],
++        }
++
++    def _default_app_templates_override(self):
++        templates = copy.deepcopy(settings.TEMPLATES)
++        templates[0]["DIRS"] = []
++        return templates
++
++    def test_C11_protocol_relative_and_control_char_redirects_blocked_across_templates_PRVerify(self):
++        home = create_page(
++            "Home",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="home-c11",
++        )
++        home.set_as_homepage()
++        child_defaults = {
++            "template": "nav_playground.html",
++            "language": "en",
++            "in_navigation": True,
++            "parent": home,
++        }
++        unusable = {
++            "proto-rel": "//evil.example.com/phish",
++            "proto-rel-space": "  //evil.example.com/spaced",
++            "tab-scheme": "java\tscript:alert(1)",
++            "crlf-url": "https://example.com/ok\r\nX-Injected: 1",
++        }
++        for reverse_id, redirect in unusable.items():
++            create_page(reverse_id.title(), reverse_id=reverse_id, redirect=redirect, **child_defaults)
++        create_page("Valid Ext", reverse_id="valid-ext", redirect="https://example.com/valid", **child_defaults)
++        create_page("Valid Rel", reverse_id="valid-rel", redirect="/safe/relative/", **child_defaults)
++        menu_pool.clear(all=True)
++
++        # Check project template across show_menu, show_menu_below_id, show_sub_menu.
++        tag_sources = {
++            "show_menu": "{% load menu_tags %}{% show_menu 0 100 100 100 %}",
++            "below_id": '{% load menu_tags %}{% show_menu_below_id "home-c11" %}',
++            "sub_menu": "{% load menu_tags %}{% show_sub_menu 2 %}",
++        }
++        for label, source in tag_sources.items():
++            request = self.get_request(home.get_absolute_url(), language="en", page=home)
++            context = Context({"request": request})
++            rendered = Template(source).render(context)
++            found = self._all_nodes(context.get("children"))
++            for reverse_id, raw_redirect in unusable.items():
++                node = found[reverse_id]
++                self.assertEqual(node.attr.get("redirect_url"), raw_redirect, label)
++                self.assertIn(f'href="{node.get_absolute_url()}"', rendered, label)
++            self.assertNotIn("evil.example.com", rendered, label)
++            self.assertNotIn("X-Injected", rendered, label)
++            self.assertNotIn("alert(1)", rendered, label)
++            self.assertIn('href="https://example.com/valid"', rendered, label)
++            self.assertIn('href="/safe/relative/"', rendered, label)
++
++        # Check the default menus app template (menus/templates/menu/menu.html) directly.
++        with override_settings(TEMPLATES=self._default_app_templates_override()):
++            request = self.get_request(home.get_absolute_url(), language="en", page=home)
++            context = Context({"request": request})
++            rendered_default = Template("{% load menu_tags %}{% show_menu 0 100 100 100 %}").render(context)
++            found = self._all_nodes(context.get("children"))
++            for reverse_id in unusable:
++                self.assertIn(f'href="{found[reverse_id].get_absolute_url()}"', rendered_default)
++            self.assertNotIn("evil.example.com", rendered_default)
++            self.assertNotIn("X-Injected", rendered_default)
++            self.assertNotIn("alert(1)", rendered_default)
++            self.assertIn('href="https://example.com/valid"', rendered_default)
++            self.assertIn('href="/safe/relative/"', rendered_default)
++
++            # Edit mode in the default menus app template must also link to own URLs.
++            superuser = self.get_superuser()
++            home_content = PageContent.objects.get(page=home, language="en")
++            edit_req = self.get_page_request(home, superuser, path=get_object_edit_url(home_content))
++            edit_ctx = Context({"request": edit_req})
++            rendered_edit_default = Template("{% load menu_tags %}{% show_menu 0 100 100 100 %}").render(edit_ctx)
++            edit_found = self._all_nodes(edit_ctx.get("children"))
++            self.assertIn(f'href="{edit_found["valid-ext"].get_absolute_url()}"', rendered_edit_default)
++            self.assertNotIn('href="https://example.com/valid"', rendered_edit_default)
++
++    def test_C12_direct_public_page_requests_and_toolbar_notice_follow_usability_rule_PRVerify(self):
++        home = create_page(
++            "Home",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="home-c12",
++        )
++        home.set_as_homepage()
++        unusable_cases = {
++            "js-page": "javascript:alert(1)",
++            "data-page": "data:text/html,<b>x</b>",
++            "proto-page": "//evil.example.com/phish",
++            "ws-page": "   ",
++            "crlf-page": "https://example.com/ok\r\nX-Injected: 1",
++        }
++        unusable_pages = {}
++        for slug_key, redirect in unusable_cases.items():
++            unusable_pages[slug_key] = create_page(
++                slug_key,
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id=slug_key,
++                redirect=redirect,
++            )
++        usable_ext = create_page(
++            "Usable Ext",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="usable-ext",
++            redirect="https://example.com/real-dest",
++        )
++        usable_rel = create_page(
++            "Usable Rel",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="usable-rel",
++            redirect="/go/elsewhere/",
++        )
++
++        # Direct public HTTP requests: unusable redirects render normally (200), usable ones 302.
++        for slug_key, page in unusable_pages.items():
++            response = self.client.get(page.get_absolute_url())
++            self.assertEqual(response.status_code, 200, slug_key)
++
++        ext_resp = self.client.get(usable_ext.get_absolute_url())
++        self.assertEqual(ext_resp.status_code, 302)
++        self.assertEqual(ext_resp["Location"], "https://example.com/real-dest")
++
++        rel_resp = self.client.get(usable_rel.get_absolute_url())
++        self.assertEqual(rel_resp.status_code, 302)
++        self.assertEqual(rel_resp["Location"], "/en/go/elsewhere/")
++
++        # Toolbar redirect notice on edit & preview endpoints follows the same usability rule.
++        superuser = self.get_superuser()
++        with self.login_user_context(superuser):
++            for slug_key, page in unusable_pages.items():
++                content = PageContent.objects.get(page=page, language="en")
++                for endpoint in (get_object_edit_url(content), get_object_preview_url(content)):
++                    resp = self.client.get(endpoint)
++                    self.assertEqual(resp.status_code, 200, (slug_key, endpoint))
++                    self.assertNotContains(resp, "This page has no preview!")
++                    self.assertNotContains(resp, "It is being redirected to:")
++                    self.assertNotContains(resp, "javascript:")
++                    self.assertNotContains(resp, "data:text")
++                    self.assertNotContains(resp, "//evil.example.com")
++
++            usable_content = PageContent.objects.get(page=usable_ext, language="en")
++            for endpoint in (get_object_edit_url(usable_content), get_object_preview_url(usable_content)):
++                resp = self.client.get(endpoint)
++                self.assertEqual(resp.status_code, 200)
++                self.assertContains(resp, "It is being redirected to:")
++                self.assertContains(resp, 'href="https://example.com/real-dest"')
++
++            home_content = PageContent.objects.get(page=home, language="en")
++            home_edit_resp = self.client.get(get_object_edit_url(home_content))
++            self.assertEqual(home_edit_resp.status_code, 200)
++            self.assertNotContains(home_edit_resp, 'href="https://example.com/real-dest"')
++
++    def test_C13_admin_page_settings_form_enforces_redirect_usability_PRVerify(self):
++        with self.settings(**self._page_cache_overrides()):
++            cache.clear()
++            home = create_page(
++                "Home",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="home-c13",
++            )
++            home.set_as_homepage()
++            page = create_page(
++                "Editable",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="editable-page",
++                redirect="https://example.com/initial",
++            )
++            content = PageContent.objects.get(page=page, language="en")
++            endpoint = self.get_page_change_uri("en", page)
++            superuser = self.get_superuser()
++
++            # Prime public page cache with initial redirect.
++            resp_initial = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_initial.status_code, 200)
++            self.assertContains(resp_initial, 'href="https://example.com/initial"')
++
++            base_data = {
++                "title": content.title,
++                "slug": page.get_slug("en"),
++                "template": "nav_playground.html",
++            }
++            with self.login_user_context(superuser):
++                for bad_redirect in (
++                    "data:text/html,<b>boom</b>",
++                    "javascript:alert(1)/x",
++                    "//evil.example.com/phish",
++                ):
++                    post_data = dict(base_data, redirect=bad_redirect)
++                    resp = self.client.post(endpoint, post_data)
++                    self.assertEqual(resp.status_code, 200, bad_redirect)
++                    content.refresh_from_db()
++                    self.assertEqual(content.redirect, "https://example.com/initial", bad_redirect)
++
++                # Valid redirect update persists and refreshes public menu.
++                resp_ok = self.client.post(endpoint, dict(base_data, redirect="https://example.com/updated"))
++                self.assertEqual(resp_ok.status_code, 302)
++                content.refresh_from_db()
++                self.assertEqual(content.redirect, "https://example.com/updated")
++
++            self.client.logout()
++            resp_after = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_after.status_code, 200)
++            self.assertContains(resp_after, 'href="https://example.com/updated"')
++            self.assertNotContains(resp_after, "https://example.com/initial")
++
++            # Clearing redirect via admin form also takes effect immediately.
++            with self.login_user_context(superuser):
++                resp_clear = self.client.post(endpoint, dict(base_data, redirect=""))
++                self.assertEqual(resp_clear.status_code, 302)
++                content.refresh_from_db()
++                self.assertEqual(content.redirect, "")
++
++            self.client.logout()
++            resp_cleared = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_cleared.status_code, 200)
++            self.assertContains(resp_cleared, f'href="{page.get_absolute_url()}"')
++            self.assertNotContains(resp_cleared, "https://example.com/updated")
++
++    def test_C14_login_required_redirect_protected_in_views_and_menus_PRVerify(self):
++        home = create_page(
++            "Home",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="home-c14",
++        )
++        home.set_as_homepage()
++        members = create_page(
++            "Members",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            parent=home,
++            login_required=True,
++            reverse_id="members-page",
++            redirect="https://example.com/members-only",
++        )
++        member_user = self._create_user("member_c14", is_staff=False, is_superuser=False)
++        menu_pool.clear(all=True)
++
++        # Anonymous visitor: direct request goes to login, never to members-only.
++        anon_direct = self.client.get(members.get_absolute_url())
++        self.assertEqual(anon_direct.status_code, 302)
++        self.assertIn(settings.LOGIN_URL, anon_direct["Location"])
++        self.assertNotIn("members-only", anon_direct["Location"])
++
++        # Anonymous visitor: public homepage and all menu tags hide the protected redirect.
++        anon_home = self.client.get(home.get_absolute_url())
++        self.assertEqual(anon_home.status_code, 200)
++        self.assertContains(anon_home, f'href="{members.get_absolute_url()}"')
++        self.assertNotContains(anon_home, "https://example.com/members-only")
++
++        for source in (
++            "{% load menu_tags %}{% show_menu 0 100 100 100 %}",
++            '{% load menu_tags %}{% show_menu_below_id "home-c14" %}',
++            "{% load menu_tags %}{% show_sub_menu 2 %}",
++        ):
++            req = self.get_request(home.get_absolute_url(), language="en", page=home)
++            rendered = Template(source).render(Context({"request": req}))
++            self.assertIn(f'href="{members.get_absolute_url()}"', rendered)
++            self.assertNotIn("https://example.com/members-only", rendered)
++
++        with override_settings(TEMPLATES=self._default_app_templates_override()):
++            req = self.get_request(home.get_absolute_url(), language="en", page=home)
++            rendered_def = Template("{% load menu_tags %}{% show_menu 0 100 100 100 %}").render(
++                Context({"request": req})
++            )
++            self.assertIn(f'href="{members.get_absolute_url()}"', rendered_def)
++            self.assertNotIn("https://example.com/members-only", rendered_def)
++
++        # Authenticated user: direct request redirects and menus link to members-only.
++        with self.login_user_context(member_user):
++            auth_direct = self.client.get(members.get_absolute_url())
++            self.assertEqual(auth_direct.status_code, 302)
++            self.assertEqual(auth_direct["Location"], "https://example.com/members-only")
++
++            auth_home = self.client.get(home.get_absolute_url())
++            self.assertEqual(auth_home.status_code, 200)
++            self.assertContains(auth_home, 'href="https://example.com/members-only"')
++
++    @override_settings(CMS_PERMISSION=True, CMS_PUBLIC_FOR="all")
++    def test_C15_page_view_permission_blocks_redirect_on_direct_visit_and_menu_PRVerify(self):
++        home = create_page(
++            "Home",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="home-c15",
++        )
++        home.set_as_homepage()
++        vip = create_page(
++            "VIP",
++            template="nav_playground.html",
++            language="en",
++            in_navigation=True,
++            reverse_id="vip-page",
++            redirect="https://example.com/vip-secret",
++        )
++        allowed_user = self._create_user("allowed_c15", is_staff=False, is_superuser=False)
++        other_user = self._create_user("other_c15", is_staff=False, is_superuser=False)
++        PagePermission.objects.create(page=vip, user=allowed_user, can_view=True)
++        menu_pool.clear(all=True)
++
++        # Anonymous visitor: 404 on direct visit, absent from menu.
++        anon_direct = self.client.get(vip.get_absolute_url())
++        self.assertEqual(anon_direct.status_code, 404)
++        anon_home = self.client.get(home.get_absolute_url())
++        self.assertEqual(anon_home.status_code, 200)
++        self.assertNotContains(anon_home, "vip-secret")
++
++        # Authenticated user without view permission: 404 on direct visit, absent from menu.
++        with self.login_user_context(other_user):
++            other_direct = self.client.get(vip.get_absolute_url())
++            self.assertEqual(other_direct.status_code, 404)
++            other_home = self.client.get(home.get_absolute_url())
++            self.assertEqual(other_home.status_code, 200)
++            self.assertNotContains(other_home, "vip-secret")
++
++        # Permitted user: 302 to vip-secret on direct visit, linked in menu.
++        with self.login_user_context(allowed_user):
++            allowed_direct = self.client.get(vip.get_absolute_url())
++            self.assertEqual(allowed_direct.status_code, 302)
++            self.assertEqual(allowed_direct["Location"], "https://example.com/vip-secret")
++            allowed_home = self.client.get(home.get_absolute_url())
++            self.assertEqual(allowed_home.status_code, 200)
++            self.assertContains(allowed_home, 'href="https://example.com/vip-secret"')
++
++    def test_C16_protected_redirect_never_leaks_across_user_sessions_or_caches_PRVerify(self):
++        with self.settings(**self._page_cache_overrides()):
++            cache.clear()
++            home = create_page(
++                "Home",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="home-c16",
++            )
++            home.set_as_homepage()
++            create_page(
++                "Private",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                login_required=True,
++                reverse_id="private-c16",
++                redirect="https://example.com/private-target",
++            )
++            member = self._create_user("member_c16", is_staff=False, is_superuser=False)
++            superuser = self.get_superuser()
++            home_content = PageContent.objects.get(page=home, language="en")
++
++            # 1. Authenticated user visits first and sees redirect target.
++            with self.login_user_context(member):
++                resp1 = self.client.get(home.get_absolute_url())
++                self.assertEqual(resp1.status_code, 200)
++                self.assertContains(resp1, 'href="https://example.com/private-target"')
++
++            # 2. Anonymous visitor visits next (no cache clearing) and must NOT see redirect.
++            self.client.logout()
++            resp2 = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp2.status_code, 200)
++            self.assertNotContains(resp2, "https://example.com/private-target")
++
++            # 3. Authenticated user visits while anonymous response is cached -> still sees redirect.
++            with self.login_user_context(member):
++                resp3 = self.client.get(home.get_absolute_url())
++                self.assertEqual(resp3.status_code, 200)
++                self.assertContains(resp3, 'href="https://example.com/private-target"')
++
++            # 4. Staff edit endpoint never links to redirect; public anonymous still protected after.
++            with self.login_user_context(superuser):
++                resp4 = self.client.get(get_object_edit_url(home_content))
++                self.assertEqual(resp4.status_code, 200)
++                self.assertNotContains(resp4, 'href="https://example.com/private-target"')
++
++            self.client.logout()
++            resp5 = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp5.status_code, 200)
++            self.assertNotContains(resp5, "https://example.com/private-target")
++
++    def test_C17_page_cache_refreshes_on_redirect_save_and_language_add_delete_PRVerify(self):
++        with self.settings(**self._page_cache_overrides()):
++            cache.clear()
++            home = create_page(
++                "Home",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="home-c17",
++            )
++            home.set_as_homepage()
++            target = create_page(
++                "Cible FR",
++                template="nav_playground.html",
++                language="fr",
++                in_navigation=True,
++                reverse_id="target-c17",
++                redirect="https://example.com/fr-v1",
++            )
++
++            # Warm CMS_PAGE_CACHE and menu cache with anonymous HTTP requests.
++            for _ in range(2):
++                resp = self.client.get(home.get_absolute_url())
++                self.assertEqual(resp.status_code, 200)
++                self.assertContains(resp, 'href="https://example.com/fr-v1"')
++
++            # Adding English content without a redirect must refresh cached homepage immediately.
++            en_content = create_page_content(
++                "en",
++                "Target EN",
++                target,
++                in_navigation=True,
++                redirect="",
++            )
++            resp_en_added = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_en_added.status_code, 200)
++            self.assertContains(resp_en_added, f'href="{target.get_absolute_url("en")}"')
++            self.assertNotContains(resp_en_added, "https://example.com/fr-v1")
++
++            # Warm CMS_PAGE_CACHE for target page itself while it has no redirect (200).
++            for _ in range(2):
++                target_resp = self.client.get(target.get_absolute_url("en"))
++                self.assertEqual(target_resp.status_code, 200)
++
++            # Saving a new redirect must invalidate BOTH homepage cache and target page cache.
++            en_content.redirect = "https://example.com/en-v2"
++            en_content.save()
++
++            resp_after_save = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_after_save.status_code, 200)
++            self.assertContains(resp_after_save, 'href="https://example.com/en-v2"')
++
++            target_after_save = self.client.get(target.get_absolute_url("en"))
++            self.assertEqual(target_after_save.status_code, 302)
++            self.assertEqual(target_after_save["Location"], "https://example.com/en-v2")
++
++            # Deleting English content must immediately fall back to French in cached homepage.
++            en_content.delete()
++            resp_after_delete = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_after_delete.status_code, 200)
++            self.assertContains(resp_after_delete, 'href="https://example.com/fr-v1"')
++            self.assertNotContains(resp_after_delete, "https://example.com/en-v2")
++
++    def test_C18_bulk_update_translations_refreshes_menu_and_page_cache_PRVerify(self):
++        with self.settings(**self._page_cache_overrides()):
++            cache.clear()
++            home = create_page(
++                "Home",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="home-c18",
++            )
++            home.set_as_homepage()
++            child = create_page(
++                "Bulk Child",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="bulk-child",
++                redirect="https://example.com/before-bulk",
++            )
++
++            # Prime both page cache and menu cache.
++            resp1 = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp1.status_code, 200)
++            self.assertContains(resp1, 'href="https://example.com/before-bulk"')
++
++            child.update_translations(language="en", redirect="https://example.com/after-bulk")
++
++            nodes, _rendered = self._render_menu("/en/")
++            found = self._by_reverse_id(nodes)
++            self.assertEqual(found["bulk-child"].attr.get("redirect_url"), "https://example.com/after-bulk")
++
++            resp2 = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp2.status_code, 200)
++            self.assertContains(resp2, 'href="https://example.com/after-bulk"')
++            self.assertNotContains(resp2, "https://example.com/before-bulk")
++
++            # Clearing via update_translations also refreshes both menu and direct visit.
++            child.update_translations(language="en", redirect="")
++            resp3 = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp3.status_code, 200)
++            self.assertContains(resp3, f'href="{child.get_absolute_url()}"')
++            self.assertNotContains(resp3, "https://example.com/after-bulk")
++
++            direct_resp = self.client.get(child.get_absolute_url())
++            self.assertEqual(direct_resp.status_code, 200)
++
++    def test_C19_access_boundary_changes_invalidate_cached_menus_and_pages_PRVerify(self):
++        overrides = self._page_cache_overrides()
++        overrides["CMS_PERMISSION"] = True
++        overrides["CMS_PUBLIC_FOR"] = "all"
++        with self.settings(**overrides):
++            cache.clear()
++            home = create_page(
++                "Home",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="home-c19",
++            )
++            home.set_as_homepage()
++            page_a = create_page(
++                "Page A",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                login_required=False,
++                reverse_id="page-a-c19",
++                redirect="https://example.com/was-public",
++            )
++            page_b = create_page(
++                "Page B",
++                template="nav_playground.html",
++                language="en",
++                in_navigation=True,
++                reverse_id="page-b-c19",
++                redirect="https://example.com/was-open",
++            )
++            allowed_user = self._create_user("allowed_c19", is_staff=False, is_superuser=False)
++
++            # Warm anonymous page cache and menu cache while both pages are public.
++            for _ in range(2):
++                resp = self.client.get(home.get_absolute_url())
++                self.assertEqual(resp.status_code, 200)
++                self.assertContains(resp, 'href="https://example.com/was-public"')
++                self.assertContains(resp, 'href="https://example.com/was-open"')
++
++            # Enable login_required on page_a -> cached homepage and direct request update immediately.
++            page_a.login_required = True
++            page_a.save()
++
++            resp_locked = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_locked.status_code, 200)
++            self.assertContains(resp_locked, f'href="{page_a.get_absolute_url()}"')
++            self.assertNotContains(resp_locked, "https://example.com/was-public")
++            self.assertContains(resp_locked, 'href="https://example.com/was-open"')
++
++            direct_a = self.client.get(page_a.get_absolute_url())
++            self.assertEqual(direct_a.status_code, 302)
++            self.assertIn(settings.LOGIN_URL, direct_a["Location"])
++
++            # Restrict view permission on page_b -> cached homepage and direct request update immediately.
++            perm = PagePermission.objects.create(page=page_b, user=allowed_user, can_view=True)
++
++            resp_restricted = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_restricted.status_code, 200)
++            self.assertNotContains(resp_restricted, "https://example.com/was-open")
++
++            direct_b = self.client.get(page_b.get_absolute_url())
++            self.assertEqual(direct_b.status_code, 404)
++
++            # Lifting both restrictions restores both redirects immediately.
++            page_a.login_required = False
++            page_a.save()
++            perm.delete()
++
++            resp_restored = self.client.get(home.get_absolute_url())
++            self.assertEqual(resp_restored.status_code, 200)
++            self.assertContains(resp_restored, 'href="https://example.com/was-public"')
++            self.assertContains(resp_restored, 'href="https://example.com/was-open"')
++
++    # P2P from cms/tests/test_menu.py:1238
++    def test_build_nodes_inner_for_circular_menu(self):
++        """
++        TODO:
++            To properly handle this test we need to have a circular dependency
++            detection system.
++            Go nuts implementing it :)
++        """
++        pass
++
++    # P2P from cms/tests/test_urlutils.py:6
++    def test_levelize_path_PRVerify(self):
++        path = '/application/item/new'
++        output = ['/application/item/new', '/application/item', '/application']
++        self.assertEqual(urlutils.levelize_path(path), output)
++
++    # P2P from cms/tests/test_urlutils.py:11
++    def test_urljoin_PRVerify(self):
++        self.assertEqual('a/b/c/', urlutils.urljoin('a', 'b', 'c'))
++        self.assertEqual('a/b/c/', urlutils.urljoin('a', '//b//', 'c'))
++        self.assertEqual('a/', urlutils.urljoin('a', ''))
++
++    # P2P from cms/tests/test_menu_utils.py:36
++    def test_default_language_changer_PRVerify(self):
++        """
++        The DefaultLanguageChanger should not try to resolve the url
++        for languages not configured.
++        """
++        cms_page = create_page('en-page', 'nav_playground.html', 'en')
++
++        for language in get_language_list(site_id=1):
++            if language not in ('en', 'pt-br', 'es-mx'):
++                create_page_content(language, '%s-page' % language, cms_page)
++
++        request = self.get_request(
++            path=cms_page.get_absolute_url(),
++            language='en',
++            page=cms_page,
++        )
++        urls_expected = [
++            '/en/en-page/',
++            '/de/de-page/',
++            '/fr/fr-page/',
++            '/en/en-page/',  # the pt-br url is en because that's a fallback
++            '/en/en-page/',  # the es-mx url is en because that's a fallback
++        ]
++        urls_found = [DefaultLanguageChanger(request)(code)
++                      for code in get_language_list(site_id=1)]
++        self.assertSequenceEqual(urls_expected, urls_found)
++
++    # P2P from cms/tests/test_menu_utils.py:79
++    def test_find_selected_PRVerify(self):
++        subchild = AttributeObject()
++        firstchild = AttributeObject(ancestor=True, children=[subchild])
++        selectedchild = AttributeObject(selected=True)
++        secondchild = AttributeObject(ancestor=True, children=[selectedchild])
++        root = AttributeObject(ancestor=True, children=[firstchild, secondchild])
++        nodes = [root]
++        selected = find_selected(nodes)
++        self.assertEqual(selected, selectedchild)
++
++    # P2P from cms/tests/test_views.py:155
++    def test_external_redirect_PRVerify(self):
++        # test external redirect
++        redirect_one = "https://www.django-cms.org/"
++        one = create_page("one", "nav_playground.html", "en", redirect=redirect_one)
++        url = one.get_absolute_url()
++        request = self.get_request(url)
++        response = details(request, one.get_path("en"))
++        self.assertEqual(response.status_code, 302)
++        self.assertEqual(response["Location"], redirect_one)
++
++    # P2P from cms/tests/test_views.py:189
++    def test_redirect_to_self_PRVerify(self):
++        one = create_page("one", "nav_playground.html", "en", redirect="/one/")
++        url = one.get_absolute_url()
++        request = self.get_request(url)
++        response = details(request, one.get_path("en"))
++        self.assertEqual(response.status_code, 200)

@@ -1,0 +1,1894 @@
+diff --git a/internal/api/handlers/oidc_prverify_test.go b/internal/api/handlers/oidc_prverify_test.go
+new file mode 100644
+index 0000000..eeb4955
+--- /dev/null
++++ b/internal/api/handlers/oidc_prverify_test.go
+@@ -0,0 +1,1295 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package handlers
++
++import (
++	"crypto"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"bytes"
++	"context"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"strconv"
++	"strings"
++	"math/big"
++	"net/http"
++	"net/http/cookiejar"
++	"net/http/httptest"
++	"net/url"
++	"path/filepath"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/alexedwards/scs/v2"
++	"github.com/coreos/go-oidc/v3/oidc"
++	"github.com/go-chi/chi/v5"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/autobrr/qui/internal/auth"
++	"github.com/autobrr/qui/internal/buildinfo"
++	"github.com/autobrr/qui/internal/config"
++	"github.com/autobrr/qui/internal/domain"
++)
++
++const (
++	prVerifyOIDCClientID = "client-id"
++	prVerifyOIDCUsername = "oidc-admin"
++	prVerifyOIDCKeyID    = "prverify-key"
++)
++
++type prVerifyOIDCProvider struct {
++	server     *httptest.Server
++	privateKey *rsa.PrivateKey
++	tokenCalls atomic.Int32
++	jwksCalls  atomic.Int32
++
++	mu                           sync.Mutex
++	code                         string
++	codeVerifier                 string
++	idTokenNonce                 string
++	authorizeCalls               int
++	authorizeState               string
++	authorizeNonce               string
++	authorizeCodeChallenge       string
++	authorizeCodeChallengeMethod string
++}
++
++// setIDTokenNonce sets the nonce claim the provider puts into issued ID tokens,
++// the way a real provider copies it from the authorization request. An empty
++// value omits the claim.
++func (p *prVerifyOIDCProvider) setIDTokenNonce(nonce string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.idTokenNonce = nonce
++}
++
++func newPRVerifyFullOIDCProvider(t *testing.T) *prVerifyOIDCProvider {
++	t.Helper()
++
++	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
++	require.NoError(t, err)
++
++	provider := &prVerifyOIDCProvider{privateKey: privateKey}
++	provider.server = httptest.NewUnstartedServer(http.HandlerFunc(provider.serveHTTP))
++	provider.server.Start()
++	t.Cleanup(provider.server.Close)
++
++	return provider
++}
++
++func (p *prVerifyOIDCProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
++	switch r.URL.Path {
++	case "/.well-known/openid-configuration":
++		p.writeJSON(w, http.StatusOK, map[string]any{
++			"issuer":                                p.server.URL,
++			"authorization_endpoint":                p.server.URL + "/authorize",
++			"token_endpoint":                        p.server.URL + "/token",
++			"userinfo_endpoint":                     p.server.URL + "/userinfo",
++			"jwks_uri":                              p.server.URL + "/jwks",
++			"code_challenge_methods_supported":      []string{"S256"},
++			"response_types_supported":              []string{"code"},
++			"subject_types_supported":               []string{"public"},
++			"id_token_signing_alg_values_supported": []string{"RS256"},
++		})
++	case "/authorize":
++		p.handleAuthorize(w, r)
++	case "/token":
++		p.handleToken(w, r)
++	case "/jwks":
++		p.jwksCalls.Add(1)
++		p.writeJSON(w, http.StatusOK, map[string]any{
++			"keys": []map[string]string{{
++				"kty": "RSA",
++				"kid": prVerifyOIDCKeyID,
++				"use": "sig",
++				"alg": "RS256",
++				"n":   base64.RawURLEncoding.EncodeToString(p.privateKey.PublicKey.N.Bytes()),
++				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(p.privateKey.PublicKey.E)).Bytes()),
++			}},
++		})
++	case "/userinfo":
++		p.writeJSON(w, http.StatusOK, map[string]any{
++			"sub":                "prverify-subject",
++			"preferred_username": prVerifyOIDCUsername,
++		})
++	default:
++		http.NotFound(w, r)
++	}
++}
++
++func (p *prVerifyOIDCProvider) handleAuthorize(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query()
++	state := q.Get("state")
++	nonce := q.Get("nonce")
++	codeChallenge := q.Get("code_challenge")
++	codeChallengeMethod := q.Get("code_challenge_method")
++	redirectURI := q.Get("redirect_uri")
++
++	p.mu.Lock()
++	p.authorizeCalls++
++	p.authorizeState = state
++	p.authorizeNonce = nonce
++	p.authorizeCodeChallenge = codeChallenge
++	p.authorizeCodeChallengeMethod = codeChallengeMethod
++	p.idTokenNonce = nonce
++	p.mu.Unlock()
++
++	if redirectURI == "" {
++		http.Error(w, "missing redirect_uri", http.StatusBadRequest)
++		return
++	}
++	target, err := url.Parse(redirectURI)
++	if err != nil {
++		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
++		return
++	}
++	cbQuery := target.Query()
++	cbQuery.Set("code", "test-code")
++	cbQuery.Set("state", state)
++	target.RawQuery = cbQuery.Encode()
++	http.Redirect(w, r, target.String(), http.StatusFound)
++}
++
++func (p *prVerifyOIDCProvider) authorizeRequest() (int, string, string, string, string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++
++	return p.authorizeCalls, p.authorizeState, p.authorizeNonce, p.authorizeCodeChallenge, p.authorizeCodeChallengeMethod
++}
++
++func (p *prVerifyOIDCProvider) handleToken(w http.ResponseWriter, r *http.Request) {
++	p.tokenCalls.Add(1)
++	if err := r.ParseForm(); err != nil {
++		http.Error(w, "invalid token request", http.StatusBadRequest)
++		return
++	}
++
++	code := r.PostForm.Get("code")
++	codeVerifier := r.PostForm.Get("code_verifier")
++	p.mu.Lock()
++	p.code = code
++	p.codeVerifier = codeVerifier
++	p.mu.Unlock()
++
++	if code != "test-code" || codeVerifier == "" {
++		http.Error(w, "invalid authorization code or PKCE verifier", http.StatusBadRequest)
++		return
++	}
++
++	idToken, err := p.signIDToken()
++	if err != nil {
++		http.Error(w, "failed to sign ID token", http.StatusInternalServerError)
++		return
++	}
++
++	p.writeJSON(w, http.StatusOK, map[string]any{
++		"access_token": "prverify-access-token",
++		"token_type":   "Bearer",
++		"expires_in":   300,
++		"id_token":     idToken,
++	})
++}
++
++func (p *prVerifyOIDCProvider) signIDToken() (string, error) {
++	header, err := json.Marshal(map[string]string{
++		"alg": "RS256",
++		"kid": prVerifyOIDCKeyID,
++		"typ": "JWT",
++	})
++	if err != nil {
++		return "", err
++	}
++
++	now := time.Now()
++	claimSet := map[string]any{
++		"iss":                p.server.URL,
++		"aud":                prVerifyOIDCClientID,
++		"sub":                "prverify-subject",
++		"iat":                now.Unix(),
++		"exp":                now.Add(5 * time.Minute).Unix(),
++		"preferred_username": prVerifyOIDCUsername,
++	}
++	p.mu.Lock()
++	if p.idTokenNonce != "" {
++		claimSet["nonce"] = p.idTokenNonce
++	}
++	p.mu.Unlock()
++	claims, err := json.Marshal(claimSet)
++	if err != nil {
++		return "", err
++	}
++
++	encodedHeader := base64.RawURLEncoding.EncodeToString(header)
++	encodedClaims := base64.RawURLEncoding.EncodeToString(claims)
++	signingInput := encodedHeader + "." + encodedClaims
++	digest := sha256.Sum256([]byte(signingInput))
++	signature, err := rsa.SignPKCS1v15(rand.Reader, p.privateKey, crypto.SHA256, digest[:])
++	if err != nil {
++		return "", err
++	}
++
++	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature), nil
++}
++
++func (p *prVerifyOIDCProvider) writeJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	if err := json.NewEncoder(w).Encode(value); err != nil {
++		http.Error(w, "failed to encode response", http.StatusInternalServerError)
++	}
++}
++
++func (p *prVerifyOIDCProvider) tokenRequest() (int32, string, string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++
++	return p.tokenCalls.Load(), p.code, p.codeVerifier
++}
++
++func newPRVerifyOIDCDiscoveryServer(t *testing.T, codeChallenges []string) *httptest.Server {
++	t.Helper()
++
++	var discovery *httptest.Server
++	discovery = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/.well-known/openid-configuration" {
++			http.NotFound(w, r)
++			return
++		}
++
++		w.Header().Set("Content-Type", "application/json")
++		doc := map[string]any{
++			"issuer":                 discovery.URL,
++			"authorization_endpoint": discovery.URL + "/authorize",
++			"token_endpoint":         discovery.URL + "/token",
++			"userinfo_endpoint":      discovery.URL + "/userinfo",
++			"jwks_uri":               discovery.URL + "/jwks",
++		}
++		if codeChallenges != nil {
++			doc["code_challenge_methods_supported"] = codeChallenges
++		}
++		require.NoError(t, json.NewEncoder(w).Encode(doc))
++	}))
++	t.Cleanup(discovery.Close)
++	return discovery
++}
++
++func newPRVerifyOIDCHandler(t *testing.T, issuer string) *OIDCHandler {
++	t.Helper()
++
++	cfg := &domain.Config{
++		OIDCEnabled:     true,
++		OIDCIssuer:      issuer,
++		OIDCClientID:    "client-id",
++		OIDCRedirectURL: "http://localhost/callback",
++	}
++	cfg.OIDCClientSecret = "placeholder"
++
++	handler, err := NewOIDCHandler(cfg, scs.New())
++	require.NoError(t, err)
++	return handler
++}
++
++func newPRVerifyOIDCApp(t *testing.T, handler *OIDCHandler) (*httptest.Server, *http.Client) {
++	t.Helper()
++
++	router := chi.NewRouter()
++	router.Use(handler.sessionManager.LoadAndSave)
++	router.Route("/api/auth/oidc", handler.Routes)
++
++	server := httptest.NewServer(router)
++	redirectURL := server.URL + "/api/auth/oidc/callback"
++	handler.config.OIDCRedirectURL = redirectURL
++	handler.oauthConfig.RedirectURL = redirectURL
++
++	jar, err := cookiejar.New(nil)
++	require.NoError(t, err)
++	client := server.Client()
++	client.Jar = jar
++	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
++		return http.ErrUseLastResponse
++	}
++
++	t.Cleanup(func() {
++		client.CloseIdleConnections()
++		server.Close()
++	})
++
++	return server, client
++}
++
++func doPRVerifyGET(t *testing.T, client *http.Client, target string) *http.Response {
++	t.Helper()
++
++	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
++	require.NoError(t, err)
++	resp, err := client.Do(req)
++	require.NoError(t, err)
++
++	return resp
++}
++
++func loadPRVerifyClientSession(
++	t *testing.T,
++	handler *OIDCHandler,
++	client *http.Client,
++	serverURL string,
++) *http.Request {
++	t.Helper()
++
++	parsedServerURL, err := url.Parse(serverURL)
++	require.NoError(t, err)
++
++	var sessionCookie *http.Cookie
++	for _, cookie := range client.Jar.Cookies(parsedServerURL) {
++		if cookie.Name == handler.sessionManager.Cookie.Name {
++			sessionCookie = cookie
++			break
++		}
++	}
++	require.NotNil(t, sessionCookie)
++
++	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, serverURL, nil)
++	ctx, err := handler.sessionManager.Load(req.Context(), sessionCookie.Value)
++	require.NoError(t, err)
++
++	return req.WithContext(ctx)
++}
++
++func loadPRVerifySession(t *testing.T, handler *OIDCHandler, req *http.Request) *http.Request {
++	t.Helper()
++
++	ctx, err := handler.sessionManager.Load(req.Context(), "")
++	require.NoError(t, err)
++	return req.WithContext(ctx)
++}
++
++func test_C1_oidc_config_keeps_state_and_pkce_server_side_PRVerify(t *testing.T) {
++	discovery := newPRVerifyOIDCDiscoveryServer(t, []string{"S256"})
++	handler := newPRVerifyOIDCHandler(t, discovery.URL)
++
++	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/oidc/config", nil)
++	rec := httptest.NewRecorder()
++	handler.sessionManager.LoadAndSave(http.HandlerFunc(handler.getConfig)).ServeHTTP(rec, req)
++
++	assert.Equal(t, http.StatusOK, rec.Code)
++
++	var body map[string]any
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
++	assert.Contains(t, body, "enabled")
++	assert.Contains(t, body, "authorizationUrl")
++	assert.Contains(t, body, "disableBuiltInLogin")
++	assert.Contains(t, body, "issuerUrl")
++	assert.NotContains(t, body, "state")
++	assert.NotContains(t, body, "pkceVerifier")
++
++	authorizationURL, ok := body["authorizationUrl"].(string)
++	require.True(t, ok)
++	parsedURL, err := url.Parse(authorizationURL)
++	require.NoError(t, err)
++
++	var sessionCookie *http.Cookie
++	for _, cookie := range rec.Result().Cookies() {
++		if cookie.Name == handler.sessionManager.Cookie.Name {
++			sessionCookie = cookie
++			break
++		}
++	}
++	require.NotNil(t, sessionCookie)
++
++	sessionReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/oidc/config", nil)
++	sessionReq.AddCookie(sessionCookie)
++	sessionCtx, err := handler.sessionManager.Load(sessionReq.Context(), sessionCookie.Value)
++	require.NoError(t, err)
++
++	storedState := handler.sessionManager.GetString(sessionCtx, "oidc_state")
++	storedVerifier := handler.sessionManager.GetString(sessionCtx, "oidc_pkce_verifier")
++	assert.NotEmpty(t, storedState)
++	assert.NotEmpty(t, storedVerifier)
++	assert.Equal(t, storedState, parsedURL.Query().Get("state"))
++	assert.NotEmpty(t, parsedURL.Query().Get("code_challenge"))
++	assert.Equal(t, "S256", parsedURL.Query().Get("code_challenge_method"))
++	assert.NotContains(t, authorizationURL, storedVerifier)
++}
++
++func test_C2_oidc_config_errors_clear_stale_oidc_values_PRVerify(t *testing.T) {
++	// Rule 0: drive the real HTTP surface and assert only on the response.
++	// The fix removes the OIDC authorization material (state, PKCE verifier) from
++	// the /config JSON body. A repeat /config call on the same session cookie must
++	// keep returning the exact public schema and a brand-new state.
++	discovery := newPRVerifyOIDCDiscoveryServer(t, []string{"S256"})
++	handler := newPRVerifyOIDCHandler(t, discovery.URL)
++
++	// First request.
++	firstRec := httptest.NewRecorder()
++	firstReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/oidc/config", nil)
++	handler.sessionManager.LoadAndSave(http.HandlerFunc(handler.getConfig)).ServeHTTP(firstRec, firstReq)
++	require.Equal(t, http.StatusOK, firstRec.Code)
++
++	var firstBody map[string]any
++	require.NoError(t, json.Unmarshal(firstRec.Body.Bytes(), &firstBody))
++	firstAuthURL, ok := firstBody["authorizationUrl"].(string)
++	require.True(t, ok)
++	firstParsed, err := url.Parse(firstAuthURL)
++	require.NoError(t, err)
++	firstState := firstParsed.Query().Get("state")
++	require.NotEmpty(t, firstState)
++
++	var sessionCookie *http.Cookie
++	for _, cookie := range firstRec.Result().Cookies() {
++		if cookie.Name == handler.sessionManager.Cookie.Name {
++			sessionCookie = cookie
++			break
++		}
++	}
++	require.NotNil(t, sessionCookie)
++
++	// Second request carrying the same session cookie.
++	secondRec := httptest.NewRecorder()
++	secondReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/oidc/config", nil)
++	secondReq.AddCookie(sessionCookie)
++	handler.sessionManager.LoadAndSave(http.HandlerFunc(handler.getConfig)).ServeHTTP(secondRec, secondReq)
++	require.Equal(t, http.StatusOK, secondRec.Code)
++
++	var secondBody map[string]any
++	require.NoError(t, json.Unmarshal(secondRec.Body.Bytes(), &secondBody))
++	secondAuthURL, ok := secondBody["authorizationUrl"].(string)
++	require.True(t, ok)
++	secondParsed, err := url.Parse(secondAuthURL)
++	require.NoError(t, err)
++	assert.NotEmpty(t, secondParsed.Query().Get("state"))
++	assert.NotEqual(t, firstState, secondParsed.Query().Get("state"))
++
++	// Exact response-shape contract: no OIDC authorization material in the body.
++	var keys []string
++	for k := range secondBody {
++		keys = append(keys, k)
++	}
++	assert.ElementsMatch(t, []string{"enabled", "authorizationUrl", "disableBuiltInLogin", "issuerUrl"}, keys)
++
++	verifyPRVerifyOIDCEntropyFailures(t)
++}
++
++func test_C3_full_oidc_login_keeps_pkce_server_side_PRVerify(t *testing.T) {
++	provider := newPRVerifyFullOIDCProvider(t)
++	handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++	app, client := newPRVerifyOIDCApp(t, handler)
++
++	configResp := doPRVerifyGET(t, client, app.URL+"/api/auth/oidc/config")
++	require.Equal(t, http.StatusOK, configResp.StatusCode)
++	var configBody map[string]any
++	require.NoError(t, json.NewDecoder(configResp.Body).Decode(&configBody))
++	require.NoError(t, configResp.Body.Close())
++
++	// These are non-fatal so the base run still exercises the complete callback
++	// path and fails specifically because authorization material was disclosed.
++	assert.NotContains(t, configBody, "state")
++	assert.NotContains(t, configBody, "pkceVerifier")
++
++	authorizationURL, ok := configBody["authorizationUrl"].(string)
++	require.True(t, ok)
++	parsedAuthorizationURL, err := url.Parse(authorizationURL)
++	require.NoError(t, err)
++	state := parsedAuthorizationURL.Query().Get("state")
++	codeChallenge := parsedAuthorizationURL.Query().Get("code_challenge")
++	require.NotEmpty(t, state)
++	require.NotEmpty(t, codeChallenge)
++	require.Equal(t, "S256", parsedAuthorizationURL.Query().Get("code_challenge_method"))
++	provider.setIDTokenNonce(parsedAuthorizationURL.Query().Get("nonce"))
++
++	callbackQuery := url.Values{
++		"code":  []string{"test-code"},
++		"state": []string{state},
++	}
++	callbackResp := doPRVerifyGET(t, client, app.URL+"/api/auth/oidc/callback?"+callbackQuery.Encode())
++	require.Equal(t, http.StatusFound, callbackResp.StatusCode)
++	require.Equal(t, app.URL+"/dashboard", callbackResp.Header.Get("Location"))
++	require.NoError(t, callbackResp.Body.Close())
++
++	tokenCalls, code, codeVerifier := provider.tokenRequest()
++	require.EqualValues(t, 1, tokenCalls)
++	require.Equal(t, "test-code", code)
++	require.NotEmpty(t, codeVerifier)
++	verifierDigest := sha256.Sum256([]byte(codeVerifier))
++	require.Equal(t, codeChallenge, base64.RawURLEncoding.EncodeToString(verifierDigest[:]))
++	require.Positive(t, provider.jwksCalls.Load())
++
++	sessionReq := loadPRVerifyClientSession(t, handler, client, app.URL)
++	assert.True(t, handler.sessionManager.GetBool(sessionReq.Context(), "authenticated"))
++	assert.Equal(t, "oidc", handler.sessionManager.GetString(sessionReq.Context(), "auth_method"))
++	assert.Equal(t, prVerifyOIDCUsername, handler.sessionManager.GetString(sessionReq.Context(), "username"))
++	assert.Empty(t, handler.sessionManager.GetString(sessionReq.Context(), "oidc_state"))
++	assert.Empty(t, handler.sessionManager.GetString(sessionReq.Context(), "oidc_pkce_verifier"))
++}
++
++func test_oidc_callback_rejects_wrong_state_before_token_exchange_PRVerify(t *testing.T) {
++	provider := newPRVerifyFullOIDCProvider(t)
++	handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++	app, client := newPRVerifyOIDCApp(t, handler)
++
++	configResp := doPRVerifyGET(t, client, app.URL+"/api/auth/oidc/config")
++	require.Equal(t, http.StatusOK, configResp.StatusCode)
++	var configBody map[string]any
++	require.NoError(t, json.NewDecoder(configResp.Body).Decode(&configBody))
++	require.NoError(t, configResp.Body.Close())
++	authorizationURL, ok := configBody["authorizationUrl"].(string)
++	require.True(t, ok)
++	parsedAuthorizationURL, err := url.Parse(authorizationURL)
++	require.NoError(t, err)
++	require.NotEqual(t, "wrong-state", parsedAuthorizationURL.Query().Get("state"))
++
++	callbackResp := doPRVerifyGET(
++		t,
++		client,
++		app.URL+"/api/auth/oidc/callback?code=test-code&state=wrong-state",
++	)
++	require.Equal(t, http.StatusBadRequest, callbackResp.StatusCode)
++	require.NoError(t, callbackResp.Body.Close())
++
++	tokenCalls, _, _ := provider.tokenRequest()
++	assert.Zero(t, tokenCalls)
++	sessionReq := loadPRVerifyClientSession(t, handler, client, app.URL)
++	assert.False(t, handler.sessionManager.GetBool(sessionReq.Context(), "authenticated"))
++}
++
++func TestPRVerifyOIDCConfigFlow(t *testing.T) {
++	// Declared F2P names are reported as TestParent/<name> by go test -v; the
++	// oracle matches them by suffix, so running them as subtests keeps the
++	// byte-identical declared names while making them actually execute.
++	t.Run("test_C1_oidc_config_keeps_state_and_pkce_server_side_PRVerify", test_C1_oidc_config_keeps_state_and_pkce_server_side_PRVerify)
++	t.Run("test_C2_oidc_config_errors_clear_stale_oidc_values_PRVerify", test_C2_oidc_config_errors_clear_stale_oidc_values_PRVerify)
++	t.Run("test_C3_full_oidc_login_keeps_pkce_server_side_PRVerify", test_C3_full_oidc_login_keeps_pkce_server_side_PRVerify)
++}
++
++func TestPRVerifyOIDCCallbackSafety(t *testing.T) {
++	t.Run(
++		"test_oidc_callback_rejects_wrong_state_before_token_exchange_PRVerify",
++		test_oidc_callback_rejects_wrong_state_before_token_exchange_PRVerify,
++	)
++}
++
++func TestApplicationHandler_GetInfo(t *testing.T) {
++	configPath := filepath.Join(t.TempDir(), "config.toml")
++	require.NoError(t, config.WriteDefaultConfig(configPath))
++
++	appCfg, err := config.New(configPath, "test-version")
++	require.NoError(t, err)
++	appCfg.Config.BaseURL = "/qui"
++	appCfg.Config.Host = "127.0.0.1"
++	appCfg.Config.Port = 7476
++	appCfg.Config.DatabaseEngine = "sqlite"
++	appCfg.Config.CheckForUpdates = true
++	appCfg.Config.OIDCEnabled = true
++	appCfg.Config.OIDCDisableBuiltInLogin = true
++	appCfg.Config.OIDCIssuer = "https://id.example.com/realms/main"
++
++	origVersion := buildinfo.Version
++	origCommit := buildinfo.Commit
++	origDate := buildinfo.Date
++	t.Cleanup(func() {
++		buildinfo.Version = origVersion
++		buildinfo.Commit = origCommit
++		buildinfo.Date = origDate
++	})
++
++	buildinfo.Version = "v1.2.3"
++	buildinfo.Commit = "1234567890abcdef"
++	buildinfo.Date = "2026-03-02T10:00:00Z"
++
++	startedAt := time.Now().Add(-42 * time.Second).UTC()
++	handler := NewApplicationHandler(appCfg, startedAt)
++
++	req := httptest.NewRequest(http.MethodGet, "/api/application/info", nil)
++	rec := httptest.NewRecorder()
++	handler.GetInfo(rec, req)
++
++	require.Equal(t, http.StatusOK, rec.Code)
++	require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
++
++	var resp ApplicationInfoResponse
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
++	require.Equal(t, "v1.2.3", resp.Version)
++	require.Equal(t, "1234567890abcdef", resp.Commit)
++	require.Equal(t, "12345678", resp.CommitShort)
++	require.Equal(t, "2026-03-02T10:00:00Z", resp.BuildDate)
++	require.Equal(t, "/qui", resp.BaseURL)
++	require.Equal(t, "127.0.0.1", resp.Host)
++	require.Equal(t, 7476, resp.Port)
++	require.Equal(t, "oidc", resp.AuthMode)
++	require.True(t, resp.OIDCEnabled)
++	require.False(t, resp.BuiltInLogin)
++	require.Equal(t, "id.example.com", resp.OIDCIssuerHost)
++	require.Equal(t, "sqlite", resp.Database.Engine)
++	require.Equal(t, appCfg.GetDatabasePath(), resp.Database.Target)
++	require.Positive(t, resp.UptimeSeconds)
++	require.Equal(t, startedAt.Format(time.RFC3339), resp.StartedAt)
++}
++
++
++// Entropy errors are injected only while the production getConfig handler runs.
++// Each scenario runs in its own test process: recent Go versions terminate on
++// crypto/rand.Read failure, and unrelated parallel tests must retain their RNG.
++type prVerifyFailingEntropy struct {
++    calls int
++    failAt int
++}
++
++func (r *prVerifyFailingEntropy) Read(p []byte) (int, error) {
++    r.calls++
++    if r.failAt > 0 && r.calls >= r.failAt {
++        fmt.Fprintln(os.Stderr, "PRVERIFY_ENTROPY_TARGET_REACHED")
++        return 0, fmt.Errorf("PRVerify injected entropy failure")
++    }
++    for i := range p { p[i] = byte(i + r.calls) }
++    return len(p), nil
++}
++
++type prVerifyEntropyResult struct {
++    Status int `json:"status"`
++    Body string `json:"body"`
++    Calls int `json:"calls"`
++    StateEmpty bool `json:"stateEmpty"`
++    VerifierEmpty bool `json:"verifierEmpty"`
++    CallbackStatus int `json:"callbackStatus"`
++    TokenCalls int32 `json:"tokenCalls"`
++}
++
++func verifyPRVerifyOIDCEntropyFailures(t *testing.T) {
++    t.Helper()
++    // The control run counts how many reads from crypto/rand.Reader a successful
++    // config request makes; then every one of those reads is failed in turn, so
++    // the check does not depend on how many reads the implementation uses for
++    // the state and for the PKCE verifier or in which order it makes them.
++    scenarios := []string{"control"}
++    for i := 0; i < len(scenarios); i++ {
++        scenario := scenarios[i]
++        ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
++        cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPRVerifyOIDCEntropyChild$", "-test.v")
++        cmd.Env = append(os.Environ(), "PRVERIFY_OIDC_ENTROPY_SCENARIO="+scenario)
++        var stderr bytes.Buffer
++        cmd.Stderr = &stderr
++        stdout, err := cmd.Output()
++        cancel()
++        // Preserve actual child output, but do not invent passing test records.
++        t.Logf("entropy scenario=%s child stderr=%s stdout=%s", scenario, stderr.String(), stdout)
++        if scenario != "control" {
++            require.Contains(t, stderr.String(), "PRVERIFY_ENTROPY_TARGET_REACHED", "failure must reach the intended production entropy read")
++        }
++        require.NoError(t, err, "production must return an HTTP result after %s entropy input", scenario)
++        marker := []byte("PRVERIFY_ENTROPY_RESULT=")
++        start := bytes.Index(stdout, marker)
++        require.GreaterOrEqual(t, start, 0, "child must return a fresh structured result")
++        line := bytes.SplitN(stdout[start+len(marker):], []byte("\n"), 2)[0]
++        var result prVerifyEntropyResult
++        require.NoError(t, json.Unmarshal(line, &result))
++        if scenario == "control" {
++            require.Equal(t, http.StatusOK, result.Status, "normal harness control must work before errors are interpreted")
++            require.False(t, result.StateEmpty)
++            require.False(t, result.VerifierEmpty)
++            require.GreaterOrEqual(t, result.Calls, 1, "config request must read from crypto/rand.Reader")
++            require.LessOrEqual(t, result.Calls, 32)
++            for k := 1; k <= result.Calls; k++ {
++                scenarios = append(scenarios, fmt.Sprintf("fail:%d", k))
++            }
++            continue
++        }
++        require.Equal(t, http.StatusInternalServerError, result.Status)
++        require.NotEmpty(t, strings.TrimSpace(result.Body), "error response must explain the failure without locking wording")
++        require.True(t, result.StateEmpty, "failed generation must invalidate earlier state")
++        require.True(t, result.VerifierEmpty, "failed generation must invalidate earlier PKCE verifier")
++        require.Equal(t, http.StatusBadRequest, result.CallbackStatus)
++        require.Zero(t, result.TokenCalls, "earlier state must fail before token exchange")
++    }
++}
++
++func TestPRVerifyOIDCEntropyChild(t *testing.T) {
++    scenario := os.Getenv("PRVERIFY_OIDC_ENTROPY_SCENARIO")
++    if scenario == "" { return }
++    provider := newPRVerifyFullOIDCProvider(t)
++    handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++    app, client := newPRVerifyOIDCApp(t, handler)
++    initial := doPRVerifyGET(t, client, app.URL+"/api/auth/oidc/config")
++    require.Equal(t, http.StatusOK, initial.StatusCode)
++    _, err := io.Copy(io.Discard, initial.Body)
++    require.NoError(t, err)
++    require.NoError(t, initial.Body.Close())
++    prior := loadPRVerifyClientSession(t, handler, client, app.URL)
++    oldState := handler.sessionManager.GetString(prior.Context(), "oidc_state")
++    require.NotEmpty(t, oldState)
++    require.NotEmpty(t, handler.sessionManager.GetString(prior.Context(), "oidc_pkce_verifier"))
++
++    entropy := &prVerifyFailingEntropy{}
++    switch {
++    case scenario == "control":
++    case strings.HasPrefix(scenario, "fail:"):
++        failAt, convErr := strconv.Atoi(strings.TrimPrefix(scenario, "fail:"))
++        require.NoError(t, convErr)
++        entropy.failAt = failAt
++    default: t.Fatalf("unknown entropy scenario %q", scenario)
++    }
++    request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/oidc/config", nil)
++    parsedURL, err := url.Parse(app.URL)
++    require.NoError(t, err)
++    var originalSessionToken string
++    for _, cookie := range client.Jar.Cookies(parsedURL) {
++        request.AddCookie(cookie)
++        if cookie.Name == handler.sessionManager.Cookie.Name { originalSessionToken = cookie.Value }
++    }
++    require.NotEmpty(t, originalSessionToken)
++    recorder := httptest.NewRecorder()
++    handler.sessionManager.LoadAndSave(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++        original := rand.Reader
++        rand.Reader = entropy
++        defer func() { rand.Reader = original }()
++        handler.getConfig(w, r)
++    })).ServeHTTP(recorder, request)
++    client.Jar.SetCookies(parsedURL, recorder.Result().Cookies())
++    storedContext, err := handler.sessionManager.Load(request.Context(), originalSessionToken)
++    require.NoError(t, err)
++    result := prVerifyEntropyResult{
++        Status: recorder.Code, Body: recorder.Body.String(), Calls: entropy.calls,
++        StateEmpty: handler.sessionManager.GetString(storedContext, "oidc_state") == "",
++        VerifierEmpty: handler.sessionManager.GetString(storedContext, "oidc_pkce_verifier") == "",
++    }
++    if scenario != "control" {
++        callback := doPRVerifyGET(t, client, app.URL+"/api/auth/oidc/callback?code=test-code&state="+url.QueryEscape(oldState))
++        result.CallbackStatus = callback.StatusCode
++        require.NoError(t, callback.Body.Close())
++        result.TokenCalls = provider.tokenCalls.Load()
++    }
++    encoded, err := json.Marshal(result)
++    require.NoError(t, err)
++    fmt.Printf("PRVERIFY_ENTROPY_RESULT=%s\n", encoded)
++}
++
++// startPRVerifyOIDCLogin requests the OIDC configuration and returns the
++// parsed authorization URL of the login attempt it started.
++func startPRVerifyOIDCLogin(t *testing.T, client *http.Client, appURL string) (map[string]any, *url.URL) {
++	t.Helper()
++
++	resp := doPRVerifyGET(t, client, appURL+"/api/auth/oidc/config")
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++	var body map[string]any
++	require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
++	require.NoError(t, resp.Body.Close())
++
++	authorizationURL, ok := body["authorizationUrl"].(string)
++	require.True(t, ok)
++	parsed, err := url.Parse(authorizationURL)
++	require.NoError(t, err)
++	require.NotEmpty(t, parsed.Query().Get("state"))
++	return body, parsed
++}
++
++func doPRVerifyCallback(t *testing.T, client *http.Client, appURL string, query url.Values) (int, string) {
++	t.Helper()
++
++	resp := doPRVerifyGET(t, client, appURL+"/api/auth/oidc/callback?"+query.Encode())
++	raw, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	require.NoError(t, resp.Body.Close())
++	return resp.StatusCode, string(raw)
++}
++
++func prVerifyIsAuthenticated(t *testing.T, handler *OIDCHandler, client *http.Client, appURL string) bool {
++	t.Helper()
++
++	sessionReq := loadPRVerifyClientSession(t, handler, client, appURL)
++	return handler.sessionManager.GetBool(sessionReq.Context(), "authenticated")
++}
++
++func test_C4_authorization_url_carries_fresh_nonce_and_login_succeeds_PRVerify(t *testing.T) {
++	provider := newPRVerifyFullOIDCProvider(t)
++	handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++	app, client := newPRVerifyOIDCApp(t, handler)
++
++	firstBody, firstURL := startPRVerifyOIDCLogin(t, client, app.URL)
++	secondBody, secondURL := startPRVerifyOIDCLogin(t, client, app.URL)
++
++	firstNonce := firstURL.Query().Get("nonce")
++	secondNonce := secondURL.Query().Get("nonce")
++	require.NotEmpty(t, firstNonce, "authorization URL must carry a nonce")
++	require.NotEmpty(t, secondNonce, "authorization URL must carry a nonce")
++	assert.NotEqual(t, firstNonce, secondNonce, "every configuration request must use a fresh nonce")
++	assert.NotContains(t, firstBody, "nonce")
++	assert.NotContains(t, secondBody, "nonce")
++
++	// The provider copies the nonce of the latest authorization request into the ID token.
++	provider.setIDTokenNonce(secondNonce)
++	status, body := doPRVerifyCallback(t, client, app.URL, url.Values{
++		"code":  []string{"test-code"},
++		"state": []string{secondURL.Query().Get("state")},
++	})
++	require.Equalf(t, http.StatusFound, status, "body: %s", body)
++	tokenCalls, _, _ := provider.tokenRequest()
++	assert.EqualValues(t, 1, tokenCalls)
++	assert.True(t, prVerifyIsAuthenticated(t, handler, client, app.URL))
++}
++
++func test_C5_callback_rejects_id_token_with_wrong_or_missing_nonce_PRVerify(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		idTokenNonce string
++	}{
++		{name: "nonce from another login", idTokenNonce: "nonce-from-another-login"},
++		{name: "no nonce claim", idTokenNonce: ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			provider := newPRVerifyFullOIDCProvider(t)
++			handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++			app, client := newPRVerifyOIDCApp(t, handler)
++
++			_, authURL := startPRVerifyOIDCLogin(t, client, app.URL)
++			require.NotEqual(t, tc.idTokenNonce, authURL.Query().Get("nonce"))
++			provider.setIDTokenNonce(tc.idTokenNonce)
++
++			callback := url.Values{
++				"code":  []string{"test-code"},
++				"state": []string{authURL.Query().Get("state")},
++			}
++			status, body := doPRVerifyCallback(t, client, app.URL, callback)
++			assert.Equalf(t, http.StatusUnauthorized, status, "body: %s", body)
++			assert.False(t, prVerifyIsAuthenticated(t, handler, client, app.URL))
++
++			// The rejected login attempt cannot be replayed.
++			tokenCallsBefore, _, _ := provider.tokenRequest()
++			replayStatus, replayBody := doPRVerifyCallback(t, client, app.URL, callback)
++			assert.Equalf(t, http.StatusBadRequest, replayStatus, "body: %s", replayBody)
++			tokenCallsAfter, _, _ := provider.tokenRequest()
++			assert.Equal(t, tokenCallsBefore, tokenCallsAfter, "replayed callback must not reach the token endpoint")
++			assert.False(t, prVerifyIsAuthenticated(t, handler, client, app.URL))
++		})
++	}
++}
++
++func test_C6_failed_state_check_consumes_pending_login_PRVerify(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		query func(state string) url.Values
++	}{
++		{name: "wrong state", query: func(string) url.Values {
++			return url.Values{"code": []string{"test-code"}, "state": []string{"wrong-state"}}
++		}},
++		{name: "missing state", query: func(string) url.Values {
++			return url.Values{"code": []string{"test-code"}}
++		}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			provider := newPRVerifyFullOIDCProvider(t)
++			handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++			app, client := newPRVerifyOIDCApp(t, handler)
++
++			_, authURL := startPRVerifyOIDCLogin(t, client, app.URL)
++			state := authURL.Query().Get("state")
++			provider.setIDTokenNonce(authURL.Query().Get("nonce"))
++
++			status, body := doPRVerifyCallback(t, client, app.URL, tc.query(state))
++			require.Equalf(t, http.StatusBadRequest, status, "body: %s", body)
++
++			// The genuine callback arriving afterwards must not complete the login.
++			status, body = doPRVerifyCallback(t, client, app.URL, url.Values{
++				"code":  []string{"test-code"},
++				"state": []string{state},
++			})
++			assert.Equalf(t, http.StatusBadRequest, status, "body: %s", body)
++			tokenCalls, _, _ := provider.tokenRequest()
++			assert.Zero(t, tokenCalls)
++			assert.False(t, prVerifyIsAuthenticated(t, handler, client, app.URL))
++		})
++	}
++}
++
++func test_C7_provider_error_response_is_reported_and_consumes_login_PRVerify(t *testing.T) {
++	provider := newPRVerifyFullOIDCProvider(t)
++	handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++	app, client := newPRVerifyOIDCApp(t, handler)
++
++	_, authURL := startPRVerifyOIDCLogin(t, client, app.URL)
++	state := authURL.Query().Get("state")
++	provider.setIDTokenNonce(authURL.Query().Get("nonce"))
++
++	status, body := doPRVerifyCallback(t, client, app.URL, url.Values{
++		"error":             []string{"access_denied"},
++		"error_description": []string{"User declined the consent screen"},
++		"state":             []string{state},
++	})
++	require.Equalf(t, http.StatusBadRequest, status, "body: %s", body)
++	var errBody map[string]any
++	require.NoErrorf(t, json.Unmarshal([]byte(body), &errBody), "body: %s", body)
++	message, ok := errBody["error"].(string)
++	require.Truef(t, ok, "body: %s", body)
++	assert.Contains(t, message, "access_denied")
++	assert.Contains(t, message, "User declined the consent screen")
++
++	status, body = doPRVerifyCallback(t, client, app.URL, url.Values{
++		"code":  []string{"test-code"},
++		"state": []string{state},
++	})
++	assert.Equalf(t, http.StatusBadRequest, status, "body: %s", body)
++	tokenCalls, _, _ := provider.tokenRequest()
++	assert.Zero(t, tokenCalls)
++	assert.False(t, prVerifyIsAuthenticated(t, handler, client, app.URL))
++}
++
++func test_C8_config_response_is_not_cacheable_PRVerify(t *testing.T) {
++	provider := newPRVerifyFullOIDCProvider(t)
++	handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++	app, client := newPRVerifyOIDCApp(t, handler)
++
++	resp := doPRVerifyGET(t, client, app.URL+"/api/auth/oidc/config")
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++	require.NoError(t, resp.Body.Close())
++
++	var directives []string
++	for _, value := range resp.Header.Values("Cache-Control") {
++		for _, directive := range strings.Split(value, ",") {
++			directives = append(directives, strings.ToLower(strings.TrimSpace(directive)))
++		}
++	}
++	assert.Contains(t, directives, "no-store", "Cache-Control: %v", resp.Header.Values("Cache-Control"))
++}
++
++func TestPRVerifyOIDCLoginHardening(t *testing.T) {
++	t.Run("test_C4_authorization_url_carries_fresh_nonce_and_login_succeeds_PRVerify", test_C4_authorization_url_carries_fresh_nonce_and_login_succeeds_PRVerify)
++	t.Run("test_C5_callback_rejects_id_token_with_wrong_or_missing_nonce_PRVerify", test_C5_callback_rejects_id_token_with_wrong_or_missing_nonce_PRVerify)
++	t.Run("test_C6_failed_state_check_consumes_pending_login_PRVerify", test_C6_failed_state_check_consumes_pending_login_PRVerify)
++	t.Run("test_C7_provider_error_response_is_reported_and_consumes_login_PRVerify", test_C7_provider_error_response_is_reported_and_consumes_login_PRVerify)
++	t.Run("test_C8_config_response_is_not_cacheable_PRVerify", test_C8_config_response_is_not_cacheable_PRVerify)
++}
++
++// P2P from internal/api/handlers/auth_setup_test.go:57
++func TestNewAuthHandlerFailsWhenOIDCInitFails_PRVerify(t *testing.T) {
++	authService := &auth.Service{}
++	sessionManager := scs.New()
++
++	config := &domain.Config{
++		OIDCEnabled: true,
++		// Missing mandatory OIDC settings so initialization fails before network calls.
++	}
++
++	_, err := NewAuthHandler(authService, sessionManager, config, nil, nil, nil)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "OIDC issuer is required")
++}
++
++// P2P from internal/api/handlers/oidc_retry_test.go:82
++func TestDiscoverOIDCProviderTrimsTrailingSlash_PRVerify(t *testing.T) {
++
++	originalProvider := oidcNewProvider
++	originalSleep := oidcSleep
++	defer func() {
++		oidcNewProvider = originalProvider
++		oidcSleep = originalSleep
++	}()
++
++	issuer := "https://issuer.example.com/"
++	trimmed := strings.TrimRight(issuer, "/")
++
++	var issuersTried []string
++
++	oidcNewProvider = func(_ context.Context, candidate string) (*oidc.Provider, error) {
++		issuersTried = append(issuersTried, candidate)
++		if candidate == trimmed {
++			return &oidc.Provider{}, nil
++		}
++		return nil, fmt.Errorf("issuer %s failed", candidate)
++	}
++
++	oidcSleep = func(time.Duration) {}
++
++	provider, usedIssuer, err := discoverOIDCProvider(context.Background(), issuer)
++	require.NoErrorf(t, err, "issuers tried: %v", issuersTried)
++	require.NotNil(t, provider)
++	assert.Equal(t, trimmed, usedIssuer)
++	assert.GreaterOrEqual(t, len(issuersTried), 2)
++	assert.Equal(t, issuer, issuersTried[0])
++	assert.Equal(t, trimmed, issuersTried[1])
++}
++
++type prVerifyBodyCaptureWriter struct {
++	http.ResponseWriter
++	status int
++	body   bytes.Buffer
++}
++
++func (w *prVerifyBodyCaptureWriter) WriteHeader(code int) {
++	w.status = code
++	w.ResponseWriter.WriteHeader(code)
++}
++
++func (w *prVerifyBodyCaptureWriter) Write(p []byte) (int, error) {
++	if w.status == 0 {
++		w.status = http.StatusOK
++	}
++	w.body.Write(p)
++	return w.ResponseWriter.Write(p)
++}
++
++type prVerifyRecordedConfigCall struct {
++	status int
++	body   map[string]any
++	state  string
++	nonce  string
++}
++
++func oidcPRVerifyRepoRoot(t *testing.T) string {
++	t.Helper()
++	_, sourceFile, _, ok := runtime.Caller(0)
++	require.True(t, ok)
++	return filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "../../.."))
++}
++
++func ensurePRVerifyWebNodeModules(t *testing.T, webDir string) {
++	t.Helper()
++	nodeModules := filepath.Join(webDir, "node_modules")
++	if _, err := os.Lstat(nodeModules); os.IsNotExist(err) {
++		require.NoError(t, os.Symlink("/opt/a123-align-003-deps/web/node_modules", nodeModules))
++		t.Cleanup(func() {
++			_ = os.Remove(nodeModules)
++		})
++	}
++}
++
++func runPRVerifyOIDCFrontendScript(t *testing.T, mode string, extraEnv ...string) string {
++	t.Helper()
++	repoRoot := oidcPRVerifyRepoRoot(t)
++	webDir := filepath.Join(repoRoot, "web")
++	ensurePRVerifyWebNodeModules(t, webDir)
++
++	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
++	defer cancel()
++
++	cmd := exec.CommandContext(ctx, "node", filepath.Join(webDir, "scripts", "oidc-login-prverify.mjs"))
++	cmd.Dir = webDir
++
++	env := make([]string, 0, len(os.Environ())+6+len(extraEnv))
++	for _, kv := range os.Environ() {
++		if strings.HasPrefix(kv, "LD_LIBRARY_PATH=") {
++			continue
++		}
++		env = append(env, kv)
++	}
++	env = append(env,
++		"LD_LIBRARY_PATH=/opt/pdc-dependencies/003/browser/libs/usr/lib/x86_64-linux-gnu",
++		"PRVERIFY_PLAYWRIGHT=/opt/pdc-dependencies/003/browser/playwright/package",
++		"PRVERIFY_CHROMIUM=/opt/pdc-dependencies/003/browser/chrome-headless-shell-linux64/chrome-headless-shell",
++		"PRVERIFY_MODE="+mode,
++		"PRVERIFY_VITE_CACHE_DIR="+t.TempDir(),
++	)
++	env = append(env, extraEnv...)
++	cmd.Env = env
++
++	output, err := cmd.CombinedOutput()
++	require.NoErrorf(t, err, "frontend OIDC script (%s) failed:\n%s", mode, string(output))
++	return string(output)
++}
++
++func test_C9_login_page_fetches_fresh_oidc_config_and_completes_e2e_PRVerify(t *testing.T) {
++	provider := newPRVerifyFullOIDCProvider(t)
++	handler := newPRVerifyOIDCHandler(t, provider.server.URL)
++
++	var (
++		mu          sync.Mutex
++		configCalls []prVerifyRecordedConfigCall
++		holdNext    bool
++		heldCh      chan struct{}
++		releaseCh   chan struct{}
++		releaseOnce sync.Once
++	)
++
++	releaseHeld := func() {
++		mu.Lock()
++		ch := releaseCh
++		mu.Unlock()
++		if ch != nil {
++			releaseOnce.Do(func() { close(ch) })
++		}
++	}
++	t.Cleanup(releaseHeld)
++
++	router := chi.NewRouter()
++	router.Use(handler.sessionManager.LoadAndSave)
++
++	router.Post("/__prverify/set-redirect", func(w http.ResponseWriter, r *http.Request) {
++		var payload struct {
++			RedirectURL string `json:"redirectUrl"`
++		}
++		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.RedirectURL == "" {
++			http.Error(w, "invalid redirectUrl", http.StatusBadRequest)
++			return
++		}
++		mu.Lock()
++		handler.config.OIDCRedirectURL = payload.RedirectURL
++		handler.oauthConfig.RedirectURL = payload.RedirectURL
++		mu.Unlock()
++		RespondJSON(w, http.StatusOK, map[string]bool{"ok": true})
++	})
++
++	router.Post("/__prverify/hold-next-config", func(w http.ResponseWriter, _ *http.Request) {
++		mu.Lock()
++		holdNext = true
++		heldCh = make(chan struct{})
++		releaseCh = make(chan struct{})
++		releaseOnce = sync.Once{}
++		mu.Unlock()
++		RespondJSON(w, http.StatusOK, map[string]bool{"ok": true})
++	})
++
++	router.Get("/__prverify/wait-held-config", func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		ch := heldCh
++		mu.Unlock()
++		if ch == nil {
++			http.Error(w, "no hold armed", http.StatusBadRequest)
++			return
++		}
++		select {
++		case <-ch:
++			RespondJSON(w, http.StatusOK, map[string]bool{"held": true})
++		case <-time.After(4 * time.Second):
++			http.Error(w, "timed out waiting for fresh /api/auth/oidc/config request", http.StatusRequestTimeout)
++		case <-r.Context().Done():
++			return
++		}
++	})
++
++	router.Post("/__prverify/release-config", func(w http.ResponseWriter, _ *http.Request) {
++		releaseHeld()
++		RespondJSON(w, http.StatusOK, map[string]bool{"released": true})
++	})
++
++	router.Get("/api/auth/check-setup", func(w http.ResponseWriter, _ *http.Request) {
++		RespondJSON(w, http.StatusOK, map[string]bool{"setupRequired": false})
++	})
++
++	authStatus := func(w http.ResponseWriter, r *http.Request) {
++		if !handler.sessionManager.GetBool(r.Context(), "authenticated") {
++			RespondError(w, http.StatusUnauthorized, "unauthorized")
++			return
++		}
++		RespondJSON(w, http.StatusOK, map[string]any{
++			"id":          1,
++			"username":    handler.sessionManager.GetString(r.Context(), "username"),
++			"auth_method": handler.sessionManager.GetString(r.Context(), "auth_method"),
++		})
++	}
++	router.Get("/api/auth/me", authStatus)
++	router.Get("/api/auth/validate", authStatus)
++
++	router.Route("/api/auth/oidc", func(r chi.Router) {
++		r.Use(func(next http.Handler) http.Handler {
++			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++				if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/config") {
++					mu.Lock()
++					shouldHold := holdNext
++					var hCh, relCh chan struct{}
++					if shouldHold {
++						holdNext = false
++						hCh = heldCh
++						relCh = releaseCh
++					}
++					mu.Unlock()
++					if shouldHold {
++						close(hCh)
++						select {
++						case <-relCh:
++						case <-time.After(15 * time.Second):
++						case <-req.Context().Done():
++							return
++						}
++					}
++					capture := &prVerifyBodyCaptureWriter{ResponseWriter: w}
++					next.ServeHTTP(capture, req)
++					rec := prVerifyRecordedConfigCall{status: capture.status}
++					if json.Unmarshal(capture.body.Bytes(), &rec.body) == nil {
++						if authURL, ok := rec.body["authorizationUrl"].(string); ok {
++							if parsed, err := url.Parse(authURL); err == nil {
++								rec.state = parsed.Query().Get("state")
++								rec.nonce = parsed.Query().Get("nonce")
++							}
++						}
++					}
++					mu.Lock()
++					configCalls = append(configCalls, rec)
++					mu.Unlock()
++					return
++				}
++				next.ServeHTTP(w, req)
++			})
++		})
++		handler.Routes(r)
++	})
++
++	router.Get("/api/instances", func(w http.ResponseWriter, _ *http.Request) {
++		RespondJSON(w, http.StatusOK, []any{})
++	})
++	router.Get("/api/application/info", func(w http.ResponseWriter, _ *http.Request) {
++		RespondJSON(w, http.StatusOK, map[string]any{
++			"version":      "test",
++			"oidcEnabled":  true,
++			"builtInLogin": true,
++		})
++	})
++	router.HandleFunc("/api/*", func(w http.ResponseWriter, _ *http.Request) {
++		RespondJSON(w, http.StatusOK, map[string]any{})
++	})
++
++	app := httptest.NewServer(router)
++	t.Cleanup(app.Close)
++
++	runPRVerifyOIDCFrontendScript(t, "e2e", "PRVERIFY_BACKEND_URL="+app.URL)
++
++	mu.Lock()
++	recorded := append([]prVerifyRecordedConfigCall(nil), configCalls...)
++	mu.Unlock()
++
++	require.GreaterOrEqual(t, len(recorded), 2, "clicking OpenID Connect must request a fresh /api/auth/oidc/config")
++	first := recorded[0]
++	latest := recorded[len(recorded)-1]
++	require.Equal(t, http.StatusOK, first.status)
++	require.Equal(t, http.StatusOK, latest.status)
++	for _, call := range recorded {
++		assert.NotContains(t, call.body, "state")
++		assert.NotContains(t, call.body, "nonce")
++		assert.NotContains(t, call.body, "pkceVerifier")
++	}
++	require.NotEmpty(t, first.state)
++	require.NotEmpty(t, latest.state)
++	require.NotEqual(t, first.state, latest.state, "fresh OIDC click must generate a new state")
++	require.NotEmpty(t, first.nonce)
++	require.NotEmpty(t, latest.nonce)
++	require.NotEqual(t, first.nonce, latest.nonce, "fresh OIDC click must generate a new nonce")
++
++	authCalls, authState, authNonce, authChallenge, authMethod := provider.authorizeRequest()
++	require.Equal(t, 1, authCalls, "provider /authorize should be visited once")
++	require.Equal(t, latest.state, authState, "browser must navigate with the fresh state from the click request")
++	require.Equal(t, latest.nonce, authNonce, "browser must navigate with the fresh nonce from the click request")
++	require.Equal(t, "S256", authMethod)
++	require.NotEmpty(t, authChallenge)
++
++	tokenCalls, code, codeVerifier := provider.tokenRequest()
++	require.EqualValues(t, 1, tokenCalls)
++	require.Equal(t, "test-code", code)
++	require.NotEmpty(t, codeVerifier)
++	verifierDigest := sha256.Sum256([]byte(codeVerifier))
++	require.Equal(t, authChallenge, base64.RawURLEncoding.EncodeToString(verifierDigest[:]))
++}
++
++func test_C10_login_page_displays_oidc_config_and_callback_errors_PRVerify(t *testing.T) {
++	runPRVerifyOIDCFrontendScript(t, "errors")
++}
++
++func TestPRVerifyOIDCFrontendFlow(t *testing.T) {
++	t.Run("test_C9_login_page_fetches_fresh_oidc_config_and_completes_e2e_PRVerify", test_C9_login_page_fetches_fresh_oidc_config_and_completes_e2e_PRVerify)
++	t.Run("test_C10_login_page_displays_oidc_config_and_callback_errors_PRVerify", test_C10_login_page_displays_oidc_config_and_callback_errors_PRVerify)
++}
+diff --git a/internal/api/handlers/oidc_test.go b/internal/api/handlers/oidc_test.go
+new file mode 100644
+index 0000000..c7f3a0e
+--- /dev/null
++++ b/internal/api/handlers/oidc_test.go
+@@ -0,0 +1,115 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package handlers
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"testing"
++
++	"github.com/alexedwards/scs/v2"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/autobrr/qui/internal/domain"
++)
++
++type prverifyLegacyDiscoveryDocument struct {
++	Issuer                        string   `json:"issuer"`
++	AuthorizationEndpoint         string   `json:"authorization_endpoint"`
++	TokenEndpoint                 string   `json:"token_endpoint"`
++	UserInfoEndpoint              string   `json:"userinfo_endpoint"`
++	JWKSURI                       string   `json:"jwks_uri"`
++	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported,omitempty"`
++}
++
++func prverifyLegacyNewOIDCDiscoveryServer(t *testing.T, codeChallenges []string) *httptest.Server {
++	var discovery *httptest.Server
++	discovery = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/.well-known/openid-configuration" {
++			http.NotFound(w, r)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		doc := prverifyLegacyDiscoveryDocument{
++			Issuer:                discovery.URL,
++			AuthorizationEndpoint: discovery.URL + "/authorize",
++			TokenEndpoint:         discovery.URL + "/token",
++			UserInfoEndpoint:      discovery.URL + "/userinfo",
++			JWKSURI:               discovery.URL + "/jwks",
++		}
++		if codeChallenges != nil {
++			doc.CodeChallengeMethodsSupported = codeChallenges
++		}
++		if err := json.NewEncoder(w).Encode(doc); err != nil {
++			t.Errorf("encode OIDC discovery response: %v", err)
++			http.Error(w, "failed to encode discovery response", http.StatusInternalServerError)
++		}
++	}))
++	t.Cleanup(discovery.Close)
++	return discovery
++}
++
++func prverifyLegacyNewTestOIDCHandler(t *testing.T, issuer string) *OIDCHandler {
++	t.Helper()
++
++	// #nosec G101 -- test-only OIDC client config values.
++	cfg := &domain.Config{
++		OIDCEnabled:     true,
++		OIDCIssuer:      issuer,
++		OIDCClientID:    "client-id",
++		OIDCRedirectURL: "http://localhost/callback",
++	}
++	// #nosec G101 -- test-only placeholder used to satisfy OIDC config validation.
++	cfg.OIDCClientSecret = "placeholder"
++
++	handler, err := NewOIDCHandler(cfg, scs.New())
++	require.NoError(t, err)
++
++	return handler
++}
++
++func TestOIDCConfigDoesNotExposePKCEVerifier(t *testing.T) {
++	discovery := prverifyLegacyNewOIDCDiscoveryServer(t, []string{"S256"})
++	handler := prverifyLegacyNewTestOIDCHandler(t, discovery.URL)
++
++	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/oidc/config", nil)
++	rec := httptest.NewRecorder()
++	handler.sessionManager.LoadAndSave(http.HandlerFunc(handler.getConfig)).ServeHTTP(rec, req)
++
++	require.Equal(t, http.StatusOK, rec.Code)
++
++	var body OIDCConfigResponse
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
++	assert.NotContains(t, rec.Body.String(), `"state"`)
++
++	var sessionCookie *http.Cookie
++	for _, cookie := range rec.Result().Cookies() {
++		if cookie.Name == handler.sessionManager.Cookie.Name {
++			sessionCookie = cookie
++			break
++		}
++	}
++	require.NotNil(t, sessionCookie)
++
++	secondReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/oidc/config", nil)
++	secondReq.AddCookie(sessionCookie)
++	ctx, err := handler.sessionManager.Load(secondReq.Context(), sessionCookie.Value)
++	require.NoError(t, err)
++
++	storedVerifier := handler.sessionManager.GetString(ctx, "oidc_pkce_verifier")
++	assert.NotEmpty(t, storedVerifier)
++	storedState := handler.sessionManager.GetString(ctx, "oidc_state")
++	assert.NotEmpty(t, storedState)
++
++	authURL, err := url.Parse(body.AuthorizationURL)
++	require.NoError(t, err)
++	assert.Equal(t, storedState, authURL.Query().Get("state"))
++
++	assert.Contains(t, body.AuthorizationURL, "code_challenge=")
++	assert.NotContains(t, body.AuthorizationURL, storedVerifier)
++	assert.NotContains(t, rec.Body.String(), `"pkceVerifier"`)
++}
+diff --git a/web/scripts/oidc-login-prverify.mjs b/web/scripts/oidc-login-prverify.mjs
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/web/scripts/oidc-login-prverify.mjs
+@@ -0,0 +1,466 @@
++import assert from "node:assert/strict"
++import os from "node:os"
++import path from "node:path"
++import { createRequire } from "node:module"
++import { fileURLToPath } from "node:url"
++import react from "@vitejs/plugin-react"
++import tailwindcss from "@tailwindcss/vite"
++import { createServer } from "vite"
++
++const require = createRequire(import.meta.url)
++const playwrightPath = process.env.PRVERIFY_PLAYWRIGHT || "/opt/pdc-dependencies/003/browser/playwright/package"
++const chromiumPath = process.env.PRVERIFY_CHROMIUM || "/opt/pdc-dependencies/003/browser/chrome-headless-shell-linux64/chrome-headless-shell"
++const mode = process.env.PRVERIFY_MODE || "e2e"
++const backendUrl = process.env.PRVERIFY_BACKEND_URL || ""
++
++const { chromium } = require(playwrightPath)
++const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
++const cacheDir = process.env.PRVERIFY_VITE_CACHE_DIR || path.join(os.tmpdir(), `qui-oidc-prverify-${process.pid}`)
++
++function isLoopback(rawUrl) {
++  try {
++    const u = new URL(rawUrl)
++    return u.hostname === "127.0.0.1" || u.hostname === "localhost"
++  } catch {
++    return false
++  }
++}
++
++async function getInlineLoginText(page) {
++  return page.evaluate(() => {
++    const root = document.getElementById("root")
++    if (!root) return ""
++    const parts = []
++    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
++    let node
++    while ((node = walker.nextNode())) {
++      const el = node.parentElement
++      if (!el) continue
++      if (el.closest("[data-sonner-toaster], [data-sonner-toast], section[aria-label*='Notifications']")) {
++        continue
++      }
++      const style = window.getComputedStyle(el)
++      if (style.display === "none" || style.visibility === "hidden") continue
++      const txt = node.textContent?.trim()
++      if (txt) parts.push(txt)
++    }
++    return parts.join(" ")
++  })
++}
++
++async function waitForInlineText(page, predicate, message, timeoutMs = 8000) {
++  const deadline = Date.now() + timeoutMs
++  let lastText = ""
++  while (Date.now() < deadline) {
++    lastText = await getInlineLoginText(page)
++    if (predicate(lastText)) {
++      return lastText
++    }
++    await new Promise(r => setTimeout(r, 100))
++  }
++  assert.fail(`${message}. Observed inline login page text: ${JSON.stringify(lastText)}`)
++}
++
++async function isOidcButtonDisabled(page, btnHandle) {
++  try {
++    if (btnHandle) {
++      return await btnHandle.isDisabled()
++    }
++  } catch {
++    // Button DOM node may have been replaced while loading; check fallback below.
++  }
++  const candidates = page.locator('button:not([type="submit"]):not([role="checkbox"])')
++  const count = await candidates.count()
++  for (let i = 0; i < count; i++) {
++    if (await candidates.nth(i).isDisabled()) {
++      return true
++    }
++  }
++  return false
++}
++
++async function runE2E(browser, viteOrigin) {
++  assert.ok(backendUrl, "PRVERIFY_BACKEND_URL is required in e2e mode")
++
++  const setResp = await fetch(`${backendUrl}/__prverify/set-redirect`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ redirectUrl: `${viteOrigin}/api/auth/oidc/callback` }),
++  })
++  assert.equal(setResp.status, 200, "failed to configure backend OIDC redirect URL")
++
++  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
++  const page = await context.newPage()
++  const pageErrors = []
++  page.on("pageerror", err => pageErrors.push(String(err)))
++
++  await page.route("**/*", async route => {
++    const reqUrl = route.request().url()
++    if (reqUrl.startsWith("data:") || reqUrl.startsWith("blob:") || isLoopback(reqUrl)) {
++      await route.continue()
++      return
++    }
++    await route.abort()
++  })
++
++  try {
++    await page.goto(`${viteOrigin}/login`, { waitUntil: "domcontentloaded" })
++    const oidcBtn = page.getByRole("button", { name: /open\s*id\s*connect|oidc/i })
++    await oidcBtn.waitFor({ state: "visible", timeout: 15000 })
++    assert.equal(await oidcBtn.isDisabled(), false, "OpenID Connect button should start enabled")
++    const btnHandle = await oidcBtn.elementHandle()
++    assert.ok(btnHandle, "OpenID Connect button handle not found")
++
++    const holdResp = await fetch(`${backendUrl}/__prverify/hold-next-config`, { method: "POST" })
++    assert.equal(holdResp.status, 200)
++
++    await oidcBtn.click()
++
++    const waitResp = await fetch(`${backendUrl}/__prverify/wait-held-config`)
++    assert.equal(
++      waitResp.status,
++      200,
++      `clicking OpenID Connect must request a fresh GET /api/auth/oidc/config (status=${waitResp.status}, url=${page.url()})`
++    )
++
++    const disabledWhileInFlight = await isOidcButtonDisabled(page, btnHandle)
++    assert.equal(
++      disabledWhileInFlight,
++      true,
++      "OpenID Connect button must be disabled while the fresh OIDC config request is in flight"
++    )
++
++    const relResp = await fetch(`${backendUrl}/__prverify/release-config`, { method: "POST" })
++    assert.equal(relResp.status, 200)
++
++    await page.waitForURL(url => url.origin === viteOrigin && url.pathname === "/dashboard", {
++      timeout: 15000,
++    })
++
++    const authCheck = await page.evaluate(async () => {
++      const res = await fetch("/api/auth/me", { credentials: "include" })
++      const body = await res.json().catch(() => null)
++      return { status: res.status, body }
++    })
++    assert.equal(authCheck.status, 200, `expected authenticated session on /dashboard, got ${JSON.stringify(authCheck)}`)
++    assert.equal(authCheck.body?.username, "oidc-admin")
++    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`)
++    process.stdout.write("e2e OIDC login via real React Login + real Go OIDCHandler succeeded\n")
++  } finally {
++    await fetch(`${backendUrl}/__prverify/release-config`, { method: "POST" }).catch(() => {})
++    await context.close()
++  }
++}
++
++async function setupMockApiContext(browser, viteOrigin, onOidcConfig, extraApiHandler) {
++  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
++  const page = await context.newPage()
++  const pageErrors = []
++  page.on("pageerror", err => pageErrors.push(String(err)))
++
++  await page.route("**/*", async route => {
++    const req = route.request()
++    const reqUrl = req.url()
++    if (reqUrl.startsWith("data:") || reqUrl.startsWith("blob:")) {
++      await route.continue()
++      return
++    }
++    if (!isLoopback(reqUrl)) {
++      await route.abort()
++      return
++    }
++    const parsed = new URL(reqUrl)
++    if (parsed.pathname === "/idp/authorize") {
++      await route.fulfill({
++        status: 200,
++        contentType: "text/html",
++        body: "<!doctype html><html><body><main>Mock OIDC Provider</main></body></html>",
++      })
++      return
++    }
++    if (parsed.pathname === "/api/auth/check-setup") {
++      await route.fulfill({
++        status: 200,
++        contentType: "application/json",
++        body: JSON.stringify({ setupRequired: false }),
++      })
++      return
++    }
++    if (parsed.pathname === "/api/auth/me") {
++      await route.fulfill({
++        status: 401,
++        contentType: "application/json",
++        body: JSON.stringify({ error: "unauthorized" }),
++      })
++      return
++    }
++    if (parsed.pathname === "/api/auth/oidc/config") {
++      await onOidcConfig(route, parsed)
++      return
++    }
++    if (extraApiHandler && (await extraApiHandler(route, parsed))) {
++      return
++    }
++    await route.continue()
++  })
++
++  return { context, page, pageErrors }
++}
++
++async function runErrorsSuite(browser, viteOrigin) {
++  // Scenario 1: 500 error when starting OIDC sign-in stays on /login, shows inline error, keeps button enabled, retry succeeds.
++  {
++    let configCalls = 0
++    const { context, page, pageErrors } = await setupMockApiContext(browser, viteOrigin, async route => {
++      configCalls++
++      if (configCalls === 1) {
++        await route.fulfill({
++          status: 200,
++          headers: { "Cache-Control": "no-store" },
++          contentType: "application/json",
++          body: JSON.stringify({
++            enabled: true,
++            authorizationUrl: `${viteOrigin}/idp/authorize?state=stale-initial&nonce=stale-nonce`,
++            disableBuiltInLogin: false,
++            issuerUrl: "https://idp.example.com",
++          }),
++        })
++        return
++      }
++      if (configCalls === 2) {
++        await route.fulfill({
++          status: 500,
++          headers: { "Cache-Control": "no-store" },
++          contentType: "application/json",
++          body: JSON.stringify({ error: "failed to build OIDC config response" }),
++        })
++        return
++      }
++      await route.fulfill({
++        status: 200,
++        headers: { "Cache-Control": "no-store" },
++        contentType: "application/json",
++        body: JSON.stringify({
++          enabled: true,
++          authorizationUrl: `${viteOrigin}/idp/authorize?state=retry-fresh&nonce=retry-nonce`,
++          disableBuiltInLogin: false,
++          issuerUrl: "https://idp.example.com",
++        }),
++      })
++    })
++
++    try {
++      await page.goto(`${viteOrigin}/login`, { waitUntil: "domcontentloaded" })
++      const oidcBtn = page.getByRole("button", { name: /open\s*id\s*connect|oidc/i })
++      await oidcBtn.waitFor({ state: "visible", timeout: 15000 })
++
++      await oidcBtn.click()
++
++      await waitForInlineText(
++        page,
++        text => text.toLowerCase().includes("failed to build oidc config response"),
++        "500 error from GET /api/auth/oidc/config must be displayed inline on the login page"
++      )
++      assert.equal(new URL(page.url()).pathname, "/login", "failed config fetch must keep user on /login")
++      assert.equal(await oidcBtn.isVisible(), true, "OpenID Connect button must remain visible after config error")
++      assert.equal(await oidcBtn.isDisabled(), false, "OpenID Connect button must be re-enabled after config error")
++
++      await oidcBtn.click()
++      await page.waitForURL(url => url.pathname === "/idp/authorize", { timeout: 10000 })
++      const dest = new URL(page.url())
++      assert.equal(dest.searchParams.get("state"), "retry-fresh", "retry click must navigate to fresh authorization URL")
++      assert.equal(dest.searchParams.get("nonce"), "retry-nonce", "retry click must use fresh nonce")
++      assert.equal(configCalls, 3, "expected 3 config calls (initial load, failed click, successful retry)")
++      assert.deepEqual(pageErrors, [])
++    } finally {
++      await context.close()
++    }
++  }
++
++  // Scenario 2: URL error & error_description shown inline in OIDC-only mode (disableBuiltInLogin: true), cleared on retry.
++  {
++    let configCalls = 0
++    let validateCalls = 0
++    let releaseSecondConfig
++    let secondConfigArrived
++    const secondConfigStarted = new Promise(resolve => {
++      secondConfigArrived = resolve
++    })
++    const secondConfigGate = new Promise(resolve => {
++      releaseSecondConfig = resolve
++    })
++
++    const { context, page, pageErrors } = await setupMockApiContext(
++      browser,
++      viteOrigin,
++      async route => {
++        configCalls++
++        if (configCalls === 1) {
++          await route.fulfill({
++            status: 200,
++            headers: { "Cache-Control": "no-store" },
++            contentType: "application/json",
++            body: JSON.stringify({
++              enabled: true,
++              authorizationUrl: `${viteOrigin}/idp/authorize?state=oidc-only-1&nonce=n1`,
++              disableBuiltInLogin: true,
++              issuerUrl: "https://idp.example.com",
++            }),
++          })
++          return
++        }
++        secondConfigArrived()
++        await secondConfigGate
++        await route.fulfill({
++          status: 500,
++          headers: { "Cache-Control": "no-store" },
++          contentType: "application/json",
++          body: JSON.stringify({ error: "identity provider temporarily unavailable" }),
++        })
++      },
++      async (route, parsed) => {
++        if (parsed.pathname === "/api/auth/validate") {
++          validateCalls++
++          await route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ error: "unauthorized" }) })
++          return true
++        }
++        return false
++      }
++    )
++
++    try {
++      await page.goto(
++        `${viteOrigin}/login?error=access_denied&error_description=User+declined+the+consent+screen`,
++        { waitUntil: "domcontentloaded" }
++      )
++      const oidcBtn = page.getByRole("button", { name: /open\s*id\s*connect|oidc/i })
++      await oidcBtn.waitFor({ state: "visible", timeout: 15000 })
++      assert.equal(await page.locator("#username").count(), 0, "built-in login form should be hidden when disableBuiltInLogin is true")
++
++      await waitForInlineText(
++        page,
++        text => {
++          const lower = text.toLowerCase()
++          return lower.includes("access_denied") && lower.includes("user declined the consent screen")
++        },
++        "login page must show error and error_description query parameters inline even when built-in login is disabled"
++      )
++      assert.equal(validateCalls, 0, "error query parameters must not trigger session validation")
++
++      const btnHandle = await oidcBtn.elementHandle()
++      await oidcBtn.click()
++      await Promise.race([
++        secondConfigStarted,
++        new Promise((_, reject) => setTimeout(() => reject(new Error("retry click did not request fresh OIDC config")), 4000)),
++      ])
++
++      const disabledWhileRetrying = await isOidcButtonDisabled(page, btnHandle)
++      assert.equal(disabledWhileRetrying, true, "OpenID Connect button must be disabled while retry request is in flight")
++
++      await waitForInlineText(
++        page,
++        text => !text.toLowerCase().includes("access_denied") && !text.toLowerCase().includes("user declined the consent screen"),
++        "starting a new OIDC sign-in attempt must clear the previous OIDC error message"
++      )
++
++      releaseSecondConfig()
++
++      await waitForInlineText(
++        page,
++        text => text.toLowerCase().includes("identity provider temporarily unavailable"),
++        "new failure message must be displayed after failed retry"
++      )
++      const afterRetryText = await getInlineLoginText(page)
++      assert.equal(afterRetryText.toLowerCase().includes("access_denied"), false, "stale error must stay cleared")
++      assert.equal(await oidcBtn.isDisabled(), false, "OpenID Connect button must be re-enabled after failed retry")
++      assert.deepEqual(pageErrors, [])
++    } finally {
++      releaseSecondConfig()
++      await context.close()
++    }
++  }
++
++  // Scenario 3: URL error query parameter without error_description.
++  {
++    const { context, page, pageErrors } = await setupMockApiContext(browser, viteOrigin, async route => {
++      await route.fulfill({
++        status: 200,
++        headers: { "Cache-Control": "no-store" },
++        contentType: "application/json",
++        body: JSON.stringify({
++          enabled: true,
++          authorizationUrl: `${viteOrigin}/idp/authorize?state=err-only&nonce=n3`,
++          disableBuiltInLogin: false,
++          issuerUrl: "https://idp.example.com",
++        }),
++      })
++    })
++
++    try {
++      await page.goto(`${viteOrigin}/login?error=invalid_request`, { waitUntil: "domcontentloaded" })
++      await page.getByRole("button", { name: /open\s*id\s*connect|oidc/i }).waitFor({ state: "visible", timeout: 15000 })
++      await waitForInlineText(
++        page,
++        text => text.toLowerCase().includes("invalid_request"),
++        "login page must display OIDC error query parameter even when error_description is absent"
++      )
++      assert.deepEqual(pageErrors, [])
++    } finally {
++      await context.close()
++    }
++  }
++
++  process.stdout.write("OIDC login UI config/callback error handling suite passed\n")
++}
++
++const vite = await createServer({
++  root: webRoot,
++  configFile: false,
++  cacheDir,
++  appType: "spa",
++  logLevel: "error",
++  server: {
++    host: "127.0.0.1",
++    port: 0,
++    ...(backendUrl
++      ? {
++          proxy: {
++            "/api": {
++              target: backendUrl,
++              changeOrigin: false,
++            },
++          },
++        }
++      : {}),
++  },
++  resolve: {
++    alias: {
++      "@": path.join(webRoot, "src"),
++    },
++  },
++  plugins: [react(), tailwindcss()],
++})
++
++let browser
++try {
++  await vite.listen()
++  const port = vite.httpServer.address().port
++  const viteOrigin = `http://127.0.0.1:${port}`
++  browser = await chromium.launch({
++    executablePath: chromiumPath,
++    args: ["--no-sandbox", "--disable-dev-shm-usage"],
++  })
++
++  if (mode === "e2e") {
++    await runE2E(browser, viteOrigin)
++  } else if (mode === "errors") {
++    await runErrorsSuite(browser, viteOrigin)
++  } else {
++    assert.fail(`unknown PRVERIFY_MODE: ${mode}`)
++  }
++} finally {
++  if (browser) {
++    await browser.close()
++  }
++  await vite.close()
++}

@@ -1,0 +1,30 @@
+{
+  "fail_to_pass": [
+    "test_C1_rejects_empty_required_associations_but_saves_drafts_PRVerify",
+    "test_C3_rejects_empty_required_relations_in_all_nested_structures_PRVerify",
+    "test_C4_accepts_relation_payload_shapes_and_preserves_omitted_values_PRVerify",
+    "test_C5_rejects_nondraft_disconnect_but_allows_untouched_relation_PRVerify",
+    "test_C6_new_scaffold_templates_enable_strict_relations_by_default_PRVerify",
+    "packages/core/content-releases/server/src/utils/__tests__/is-entry-valid.test.ts | test_C7_release_validity_rejects_missing_required_associations_PRVerify",
+    "packages/core/content-releases/server/src/utils/__tests__/is-entry-valid.test.ts | test_C9_release_screen_treats_server_relation_validity_as_not_ready_PRVerify",
+    "test_C8_nondraft_tomany_last_disconnect_preserves_required_relation_PRVerify"
+  ],
+  "instance_id": "t-6d7eac692382428d2a40",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "preserves non-Draft & Publish params when status is undefined_PRVerify",
+    "test_C0_unconfigured_projects_keep_legacy_lenient_relations_PRVerify",
+    "packages/core/content-releases/server/src/utils/__tests__/is-entry-valid.test.ts | returns false when validation throws (flag on, missing required relation)",
+    "packages/core/content-releases/server/src/utils/__tests__/is-entry-valid.test.ts | returns true when validation passes and no workflow gate applies (flag off)",
+    "packages/core/content-releases/server/src/utils/__tests__/is-entry-valid.test.ts | test_P1_release_validity_keeps_unconfigured_projects_lenient_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/cli/create-strapi-app/src/__tests__/templates-database.test.ts",
+    "packages/core/content-releases/server/src/utils/__tests__/is-entry-valid.test.ts",
+    "packages/core/core/src/services/entity-validator/__tests__/strict-relations-validators.test.ts",
+    "tests/api/core/content-manager/media/required-media.test.api.js",
+    "tests/api/core/content-manager/media/required-relation.test.api.js",
+    "tests/api/core/content-manager/media/strict-relations-publish.test.api.js",
+    "tests/api/core/content-manager/media/strict-relations-prverify.test.api.js"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "test_C1_hides_pending_invitations_from_unverified_account_PRVerify",
+    "test_C2_rejects_email_only_signup_with_invitation_link_message_PRVerify",
+    "test_C2_signup_form_sends_invitation_header_PRVerify",
+    "test_H1_signup_form_trims_invitation_id_and_omits_blank_invitation_id",
+    "test_H2_signup_matches_mixed_case_invitation_email_and_trims_invitation_id",
+    "test_H3_pending_invitations_match_mixed_case_email_for_verified_user",
+    "test_H4_authenticated_invitation_details_require_verified_matching_recipient",
+    "test_H5_invitation_details_rejects_rejected_and_cancelled_statuses",
+    "test_H6_accept_and_reject_invitation_require_verified_email",
+    "test_H7_signup_rejects_conflicting_channels_malformed_id_and_rejected_or_canceled_status"
+  ],
+  "instance_id": "t-4bf20ae3dd0e1b25c09c",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "verified_invited_account_can_see_pending_invitation_PRVerify",
+    "valid_matching_invitation_allows_registration_PRVerify",
+    "first_account_bootstrap_remains_available_when_registration_disabled_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/api/invitation/unverified-pending-invitations.test.ts",
+    "tests/api/utils/registration-invitation-security.test.ts",
+    "apps/web/src/components/auth/sign-up-form.PRVerify.test.tsx"
+  ]
+}

@@ -1,0 +1,632 @@
+diff --git a/apps/web/modules/ee/workflows/components/WorkflowListPage.PRVerify.test.tsx b/apps/web/modules/ee/workflows/components/WorkflowListPage.PRVerify.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/modules/ee/workflows/components/WorkflowListPage.PRVerify.test.tsx
+@@ -0,0 +1,347 @@
++import { render, screen, waitFor } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { describe, expect, it, vi } from "vitest";
++
++import { TooltipProvider } from "@radix-ui/react-tooltip";
++
++import type { WorkflowListType } from "@calcom/features/ee/workflows/lib/types";
++
++import WorkflowListPage from "./WorkflowListPage";
++
++vi.mock("next/navigation", () => ({
++  useRouter: () => ({
++    push: vi.fn(),
++  }),
++}));
++
++vi.mock("@calcom/trpc/react", () => ({
++  trpc: {
++    useUtils: () => ({
++      viewer: {
++        appRoutingForms: {
++          forms: {
++            cancel: vi.fn(),
++          },
++        },
++        workflows: {
++          filteredList: {
++            cancel: vi.fn(),
++            invalidate: vi.fn(),
++          },
++        },
++      },
++    }),
++    viewer: {
++      workflows: {
++        workflowOrder: {
++          useMutation: () => ({
++            mutate: vi.fn(),
++          }),
++        },
++      },
++    },
++  },
++}));
++
++vi.mock("@calcom/lib/hooks/useLocale", () => ({
++  useLocale: () => ({
++    t: (key: string, values?: { count?: number }) => {
++      if (key === "active_on_event_types") {
++        return `Active on ${values?.count} event type`;
++      }
++      if (key === "active_on_teams") {
++        return `Active on ${values?.count} team`;
++      }
++      return key;
++    },
++  }),
++}));
++
++vi.mock("@formkit/auto-animate/react", () => ({
++  useAutoAnimate: () => [{ current: null }],
++}));
++
++vi.mock("./DeleteDialog", () => ({
++  DeleteDialog: () => null,
++}));
++
++function makeWorkflow(overrides: Record<string, unknown> = {}): WorkflowListType {
++  return {
++    id: 1,
++    name: "Booking reminder",
++    userId: 1,
++    teamId: null,
++    isActiveOnAll: false,
++    isOrg: false,
++    trigger: "BEFORE_EVENT",
++    time: 24,
++    timeUnit: "HOUR",
++    steps: [
++      {
++        id: 1,
++        stepNumber: 1,
++        action: "EMAIL_ATTENDEE",
++      },
++    ],
++    activeOn: [],
++    activeOnTeams: [],
++    readOnly: false,
++    ...overrides,
++  } as unknown as WorkflowListType;
++}
++
++describe("WorkflowListPage event type tooltip", () => {
++  it("test_C1_lists_titles_without_child_count_suffix_PRVerify", async () => {
++    const user = userEvent.setup();
++    const workflows = [
++      makeWorkflow({
++        activeOn: [
++          {
++            eventType: {
++              id: 10,
++              title: "Parent event",
++              parentId: null,
++              _count: {
++                children: 2,
++              },
++            },
++          },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    const activeOnBadge = screen.queryByText(/active on 1 event type/i);
++    expect(activeOnBadge).not.toBeNull();
++
++    if (activeOnBadge) {
++      await user.hover(activeOnBadge);
++    }
++
++    await waitFor(() => {
++      expect(screen.queryAllByText(/Parent event/).length).toBeGreaterThan(0);
++    });
++    expect(screen.queryAllByText("Parent event (+2)", { exact: true }).length).toBe(0);
++  });
++
++  it("test_H1_team_workflow_only_child_event_types_falls_back_to_no_active_event_types_PRVerify", () => {
++    const workflows = [
++      makeWorkflow({
++        id: 2,
++        name: "Team child only",
++        teamId: 50,
++        activeOn: [
++          { eventType: { id: 101, title: "Managed Child A", parentId: 10 } },
++          { eventType: { id: 102, title: "Managed Child B", parentId: 10 } },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    expect(screen.queryByText(/active on 0 event type/i)).toBeNull();
++    expect(screen.getByText("no_active_event_types")).toBeInTheDocument();
++  });
++
++  it("test_H2_personal_workflow_keeps_child_event_types_and_renders_without_count_field_PRVerify", async () => {
++    const user = userEvent.setup();
++    const workflows = [
++      makeWorkflow({
++        id: 3,
++        name: "Personal with managed child",
++        teamId: null,
++        activeOn: [
++          { eventType: { id: 201, title: "Personal Managed Slot", parentId: 99 } },
++          { eventType: { id: 202, title: "Standalone Consult", parentId: null } },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    const badge = screen.getByText(/active on 2 event type/i);
++    await user.hover(badge);
++
++    await waitFor(() => {
++      expect(screen.queryAllByText("Personal Managed Slot").length).toBeGreaterThan(0);
++      expect(screen.queryAllByText("Standalone Consult").length).toBeGreaterThan(0);
++    });
++  });
++
++  it("test_H3_org_workflow_prioritizes_activeOnTeams_over_activeOn_and_filters_blank_duplicates_PRVerify", async () => {
++    const user = userEvent.setup();
++    const workflows = [
++      makeWorkflow({
++        id: 4,
++        name: "Org workflow with teams",
++        teamId: 10,
++        isOrg: true,
++        activeOn: [{ eventType: { id: 301, title: "Legacy Event Type", parentId: null } }],
++        activeOnTeams: [
++          { team: { id: 1, name: "  Sales  " } },
++          { team: { id: 2, name: "   " } },
++          { team: { id: 3, name: null } },
++          { team: { id: 1, name: "Sales Duplicate" } },
++          { team: { id: 4, name: "Support" } },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    expect(screen.queryByText(/active on .* event type/i)).toBeNull();
++    const badge = screen.getByText(/active on 2 team/i);
++    await user.hover(badge);
++
++    await waitFor(() => {
++      expect(screen.queryAllByText("Sales").length).toBeGreaterThan(0);
++      expect(screen.queryAllByText("Support").length).toBeGreaterThan(0);
++    });
++    expect(screen.queryAllByText("Legacy Event Type").length).toBe(0);
++    expect(screen.queryAllByText("Sales Duplicate").length).toBe(0);
++  });
++
++  it("test_H4_org_workflow_without_valid_teams_shows_no_active_teams_even_when_activeOn_present_PRVerify", () => {
++    const workflows = [
++      makeWorkflow({
++        id: 5,
++        name: "Org workflow no valid teams",
++        teamId: 11,
++        isOrg: true,
++        activeOn: [{ eventType: { id: 401, title: "Should Not Render", parentId: null } }],
++        activeOnTeams: [
++          { team: { id: 10, name: "" } },
++          { team: { id: 11, name: "   " } },
++          { team: { id: 12, name: null } },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    expect(screen.queryByText(/active on/i)).toBeNull();
++    expect(screen.getByText("no_active_teams")).toBeInTheDocument();
++  });
++
++  it("test_H5_deduplicates_trims_and_caps_event_type_tooltip_at_five_with_overflow_summary_PRVerify", async () => {
++    const user = userEvent.setup();
++    const workflows = [
++      makeWorkflow({
++        id: 6,
++        name: "Many event types",
++        teamId: 77,
++        activeOn: [
++          { eventType: { id: 1, title: "  Intro Call  ", parentId: null } },
++          { eventType: { id: 1, title: "Intro Call Duplicate", parentId: null } },
++          { eventType: { id: 99, title: "Child Ignored", parentId: 1 } },
++          { eventType: { id: 98, title: "   ", parentId: null } },
++          { eventType: { id: 2, title: "Discovery", parentId: null } },
++          { eventType: { id: 3, title: "Technical Review", parentId: null } },
++          { eventType: { id: 4, title: "Security Check", parentId: null } },
++          { eventType: { id: 5, title: "Executive Sync", parentId: null } },
++          { eventType: { id: 6, title: "Onboarding", parentId: null } },
++          { eventType: { id: 7, title: "Quarterly Review", parentId: null } },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    const badge = screen.getByText(/active on 7 event type/i);
++    await user.hover(badge);
++
++    await waitFor(() => {
++      expect(screen.queryAllByText("Intro Call").length).toBeGreaterThan(0);
++      expect(screen.queryAllByText("Executive Sync").length).toBeGreaterThan(0);
++      expect(screen.queryAllByText("+2 more").length).toBeGreaterThan(0);
++    });
++    expect(screen.queryAllByText("Intro Call Duplicate").length).toBe(0);
++    expect(screen.queryAllByText("Child Ignored").length).toBe(0);
++    expect(screen.queryAllByText("Onboarding").length).toBe(0);
++    expect(screen.queryAllByText("Quarterly Review").length).toBe(0);
++  });
++
++  it("test_H6_caps_team_tooltip_at_five_with_overflow_summary_PRVerify", async () => {
++    const user = userEvent.setup();
++    const workflows = [
++      makeWorkflow({
++        id: 7,
++        name: "Many org teams",
++        teamId: 88,
++        isOrg: true,
++        activeOnTeams: [
++          { team: { id: 1, name: "Alpha" } },
++          { team: { id: 2, name: "Beta" } },
++          { team: { id: 3, name: "Gamma" } },
++          { team: { id: 4, name: "Delta" } },
++          { team: { id: 5, name: "Epsilon" } },
++          { team: { id: 6, name: "Zeta" } },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    const badge = screen.getByText(/active on 6 team/i);
++    await user.hover(badge);
++
++    await waitFor(() => {
++      expect(screen.queryAllByText("Alpha").length).toBeGreaterThan(0);
++      expect(screen.queryAllByText("Epsilon").length).toBeGreaterThan(0);
++      expect(screen.queryAllByText("+1 more").length).toBeGreaterThan(0);
++    });
++    expect(screen.queryAllByText("Zeta").length).toBe(0);
++  });
++
++  it("test_H7_blank_only_event_types_falls_back_to_no_active_event_types_PRVerify", () => {
++    const workflows = [
++      makeWorkflow({
++        id: 8,
++        name: "Blank titles only",
++        teamId: null,
++        activeOn: [
++          { eventType: { id: 501, title: "   ", parentId: null } },
++          { eventType: { id: 502, title: "", parentId: null } },
++        ],
++      }),
++    ];
++
++    render(
++      <TooltipProvider>
++        <WorkflowListPage workflows={workflows} />
++      </TooltipProvider>
++    );
++
++    expect(screen.queryByText(/active on/i)).toBeNull();
++    expect(screen.getByText("no_active_event_types")).toBeInTheDocument();
++  });
++});
+diff --git a/packages/trpc/server/routers/viewer/eventTypes/__tests__/types.PRVerify.test.ts b/packages/trpc/server/routers/viewer/eventTypes/__tests__/types.PRVerify.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/eventTypes/__tests__/types.PRVerify.test.ts
+@@ -0,0 +1,275 @@
++import prismaMock from "@calcom/testing/lib/__mocks__/prismaMock";
++
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++import { WorkflowRepository } from "@calcom/features/ee/workflows/repositories/WorkflowRepository";
++import { EventTypeRepository } from "@calcom/features/eventtypes/repositories/eventTypeRepository";
++import { MembershipRepository } from "@calcom/features/membership/repositories/MembershipRepository";
++import { PermissionCheckService } from "@calcom/features/pbac/services/permission-check.service";
++import { getEventTypeWorkflows } from "../../workflows/util";
++import { workflowOrderHandler } from "../../workflows/workflowOrder.handler";
++import { ZUpdateInputSchema } from "../types";
++
++describe("ZUpdateInputSchema PR verification", () => {
++  describe("aiPhoneCallConfig transformation", () => {
++    const baseValidInput = {
++      id: 1,
++    };
++
++    const baseAiPhoneCallConfig = {
++      generalPrompt: "Test prompt",
++      enabled: true,
++      beginMessage: "Hello",
++      yourPhoneNumber: "+1234567890",
++      numberToCall: "+0987654321",
++      templateType: "CUSTOM_TEMPLATE" as const,
++    };
++
++    // P2P from packages/trpc/server/routers/viewer/eventTypes/__tests__/types.test.ts:20
++    it("should pass validation with valid aiPhoneCallConfig_PRVerify", () => {
++      const input = {
++        ...baseValidInput,
++        aiPhoneCallConfig: baseAiPhoneCallConfig,
++      };
++
++      const result = ZUpdateInputSchema.safeParse(input);
++      expect(result.success).toBe(true);
++    });
++
++    // P2P from packages/trpc/server/routers/viewer/eventTypes/__tests__/types.test.ts:110
++    it("should preserve existing values when provided_PRVerify", () => {
++      const input = {
++        ...baseValidInput,
++        aiPhoneCallConfig: {
++          ...baseAiPhoneCallConfig,
++          guestName: "John Doe",
++          guestEmail: "john@example.com",
++          guestCompany: "Acme Inc",
++        },
++      };
++
++      const result = ZUpdateInputSchema.safeParse(input);
++      expect(result.success).toBe(true);
++      if (result.success) {
++        expect(result.data.aiPhoneCallConfig?.guestName).toBe("John Doe");
++        expect(result.data.aiPhoneCallConfig?.guestEmail).toBe("john@example.com");
++        expect(result.data.aiPhoneCallConfig?.guestCompany).toBe("Acme Inc");
++      }
++    });
++
++    // P2P from packages/trpc/server/routers/viewer/eventTypes/__tests__/types.test.ts:134
++    it("should allow undefined aiPhoneCallConfig_PRVerify", () => {
++      const input = {
++        ...baseValidInput,
++      };
++
++      const result = ZUpdateInputSchema.safeParse(input);
++      expect(result.success).toBe(true);
++      if (result.success) {
++        expect(result.data.aiPhoneCallConfig).toBeUndefined();
++      }
++    });
++  });
++});
++
++type QueryNode = Record<string, unknown>;
++
++const isQueryNode = (value: unknown): value is QueryNode =>
++  typeof value === "object" && value !== null && !Array.isArray(value);
++
++const workflowReadMethods = ["findMany", "findFirst", "findUnique", "findFirstOrThrow", "findUniqueOrThrow"] as const;
++
++function readModels() {
++  return [
++    prismaMock.workflow,
++    prismaMock.workflowsOnEventTypes,
++    prismaMock.eventType,
++  ] as unknown as Record<string, { mock: { calls: unknown[][] } } & Record<string, unknown>>[];
++}
++
++function prepareReadMocks(workflowRows: unknown[] = []) {
++  readModels().forEach((model, index) => {
++    for (const method of workflowReadMethods) {
++      const fn = model[method] as unknown as {
++        mockResolvedValue: (value: unknown) => void;
++      };
++      fn.mockResolvedValue(method === "findMany" ? (index === 0 ? workflowRows : []) : null);
++    }
++  });
++}
++
++// Records every read query argument issued while `run` executes, regardless of the
++// model/method chosen or the include/select shape used. Queries made directly on the
++// workflow/event type join model are wrapped so they are inspected like an `activeOn` relation read.
++async function recordReadQueries(run: () => Promise<unknown>) {
++  const fns = readModels().flatMap((model, modelIndex) =>
++    workflowReadMethods.map((method) => ({
++      viaJoinModel: modelIndex === 1,
++      fn: model[method] as unknown as { mock: { calls: unknown[][] } },
++    }))
++  );
++  const before = fns.map(({ fn }) => fn.mock.calls.length);
++  const result = await run();
++  const queries = fns.flatMap(({ fn, viaJoinModel }, index) =>
++    fn.mock.calls
++      .slice(before[index])
++      .map((call) => (viaJoinModel ? { activeOn: call[0] } : call[0]))
++  );
++  return { result, queries };
++}
++
++// Finds child-count selections anywhere in a query: `_count: true` or a `_count` selecting `children`.
++function findChildCountSelections(node: unknown, path: string[] = []): string[] {
++  if (Array.isArray(node)) {
++    return node.flatMap((item, index) => findChildCountSelections(item, [...path, String(index)]));
++  }
++  if (!isQueryNode(node)) return [];
++  const found: string[] = [];
++  for (const [key, value] of Object.entries(node)) {
++    if (key === "_count") {
++      const countSelect = isQueryNode(value) && isQueryNode(value.select) ? value.select : value;
++      if (value === true || (isQueryNode(countSelect) && countSelect.children)) {
++        found.push([...path, key].join("."));
++      }
++    }
++    found.push(...findChildCountSelections(value, [...path, key]));
++  }
++  return found;
++}
++
++// Returns, for every `eventType` relation read through an `activeOn` relation, the set of
++// event type fields that would be retrieved ("*" when all scalar fields would be loaded).
++function activeOnEventTypeFieldSets(node: unknown): string[][] {
++  if (Array.isArray(node)) return node.flatMap(activeOnEventTypeFieldSets);
++  if (!isQueryNode(node)) return [];
++  const sets: string[][] = [];
++  for (const [key, value] of Object.entries(node)) {
++    if (key === "activeOn" && isQueryNode(value)) {
++      for (const container of [value.select, value.include]) {
++        if (!isQueryNode(container) || !("eventType" in container)) continue;
++        const eventType = container.eventType;
++        if (eventType === false || eventType === undefined) continue;
++        if (isQueryNode(eventType) && isQueryNode(eventType.select) && !("include" in eventType)) {
++          sets.push(
++            Object.entries(eventType.select)
++              .filter(([, selected]) => Boolean(selected))
++              .map(([field]) => field)
++              .sort()
++          );
++        } else {
++          sets.push(["*"]);
++        }
++      }
++    }
++    sets.push(...activeOnEventTypeFieldSets(value));
++  }
++  return sets;
++}
++
++const ACTIVE_EVENT_TYPE_FIELDS = ["id", "parentId", "title"];
++
++function expectActiveEventTypeReads(
++  label: string,
++  queries: unknown[],
++  { requireEventTypeRead }: { requireEventTypeRead: boolean }
++) {
++  expect(queries.length, `${label} should query the database`).toBeGreaterThan(0);
++  expect(findChildCountSelections(queries), `${label} must not count child event types`).toEqual([]);
++  const fieldSets = activeOnEventTypeFieldSets(queries);
++  if (requireEventTypeRead) {
++    expect(fieldSets.length, `${label} should read the active event types`).toBeGreaterThan(0);
++  }
++  for (const fields of fieldSets) {
++    expect(fields, `${label} should only read id, title and parentId of active event types`).toEqual(
++      ACTIVE_EVENT_TYPE_FIELDS
++    );
++  }
++}
++
++const activeEventTypeRow = {
++  id: 1,
++  name: "Reminder",
++  userId: 42,
++  teamId: null,
++  team: null,
++  activeOn: [{ eventType: { id: 10, title: "Intro Call", parentId: null } }],
++  activeOnTeams: [],
++  steps: [],
++};
++
++describe("Workflow activeOn eventType queries omit _count.children", () => {
++  beforeEach(() => {
++    vi.restoreAllMocks();
++  });
++
++  it("test_H8_workflow_repository_queries_omit_children_count_PRVerify", async () => {
++    vi.spyOn(PermissionCheckService.prototype, "getTeamIdsWithPermission").mockResolvedValue([]);
++    prepareReadMocks([activeEventTypeRow]);
++
++    const list = await recordReadQueries(() => WorkflowRepository.getFilteredList({ userId: 42, input: {} }));
++    expectActiveEventTypeReads("getFilteredList", list.queries, { requireEventTypeRead: true });
++    const listResult = list.result as { filtered: { activeOn: unknown[] }[] };
++    expect(listResult.filtered).toHaveLength(1);
++    expect(listResult.filtered[0].activeOn).toMatchObject([
++      { eventType: { id: 10, title: "Intro Call", parentId: null } },
++    ]);
++
++    const filteredList = await recordReadQueries(() =>
++      WorkflowRepository.getFilteredList({ userId: 42, input: { filters: { userIds: [42] } } })
++    );
++    expectActiveEventTypeReads("getFilteredList with filters", filteredList.queries, {
++      requireEventTypeRead: true,
++    });
++
++    const team = await recordReadQueries(() =>
++      WorkflowRepository.findTeamWorkflows({ teamId: 7, userId: 42, excludeFormTriggers: false })
++    );
++    expectActiveEventTypeReads("findTeamWorkflows", team.queries, { requireEventTypeRead: true });
++
++    const user = await recordReadQueries(() =>
++      WorkflowRepository.findUserWorkflows({ userId: 42, excludeFormTriggers: false })
++    );
++    expectActiveEventTypeReads("findUserWorkflows", user.queries, { requireEventTypeRead: true });
++
++    const all = await recordReadQueries(() =>
++      WorkflowRepository.findAllWorkflows({ userId: 42, excludeFormTriggers: false })
++    );
++    expectActiveEventTypeReads("findAllWorkflows", all.queries, { requireEventTypeRead: true });
++  });
++
++  it("test_H9_workflow_order_and_event_type_workflows_omit_children_count_PRVerify", async () => {
++    prepareReadMocks([]);
++
++    // Reordering only needs workflow IDs, so reading no event type data at all is also acceptable.
++    const order = await recordReadQueries(() =>
++      workflowOrderHandler({
++        ctx: { user: { id: 42 } as never },
++        input: { ids: [] },
++      })
++    );
++    expectActiveEventTypeReads("workflowOrderHandler", order.queries, { requireEventTypeRead: false });
++
++    prepareReadMocks([activeEventTypeRow]);
++    const associated = await recordReadQueries(() => getEventTypeWorkflows(42, 100));
++    expectActiveEventTypeReads("getEventTypeWorkflows", associated.queries, { requireEventTypeRead: true });
++    const associatedResult = associated.result as { workflow: { activeOn: unknown[] } }[];
++    expect(associatedResult).toHaveLength(1);
++    expect(associatedResult[0].workflow.activeOn).toMatchObject([
++      { eventType: { id: 10, title: "Intro Call", parentId: null } },
++    ]);
++  });
++
++  it("test_H10_event_type_repository_workflow_selects_omit_children_count_PRVerify", async () => {
++    vi.spyOn(MembershipRepository, "findUserTeamIds").mockResolvedValue([]);
++    prepareReadMocks([]);
++
++    const repo = new EventTypeRepository(prismaMock);
++    const byId = await recordReadQueries(() => repo.findById({ id: 10, userId: 42 }));
++    expectActiveEventTypeReads("findById", byId.queries, { requireEventTypeRead: true });
++
++    const byIdForOrgAdmin = await recordReadQueries(() =>
++      repo.findByIdForOrgAdmin({ id: 10, organizationId: 99 })
++    );
++    expectActiveEventTypeReads("findByIdForOrgAdmin", byIdForOrgAdmin.queries, { requireEventTypeRead: true });
++  });
++});

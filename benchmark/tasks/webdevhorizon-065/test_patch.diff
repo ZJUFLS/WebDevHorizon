@@ -1,0 +1,805 @@
+diff --git a/resources/assets/js/__tests__/factory/playlistFactory.ts b/resources/assets/js/__tests__/factory/playlistFactory.ts
+index 5053969..bbeb664 100644
+--- a/resources/assets/js/__tests__/factory/playlistFactory.ts
++++ b/resources/assets/js/__tests__/factory/playlistFactory.ts
+@@ -12,6 +12,12 @@ export default (): Playlist => ({
+   rules: [],
+   is_collaborative: false,
+   cover: faker.image.url(),
++  permissions: {
++    edit: faker.datatype.boolean(),
++    delete: faker.datatype.boolean(),
++    collaborate: faker.datatype.boolean(),
++    invite_collaborators: faker.datatype.boolean(),
++  },
+ })
+ 
+ export const states: Record<string, () => Omit<Partial<Playlist>, 'type'>> = {
+diff --git a/resources/assets/js/components/playlist/PlaylistContextMenu.permissions.spec.ts b/resources/assets/js/components/playlist/PlaylistContextMenu.permissions.spec.ts
+new file mode 100644
+index 0000000..0b3e89f
+--- /dev/null
++++ b/resources/assets/js/components/playlist/PlaylistContextMenu.permissions.spec.ts
+@@ -0,0 +1,232 @@
++import { describe, expect, it, vi } from 'vite-plus/test'
++import { createHarness } from '@/__tests__/TestHarness'
++import { screen, waitFor } from '@testing-library/vue'
++import { commonStore } from '@/stores/commonStore'
++import { playableStore } from '@/stores/playableStore'
++import { playlistStore } from '@/stores/playlistStore'
++import { playbackService } from '@/services/QueuePlaybackService'
++import Router from '@/router'
++import { userStore } from '@/stores/userStore'
++import Component from './PlaylistContextMenu.vue'
++import PlaylistCollaborationModal from './PlaylistCollaborationModal.vue'
++import PlaylistScreen from '@/components/screens/PlaylistScreen.vue'
++
++const h = createHarness()
++
++describe('playlistContextMenu.vue permissions', () => {
++  const renderComponent = async (playlist: Playlist, user?: CurrentUser) => {
++    if (!vi.isMockFunction(playableStore.fetchForPlaylist)) {
++      h.mock(playableStore, 'fetchForPlaylist').mockResolvedValue([])
++    }
++
++    if (user) {
++      userStore.state.current = user
++    } else if (!userStore.state.current) {
++      userStore.state.current = h.factory.states('current')('user') as CurrentUser
++    }
++
++    const rendered = h.render(Component, {
++      props: {
++        playlist,
++      },
++    })
++
++    await h.tick(2)
++
++    return {
++      ...rendered,
++      playlist,
++    }
++  }
++
++  it('test_C2_shows_edit_without_delete_when_only_edit_is_allowed_PRVerify', async () => {
++    const playlist = h.factory('playlist', {
++      permissions: { edit: true, delete: false, collaborate: false, invite_collaborators: false },
++    })
++    const user = h.factory.states('current')('user', { id: playlist.owner_id }) as CurrentUser
++    userStore.state.current = user
++
++    await renderComponent(playlist, user)
++
++    expect(screen.getByText('Edit…')).not.toBeNull()
++    expect(screen.queryByText('Delete')).toBeNull()
++  })
++
++  it('test_C2_shows_delete_without_edit_when_only_delete_is_allowed_PRVerify', async () => {
++    const playlist = h.factory('playlist', {
++      permissions: { edit: false, delete: true, collaborate: false, invite_collaborators: false },
++    })
++    const user = h.factory.states('current')('user', { id: playlist.owner_id }) as CurrentUser
++    userStore.state.current = user
++
++    await renderComponent(playlist, user)
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++    expect(screen.getByText('Delete')).not.toBeNull()
++  })
++
++  it('test_C3_context_menu_gates_collaborate_and_omits_dangling_separator_PRVerify', async () => {
++    await h.withPlusEdition(async () => {
++      commonStore.state.allows_download = false
++
++      // Non-smart playlist with all permissions false: Collaborate…, Edit…, Delete hidden and no dangling separator
++      const deniedPlaylist = h.factory('playlist', {
++        is_smart: false,
++        permissions: { edit: false, delete: false, collaborate: false, invite_collaborators: false },
++      })
++      const owner = h.factory.states('current')('user', { id: deniedPlaylist.owner_id }) as CurrentUser
++      const { container, unmount } = await renderComponent(deniedPlaylist, owner)
++
++      expect(screen.queryByText('Collaborate…')).toBeNull()
++      expect(screen.queryByText('Edit…')).toBeNull()
++      expect(screen.queryByText('Delete')).toBeNull()
++      expect(container.querySelectorAll('li.separator').length).toBe(0)
++      unmount()
++
++      // Collaborator-only permission: Collaborate… shown, Edit… and Delete hidden, no dangling separator
++      const collaboratorPlaylist = h.factory('playlist', {
++        is_smart: false,
++        permissions: { edit: false, delete: false, collaborate: true, invite_collaborators: false },
++      })
++      const collaborator = h.factory.states('current')('user') as CurrentUser
++      const collabRender = await renderComponent(collaboratorPlaylist, collaborator)
++
++      expect(screen.getByText('Collaborate…')).not.toBeNull()
++      expect(screen.queryByText('Edit…')).toBeNull()
++      expect(screen.queryByText('Delete')).toBeNull()
++      expect(collabRender.container.querySelectorAll('li.separator').length).toBe(0)
++      collabRender.unmount()
++
++      // Invite-only permission under Plus: Collaborate… shown
++      const inviteOnlyPlaylist = h.factory('playlist', {
++        is_smart: false,
++        permissions: { edit: false, delete: false, collaborate: false, invite_collaborators: true },
++      })
++      const inviteRender = await renderComponent(inviteOnlyPlaylist, owner)
++
++      expect(screen.getByText('Collaborate…')).not.toBeNull()
++      inviteRender.unmount()
++    })
++  })
++
++  it('test_C4_playlist_screen_respects_edit_permission_over_owner_id_PRVerify', async () => {
++    // Case 1: Owner of smart playlist with permissions.edit = false -> criteria is NOT a clickable link
++    const nonEditableSmart = h.factory.states('smart')('playlist', {
++      permissions: { edit: false, delete: false, collaborate: false, invite_collaborators: false },
++    })
++    h.actingAsUser(h.factory.states('current')('user', { id: nonEditableSmart.owner_id }) as CurrentUser)
++    playlistStore.state.playlists = []
++    playlistStore.init([nonEditableSmart])
++    nonEditableSmart.playables = []
++
++    const fetchMock = h.mock(playableStore, 'fetchForPlaylist').mockResolvedValue([])
++
++    const firstRender = h.render(PlaylistScreen, {
++      global: {
++        stubs: {
++          FavoriteButton: h.stub('favorite-button', true),
++        },
++      },
++    })
++
++    h.visit(`playlists/${nonEditableSmart.id}`)
++    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(nonEditableSmart, false))
++    await waitFor(() => expect(screen.getByTestId('screen-empty-state')).not.toBeNull())
++
++    expect(firstRender.container.querySelector('a')).toBeNull()
++    expect(firstRender.container.textContent).toContain("No songs match the playlist's")
++    expect(firstRender.container.textContent).toContain('criteria')
++    firstRender.unmount()
++
++    // Case 2: Non-owner of smart playlist with permissions.edit = true -> criteria IS a clickable link
++    const editableSmart = h.factory.states('smart')('playlist', {
++      permissions: { edit: true, delete: false, collaborate: false, invite_collaborators: false },
++    })
++    h.actingAsUser(h.factory.states('current')('user') as CurrentUser)
++    playlistStore.state.playlists = []
++    playlistStore.init([editableSmart])
++    editableSmart.playables = []
++
++    const secondRender = h.render(PlaylistScreen, {
++      global: {
++        stubs: {
++          FavoriteButton: h.stub('favorite-button', true),
++        },
++      },
++    })
++
++    h.visit(`playlists/${editableSmart.id}`)
++    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(editableSmart, false))
++    await waitFor(() => expect(screen.getByTestId('screen-empty-state')).not.toBeNull())
++
++    const criteriaLink = secondRender.container.querySelector('a')
++    expect(criteriaLink).not.toBeNull()
++    expect(criteriaLink?.textContent?.trim()).toBe('criteria')
++    secondRender.unmount()
++  })
++
++  it('test_C5_collaboration_modal_respects_invite_collaborators_permission_PRVerify', async () => {
++    // Owner with invite_collaborators = false must NOT see InviteCollaborators
++    const ownerDeniedPlaylist = h.factory('playlist', {
++      permissions: { edit: true, delete: true, collaborate: true, invite_collaborators: false },
++    })
++    h.actingAsUser(h.factory.states('current')('user', { id: ownerDeniedPlaylist.owner_id }) as CurrentUser)
++
++    const firstRender = h.render(PlaylistCollaborationModal, {
++      props: {
++        playlist: ownerDeniedPlaylist,
++      },
++      global: {
++        stubs: {
++          InviteCollaborators: h.stub('InviteCollaborators'),
++          CollaboratorList: h.stub('CollaboratorList'),
++        },
++      },
++    })
++
++    await h.tick()
++    expect(screen.queryByTestId('InviteCollaborators')).toBeNull()
++    firstRender.unmount()
++
++    // Non-owner with invite_collaborators = true MUST see InviteCollaborators
++    const nonOwnerAllowedPlaylist = h.factory('playlist', {
++      permissions: { edit: false, delete: false, collaborate: true, invite_collaborators: true },
++    })
++    h.actingAsUser(h.factory.states('current')('user') as CurrentUser)
++
++    const secondRender = h.render(PlaylistCollaborationModal, {
++      props: {
++        playlist: nonOwnerAllowedPlaylist,
++      },
++      global: {
++        stubs: {
++          InviteCollaborators: h.stub('InviteCollaborators'),
++          CollaboratorList: h.stub('CollaboratorList'),
++        },
++      },
++    })
++
++    await h.tick()
++    expect(screen.getByTestId('InviteCollaborators')).not.toBeNull()
++    secondRender.unmount()
++  })
++
++  // P2P from resources/assets/js/components/playlist/PlaylistContextMenu.spec.ts:87
++  it('plays_PRVerify', async () => {
++    h.createAudioPlayer()
++
++    const songs = h.factory('song', 3)
++    const fetchMock = h.mock(playableStore, 'fetchForPlaylist').mockResolvedValue(songs)
++    const queueMock = h.mock(playbackService, 'queueAndPlay')
++    const goMock = h.mock(Router, 'go')
++    const { playlist } = await renderComponent(h.factory('playlist'))
++
++    await h.user.click(screen.getByText('Play'))
++
++    await waitFor(() => {
++      expect(fetchMock).toHaveBeenCalledWith(playlist)
++      expect(queueMock).toHaveBeenCalledWith(songs)
++      expect(goMock).toHaveBeenCalledWith('/#/queue')
++    })
++  })
++})
+diff --git a/resources/assets/js/components/playlist/PlaylistContextMenu.spec.ts b/resources/assets/js/components/playlist/PlaylistContextMenu.spec.ts
+index c39c40c..b313203 100644
+--- a/resources/assets/js/components/playlist/PlaylistContextMenu.spec.ts
++++ b/resources/assets/js/components/playlist/PlaylistContextMenu.spec.ts
+@@ -38,11 +38,7 @@ describe('playlistContextMenu.vue', () => {
+       h.mock(playableStore, 'fetchForPlaylist').mockResolvedValue([])
+     }
+ 
+-    user =
+-      user ||
+-      (h.factory.states('current')('user', {
+-        id: playlist.owner_id,
+-      }) as CurrentUser)
++    user = user || (h.factory.states('current')('user') as CurrentUser)
+ 
+     userStore.state.current = user
+ 
+@@ -61,8 +57,20 @@ describe('playlistContextMenu.vue', () => {
+     }
+   }
+ 
++  const makeEditablePlaylist = (overrides: Partial<Playlist> = {}) =>
++    h.factory('playlist', {
++      permissions: { edit: true, delete: false, collaborate: false, invite_collaborators: false },
++      ...overrides,
++    })
++
++  const makeDeletablePlaylist = (overrides: Partial<Playlist> = {}) =>
++    h.factory('playlist', {
++      permissions: { edit: false, delete: true, collaborate: false, invite_collaborators: false },
++      ...overrides,
++    })
++
+   it('edits a standard playlist', async () => {
+-    const { playlist } = await renderComponent(h.factory('playlist'))
++    const { playlist } = await renderComponent(makeEditablePlaylist())
+ 
+     await h.user.click(screen.getByText('Edit…'))
+ 
+@@ -70,7 +78,11 @@ describe('playlistContextMenu.vue', () => {
+   })
+ 
+   it('edits a smart playlist', async () => {
+-    const { playlist } = await renderComponent(factory.states('smart')('playlist'))
++    const { playlist } = await renderComponent(
++      factory.states('smart')('playlist', {
++        permissions: { edit: true, delete: false, collaborate: false, invite_collaborators: false },
++      }),
++    )
+ 
+     await h.user.click(screen.getByText('Edit…'))
+ 
+@@ -79,13 +91,25 @@ describe('playlistContextMenu.vue', () => {
+ 
+   it('deletes a playlist', async () => {
+     const deleteMock = h.mock(playlistStore, 'delete')
+-    const { playlist } = await renderComponent(h.factory('playlist'))
++    const { playlist } = await renderComponent(makeDeletablePlaylist())
+ 
+     await h.user.click(screen.getByText('Delete'))
+ 
+     expect(deleteMock).toHaveBeenCalledWith(playlist)
+   })
+ 
++  it('hides Edit when only delete is permitted', async () => {
++    await renderComponent(makeDeletablePlaylist())
++
++    expect(screen.queryByText('Edit…')).toBeNull()
++  })
++
++  it('hides Delete when only edit is permitted', async () => {
++    await renderComponent(makeEditablePlaylist())
++
++    expect(screen.queryByText('Delete')).toBeNull()
++  })
++
+   it('plays', async () => {
+     h.createAudioPlayer()
+ 
+@@ -181,7 +205,10 @@ describe('playlistContextMenu.vue', () => {
+   })
+ 
+   it('does not have an option to edit or delete if the playlist is not owned by the current user', async () => {
+-    await renderComponent(h.factory('playlist'), h.factory.states('current')('user') as CurrentUser)
++    const playlist = h.factory('playlist', {
++      permissions: { edit: false, delete: false, collaborate: false, invite_collaborators: false },
++    })
++    await renderComponent(playlist, h.factory.states('current')('user') as CurrentUser)
+ 
+     expect(screen.queryByText('Edit…')).toBeNull()
+     expect(screen.queryByText('Delete')).toBeNull()
+@@ -189,7 +216,11 @@ describe('playlistContextMenu.vue', () => {
+ 
+   it('opens collaboration form', async () =>
+     await h.withPlusEdition(async () => {
+-      const { playlist } = await renderComponent(h.factory('playlist'))
++      const { playlist } = await renderComponent(
++        h.factory('playlist', {
++          permissions: { edit: true, delete: true, collaborate: true, invite_collaborators: true },
++        }),
++      )
+ 
+       await h.user.click(screen.getByText('Collaborate…'))
+ 
+diff --git a/resources/assets/js/composables/usePolicies.spec.ts b/resources/assets/js/composables/usePolicies.spec.ts
+index 7957093..b7e8411 100644
+--- a/resources/assets/js/composables/usePolicies.spec.ts
++++ b/resources/assets/js/composables/usePolicies.spec.ts
+@@ -54,23 +54,30 @@ describe('usePolicies', () => {
+     expect(currentUserCan.editSong(h.factory('song'))).toBe(false)
+   })
+ 
+-  it('allows editing own playlist', () => {
+-    const user = h.factory('user') as CurrentUser
+-    h.actingAsUser(user)
+-
++  it('reads the edit permission embedded in the playlist', () => {
+     const { currentUserCan } = usePolicies()
+-    const playlist = h.factory('playlist', { owner_id: user.id })
++    const editable = h.factory('playlist', {
++      permissions: { edit: true, delete: false, collaborate: false, invite_collaborators: false },
++    })
++    const readonly = h.factory('playlist', {
++      permissions: { edit: false, delete: false, collaborate: false, invite_collaborators: false },
++    })
+ 
+-    expect(currentUserCan.editPlaylist(playlist)).toBe(true)
++    expect(currentUserCan.editPlaylist(editable)).toBe(true)
++    expect(currentUserCan.editPlaylist(readonly)).toBe(false)
+   })
+ 
+-  it('denies editing others playlist', () => {
+-    h.actingAsUser(h.factory('user') as CurrentUser)
+-
++  it('reads the delete permission embedded in the playlist', () => {
+     const { currentUserCan } = usePolicies()
+-    const playlist = h.factory('playlist', { owner_id: '999' })
++    const deletable = h.factory('playlist', {
++      permissions: { edit: false, delete: true, collaborate: false, invite_collaborators: false },
++    })
++    const readonly = h.factory('playlist', {
++      permissions: { edit: false, delete: false, collaborate: false, invite_collaborators: false },
++    })
+ 
+-    expect(currentUserCan.editPlaylist(playlist)).toBe(false)
++    expect(currentUserCan.deletePlaylist(deletable)).toBe(true)
++    expect(currentUserCan.deletePlaylist(readonly)).toBe(false)
+   })
+ 
+   it('reads the edit permission embedded in the album', () => {
+diff --git a/tests/Feature/KoelPlus/PlaylistPermissionsTest.php b/tests/Feature/KoelPlus/PlaylistPermissionsTest.php
+new file mode 100644
+index 0000000..aff249d
+--- /dev/null
++++ b/tests/Feature/KoelPlus/PlaylistPermissionsTest.php
+@@ -0,0 +1,317 @@
++<?php
++
++namespace Tests\Feature\KoelPlus;
++
++use App\Facades\License;
++use App\Models\Embed;
++use App\Models\Playlist;
++use App\Models\Song;
++use App\Services\License\CommunityLicenseService;
++use App\Values\EmbedOptions;
++use PHPUnit\Framework\Attributes\Test;
++use Tests\PlusTestCase;
++
++use function Tests\create_playlist;
++use function Tests\create_user;
++
++class PlaylistPermissionsTest extends PlusTestCase
++{
++    #[Test]
++    public function test_C1_playlistResponsesExposePermissionsAndEmbedsOmitThem_PRVerify(): void
++    {
++        $owner = create_user();
++
++        // POST /api/playlists (standard playlist)
++        $created = $this
++            ->postAs(
++                'api/playlists',
++                [
++                    'name' => 'Road Trip',
++                    'description' => 'Driving songs',
++                    'songs' => [],
++                    'rules' => [],
++                ],
++                $owner,
++            )
++            ->assertSuccessful()
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true)
++            ->assertJsonPath('permissions.collaborate', true)
++            ->assertJsonPath('permissions.invite_collaborators', true);
++
++        $playlistId = $created->json('id');
++
++        // GET /api/playlists
++        $listed = $this->getAs('api/playlists', $owner)->assertSuccessful();
++        $listedPlaylist = collect($listed->json())
++            ->first(fn (array $item): bool => (string) $item['id'] === (string) $playlistId);
++
++        self::assertNotNull($listedPlaylist);
++        self::assertSame(
++            [
++                'edit' => true,
++                'delete' => true,
++                'collaborate' => true,
++                'invite_collaborators' => true,
++            ],
++            data_get($listedPlaylist, 'permissions'),
++        );
++
++        // PUT /api/playlists/{playlist}
++        $this
++            ->putAs(
++                "api/playlists/{$playlistId}",
++                [
++                    'name' => 'Road Trip Updated',
++                    'description' => 'Updated driving songs',
++                ],
++                $owner,
++            )
++            ->assertSuccessful()
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true)
++            ->assertJsonPath('permissions.collaborate', true)
++            ->assertJsonPath('permissions.invite_collaborators', true);
++    }
++
++    #[Test]
++    public function test_C1_collaboratorDeniedEditAndDelete_PRVerify(): void
++    {
++        $playlist = create_playlist();
++        $collaborator = create_user();
++        $playlist->addCollaborator($collaborator);
++
++        $collaboratorResponse = $this->getAs('api/playlists', $collaborator)->assertSuccessful();
++        $collaboratorPlaylist = collect($collaboratorResponse->json())
++            ->first(fn (array $listedPlaylist): bool => (string) $listedPlaylist['id'] === (string) $playlist->id);
++
++        self::assertNotNull($collaboratorPlaylist);
++        self::assertFalse(data_get($collaboratorPlaylist, 'permissions.edit'));
++        self::assertFalse(data_get($collaboratorPlaylist, 'permissions.delete'));
++        self::assertTrue(data_get($collaboratorPlaylist, 'permissions.collaborate'));
++        self::assertFalse(data_get($collaboratorPlaylist, 'permissions.invite_collaborators'));
++
++        // Collaborator cannot delete the playlist
++        $this->deleteAs("api/playlists/{$playlist->id}", [], $collaborator)->assertForbidden();
++        $this->assertModelExists($playlist);
++
++        // Collaborator can still collaborate on songs in the standard playlist
++        $songs = Song::factory()->for($collaborator, 'owner')->count(2)->create();
++        $this->postAs(
++            "api/playlists/{$playlist->id}/songs",
++            ['songs' => $songs->modelKeys()],
++            $collaborator,
++        )->assertSuccessful();
++    }
++
++    #[Test]
++    public function test_C1_smartPlaylistAndCommunityEditionPermissions_PRVerify(): void
++    {
++        // Smart playlist under Koel Plus: edit/delete true, collaborate/invite_collaborators false
++        $smartPlaylist = create_playlist(smart: true);
++        $smartOwner = $smartPlaylist->owner;
++
++        $listedSmart = $this->getAs('api/playlists', $smartOwner)->assertSuccessful();
++        $smartPayload = collect($listedSmart->json())
++            ->first(fn (array $item): bool => (string) $item['id'] === (string) $smartPlaylist->id);
++
++        self::assertNotNull($smartPayload);
++        self::assertSame(
++            [
++                'edit' => true,
++                'delete' => true,
++                'collaborate' => false,
++                'invite_collaborators' => false,
++            ],
++            data_get($smartPayload, 'permissions'),
++        );
++
++        // The restriction is enforced on the requests, not only reported in the payload.
++        $this->postAs(
++            "api/playlists/{$smartPlaylist->id}/songs",
++            ['songs' => [Song::factory()->createOne(['is_public' => true])->id]],
++            $smartOwner,
++        )->assertForbidden();
++
++        $this->postAs(
++            "api/playlists/{$smartPlaylist->id}/collaborators/invite",
++            [],
++            $smartOwner,
++        )->assertForbidden();
++
++        // Standard playlist under Community edition: invite_collaborators false, collaborate true for owner
++        License::swap($this->app->make(CommunityLicenseService::class));
++
++        $standardOwner = create_user();
++        $createdStandard = $this
++            ->postAs(
++                'api/playlists',
++                [
++                    'name' => 'Community Standard',
++                    'description' => 'Community playlist',
++                    'songs' => [],
++                    'rules' => [],
++                ],
++                $standardOwner,
++            )
++            ->assertSuccessful();
++
++        $standardPlaylistId = $createdStandard->json('id');
++
++        $listedStandard = $this->getAs('api/playlists', $standardOwner)->assertSuccessful();
++        $standardPayload = collect($listedStandard->json())
++            ->first(fn (array $item): bool => (string) $item['id'] === (string) $standardPlaylistId);
++
++        self::assertNotNull($standardPayload);
++        self::assertSame(
++            [
++                'edit' => true,
++                'delete' => true,
++                'collaborate' => true,
++                'invite_collaborators' => false,
++            ],
++            data_get($standardPayload, 'permissions'),
++        );
++
++        // Community edition refuses the invitation request as well (the route is not available there).
++        $this->postAs(
++            "api/playlists/{$standardPlaylistId}/collaborators/invite",
++            [],
++            $standardOwner,
++        )->assertNotFound();
++    }
++
++    #[Test]
++    public function test_C1_controllerAuthorizesEditAndDeletePolicies_PRVerify(): void
++    {
++        // Owner: allowed to edit and to delete. Renaming persists into a later read, and deleting
++        // removes the playlist from a later read.
++        $owned = create_playlist(['name' => 'Original Name', 'description' => 'Original Description']);
++        $owner = $owned->owner;
++
++        $this->putAs(
++            "api/playlists/{$owned->id}",
++            [
++                'name' => 'Renamed By Owner',
++                'description' => 'Updated Description',
++            ],
++            $owner,
++        )
++            ->assertSuccessful()
++            ->assertJsonPath('permissions.edit', true)
++            ->assertJsonPath('permissions.delete', true)
++            ->assertJsonPath('name', 'Renamed By Owner');
++
++        $this->assertSame('Renamed By Owner', $owned->refresh()->name);
++        $this->assertSame('Updated Description', $owned->description);
++
++        $reread = collect($this->getAs('api/playlists', $owner)->assertSuccessful()->json())
++            ->first(fn (array $item): bool => (string) $item['id'] === (string) $owned->id);
++
++        self::assertNotNull($reread);
++        self::assertSame('Renamed By Owner', $reread['name']);
++        self::assertTrue(data_get($reread, 'permissions.edit'));
++        self::assertTrue(data_get($reread, 'permissions.delete'));
++
++        $this->deleteAs("api/playlists/{$owned->id}", [], $owner)->assertSuccessful();
++        $this->assertModelMissing($owned);
++
++        $afterDelete = collect($this->getAs('api/playlists', $owner)->assertSuccessful()->json())
++            ->first(fn (array $item): bool => (string) $item['id'] === (string) $owned->id);
++
++        self::assertNull($afterDelete);
++
++        // Collaborator: not allowed to edit and not allowed to delete. Both requests are refused and
++        // neither the name nor the playlist's existence changes, while adding a song still succeeds.
++        $shared = create_playlist(['name' => 'Shared Original', 'description' => 'Shared Description']);
++        $collaborator = create_user();
++        $shared->addCollaborator($collaborator);
++
++        $this->putAs(
++            "api/playlists/{$shared->id}",
++            [
++                'name' => 'Collaborator Rename',
++                'description' => 'Should Not Stick',
++            ],
++            $collaborator,
++        )->assertForbidden();
++
++        $this->assertSame('Shared Original', $shared->refresh()->name);
++        $this->assertSame('Shared Description', $shared->description);
++
++        $this->deleteAs("api/playlists/{$shared->id}", [], $collaborator)->assertForbidden();
++        $this->assertModelExists($shared);
++
++        $songs = Song::factory()->for($collaborator, 'owner')->count(2)->create();
++        // The previous request authenticated the owner through Sanctum's web guard.
++        // That guard is checked before the bearer token, so postAs() would still
++        // act as the owner here. Sign in as the collaborator for this one request.
++        $this->actingAs($collaborator, 'api');
++        $this->postAs(
++            "api/playlists/{$shared->id}/songs",
++            ['songs' => $songs->modelKeys()],
++            $collaborator,
++        )->assertSuccessful();
++
++        $shared->refresh();
++        $songs->each(static fn (Song $song) => self::assertTrue($shared->playables->contains($song)));
++
++        // Stranger: neither edit nor delete, and adding a song is refused too. Nothing is persisted.
++        $private = create_playlist(['name' => 'Private Original', 'description' => 'Private Description']);
++        $stranger = create_user();
++
++        $this->putAs(
++            "api/playlists/{$private->id}",
++            [
++                'name' => 'Stranger Rename',
++                'description' => 'Should Not Stick',
++            ],
++            $stranger,
++        )->assertForbidden();
++
++        $this->assertSame('Private Original', $private->refresh()->name);
++
++        $this->deleteAs("api/playlists/{$private->id}", [], $stranger)->assertForbidden();
++        $this->assertModelExists($private);
++        $this->assertSame('Private Original', $private->refresh()->name);
++
++        $this->postAs(
++            "api/playlists/{$private->id}/songs",
++            ['songs' => [Song::factory()->createOne(['is_public' => true])->id]],
++            $stranger,
++        )->assertForbidden();
++    }
++
++    #[Test]
++    public function test_C1_embedPayloadOmitsPermissions_PRVerify(): void
++    {
++        $playlist = create_playlist();
++        $embed = Embed::factory()->createOne([
++            'embeddable_type' => 'playlist',
++            'embeddable_id' => $playlist->id,
++        ]);
++
++        $this
++            ->getJson("api/embeds/{$embed->id}/" . EmbedOptions::make())
++            ->assertSuccessful()
++            ->assertJsonMissingPath('embed.embeddable.permissions');
++    }
++
++    // P2P from tests/Feature/KoelPlus/PlaylistTest.php:16
++    #[Test]
++    public function collaboratorCannotUpdatePlaylist_PRVerify(): void
++    {
++        $playlist = create_playlist();
++        $collaborator = create_user();
++        $playlist->addCollaborator($collaborator);
++
++        $this->putAs(
++            "api/playlists/{$playlist->id}",
++            [
++                'name' => 'Nope',
++                'description' => 'Nopey Nope',
++            ],
++            $collaborator,
++        )->assertForbidden();
++    }
++}
+diff --git a/tests/Feature/KoelPlus/PlaylistTest.php b/tests/Feature/KoelPlus/PlaylistTest.php
+index 3df8fc3..99835b9 100644
+--- a/tests/Feature/KoelPlus/PlaylistTest.php
++++ b/tests/Feature/KoelPlus/PlaylistTest.php
+@@ -26,4 +26,18 @@ class PlaylistTest extends PlusTestCase
+             $collaborator,
+         )->assertForbidden();
+     }
++
++    #[Test]
++    public function listingDeniesEditAndDeletePermissionsForCollaborator(): void
++    {
++        $playlist = create_playlist();
++        $collaborator = create_user();
++        $playlist->addCollaborator($collaborator);
++
++        $this
++            ->getAs('api/playlists', $collaborator)
++            ->assertJsonCount(1)
++            ->assertJsonPath('0.permissions.edit', false)
++            ->assertJsonPath('0.permissions.delete', false);
++    }
+ }
+diff --git a/tests/Feature/PlaylistTest.php b/tests/Feature/PlaylistTest.php
+index 74cbf40..a14130b 100644
+--- a/tests/Feature/PlaylistTest.php
++++ b/tests/Feature/PlaylistTest.php
+@@ -4,9 +4,11 @@ namespace Tests\Feature;
+ 
+ use App\Helpers\Ulid;
+ use App\Http\Resources\PlaylistResource;
++use App\Models\Embed;
+ use App\Models\Playlist;
+ use App\Models\Song;
+ use App\Services\PlaylistFolderService;
++use App\Values\EmbedOptions;
+ use App\Values\SmartPlaylist\SmartPlaylistRule;
+ use PHPUnit\Framework\Attributes\Test;
+ use Tests\TestCase;
+@@ -393,4 +395,37 @@ class PlaylistTest extends TestCase
+ 
+         $this->assertModelExists($playlist);
+     }
++
++    #[Test]
++    public function listingIncludesEditPermissionForOwner(): void
++    {
++        $user = create_user();
++        create_playlists(count: 1, owner: $user);
++
++        $this->getAs('api/playlists', $user)->assertJsonPath('0.permissions.edit', true);
++    }
++
++    #[Test]
++    public function listingIncludesDeletePermissionForOwner(): void
++    {
++        $user = create_user();
++        create_playlists(count: 1, owner: $user);
++
++        $this->getAs('api/playlists', $user)->assertJsonPath('0.permissions.delete', true);
++    }
++
++    #[Test]
++    public function embedPayloadOmitsPermissions(): void
++    {
++        $playlist = create_playlist();
++        $embed = Embed::factory()->createOne([
++            'embeddable_type' => 'playlist',
++            'embeddable_id' => $playlist->id,
++        ]);
++
++        $this
++            ->getJson("api/embeds/{$embed->id}/" . EmbedOptions::make())
++            ->assertSuccessful()
++            ->assertJsonMissingPath('embed.embeddable.permissions');
++    }
+ }

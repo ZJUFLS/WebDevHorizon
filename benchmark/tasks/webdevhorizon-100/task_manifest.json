@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-100",
+  "ordinal": 100,
+  "instance_id": "simple-login_app_v4.80.6_t0",
+  "source_task_key": "t-5762479bc214990c0ded",
+  "repository": "simple-login/app",
+  "upstream_url": "https://github.com/simple-login/app",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "d3105621d52a59196582db8bd84225b2618146e8",
+  "release_tag": "v4.80.6",
+  "release_date": "2026-05-12",
+  "release_url": "https://github.com/simple-login/app/releases/tag/v4.80.6",
+  "pr_urls": [
+    "https://github.com/simple-login/app/pull/2725"
+  ],
+  "domain": "Personal applications",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 488,
+  "reference_patch_files_nontest": 7,
+  "reference_patch_lines_nontest": 105,
+  "target_check_count": 9,
+  "regression_check_count": 5,
+  "log_parser": "pytest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

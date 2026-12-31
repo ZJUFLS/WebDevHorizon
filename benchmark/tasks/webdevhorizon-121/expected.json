@@ -1,0 +1,21 @@
+{
+  "fail_to_pass": [
+    "test_C1_allows_anonymous_guest_session_when_registration_is_disabled_PRVerify",
+    "test_C2_guest_session_user_is_flagged_anonymous_with_guest_domain_PRVerify",
+    "test_C3_sign_in_page_starts_anonymous_session_when_guest_access_enabled_PRVerify",
+    "test_C4_turnstile_controls_guest_button_solve_expire_and_error_PRVerify",
+    "test_C5_frontend_sends_turnstile_token_and_resets_on_failure_PRVerify",
+    "test_C6_frontend_safe_redirect_and_blocks_open_redirect_PRVerify",
+    "test_C7_backend_enforces_turnstile_and_disable_guest_access_PRVerify",
+    "test_C8_backend_blocks_spoofed_anonymous_signup_and_never_promotes_guest_admin_PRVerify"
+  ],
+  "instance_id": "t-c0c7b2bf4615676c7377",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "guest_entry_is_hidden_when_disabled_or_processing_invitation_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/api/utils/guest-signin-prverify.test.ts",
+    "apps/web/src/routes/auth/sign-in.guest-access.test.tsx"
+  ]
+}

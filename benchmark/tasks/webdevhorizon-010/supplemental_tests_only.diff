@@ -1,0 +1,739 @@
+diff --git a/packages/features/booking-audit/client/components/BookingHistory.resilience.test.tsx b/packages/features/booking-audit/client/components/BookingHistory.resilience.test.tsx
+new file mode 100644
+index 0000000000..aa573f89a8
+--- /dev/null
++++ b/packages/features/booking-audit/client/components/BookingHistory.resilience.test.tsx
+@@ -0,0 +1,361 @@
++import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import type { Mock } from "vitest";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++import { trpc } from "@calcom/trpc/react";
++
++import { BookingHistory } from "./BookingHistory";
++import {
++  createResilienceFixture,
++  makeAuditLog,
++  type ResilienceFixtureOptions,
++} from "../../lib/service/BookingAuditResilience.fixture";
++import en from "../../../../../apps/web/public/static/locales/en/common.json";
++
++vi.mock("@calcom/trpc/react", () => ({
++  trpc: {
++    viewer: {
++      bookings: {
++        getBookingHistory: {
++          useQuery: vi.fn(),
++        },
++      },
++    },
++  },
++}));
++
++vi.mock("@calcom/lib/hooks/useLocale", () => ({
++  useLocale: () => ({
++    i18n: { language: "en" },
++    isLocaleReady: true,
++    t: (key: string, params?: Record<string, unknown>) => {
++      const translations: Record<string, string> = {
++        actor: "Actor",
++        all: "All",
++        "booking_audit_action.source": "Source",
++        hide_details: "Hide details",
++        show_details: "Show details",
++        timestamp: "Timestamp",
++      };
++      const lookup = (path: string) => path.split(".").reduce((value: any, part: string) => value?.[part], en as any);
++      // i18next plural keys (key_one / key_other) are resolved from a numeric count, like the real i18n setup.
++      let template = typeof params?.count === "number"
++        ? lookup(`${key}_${params.count === 1 ? "one" : "other"}`)
++        : undefined;
++      if (typeof template !== "string") template = lookup(key);
++      return typeof template === "string"
++        ? template.replace(/{{\s*(\w+)\s*}}/g, (_: string, name: string) => String(params?.[name] ?? ""))
++        : translations[key] ?? key;
++    },
++  }),
++}));
++
++afterEach(() => cleanup());
++
++const isDisplayed = (element: Element): boolean => {
++  if (!element.isConnected) return false;
++  for (let node: Element | null = element; node; node = node.parentElement) {
++    const style = getComputedStyle(node);
++    if (node.hasAttribute("hidden") || style.display === "none" || style.visibility === "hidden" ||
++        style.visibility === "collapse" || style.opacity === "0") return false;
++  }
++  return true;
++};
++
++function visibleWarningIcon(root: Element): Element | undefined {
++  const warningMeaning = /warning|warn|alert|exclamation|danger|caution|error|⚠/i;
++  return Array.from(root.querySelectorAll("svg,img,[role=img]")).find((icon) => {
++    // Detail controls are not the warning icon, even if they contain an SVG.
++    if (icon.closest("button,[role=button]")) return false;
++    if (!isDisplayed(icon)) return false;
++    const use = icon.querySelector("use");
++    const reference = use?.getAttribute("href") ?? use?.getAttribute("xlink:href") ?? "";
++    const description = [icon.getAttribute("aria-label"), icon.getAttribute("title"),
++      icon.getAttribute("alt"), icon.querySelector("title")?.textContent,
++      reference, icon.getAttribute("data-icon"), icon.getAttribute("class")].filter(Boolean).join(" ");
++    const hasGeometry = Array.from(icon.querySelectorAll("path,polygon,polyline,circle,line,rect")).some((shape) => {
++      const number = (name: string) => Number(shape.getAttribute(name) ?? 0);
++      const tag = shape.tagName.toLowerCase();
++      if (tag === "path") return /[lhvcsqta]/i.test(shape.getAttribute("d") ?? "") && /[0-9]/.test(shape.getAttribute("d") ?? "");
++      if (tag === "polygon" || tag === "polyline") return (shape.getAttribute("points")?.match(/-?\d+(?:\.\d+)?/g)?.length ?? 0) >= 4;
++      if (tag === "circle") return number("r") > 0;
++      if (tag === "rect") return number("width") > 0 && number("height") > 0;
++      return number("x1") !== number("x2") || number("y1") !== number("y2");
++    });
++    const nonemptyReference = Boolean(reference.trim().replace(/^#/, "").trim());
++    const hasDrawing = icon.matches("img") ? Boolean(icon.getAttribute("src")?.trim()) :
++      Boolean(nonemptyReference || hasGeometry || icon.textContent?.includes("⚠"));
++    return hasDrawing && warningMeaning.test(description + " " + (icon.textContent ?? ""));
++  });
++}
++
++// The problem entry is the smallest block around the warning message that has its own details control
++// (and, when requested, its own visible warning icon). It must not reach into the healthy entry when one is given.
++// The warning message is one visible element that both says "Unable to load details" and names the
++// entry's action type (the audit action value, e.g. ACCEPTED, or its record type, e.g. RECORD_UPDATED).
++function findProblemEntry(opts: { healthyEntryText?: Element; requireIcon: boolean; message: RegExp }):
++  { entry: Element; icon?: Element; warning: Element } | undefined {
++  for (const warning of screen.queryAllByText(opts.message).filter(isDisplayed)) {
++    for (let entry: Element | null = warning; entry && !(opts.healthyEntryText && entry.contains(opts.healthyEntryText));
++      entry = entry.parentElement) {
++      const icon = visibleWarningIcon(entry);
++      if (opts.requireIcon && !icon) continue;
++      if (within(entry as HTMLElement).queryByRole("button", { name: /Show details/i })) return { entry, icon, warning };
++    }
++  }
++  return undefined;
++}
++
++async function renderHistoryFor(entries: Parameters<typeof makeAuditLog>[0][], options: ResilienceFixtureOptions = {}) {
++  const { service, auditLogs } = createResilienceFixture(options);
++  for (const entry of entries) auditLogs.push(makeAuditLog(entry));
++  const history = await service.getAuditLogsForBooking({ bookingUid: "booking-uid-123", userId: 123,
++    userEmail: "user@example.com", userTimeZone: "UTC", organizationId: 200 });
++  // The endpoint reports the count of problem entries alongside the history, as the real API does.
++  const data = { ...history, unavailableEntryCount: history.auditLogs.filter((entry) => entry.unavailable === true).length };
++  (trpc.viewer.bookings.getBookingHistory.useQuery as Mock).mockReturnValue({ data, error: null, isLoading: false });
++  return render(<BookingHistory bookingUid="booking-123" />);
++}
++
++// Details are collapsed by default, show actor, source and timestamp once expanded, and collapse again.
++function expectExpandableMetadata(problemEntry: Element, values: string[]) {
++  const details = within(problemEntry as HTMLElement);
++  const previouslyVisible = new Set(values.flatMap(value => details.queryAllByText(value).filter(isDisplayed)));
++  for (const label of ["Actor", "Source", "Timestamp"]) {
++    for (const node of details.queryAllByText(label)) expect(node).not.toBeVisible();
++  }
++  fireEvent.click(details.getByRole("button", { name: "Show details" }));
++  const revealedValues: Element[] = [];
++  for (const label of ["Actor", "Source", "Timestamp"]) expect(details.getByText(label)).toBeVisible();
++  for (const value of values) {
++    const revealed = details.queryAllByText(value).filter(node => isDisplayed(node) && !previouslyVisible.has(node));
++    expect(revealed.length, `Expanded details must reveal ${value}, not borrow existing header text`).toBeGreaterThan(0);
++    revealed.forEach(node => expect(node).toBeVisible());
++    revealedValues.push(...revealed);
++  }
++  fireEvent.click(details.getByRole("button", { name: "Hide details" }));
++  for (const node of revealedValues) expect(node).not.toBeVisible();
++}
++
++describe("BookingHistory resilient entry rendering", () => {
++  it("test_C2_exposes_warning_message_and_expandable_metadata_for_problem_entry_PRVerify", async () => {
++    await renderHistoryFor([
++      { id: "problem-log", action: "ACCEPTED", type: "RECORD_UPDATED",
++        timestamp: new Date("2024-01-15T10:00:00.000Z"), source: "WEBAPP",
++        actor: { type: "USER", userUuid: null, name: "Failing Actor" } },
++    ]);
++
++    const found = findProblemEntry({ requireIcon: false, message: /Unable to load details.*(ACCEPTED|RECORD_UPDATED)/i });
++    expect(found, "problem entry needs one visible warning message naming its action type and a details control").toBeDefined();
++    const problemEntry = found!.entry;
++    expectExpandableMetadata(problemEntry, ["Failing Actor", "WEBAPP", "2024-01-15 10:00:00"]);
++  });
++
++  it("test_C3_renders_problem_warning_and_expandable_metadata_PRVerify", async () => {
++    await renderHistoryFor([
++      { id: "problem-entry", action: "ACCEPTED", type: "RECORD_UPDATED",
++        timestamp: new Date("2024-01-15T10:00:00.000Z"), source: "API",
++        actor: { type: "USER", userUuid: null, name: "Ada Actor" } },
++      { id: "healthy-entry", action: "CREATED" },
++    ]);
++
++    const healthyEntryText = screen.getByText(/Booked with/i);
++    expect(healthyEntryText).toBeInTheDocument();
++
++    const found = findProblemEntry({ healthyEntryText, requireIcon: true, message: /Unable to load details.*(ACCEPTED|RECORD_UPDATED)/i });
++    expect(found, "problem entry needs its own visible warning message naming its action type, warning icon and details control").toBeDefined();
++    const { entry: problemEntry, icon: warningIcon, warning } = found!;
++    expect(warningIcon).toBeVisible();
++
++    expectExpandableMetadata(problemEntry, ["Ada Actor", "API", "2024-01-15 10:00:00"]);
++    expect(warning).toBeVisible();
++    expect(healthyEntryText).toBeVisible();
++  });
++});
++
++// Smallest displayed element whose whole text (whitespace collapsed) equals the given sentence.
++function findDisplayedSentence(sentence: string): Element | undefined {
++  const normalize = (text: string | null) => (text ?? "").replace(/\s+/g, " ").trim();
++  const matches = Array.from(document.body.querySelectorAll("*")).filter(
++    (node) => normalize(node.textContent) === sentence && isDisplayed(node)
++  );
++  return matches.find((node) => !matches.some((other) => other !== node && node.contains(other)));
++}
++
++// An entry whose stored action data does not match its action, so the action details cannot be read.
++const unreadableAcceptedEntry = {
++  action: "ACCEPTED" as const,
++  type: "RECORD_UPDATED" as const,
++  data: { version: 1, fields: { unexpected: "value" } },
++};
++const problemMessage = /Unable to load details.*(ACCEPTED|RECORD_UPDATED)/i;
++
++describe("BookingHistory problem entry details and summary", () => {
++  it("test_C4_problem_entry_details_keep_impersonator_PRVerify", async () => {
++    await renderHistoryFor(
++      [
++        {
++          ...unreadableAcceptedEntry,
++          id: "impersonated-problem",
++          timestamp: new Date("2024-02-01T12:30:00.000Z"),
++          source: "WEBAPP",
++          context: { impersonatedBy: "impersonator-uuid-456" },
++        },
++      ],
++      {
++        users: {
++          "impersonator-uuid-456": { id: 456, name: "Admin User", email: "admin@example.com", avatarUrl: null },
++        },
++      }
++    );
++
++    const found = findProblemEntry({ requireIcon: true, message: problemMessage });
++    expect(found, "problem entry needs a visible warning message naming its action type, warning icon and details control").toBeDefined();
++    const details = within(found!.entry as HTMLElement);
++    for (const node of details.queryAllByText("Impersonator")) expect(node).not.toBeVisible();
++
++    fireEvent.click(details.getByRole("button", { name: "Show details" }));
++    expect(details.getByText("Impersonator")).toBeVisible();
++    expect(details.getAllByText("Admin User").filter(isDisplayed).length).toBeGreaterThan(0);
++    expect(details.getByText("Actor")).toBeVisible();
++    expect(details.getAllByText("John Doe").filter(isDisplayed).length).toBeGreaterThan(0);
++    expect(details.getAllByText("2024-02-01 12:30:00").filter(isDisplayed).length).toBeGreaterThan(0);
++
++    fireEvent.click(details.getByRole("button", { name: "Hide details" }));
++    for (const node of details.queryAllByText("Impersonator")) expect(node).not.toBeVisible();
++  });
++
++  it("test_C5_problem_entry_actor_is_resolved_like_a_normal_entry_PRVerify", async () => {
++    // Resolvable user: the current account name is shown, as for a normal entry.
++    await renderHistoryFor([
++      {
++        ...unreadableAcceptedEntry,
++        id: "resolvable-user-problem",
++        timestamp: new Date("2024-03-05T07:15:00.000Z"),
++        source: "API_V2",
++        actor: { type: "USER", userUuid: "user-uuid-123", name: "Name At The Time" },
++      },
++    ]);
++    let found = findProblemEntry({ requireIcon: true, message: problemMessage });
++    expect(found, "problem entry for a resolvable user").toBeDefined();
++    expectExpandableMetadata(found!.entry, ["John Doe", "API_V2", "2024-03-05 07:15:00"]);
++    cleanup();
++
++    // System actor: shown as Cal.com, as for a normal entry.
++    await renderHistoryFor([
++      {
++        ...unreadableAcceptedEntry,
++        id: "system-problem",
++        timestamp: new Date("2024-03-06T08:00:00.000Z"),
++        source: "WEBHOOK",
++        actor: { type: "SYSTEM", userUuid: null, name: null },
++      },
++    ]);
++    found = findProblemEntry({ requireIcon: true, message: problemMessage });
++    expect(found, "problem entry for a system actor").toBeDefined();
++    expectExpandableMetadata(found!.entry, ["Cal.com", "WEBHOOK", "2024-03-06 08:00:00"]);
++    cleanup();
++
++    // Actor that cannot be resolved and has no stored name: shown as Unknown.
++    await renderHistoryFor([
++      {
++        id: "anonymous-problem",
++        action: "ACCEPTED",
++        type: "RECORD_UPDATED",
++        timestamp: new Date("2024-03-07T09:45:00.000Z"),
++        source: "WEBAPP",
++        actor: { type: "USER", userUuid: null, name: null },
++      },
++    ]);
++    found = findProblemEntry({ requireIcon: true, message: problemMessage });
++    expect(found, "problem entry for an actor that cannot be resolved").toBeDefined();
++    expectExpandableMetadata(found!.entry, ["Unknown", "WEBAPP", "2024-03-07 09:45:00"]);
++  });
++
++  it("test_C6_unreadable_rescheduled_from_entry_is_shown_as_problem_entry_PRVerify", async () => {
++    const rescheduledFromPrevious = makeAuditLog({
++      id: "previous-booking-reschedule",
++      bookingUid: "old-booking-uid",
++      action: "RESCHEDULED",
++      type: "RECORD_UPDATED",
++      timestamp: new Date("2024-01-14T08:30:00.000Z"),
++      source: "API_V1",
++      data: {
++        version: 1,
++        fields: {
++          startTime: { old: 1705315200000, new: 1705401600000 },
++          endTime: { old: 1705318800000, new: 1705405200000 },
++          rescheduledToUid: { old: null, new: "booking-uid-123" },
++        },
++      },
++      actor: { type: "USER", userUuid: null, name: "Rescheduling Host" },
++    });
++    await renderHistoryFor([{ id: "current-booking-created", action: "CREATED" }], {
++      fromRescheduleUid: "old-booking-uid",
++      previousBookingRescheduledLogs: [rescheduledFromPrevious],
++    });
++
++    const healthyEntryText = screen.getByText(/Booked with/i);
++    expect(healthyEntryText).toBeVisible();
++
++    const found = findProblemEntry({
++      healthyEntryText,
++      requireIcon: true,
++      message: /Unable to load details.*(RESCHEDULED|RECORD_UPDATED)/i,
++    });
++    expect(found, "the rescheduled-from entry must stay in the history as a problem entry").toBeDefined();
++    expect(
++      healthyEntryText.compareDocumentPosition(found!.warning) & Node.DOCUMENT_POSITION_FOLLOWING,
++      "the rescheduled-from entry stays after the booking's own entries"
++    ).toBeTruthy();
++    expectExpandableMetadata(found!.entry, ["Rescheduling Host", "API_V1", "2024-01-14 08:30:00"]);
++    expect(healthyEntryText).toBeVisible();
++  });
++
++  it("test_C7_summary_counts_entries_that_could_not_be_loaded_PRVerify", async () => {
++    // Two problem entries and one healthy entry.
++    await renderHistoryFor([
++      { ...unreadableAcceptedEntry, id: "problem-one" },
++      { id: "healthy-created", action: "CREATED" },
++      {
++        id: "problem-two",
++        action: "ACCEPTED",
++        type: "RECORD_UPDATED",
++        actor: { type: "USER", userUuid: null, name: "Failing Actor" },
++      },
++    ]);
++    let healthyEntryText = screen.getByText(/Booked with/i);
++    const pluralNotice = findDisplayedSentence("2 entries could not be loaded");
++    expect(pluralNotice, "summary notice for two problem entries").toBeDefined();
++    expect(pluralNotice).toBeVisible();
++    expect(
++      healthyEntryText.compareDocumentPosition(pluralNotice!) & Node.DOCUMENT_POSITION_PRECEDING,
++      "summary notice is shown above the entries"
++    ).toBeTruthy();
++    expect(screen.getAllByText(problemMessage).filter(isDisplayed).length).toBeGreaterThanOrEqual(2);
++    cleanup();
++
++    // One problem entry: singular wording.
++    await renderHistoryFor([
++      { id: "healthy-created", action: "CREATED" },
++      { ...unreadableAcceptedEntry, id: "only-problem" },
++    ]);
++    healthyEntryText = screen.getByText(/Booked with/i);
++    const singularNotice = findDisplayedSentence("1 entry could not be loaded");
++    expect(singularNotice, "summary notice for one problem entry").toBeDefined();
++    expect(singularNotice).toBeVisible();
++    expect(
++      healthyEntryText.compareDocumentPosition(singularNotice!) & Node.DOCUMENT_POSITION_PRECEDING,
++      "summary notice is shown above the entries"
++    ).toBeTruthy();
++    cleanup();
++
++    // Every entry loads: no notice.
++    await renderHistoryFor([
++      { id: "healthy-created", action: "CREATED" },
++      { id: "healthy-created-2", action: "CREATED", actor: { type: "SYSTEM", userUuid: null, name: null } },
++    ]);
++    expect(screen.getAllByText(/Booked with/i).length).toBe(2);
++    expect(screen.queryAllByText(/could not be loaded/i)).toHaveLength(0);
++  });
++});
+diff --git a/packages/features/booking-audit/lib/service/BookingAuditResilience.fixture.ts b/packages/features/booking-audit/lib/service/BookingAuditResilience.fixture.ts
+new file mode 100644
+index 0000000000..80f01b628a
+--- /dev/null
++++ b/packages/features/booking-audit/lib/service/BookingAuditResilience.fixture.ts
+@@ -0,0 +1,166 @@
++import { BookingRepository } from "@calcom/features/bookings/repositories/BookingRepository";
++import type { IAttendeeRepository } from "@calcom/features/bookings/repositories/IAttendeeRepository";
++import { CredentialRepository } from "@calcom/features/credentials/repositories/CredentialRepository";
++import type { ISimpleLogger } from "@calcom/features/di/shared/services/logger.service";
++import { MembershipRepository } from "@calcom/features/membership/repositories/MembershipRepository";
++import { PermissionCheckService } from "@calcom/features/pbac/services/permission-check.service";
++import { UserRepository } from "@calcom/features/users/repositories/UserRepository";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import type { BookingAuditWithActor, IBookingAuditRepository } from "../repository/IBookingAuditRepository";
++import { BookingAuditViewerService } from "./BookingAuditViewerService";
++
++vi.mock("@calcom/features/pbac/services/permission-check.service");
++vi.mock("@calcom/features/users/repositories/UserRepository");
++vi.mock("@calcom/features/bookings/repositories/BookingRepository");
++vi.mock("@calcom/features/membership/repositories/MembershipRepository");
++vi.mock("@calcom/features/credentials/repositories/CredentialRepository");
++
++const bookingUid = "booking-uid-123";
++
++export const makeAuditLog = (
++  overrides: Partial<BookingAuditWithActor> & {
++    actor?: Partial<BookingAuditWithActor["actor"]>;
++  } = {}
++): BookingAuditWithActor => {
++  const actorOverrides = overrides.actor ?? {};
++
++  return {
++    id: "audit-log-1",
++    bookingUid,
++    action: "CREATED",
++    type: "RECORD_CREATED",
++    timestamp: new Date("2024-01-15T10:00:00.000Z"),
++    createdAt: new Date("2024-01-15T09:00:00.000Z"),
++    updatedAt: new Date("2024-01-15T10:00:00.000Z"),
++    actorId: "actor-1",
++    data: {
++      version: 1,
++      fields: {
++        startTime: 1705315200000,
++        endTime: 1705318800000,
++        status: "ACCEPTED",
++        hostUserUuid: "user-uuid-123",
++      },
++    },
++    source: "WEBAPP",
++    operationId: "operation-id-123",
++    context: null,
++    actor: {
++      id: "actor-1",
++      type: "USER",
++      userUuid: "user-uuid-123",
++      attendeeId: null,
++      credentialId: null,
++      name: "John Doe",
++      createdAt: new Date("2024-01-01T00:00:00.000Z"),
++      ...actorOverrides,
++    },
++    ...overrides,
++  } as BookingAuditWithActor;
++};
++
++const createMockTeamBooking = () => ({
++  userId: 456,
++  user: {
++    id: 456,
++    email: "owner@example.com",
++  },
++  eventType: {
++    teamId: 100,
++    parent: null,
++    hosts: [],
++    users: [],
++  },
++  attendees: [],
++  fromReschedule: null,
++});
++
++
++type FixtureUser = { id: number; name: string | null; email: string; avatarUrl: string | null };
++
++// Optional data for the fixture: extra users by uuid, and the previous booking this booking was rescheduled from
++// together with that previous booking's RESCHEDULED audit entries.
++export type ResilienceFixtureOptions = {
++  users?: Record<string, FixtureUser>;
++  fromRescheduleUid?: string | null;
++  previousBookingRescheduledLogs?: BookingAuditWithActor[];
++};
++
++export function createResilienceFixture(options: ResilienceFixtureOptions = {}) {
++
++    vi.clearAllMocks();
++    const auditLogs: BookingAuditWithActor[] = [];
++    const users: Record<string, FixtureUser> = {
++      "user-uuid-123": {
++        id: 123,
++        name: "John Doe",
++        email: "john@example.com",
++        avatarUrl: null,
++      },
++      ...(options.users ?? {}),
++    };
++
++    const bookingRepository = {
++      findByUidIncludeEventType: vi.fn().mockResolvedValue(createMockTeamBooking()),
++      getFromRescheduleUid: vi.fn().mockResolvedValue(options.fromRescheduleUid ?? null),
++    };
++    const userRepository = {
++      getUserOrganizationAndTeams: vi.fn(),
++      findByUuid: vi.fn().mockImplementation(({ uuid }: { uuid: string }) =>
++        Promise.resolve(users[uuid] ?? null)
++      ),
++    };
++    const bookingAuditRepository = {
++      create: vi.fn(),
++      findAllForBooking: vi.fn().mockImplementation(() => Promise.resolve(auditLogs)),
++      findRescheduledLogsOfBooking: vi.fn().mockImplementation((uid: string) =>
++        Promise.resolve(uid === options.fromRescheduleUid ? options.previousBookingRescheduledLogs ?? [] : [])
++      ),
++    };
++    const membershipRepository = {
++      hasMembership: vi.fn().mockResolvedValue(true),
++    };
++    const permissionCheckService = {
++      checkPermission: vi.fn().mockResolvedValue(true),
++    };
++    const attendeeRepository = {
++      findById: vi.fn().mockResolvedValue(null),
++    };
++    const credentialRepository = {
++      findByCredentialId: vi.fn().mockResolvedValue(null),
++    };
++    // ISimpleLogger exposes debug/error/info/warn; an implementation may log a failed entry at any level.
++    const log = {
++      debug: vi.fn(),
++      error: vi.fn(),
++      info: vi.fn(),
++      warn: vi.fn(),
++    };
++
++    vi.mocked(BookingRepository).mockImplementation(function () {
++      return bookingRepository as unknown as BookingRepository;
++    });
++    vi.mocked(UserRepository).mockImplementation(function () {
++      return userRepository as unknown as UserRepository;
++    });
++    vi.mocked(MembershipRepository).mockImplementation(function () {
++      return membershipRepository as unknown as MembershipRepository;
++    });
++    vi.mocked(PermissionCheckService).mockImplementation(function () {
++      return permissionCheckService as unknown as PermissionCheckService;
++    });
++    vi.mocked(CredentialRepository).mockImplementation(function () {
++      return credentialRepository as unknown as CredentialRepository;
++    });
++
++    const service = new BookingAuditViewerService({
++      bookingAuditRepository: bookingAuditRepository as unknown as IBookingAuditRepository,
++      userRepository: userRepository as unknown as UserRepository,
++      bookingRepository: bookingRepository as unknown as BookingRepository,
++      membershipRepository: membershipRepository as unknown as MembershipRepository,
++      attendeeRepository: attendeeRepository as unknown as IAttendeeRepository,
++      credentialRepository: credentialRepository as unknown as CredentialRepository,
++      log: log as unknown as ISimpleLogger,
++    });
++  return { service, auditLogs };
++}
+diff --git a/packages/features/booking-audit/lib/service/BookingAuditViewerService.resilience.spec.ts b/packages/features/booking-audit/lib/service/BookingAuditViewerService.resilience.spec.ts
+new file mode 100644
+index 0000000000..672e90bbb1
+--- /dev/null
++++ b/packages/features/booking-audit/lib/service/BookingAuditViewerService.resilience.spec.ts
+@@ -0,0 +1,194 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import type { BookingAuditWithActor } from "../repository/IBookingAuditRepository";
++import { BookingAuditViewerService } from "./BookingAuditViewerService";
++import { createResilienceFixture, makeAuditLog } from "./BookingAuditResilience.fixture";
++import { getBookingHistoryHandler } from "../../../../trpc/server/routers/viewer/bookings/getBookingHistory.handler";
++
++const { getHistoryForBookingMock } = vi.hoisted(() => ({ getHistoryForBookingMock: vi.fn() }));
++
++vi.mock("@calcom/features/booking-audit/di/BookingHistoryViewerService.container", () => ({
++  getBookingHistoryViewerService: () => ({ getHistoryForBooking: getHistoryForBookingMock }),
++}));
++
++vi.mock("@calcom/lib/server/i18n", () => ({
++  getTranslation: vi.fn(async () => (key: string) => key),
++}));
++const bookingUid = "booking-uid-123";
++describe("BookingAuditViewerService resilient booking history", () => {
++  let auditLogs: BookingAuditWithActor[];
++  let service: BookingAuditViewerService;
++
++  beforeEach(() => { ({ auditLogs, service } = createResilienceFixture()); });
++
++  it("test_C1_keeps_remaining_history_entries_when_one_entry_fails_PRVerify", async () => {
++    auditLogs.push(
++      makeAuditLog({
++        id: "successful-log",
++        action: "CREATED",
++      }),
++      makeAuditLog({
++        id: "problem-log",
++        action: "ACCEPTED",
++        type: "RECORD_UPDATED",
++        actor: {
++          type: "USER",
++          userUuid: null,
++          name: "Failing Actor",
++        },
++      }),
++      makeAuditLog({
++        id: "another-successful-log",
++        action: "CANCELLED",
++        type: "RECORD_UPDATED",
++        actor: {
++          type: "SYSTEM",
++          userUuid: null,
++          name: null,
++        },
++        data: {
++          version: 1,
++          fields: {
++            status: { old: "ACCEPTED", new: "CANCELLED" },
++            cancellationReason: "Schedule conflict",
++            cancelledBy: "owner",
++          },
++        },
++      })
++    );
++
++    const outcome = await service
++      .getAuditLogsForBooking({
++        bookingUid,
++        userId: 123,
++        userEmail: "user@example.com",
++        userTimeZone: "UTC",
++        organizationId: 200,
++      })
++      .then((result) => ({ ok: true as const, result }))
++      .catch((error: unknown) => ({ ok: false as const, error }));
++
++    expect(outcome.ok).toBe(true);
++    if (!outcome.ok) return;
++
++    expect(outcome.result.auditLogs.map((entry) => entry.id)).toEqual([
++      "successful-log",
++      "problem-log",
++      "another-successful-log",
++    ]);
++
++    // Only the entry that could not be read is marked, and it keeps no partially parsed details.
++    expect(outcome.result.auditLogs.filter((entry) => entry.unavailable === true).map((entry) => entry.id)).toEqual([
++      "problem-log",
++    ]);
++    const problemEntry = outcome.result.auditLogs.find((entry) => entry.id === "problem-log");
++    expect(problemEntry?.unavailable).toBe(true);
++    expect(problemEntry?.displayJson ?? null).toBeNull();
++    expect(problemEntry?.displayFields ?? null).toBeNull();
++    expect(problemEntry?.action).toBe("ACCEPTED");
++    expect(problemEntry?.source).toBe("WEBAPP");
++  });
++
++  it("test_C8_api_response_reports_problem_entries_without_partial_details_PRVerify", async () => {
++    const displayEntry = (overrides: Record<string, unknown>) => ({
++      id: "entry",
++      bookingUid,
++      type: "RECORD_UPDATED",
++      action: "ACCEPTED",
++      timestamp: "2024-01-15T10:00:00.000Z",
++      createdAt: "2024-01-15T09:00:00.000Z",
++      source: "WEBAPP",
++      operationId: "operation-id-123",
++      actionDisplayTitle: { key: "booking_audit_action.error_processing", params: { actionType: "ACCEPTED" } },
++      actor: {
++        id: "actor-1",
++        type: "USER",
++        userUuid: null,
++        attendeeId: null,
++        name: "John Doe",
++        createdAt: new Date("2024-01-01T00:00:00.000Z"),
++        displayName: "John Doe",
++        displayEmail: null,
++        displayAvatar: null,
++      },
++      impersonatedBy: null,
++      ...overrides,
++    });
++
++    const healthy = displayEntry({ id: "healthy", displayJson: { status: "ACCEPTED" } });
++    const problem = displayEntry({
++      id: "problem",
++      unavailable: true,
++      displayJson: { unexpected: "value" },
++      displayFields: [{ labelKey: "label", valueKey: "value" }],
++    });
++
++    getHistoryForBookingMock.mockResolvedValueOnce({ bookingUid, auditLogs: [healthy, problem] });
++
++    // Exercise the real history endpoint handler, the way the client receives the history.
++    const response = (await getBookingHistoryHandler({
++      ctx: {
++        user: {
++          id: 123,
++          email: "user@example.com",
++          username: "user",
++          timeZone: "UTC",
++          locale: "en",
++          organizationId: 200,
++        },
++        prisma: {} as never,
++      },
++      input: { bookingUid },
++    } as never)) as Record<string, any>;
++
++    // Every entry stays in its usual order and the response counts the problem entries.
++    expect(response.bookingUid).toBe(bookingUid);
++    expect(response.auditLogs.map((entry: { id: string }) => entry.id)).toEqual(["healthy", "problem"]);
++    expect(response.unavailableEntryCount).toBe(1);
++
++    // A problem entry stays flagged and carries no partially parsed action details.
++    const returnedProblem = response.auditLogs[1];
++    expect(returnedProblem.unavailable).toBe(true);
++    expect(returnedProblem.action).toBe("ACCEPTED");
++    expect(returnedProblem.displayJson ?? null).toBeNull();
++    expect(returnedProblem.displayFields ?? null).toBeNull();
++
++    // A healthy entry is returned unchanged.
++    expect(response.auditLogs[0].displayJson).toEqual({ status: "ACCEPTED" });
++
++    // A history where every entry loads reports no problem entries.
++    getHistoryForBookingMock.mockResolvedValueOnce({ bookingUid, auditLogs: [healthy] });
++    const allHealthy = (await getBookingHistoryHandler({
++      ctx: {
++        user: {
++          id: 123,
++          email: "user@example.com",
++          username: "user",
++          timeZone: "UTC",
++          locale: "en",
++          organizationId: 200,
++        },
++        prisma: {} as never,
++      },
++      input: { bookingUid },
++    } as never)) as Record<string, any>;
++
++    expect(allHealthy.unavailableEntryCount).toBe(0);
++    expect(allHealthy.auditLogs[0].displayJson).toEqual({ status: "ACCEPTED" });
++  });
++
++  // P2P from packages/features/booking-audit/lib/service/__tests__/BookingAuditViewerService.test.ts:395
++  it("test_P2P_returns_empty_history_when_no_audit_logs_exist_PRVerify", async () => {
++    // Don't create any audit logs in DB
++
++    const result = await service.getAuditLogsForBooking({
++      bookingUid: "booking-uid-123",
++      userId: 123,
++      userEmail: "user@example.com",
++      userTimeZone: "America/New_York",
++      organizationId: 200,
++    });
++
++    expect(result.bookingUid).toBe("booking-uid-123");
++    expect(result.auditLogs).toEqual([]);
++  });
++});

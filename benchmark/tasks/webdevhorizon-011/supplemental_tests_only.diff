@@ -1,0 +1,426 @@
+diff --git a/apps/web/playwright/onboarding-invite-redirect.e2e.ts b/apps/web/playwright/onboarding-invite-redirect.e2e.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/web/playwright/onboarding-invite-redirect.e2e.ts
+@@ -0,0 +1,421 @@
++import { randomBytes, randomUUID } from "node:crypto";
++
++import type { Page } from "@playwright/test";
++import { expect } from "@playwright/test";
++
++import prisma from "@calcom/prisma";
++
++import { test } from "./lib/fixtures";
++
++const personalSettingsUrl = /\/onboarding\/personal\/settings(?:[/?#]|$)/;
++const gettingStartedUrl = /\/onboarding\/getting-started(?:[/?#]|$)/;
++
++// Creates the invite a team/organization admin would send: an unexpired verification token for the
++// invitee's email, bound to the team. Returns the public signup link and the invitee's email.
++const createInviteLink = async (teamId: number) => {
++  const email = `invitee-${randomBytes(6).toString("hex")}@example.com`;
++  const token = randomBytes(32).toString("hex");
++  await prisma.verificationToken.create({
++    data: { identifier: email, token, expires: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), teamId },
++  });
++  return { email, link: `/signup?token=${token}`, token };
++};
++
++// Follows the invite link as a brand-new visitor and completes the signup form (email and username
++// are prefilled from the invite).
++const signUpThroughInviteLink = async (page: Page, link: string) => {
++  await page.goto(link);
++  await expect(page.getByTestId("signup-submit-button")).toBeVisible();
++  await page.locator('input[name="password"]').fill("Password99!");
++  await page.getByTestId("signup-submit-button").click();
++};
++
++// Records the path of every page the browser lands on in the main frame (full page loads and
++// client-side navigations), so a check can tell which pages were shown on the way.
++const recordVisitedPaths = (page: Page) => {
++  const paths: string[] = [];
++  page.on("framenavigated", (frame) => {
++    if (frame === page.mainFrame()) paths.push(new URL(frame.url()).pathname);
++  });
++  return paths;
++};
++
++// P2P from apps/web/playwright/signup.e2e.ts:16
++const preventFlakyTest = async (page: Page) => {
++  await expect(page.locator("text=Create your account")).toBeVisible();
++};
++
++test.describe("invite onboarding", () => {
++  test("test_C1_redirects_accepted_team_invitee_to_personal_settings_PRVerify", async ({ page }) => {
++    test.setTimeout(120_000);
++    const team = await prisma.team.create({
++      data: { name: "Invite onboarding team", slug: `invite-onboarding-${randomUUID()}` },
++    });
++    const invite = await createInviteLink(team.id);
++
++    try {
++      await signUpThroughInviteLink(page, invite.link);
++
++      await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++
++      // The invite was accepted by the signup itself.
++      const membership = await prisma.membership.findFirst({
++        where: { teamId: team.id, user: { email: invite.email } },
++      });
++      expect(membership?.accepted).toBe(true);
++    } finally {
++      await prisma.verificationToken.deleteMany({ where: { token: invite.token } });
++      await prisma.user.deleteMany({ where: { email: invite.email } });
++      await prisma.team.deleteMany({ where: { id: team.id } });
++    }
++  });
++
++  test("test_C2_redirects_accepted_organization_team_invitee_to_personal_settings_PRVerify", async ({
++    page,
++  }) => {
++    test.setTimeout(120_000);
++    const organization = await prisma.team.create({
++      data: {
++        name: "Invite onboarding organization",
++        slug: `invite-onboarding-org-${randomUUID()}`,
++        isOrganization: true,
++      },
++    });
++    const invite = await createInviteLink(organization.id);
++
++    try {
++      await signUpThroughInviteLink(page, invite.link);
++
++      await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++
++      // The invite was accepted by the signup itself, and only the organization membership exists
++      // (no implicit child-team membership).
++      const memberships = await prisma.membership.findMany({
++        where: { user: { email: invite.email } },
++        select: { teamId: true, accepted: true, team: { select: { isOrganization: true } } },
++      });
++      expect(memberships.map((m) => ({ teamId: m.teamId, accepted: m.accepted }))).toEqual([
++        { teamId: organization.id, accepted: true },
++      ]);
++      expect(memberships.some((m) => !m.team.isOrganization)).toBe(false);
++    } finally {
++      await prisma.verificationToken.deleteMany({ where: { token: invite.token } });
++      await prisma.user.deleteMany({ where: { email: invite.email } });
++      await prisma.team.deleteMany({ where: { id: organization.id } });
++    }
++  });
++
++  test("test_P1_shows_loading_while_membership_request_is_pending_PRVerify", async ({ page, users }) => {
++    const user = await users.create({ completedOnboarding: false });
++    let markTrpcRequestSeen: () => void = () => undefined;
++    const trpcRequestSeen = new Promise<void>((resolve) => {
++      markTrpcRequestSeen = resolve;
++    });
++    let releaseMembershipResponse: () => void = () => undefined;
++    const membershipResponseReleased = new Promise<void>((resolve) => {
++      releaseMembershipResponse = resolve;
++    });
++
++    await page.route("**/api/trpc/**", async (route) => {
++      markTrpcRequestSeen();
++      await membershipResponseReleased;
++      await route.continue();
++    });
++
++    try {
++      await user.apiLogin();
++      const navigation = page.goto("/onboarding/getting-started");
++      await trpcRequestSeen;
++
++      await expect(page.getByRole("heading", { name: "Loading..." })).toBeVisible();
++      await expect(page.getByRole("heading", { name: "Select plan" })).toHaveCount(0);
++
++      releaseMembershipResponse();
++      await navigation;
++      await expect(page.getByRole("heading", { name: "Select plan" })).toBeVisible();
++      await expect(page).toHaveURL(gettingStartedUrl);
++    } finally {
++      releaseMembershipResponse();
++      await page.unroute("**/api/trpc/**");
++    }
++  });
++
++  test("test_P2_keeps_no_membership_user_on_getting_started_PRVerify", async ({ page, users }) => {
++    const user = await users.create({ completedOnboarding: false });
++
++    await user.apiLogin();
++    await page.goto("/onboarding/getting-started");
++
++    await expect(page.getByRole("heading", { name: "Select plan" })).toBeVisible();
++    await expect(page).toHaveURL(gettingStartedUrl);
++    await expect(page).not.toHaveURL(personalSettingsUrl);
++  });
++
++  test("test_C3_invite_signup_skips_email_verification_and_plan_selection_PRVerify", async ({ page }) => {
++    test.setTimeout(120_000);
++    const team = await prisma.team.create({
++      data: { name: "Invite onboarding team", slug: `invite-onboarding-${randomUUID()}` },
++    });
++    const invite = await createInviteLink(team.id);
++    const visited = recordVisitedPaths(page);
++
++    try {
++      await signUpThroughInviteLink(page, invite.link);
++
++      await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++      // Straight there: neither the email verification screen nor plan selection on the way.
++      expect(visited.filter((path) => path.startsWith("/auth/verify-email"))).toEqual([]);
++      expect(visited.filter((path) => path.startsWith("/onboarding/getting-started"))).toEqual([]);
++    } finally {
++      await prisma.verificationToken.deleteMany({ where: { token: invite.token } });
++      await prisma.user.deleteMany({ where: { email: invite.email } });
++      await prisma.team.deleteMany({ where: { id: team.id } });
++    }
++  });
++
++  test("test_C4_plan_selection_is_answered_with_redirect_for_members_PRVerify", async ({
++    page,
++    users,
++    browser,
++  }) => {
++    test.setTimeout(150_000);
++    // A user without any membership still gets the plan selection page itself (separate browser context).
++    const outsider = await users.create({ completedOnboarding: false });
++    const [outsiderContext, outsiderPage] = await outsider.apiLoginOnNewBrowser(browser);
++    try {
++      const outsiderResponse = await outsiderPage.goto("/onboarding/getting-started");
++      expect(outsiderResponse).not.toBeNull();
++      expect(new URL(outsiderResponse!.url()).pathname).toBe("/onboarding/getting-started");
++      await expect(outsiderPage.getByRole("heading", { name: "Select plan" })).toBeVisible({ timeout: 60_000 });
++    } finally {
++      await outsiderContext.close();
++    }
++
++    const team = await prisma.team.create({
++      data: { name: "Invite onboarding team", slug: `invite-onboarding-${randomUUID()}` },
++    });
++    const invite = await createInviteLink(team.id);
++
++    try {
++      await signUpThroughInviteLink(page, invite.link);
++      await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++
++      // A member asking for plan selection gets a server redirect, not the page plus a client-side hop.
++      const response = await page.goto("/onboarding/getting-started");
++      expect(response).not.toBeNull();
++      expect(new URL(response!.url()).pathname).toBe("/onboarding/personal/settings");
++      await expect(page).toHaveURL(personalSettingsUrl);
++      await expect(page.getByRole("heading", { name: "Select plan" })).toHaveCount(0);
++    } finally {
++      await prisma.verificationToken.deleteMany({ where: { token: invite.token } });
++      await prisma.user.deleteMany({ where: { email: invite.email } });
++      await prisma.team.deleteMany({ where: { id: team.id } });
++    }
++  });
++
++  test("test_C5_unfinished_member_entering_app_goes_to_personal_settings_PRVerify", async ({
++    page,
++    users,
++    browser,
++  }) => {
++    test.setTimeout(180_000);
++    // A user without any membership is still sent to plan selection (separate browser context).
++    const outsider = await users.create({ completedOnboarding: false });
++    const [outsiderContext, outsiderPage] = await outsider.apiLoginOnNewBrowser(browser);
++    try {
++      await outsiderPage.goto("/event-types");
++      await expect(outsiderPage).toHaveURL(gettingStartedUrl, { timeout: 60_000 });
++    } finally {
++      await outsiderContext.close();
++    }
++
++    const team = await prisma.team.create({
++      data: { name: "Invite onboarding team", slug: `invite-onboarding-${randomUUID()}` },
++    });
++    const invite = await createInviteLink(team.id);
++    const visited = recordVisitedPaths(page);
++
++    try {
++      await signUpThroughInviteLink(page, invite.link);
++      await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++
++      for (const entry of ["/", "/event-types"]) {
++        visited.length = 0;
++        await page.goto(entry);
++        await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++        expect(visited.filter((path) => path.startsWith("/onboarding/getting-started"))).toEqual([]);
++      }
++    } finally {
++      await prisma.verificationToken.deleteMany({ where: { token: invite.token } });
++      await prisma.user.deleteMany({ where: { email: invite.email } });
++      await prisma.team.deleteMany({ where: { id: team.id } });
++    }
++  });
++
++  test("test_C6_personal_settings_offers_back_only_to_non_members_PRVerify", async ({
++    page,
++    users,
++    browser,
++  }) => {
++    test.setTimeout(180_000);
++    // Without a membership the Back button is still there and leads to plan selection
++    // (separate browser context).
++    const outsider = await users.create({ completedOnboarding: false });
++    const [outsiderContext, outsiderPage] = await outsider.apiLoginOnNewBrowser(browser);
++    try {
++      await outsiderPage.goto("/onboarding/personal/settings");
++      await expect(outsiderPage.getByRole("button", { name: "Continue", exact: true })).toBeVisible({
++        timeout: 60_000,
++      });
++      await outsiderPage.getByRole("button", { name: "Back", exact: true }).click();
++      await expect(outsiderPage).toHaveURL(gettingStartedUrl, { timeout: 60_000 });
++    } finally {
++      await outsiderContext.close();
++    }
++
++    const organization = await prisma.team.create({
++      data: {
++        name: "Invite onboarding organization",
++        slug: `invite-onboarding-org-${randomUUID()}`,
++        isOrganization: true,
++      },
++    });
++    const invite = await createInviteLink(organization.id);
++
++    try {
++      await signUpThroughInviteLink(page, invite.link);
++      await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++      await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeVisible({ timeout: 60_000 });
++      await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
++
++      // Same when the member opens the step again later, with no query parameters.
++      await page.goto("/onboarding/personal/settings");
++      await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeVisible({ timeout: 60_000 });
++      await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
++    } finally {
++      await prisma.verificationToken.deleteMany({ where: { token: invite.token } });
++      await prisma.user.deleteMany({ where: { email: invite.email } });
++      await prisma.team.deleteMany({ where: { id: organization.id } });
++    }
++  });
++
++  test("test_C7_personal_settings_shows_loading_while_user_request_is_pending_PRVerify", async ({ page }) => {
++    test.setTimeout(150_000);
++    const team = await prisma.team.create({
++      data: { name: "Invite onboarding team", slug: `invite-onboarding-${randomUUID()}` },
++    });
++    const invite = await createInviteLink(team.id);
++    let markTrpcRequestSeen: () => void = () => undefined;
++    const trpcRequestSeen = new Promise<void>((resolve) => {
++      markTrpcRequestSeen = resolve;
++    });
++    let releaseUserResponse: () => void = () => undefined;
++    const userResponseReleased = new Promise<void>((resolve) => {
++      releaseUserResponse = resolve;
++    });
++
++    try {
++      await signUpThroughInviteLink(page, invite.link);
++      await expect(page).toHaveURL(personalSettingsUrl, { timeout: 60_000 });
++
++      await page.route("**/api/trpc/**", async (route) => {
++        markTrpcRequestSeen();
++        await userResponseReleased;
++        await route.continue();
++      });
++      const navigation = page.goto("/onboarding/personal/settings");
++      await trpcRequestSeen;
++
++      await expect(page.getByRole("heading", { name: "Loading..." })).toBeVisible();
++      await expect(page.getByRole("button", { name: "Continue", exact: true })).toHaveCount(0);
++
++      releaseUserResponse();
++      await navigation;
++      await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeVisible({ timeout: 60_000 });
++      await expect(page.getByRole("heading", { name: "Loading..." })).toHaveCount(0);
++    } finally {
++      releaseUserResponse();
++      await page.unroute("**/api/trpc/**");
++      await prisma.verificationToken.deleteMany({ where: { token: invite.token } });
++      await prisma.user.deleteMany({ where: { email: invite.email } });
++      await prisma.team.deleteMany({ where: { id: team.id } });
++    }
++  });
++});
++
++test.describe("signup page", () => {
++  // P2P from apps/web/playwright/signup.e2e.ts:230
++  test("Signup fields prefilled with query params_PRVerify", async ({ page, users: _users }) => {
++    const signupUrlWithParams = "/signup?username=rick-jones&email=rick-jones%40example.com";
++    await page.goto(signupUrlWithParams);
++    await preventFlakyTest(page);
++    const continueWithEmailButton = page.getByTestId("continue-with-email-button");
++    await expect(continueWithEmailButton).toBeVisible();
++    await continueWithEmailButton.click();
++    await expect(page.getByTestId("signup-submit-button")).toBeVisible();
++
++    // Fill form
++    const usernameInput = page.locator('input[name="username"]');
++    const emailInput = page.locator('input[name="email"]');
++
++    expect(await usernameInput.inputValue()).toBe("rick-jones");
++    expect(await emailInput.inputValue()).toBe("rick-jones@example.com");
++  });
++  // P2P from apps/web/playwright/signup.e2e.ts:246
++  test("Signup with token prefils correct fields_PRVerify", async ({ page, users, prisma }) => {
++    //Create a user and create a token
++    const token = randomBytes(32).toString("hex");
++    const userToCreate = users.buildForSignup({
++      username: "rick-team",
++    });
++
++    const createdtoken = await prisma.verificationToken.create({
++      data: {
++        identifier: userToCreate.email,
++        token,
++        expires: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // +1 week
++        team: {
++          create: {
++            name: "Rick's Team",
++            slug: `${userToCreate.username}-team`,
++          },
++        },
++      },
++    });
++
++    // create a user with the same email as the token
++    const rickTeamUser = await prisma.user.create({
++      data: {
++        email: userToCreate.email,
++        username: userToCreate.username,
++      },
++    });
++
++    // Create provitional membership
++    await prisma.membership.create({
++      data: {
++        teamId: createdtoken.teamId ?? -1,
++        userId: rickTeamUser.id,
++        role: "ADMIN",
++        accepted: false,
++      },
++    });
++
++    const signupUrlWithToken = `/signup?token=${token}`;
++    await page.goto(signupUrlWithToken);
++    await preventFlakyTest(page);
++    await expect(page.getByTestId("signup-submit-button")).toBeVisible();
++
++    const usernameField = page.locator('input[name="username"]');
++    const emailField = page.locator('input[name="email"]');
++
++    expect(await usernameField.inputValue()).toBe(userToCreate.username);
++    expect(await emailField.inputValue()).toBe(userToCreate.email);
++
++    // Cleanup specific to this test
++    // Clean up the user and token
++    await prisma.user.deleteMany({ where: { email: userToCreate.email } });
++    await prisma.verificationToken.deleteMany({ where: { identifier: createdtoken.identifier } });
++    await prisma.team.deleteMany({ where: { id: createdtoken.teamId! } });
++  });
++});

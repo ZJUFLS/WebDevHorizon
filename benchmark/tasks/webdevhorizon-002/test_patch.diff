@@ -1,0 +1,1460 @@
+diff --git a/backend/common/tests/test_seed_data_command.py b/backend/common/tests/test_seed_data_command.py
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/backend/common/tests/test_seed_data_command.py
+@@ -0,0 +1,1454 @@
++"""Tests for the public seed_data management command and org currency/country invariants."""
++
++import base64
++import json
++import re
++from decimal import Decimal
++from io import StringIO
++from unittest.mock import patch
++
++import pytest
++import weasyprint
++from django.core.management import CommandError, call_command, load_command_class
++from django.db.models.signals import pre_save
++from rest_framework import status
++from rest_framework.test import APIClient
++
++from accounts.models import Account
++from common.duplicate_detection import DuplicateDetector
++from common.management.commands.seed_data import Command as SeedDataCommand
++from common.models import Org, Profile, User
++from common.serializer import OrgAwareRefreshToken
++from common.utils import COUNTRIES
++from contacts.models import Contact
++from invoices.models import (
++    Estimate,
++    EstimateLineItem,
++    Invoice,
++    Product,
++    RecurringInvoice,
++)
++from leads.models import Lead
++from opportunity.models import Opportunity, OpportunityLineItem
++
++
++def _seed_data_parser():
++    command = load_command_class("common", "seed_data")
++    return command.create_parser("manage.py", "seed_data")
++
++
++def _available_options(parser):
++    return {
++        option
++        for action in parser._actions
++        for option in action.option_strings
++    }
++
++
++def _minimal_seed_args(
++    parser,
++    email,
++    *,
++    orgs=1,
++    contacts=0,
++    seed=42,
++    currency=None,
++    country=None,
++):
++    """Build CLI arguments that disable unrelated integer-sized seed groups."""
++    args = []
++    excluded = {"orgs", "contacts", "seed", "verbosity"}
++    for action in parser._actions:
++        if action.type is not int or action.dest in excluded:
++            continue
++        long_options = [option for option in action.option_strings if option.startswith("--")]
++        if long_options:
++            args.extend([long_options[0], "0"])
++
++    args.extend(
++        [
++            "--email",
++            email,
++            "--orgs",
++            str(orgs),
++            "--contacts",
++            str(contacts),
++            "--seed",
++            str(seed),
++        ]
++    )
++    if currency is not None:
++        args.extend(["--currency", currency])
++    if country is not None:
++        args.extend(["--country", country])
++    return args
++
++
++def _sized_seed_args(parser, email, counts, *, seed=42, currency=None, country=None):
++    """CLI arguments with every integer-sized seed group set from ``counts`` (default 0)."""
++    args = []
++    for action in parser._actions:
++        if action.type is not int or action.dest in {"seed", "verbosity"}:
++            continue
++        long_options = [option for option in action.option_strings if option.startswith("--")]
++        if long_options:
++            args.extend([long_options[0], str(counts.get(action.dest, 0))])
++    args.extend(["--email", email, "--seed", str(seed)])
++    if currency is not None:
++        args.extend(["--currency", currency])
++    if country is not None:
++        args.extend(["--country", country])
++    return args
++
++
++def _run_seed(args):
++    """Run seed_data and return the single organization it created plus its output."""
++    existing_ids = set(Org.objects.values_list("id", flat=True))
++    out, err = StringIO(), StringIO()
++    call_command("seed_data", *args, stdout=out, stderr=err)
++    new_orgs = Org.objects.exclude(id__in=existing_ids)
++    assert new_orgs.count() == 1
++    return new_orgs.get(), out.getvalue(), err.getvalue()
++
++
++def _decode_jwt_payload(token_str):
++    """Decode the payload segment of a JWT string without verification."""
++    payload_b64 = token_str.split(".")[1]
++    payload_b64 += "=" * (-len(payload_b64) % 4)
++    return json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
++
++
++def _client_for(user, org, profile):
++    """Build an authenticated DRF APIClient for a specific user/org/profile."""
++    client = APIClient()
++    token = OrgAwareRefreshToken.for_user_and_org(user, org, profile)
++    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token.access_token}")
++    return client
++
++
++def _capture_weasyprint_html(monkeypatch):
++    """Observe HTML strings rendered into PDFs via the public weasyprint.HTML class."""
++    captured = []
++    orig_init = weasyprint.HTML.__init__
++
++    def spy_init(self, *args, **kwargs):
++        html_str = kwargs.get("string")
++        if html_str is None and args and isinstance(args[0], str) and "<" in args[0]:
++            html_str = args[0]
++        if html_str is not None:
++            captured.append(html_str)
++        return orig_init(self, *args, **kwargs)
++
++    monkeypatch.setattr(weasyprint.HTML, "__init__", spy_init)
++    return captured
++
++
++@pytest.mark.django_db
++class TestSeedDataCommandPRVerify:
++    @pytest.fixture(autouse=True)
++    def _disable_postgres_rls_context_on_sqlite(self, monkeypatch):
++        """Keep this SQLite-scoped test focused on seed_data semantics."""
++        monkeypatch.setattr(
++            SeedDataCommand,
++            "set_rls_context",
++            lambda _command, _org_id: None,
++        )
++
++    def test_C1_currency_country_options_and_defaults_PRVerify(self, admin_user):
++        parser = _seed_data_parser()
++        options = _available_options(parser)
++
++        assert "--currency" in options
++        assert "--country" in options
++
++        existing_ids = set(Org.objects.values_list("id", flat=True))
++        explicit_args = _minimal_seed_args(
++            parser,
++            admin_user.email,
++            orgs=2,
++            currency="EUR",
++            country="DE",
++        )
++        call_command("seed_data", *explicit_args, stdout=StringIO())
++
++        explicit_orgs = Org.objects.exclude(id__in=existing_ids)
++        assert explicit_orgs.count() == 2
++        assert all(org.default_currency == "EUR" for org in explicit_orgs)
++        assert all(org.default_country == "DE" for org in explicit_orgs)
++
++        ids_after_explicit = set(Org.objects.values_list("id", flat=True))
++        default_args = _minimal_seed_args(parser, admin_user.email, orgs=2, seed=43)
++        call_command("seed_data", *default_args, stdout=StringIO())
++
++        default_orgs = Org.objects.exclude(id__in=ids_after_explicit)
++        assert default_orgs.count() == 2
++        assert all(org.default_currency == "USD" for org in default_orgs)
++        assert all(org.default_country == "US" for org in default_orgs)
++
++    def test_C2_locale_fallback_and_contact_country_PRVerify(self, admin_user, monkeypatch):
++        from faker.config import AVAILABLE_LOCALES
++
++        from common.management.commands import seed_data as seed_module
++
++        # Precondition: Faker ships no locale for Afghanistan.
++        assert not any(locale.endswith("_AF") for locale in AVAILABLE_LOCALES)
++
++        # Record which locales the generator uses whenever the command asks it
++        # for a company or person name (public attribute access plus the public
++        # ``Faker.locales`` property).
++        used = []
++
++        class RecordingFaker(seed_module.Faker):
++            def __getattr__(self, name):
++                if name in ("company", "name", "first_name", "last_name"):
++                    used.append((name, self.locales))
++                return super().__getattr__(name)
++
++        monkeypatch.setattr(seed_module, "Faker", RecordingFaker)
++
++        def check_locales(calls, expected):
++            assert any(name == "company" for name, locales in calls), "No company generation observed"
++            assert all(locales == [expected] for name, locales in calls), calls
++
++        parser = _seed_data_parser()
++        options = _available_options(parser)
++
++        assert "--country" in options
++
++        existing_ids = set(Org.objects.values_list("id", flat=True))
++        german_output = StringIO()
++        german_args = _minimal_seed_args(
++            parser,
++            admin_user.email,
++            contacts=2,
++            currency="EUR",
++            country="DE",
++        )
++        call_command("seed_data", *german_args, stdout=german_output)
++
++        german_orgs = Org.objects.exclude(id__in=existing_ids)
++        german_contacts = Contact.objects.filter(org__in=german_orgs)
++        check_locales(used, "de_DE")
++        before_fallback = len(used)
++        assert german_contacts.count() == 2
++        assert all(contact.country == "DE" for contact in german_contacts)
++
++        ids_after_german_seed = set(Org.objects.values_list("id", flat=True))
++        fallback_output = StringIO()
++        fallback_args = _minimal_seed_args(
++            parser,
++            admin_user.email,
++            contacts=2,
++            seed=43,
++            currency="USD",
++            country="AF",
++        )
++        call_command("seed_data", *fallback_args, stdout=fallback_output)
++
++        fallback_orgs = Org.objects.exclude(id__in=ids_after_german_seed)
++        fallback_contacts = Contact.objects.filter(org__in=fallback_orgs)
++        check_locales(used[before_fallback:], "en_US")
++        assert fallback_contacts.count() == 2
++        assert all(contact.country == "AF" for contact in fallback_contacts)
++
++    def test_C3_codes_are_case_insensitive_and_invalid_codes_change_nothing_PRVerify(
++        self, admin_user
++    ):
++        parser = _seed_data_parser()
++
++        org, _out, _err = _run_seed(
++            _sized_seed_args(
++                parser, admin_user.email, {"orgs": 1, "contacts": 2},
++                currency="eur", country="de",
++            )
++        )
++        assert org.default_currency == "EUR"
++        assert org.default_country == "DE"
++        contacts = Contact.objects.filter(org=org)
++        assert contacts.count() == 2
++        assert all(contact.country == "DE" for contact in contacts)
++
++        orgs_before = Org.objects.count()
++        contacts_before = Contact.objects.count()
++        assert contacts_before >= 2
++
++        for currency, country, rejected in (("XYZ", "US", "XYZ"), ("USD", "ZZ", "ZZ")):
++            email = f"seed-reject-{rejected.lower()}@example.com"
++            args = _sized_seed_args(
++                parser, email, {"orgs": 1, "contacts": 1},
++                currency=currency, country=country,
++            ) + ["--clear", "--no-input"]
++            with pytest.raises(CommandError) as excinfo:
++                call_command("seed_data", *args, stdout=StringIO(), stderr=StringIO())
++            assert rejected in str(excinfo.value)
++            assert Org.objects.count() == orgs_before
++            assert Contact.objects.count() == contacts_before
++            assert not User.objects.filter(email=email).exists()
++
++    def test_C4_org_address_and_invoice_billing_follow_country_PRVerify(self, admin_user):
++        parser = _seed_data_parser()
++        counts = {
++            "orgs": 1,
++            "contacts": 3,
++            "accounts": 2,
++            "leads": 2,
++            "opportunities": 2,
++            "products": 2,
++            "invoice_templates": 1,
++            "invoices": 3,
++            "estimates": 2,
++            "recurring_invoices": 1,
++        }
++        org, _out, _err = _run_seed(
++            _sized_seed_args(parser, admin_user.email, counts, seed=7, currency="EUR", country="FR")
++        )
++
++        assert org.default_currency == "EUR"
++        assert org.default_country == "FR"
++        assert org.country == "FR"
++        assert org.address_line.strip()
++        assert org.city.strip()
++        assert org.postcode.strip()
++
++        for model in (Contact, Account, Lead):
++            records = model.objects.filter(org=org)
++            assert records.exists(), model.__name__
++            assert all(record.country == "FR" for record in records), model.__name__
++        for model in (Account, Lead, Opportunity, Product, Invoice, Estimate, RecurringInvoice):
++            records = model.objects.filter(org=org)
++            assert records.exists(), model.__name__
++            assert all(record.currency == "EUR" for record in records), model.__name__
++
++        invoices = Invoice.objects.filter(org=org)
++        for invoice in invoices:
++            assert invoice.client_country == "FR"
++            assert invoice.billing_country == "FR"
++            assert invoice.billing_address_line == org.address_line
++            assert invoice.billing_city == org.city
++            assert invoice.billing_state == org.state
++            assert invoice.billing_postcode == org.postcode
++        assert all(estimate.client_country == "FR" for estimate in Estimate.objects.filter(org=org))
++
++    def test_C5_locale_fallback_is_reported_on_stderr_PRVerify(self, admin_user, monkeypatch):
++        from common.management.commands import seed_data as seed_module
++
++        used = []
++
++        class RecordingFaker(seed_module.Faker):
++            def __getattr__(self, name):
++                if name in ("company", "first_name", "last_name"):
++                    used.append(list(self.locales))
++                return super().__getattr__(name)
++
++        monkeypatch.setattr(seed_module, "Faker", RecordingFaker)
++        parser = _seed_data_parser()
++
++        org, _out, err = _run_seed(
++            _sized_seed_args(parser, admin_user.email, {"orgs": 1, "contacts": 1}, country="AF")
++        )
++        assert org.default_country == "AF"
++        assert "AF" in err
++        assert "en_US" in err
++
++        org, _out, err = _run_seed(
++            _sized_seed_args(parser, admin_user.email, {"orgs": 1, "contacts": 1}, seed=43, country="DE")
++        )
++        assert org.default_country == "DE"
++        assert err.strip() == ""
++
++        # Faker ships Dutch data for the Netherlands, so no fallback happens.
++        used.clear()
++        org, _out, err = _run_seed(
++            _sized_seed_args(parser, admin_user.email, {"orgs": 1, "contacts": 1}, seed=44, country="nl")
++        )
++        assert org.default_country == "NL"
++        assert err.strip() == ""
++        assert used, "No name generation observed"
++        assert all(locales and all(loc.endswith("_NL") for loc in locales) for locales in used), used
++
++    def test_C6_every_supported_country_seeds_even_without_phone_data_PRVerify(
++        self, admin_user
++    ):
++        parser = _seed_data_parser()
++        small = {"orgs": 1, "contacts": 1, "accounts": 1, "leads": 1}
++
++        failures = []
++        for code, _label in COUNTRIES:
++            try:
++                org, _out, _err = _run_seed(
++                    _sized_seed_args(parser, admin_user.email, small, seed=5, country=code)
++                )
++            except Exception as exc:  # noqa: BLE001 - collect every failing country
++                failures.append((code, repr(exc)[:200]))
++                continue
++            if org.default_country != code:
++                failures.append((code, f"org country {org.default_country!r}"))
++            for model in (Contact, Account, Lead):
++                countries = set(model.objects.filter(org=org).values_list("country", flat=True))
++                if countries != {code}:
++                    failures.append((code, f"{model.__name__} countries {countries!r}"))
++        assert failures == []
++
++        # Faker's Philippine locales have no phone_number provider; several
++        # users, contacts, accounts and leads in one organization must still seed.
++        org, _out, _err = _run_seed(
++            _sized_seed_args(
++                parser, admin_user.email,
++                {"orgs": 1, "users_per_org": 2, "contacts": 2, "accounts": 1, "leads": 1},
++                seed=11, country="PH",
++            )
++        )
++        assert org.default_country == "PH"
++        assert Profile.objects.filter(org=org).exclude(user=admin_user).count() == 2
++        assert Contact.objects.filter(org=org, country="PH").count() == 2
++        assert Account.objects.filter(org=org, country="PH").count() == 1
++        assert Lead.objects.filter(org=org, country="PH").count() == 1
++
++    # ------------------------------------------------------------------
++    # Round 5 Invariant 1: Atomic and repeatable seeding
++    # ------------------------------------------------------------------
++
++    def test_C7_seed_data_failure_rolls_back_clear_and_admin_creation_PRVerify(
++        self, admin_user
++    ):
++        parser = _seed_data_parser()
++        initial_counts = {
++            "orgs": 1,
++            "contacts": 2,
++            "accounts": 2,
++            "products": 2,
++            "invoices": 2,
++        }
++        initial_org, _out, _err = _run_seed(
++            _sized_seed_args(
++                parser,
++                admin_user.email,
++                initial_counts,
++                seed=101,
++                currency="EUR",
++                country="DE",
++            )
++        )
++        org_ids_before = set(Org.objects.values_list("id", flat=True))
++        contact_ids_before = set(Contact.objects.values_list("id", flat=True))
++        account_ids_before = set(Account.objects.values_list("id", flat=True))
++        invoice_ids_before = set(Invoice.objects.values_list("id", flat=True))
++        assert len(contact_ids_before) >= 2
++        assert len(invoice_ids_before) >= 2
++
++        rollback_email = "rollback-new-admin@example.com"
++        fail_args = _sized_seed_args(
++            parser,
++            rollback_email,
++            {"orgs": 1, "contacts": 2, "accounts": 1, "products": 1, "invoices": 2},
++            seed=102,
++            currency="GBP",
++            country="GB",
++        ) + ["--clear", "--no-input"]
++
++        def fail_on_invoice_save(sender, instance, **kwargs):
++            raise RuntimeError("simulated invoice write failure")
++
++        pre_save.connect(fail_on_invoice_save, sender=Invoice)
++        try:
++            with pytest.raises(CommandError):
++                call_command("seed_data", *fail_args, stdout=StringIO(), stderr=StringIO())
++        finally:
++            pre_save.disconnect(fail_on_invoice_save, sender=Invoice)
++
++        # Entire run must roll back: cleared data restored, no partial org or admin left.
++        assert set(Org.objects.values_list("id", flat=True)) == org_ids_before
++        assert set(Contact.objects.values_list("id", flat=True)) == contact_ids_before
++        assert set(Account.objects.values_list("id", flat=True)) == account_ids_before
++        assert set(Invoice.objects.values_list("id", flat=True)) == invoice_ids_before
++        assert not User.objects.filter(email=rollback_email).exists()
++        assert Org.objects.filter(id=initial_org.id, default_currency="EUR").exists()
++
++        # Retrying the same --clear command without failure succeeds cleanly.
++        call_command("seed_data", *fail_args, stdout=StringIO(), stderr=StringIO())
++        assert User.objects.filter(email=rollback_email).exists()
++        new_orgs = Org.objects.exclude(id__in=org_ids_before)
++        assert new_orgs.count() == 1
++        assert new_orgs.get().default_currency == "GBP"
++        assert Invoice.objects.filter(org=new_orgs.get()).count() == 2
++
++    @patch("invoices.api_views.create_invoice_history.delay")
++    def test_C8_multi_org_and_repeated_seed_runs_avoid_collisions_PRVerify(
++        self, _mock_history, admin_user
++    ):
++        parser = _seed_data_parser()
++        existing_org_ids = set(Org.objects.values_list("id", flat=True))
++
++        # Run 1: multiple organizations with invoices, estimates, and products in one run.
++        run1_args = _sized_seed_args(
++            parser,
++            admin_user.email,
++            {
++                "orgs": 2,
++                "users_per_org": 2,
++                "contacts": 2,
++                "accounts": 2,
++                "products": 2,
++                "invoices": 2,
++                "estimates": 2,
++            },
++            seed=201,
++            currency="EUR",
++            country="DE",
++        )
++        call_command("seed_data", *run1_args, stdout=StringIO(), stderr=StringIO())
++
++        run1_orgs = list(Org.objects.exclude(id__in=existing_org_ids))
++        assert len(run1_orgs) == 2
++        assert all(o.default_currency == "EUR" and o.default_country == "DE" for o in run1_orgs)
++        assert Invoice.objects.filter(org__in=run1_orgs).count() == 4
++        assert Estimate.objects.filter(org__in=run1_orgs).count() == 4
++
++        ids_after_run1 = set(Org.objects.values_list("id", flat=True))
++
++        # Run 2: repeat on the same day WITHOUT --clear using a different currency/country.
++        run2_args = _sized_seed_args(
++            parser,
++            admin_user.email,
++            {
++                "orgs": 1,
++                "users_per_org": 2,
++                "contacts": 2,
++                "accounts": 2,
++                "products": 2,
++                "invoices": 2,
++                "estimates": 2,
++            },
++            seed=202,
++            currency="GBP",
++            country="GB",
++        )
++        call_command("seed_data", *run2_args, stdout=StringIO(), stderr=StringIO())
++
++        run2_orgs = list(Org.objects.exclude(id__in=ids_after_run1))
++        assert len(run2_orgs) == 1
++        gb_org = run2_orgs[0]
++        assert gb_org.default_currency == "GBP"
++        assert gb_org.default_country == "GB"
++        assert Invoice.objects.filter(org=gb_org).count() == 2
++        assert Estimate.objects.filter(org=gb_org).count() == 2
++        # Previous run's organizations and invoices remain intact.
++        assert Invoice.objects.filter(org__in=run1_orgs).count() == 4
++
++        # Subsequent API invoice creation on the same day must not collide with seeded numbers.
++        gb_profile = Profile.objects.get(user=admin_user, org=gb_org)
++        gb_client = _client_for(admin_user, gb_org, gb_profile)
++        gb_account = Account.objects.filter(org=gb_org).first()
++        gb_contact = Contact.objects.filter(org=gb_org).first()
++        resp = gb_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Post-Seed API Invoice",
++                "account_id": str(gb_account.id),
++                "contact_id": str(gb_contact.id),
++            },
++            format="json",
++        )
++        assert resp.status_code == status.HTTP_201_CREATED, resp.data
++        assert resp.data["invoice"]["currency"] == "GBP"
++        assert resp.data["invoice"]["billing_country"] == "GB"
++
++    def test_C9_seed_data_partial_multi_org_failure_leaves_zero_partial_orgs_PRVerify(
++        self, admin_user, org_a
++    ):
++        parser = _seed_data_parser()
++        orgs_before = set(Org.objects.values_list("id", flat=True))
++        contacts_before = Contact.objects.count()
++        profiles_before = Profile.objects.count()
++
++        saved_contacts = {"count": 0}
++
++        def fail_on_second_org_contact(sender, instance, **kwargs):
++            saved_contacts["count"] += 1
++            if saved_contacts["count"] == 3:
++                raise RuntimeError("simulated mid-multi-org failure")
++
++        args = _sized_seed_args(
++            parser,
++            admin_user.email,
++            {"orgs": 2, "contacts": 2, "accounts": 1},
++            seed=303,
++            currency="JPY",
++            country="JP",
++        )
++
++        pre_save.connect(fail_on_second_org_contact, sender=Contact)
++        try:
++            with pytest.raises(CommandError):
++                call_command("seed_data", *args, stdout=StringIO(), stderr=StringIO())
++        finally:
++            pre_save.disconnect(fail_on_second_org_contact, sender=Contact)
++
++        # Org 1 (which already succeeded before Org 2 failed) must also be rolled back.
++        assert set(Org.objects.values_list("id", flat=True)) == orgs_before
++        assert Contact.objects.count() == contacts_before
++        assert Profile.objects.count() == profiles_before
++
++        # Retrying cleanly creates both Japanese organizations in full.
++        call_command("seed_data", *args, stdout=StringIO(), stderr=StringIO())
++        new_orgs = Org.objects.exclude(id__in=orgs_before)
++        assert new_orgs.count() == 2
++        assert all(o.default_currency == "JPY" and o.default_country == "JP" for o in new_orgs)
++        assert Contact.objects.filter(org__in=new_orgs, country="JP").count() == 4
++
++    # ------------------------------------------------------------------
++    # Round 5 Invariant 2: Uniform normalization & org-default inheritance
++    # ------------------------------------------------------------------
++
++    def test_C10_org_settings_api_case_insensitive_validation_and_token_sync_PRVerify(
++        self, admin_client, user_client, admin_user, admin_profile, org_a
++    ):
++        # Non-admin cannot change org settings.
++        resp = user_client.patch(
++            "/api/org/settings/",
++            {"default_currency": "gbp", "default_country": "gb"},
++            format="json",
++        )
++        assert resp.status_code == status.HTTP_403_FORBIDDEN
++        org_a.refresh_from_db()
++        assert org_a.default_currency == "USD"
++
++        # Admin lowercase updates normalize to upper-case and update currency_symbol.
++        resp = admin_client.patch(
++            "/api/org/settings/",
++            {
++                "default_currency": " gbp ",
++                "default_country": "gb",
++                "country": "gb",
++                "address_line": "10 Downing St",
++                "city": "London",
++                "postcode": "SW1A 2AA",
++            },
++            format="json",
++        )
++        assert resp.status_code == status.HTTP_200_OK, resp.data
++        assert resp.data["default_currency"] == "GBP"
++        assert resp.data["default_country"] == "GB"
++        assert resp.data["country"] == "GB"
++        assert resp.data["currency_symbol"] == "£"
++
++        org_a.refresh_from_db()
++        assert org_a.default_currency == "GBP"
++        assert org_a.default_country == "GB"
++        assert org_a.country == "GB"
++
++        # Invalid codes in a mixed payload fail with 400 and leave ALL fields unchanged.
++        original_name = org_a.name
++        for bad_payload in (
++            {"name": "Mutated Name 1", "default_currency": "xyz"},
++            {"name": "Mutated Name 2", "default_country": "zz"},
++            {"name": "Mutated Name 3", "country": "zz"},
++        ):
++            bad_resp = admin_client.patch("/api/org/settings/", bad_payload, format="json")
++            assert bad_resp.status_code == status.HTTP_400_BAD_REQUEST
++            org_a.refresh_from_db()
++            assert org_a.name == original_name
++            assert org_a.default_currency == "GBP"
++            assert org_a.default_country == "GB"
++            assert org_a.country == "GB"
++
++        # Switched and refreshed JWT tokens immediately embed the updated org settings.
++        switch_resp = admin_client.post(
++            "/api/auth/switch-org/", {"org_id": str(org_a.id)}, format="json"
++        )
++        assert switch_resp.status_code == status.HTTP_200_OK
++        switch_claims = _decode_jwt_payload(switch_resp.data["access_token"])
++        assert switch_claims["org_settings"]["default_currency"] == "GBP"
++        assert switch_claims["org_settings"]["currency_symbol"] == "£"
++        assert switch_claims["org_settings"]["default_country"] == "GB"
++
++        refresh_resp = admin_client.post(
++            "/api/auth/refresh-token/",
++            {"refresh": switch_resp.data["refresh_token"]},
++            format="json",
++        )
++        assert refresh_resp.status_code == status.HTTP_200_OK
++        refresh_claims = _decode_jwt_payload(refresh_resp.data["access"])
++        assert refresh_claims["org_settings"]["default_currency"] == "GBP"
++        assert refresh_claims["org_settings"]["currency_symbol"] == "£"
++        assert refresh_claims["org_settings"]["default_country"] == "GB"
++
++    @patch("invoices.api_views.create_invoice_history.delay")
++    @patch("contacts.views.send_email_to_assigned_user.delay")
++    @patch("opportunity.views.opportunity_views.send_email_to_assigned_user.delay")
++    def test_C11_crm_api_creation_inherits_org_defaults_and_normalizes_codes_PRVerify(
++        self, _mock_opp_mail, _mock_contact_mail, _mock_inv_hist, admin_client, org_a
++    ):
++        patch_resp = admin_client.patch(
++            "/api/org/settings/",
++            {
++                "default_currency": "eur",
++                "default_country": "de",
++                "country": "de",
++                "address_line": "Friedrichstr. 10",
++                "city": "Berlin",
++                "postcode": "10117",
++            },
++            format="json",
++        )
++        assert patch_resp.status_code == status.HTTP_200_OK
++
++        # 1. Contact omitting country inherits org default_country ("DE").
++        c_resp = admin_client.post(
++            "/api/contacts/",
++            {"first_name": "Anna", "last_name": "Weber", "email": "anna@de-example.com"},
++            format="json",
++        )
++        assert c_resp.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED), c_resp.data
++        contact_de = Contact.objects.get(email="anna@de-example.com", org=org_a)
++        assert contact_de.country == "DE"
++
++        # 2. Account omitting currency/country (even without annual_revenue) inherits both.
++        a_resp = admin_client.post(
++            "/api/accounts/",
++            {"name": "Berlin GmbH"},
++            format="json",
++        )
++        assert a_resp.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED), a_resp.data
++        account_de = Account.objects.get(name="Berlin GmbH", org=org_a)
++        assert account_de.currency == "EUR"
++        assert account_de.country == "DE"
++
++        # 3. Lead omitting currency/country (even without opportunity_amount) inherits both.
++        l_resp = admin_client.post(
++            "/api/leads/",
++            {
++                "first_name": "Lukas",
++                "last_name": "Meyer",
++                "email": "lukas@de-example.com",
++                "title": "Enterprise Deal",
++            },
++            format="json",
++        )
++        assert l_resp.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED), l_resp.data
++        lead_de = Lead.objects.get(email="lukas@de-example.com", org=org_a)
++        assert lead_de.currency == "EUR"
++        assert lead_de.country == "DE"
++
++        # 4. Opportunity omitting currency inherits org default_currency.
++        o_resp = admin_client.post(
++            "/api/opportunities/",
++            {"name": "Berlin Expansion", "stage": "QUALIFICATION"},
++            format="json",
++        )
++        assert o_resp.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED), o_resp.data
++        opp_de = Opportunity.objects.get(name="Berlin Expansion", org=org_a)
++        assert opp_de.currency == "EUR"
++
++        # 5. Product omitting currency inherits org default_currency.
++        p_resp = admin_client.post(
++            "/api/invoices/products/",
++            {"name": "Consulting Package", "sku": "DE-PKG-1", "price": "500.00"},
++            format="json",
++        )
++        assert p_resp.status_code == status.HTTP_201_CREATED, p_resp.data
++        assert p_resp.data["product"]["currency"] == "EUR"
++
++        # 6. Invoice & Estimate with blank currency/client_country inherit org currency
++        #    and client contact country (falling back to org default_country when contact has none).
++        contact_at = Contact.objects.create(
++            first_name="Klara",
++            last_name="Gruber",
++            email="klara@at-example.com",
++            country="AT",
++            org=org_a,
++        )
++        contact_blank = Contact.objects.create(
++            first_name="NoCountry",
++            last_name="Client",
++            email="blank@de-example.com",
++            country="",
++            org=org_a,
++        )
++
++        inv_at = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "AT Client Invoice",
++                "account_id": str(account_de.id),
++                "contact_id": str(contact_at.id),
++                "currency": "",
++                "client_country": "",
++            },
++            format="json",
++        )
++        assert inv_at.status_code == status.HTTP_201_CREATED, inv_at.data
++        assert inv_at.data["invoice"]["currency"] == "EUR"
++        assert inv_at.data["invoice"]["client_country"] == "AT"
++
++        inv_fallback = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Fallback Client Country Invoice",
++                "account_id": str(account_de.id),
++                "contact_id": str(contact_blank.id),
++            },
++            format="json",
++        )
++        assert inv_fallback.status_code == status.HTTP_201_CREATED, inv_fallback.data
++        assert inv_fallback.data["invoice"]["currency"] == "EUR"
++        assert inv_fallback.data["invoice"]["client_country"] == "DE"
++
++        est_resp = admin_client.post(
++            "/api/invoices/estimates/",
++            {
++                "title": "Berlin Estimate",
++                "account_id": str(account_de.id),
++                "contact_id": str(contact_blank.id),
++                "client_name": "NoCountry Client",
++                "client_email": "blank@de-example.com",
++                "currency": "",
++            },
++            format="json",
++        )
++        assert est_resp.status_code == status.HTTP_201_CREATED, est_resp.data
++        assert est_resp.data["estimate"]["currency"] == "EUR"
++        assert est_resp.data["estimate"]["client_country"] == "DE"
++
++        # 7. Recurring invoice omitting currency inherits org default_currency.
++        rec_resp = admin_client.post(
++            "/api/invoices/recurring/",
++            {
++                "title": "Monthly Retainer",
++                "account_id": str(account_de.id),
++                "contact_id": str(contact_de.id),
++                "client_name": "Anna Weber",
++                "client_email": "anna@de-example.com",
++                "frequency": "MONTHLY",
++                "start_date": "2026-06-01",
++                "next_generation_date": "2026-06-01",
++            },
++            format="json",
++        )
++        assert rec_resp.status_code == status.HTTP_201_CREATED, rec_resp.data
++        assert rec_resp.data["recurring_invoice"]["currency"] == "EUR"
++
++        # 8. Explicit lowercase overrides normalize to upper-case.
++        c_fr = admin_client.post(
++            "/api/contacts/",
++            {
++                "first_name": "Jean",
++                "last_name": "Dupont",
++                "email": "jean@fr-example.com",
++                "country": "fr",
++            },
++            format="json",
++        )
++        assert c_fr.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED)
++        assert Contact.objects.get(email="jean@fr-example.com", org=org_a).country == "FR"
++
++        a_ch = admin_client.post(
++            "/api/accounts/",
++            {"name": "Zurich AG", "currency": "chf", "country": "ch"},
++            format="json",
++        )
++        assert a_ch.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED)
++        acc_ch = Account.objects.get(name="Zurich AG", org=org_a)
++        assert acc_ch.currency == "CHF"
++        assert acc_ch.country == "CH"
++
++        inv_ch = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Swiss Invoice",
++                "account_id": str(acc_ch.id),
++                "contact_id": str(contact_de.id),
++                "currency": "chf",
++                "client_country": "ch",
++            },
++            format="json",
++        )
++        assert inv_ch.status_code == status.HTTP_201_CREATED
++        assert inv_ch.data["invoice"]["currency"] == "CHF"
++        assert inv_ch.data["invoice"]["client_country"] == "CH"
++
++        # 9. Invalid codes are rejected with HTTP 400 and create nothing.
++        contacts_before = Contact.objects.count()
++        bad_c = admin_client.post(
++            "/api/contacts/",
++            {
++                "first_name": "Bad",
++                "last_name": "Country",
++                "email": "bad@example.com",
++                "country": "zz",
++            },
++            format="json",
++        )
++        assert bad_c.status_code == status.HTTP_400_BAD_REQUEST
++        assert Contact.objects.count() == contacts_before
++
++        invoices_before = Invoice.objects.count()
++        bad_inv = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Bad Currency Invoice",
++                "account_id": str(account_de.id),
++                "contact_id": str(contact_de.id),
++                "currency": "xyz",
++            },
++            format="json",
++        )
++        assert bad_inv.status_code == status.HTTP_400_BAD_REQUEST
++        assert Invoice.objects.count() == invoices_before
++
++    @patch("invoices.api_views.create_invoice_history.delay")
++    @patch("contacts.views.send_email_to_assigned_user.delay")
++    @patch("opportunity.views.opportunity_views.send_email_to_assigned_user.delay")
++    def test_C12_org_settings_change_is_isolated_and_non_retroactive_PRVerify(
++        self,
++        _mock_opp_mail,
++        _mock_contact_mail,
++        _mock_inv_hist,
++        admin_client,
++        org_b_client,
++        org_a,
++        org_b,
++    ):
++        # Configure Org A (EUR/DE) and Org B (GBP/GB) independently.
++        assert (
++            admin_client.patch(
++                "/api/org/settings/",
++                {"default_currency": "EUR", "default_country": "DE", "country": "DE"},
++                format="json",
++            ).status_code
++            == status.HTTP_200_OK
++        )
++        assert (
++            org_b_client.patch(
++                "/api/org/settings/",
++                {"default_currency": "GBP", "default_country": "GB", "country": "GB"},
++                format="json",
++            ).status_code
++            == status.HTTP_200_OK
++        )
++
++        # Create initial records in Org A.
++        assert admin_client.post(
++            "/api/contacts/",
++            {"first_name": "Old", "last_name": "Contact", "email": "old@orga.com"},
++            format="json",
++        ).status_code in (200, 201)
++        assert admin_client.post(
++            "/api/accounts/", {"name": "Old OrgA Account"}, format="json"
++        ).status_code in (200, 201)
++        old_contact = Contact.objects.get(email="old@orga.com", org=org_a)
++        old_account = Account.objects.get(name="Old OrgA Account", org=org_a)
++        old_inv_resp = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Old OrgA Invoice",
++                "account_id": str(old_account.id),
++                "contact_id": str(old_contact.id),
++            },
++            format="json",
++        )
++        assert old_inv_resp.status_code == status.HTTP_201_CREATED
++        old_invoice = Invoice.objects.get(id=old_inv_resp.data["invoice"]["id"])
++        assert old_contact.country == "DE"
++        assert old_account.currency == "EUR"
++        assert old_invoice.currency == "EUR"
++
++        # Change Org A to JPY / JP.
++        assert (
++            admin_client.patch(
++                "/api/org/settings/",
++                {"default_currency": "jpy", "default_country": "jp", "country": "jp"},
++                format="json",
++            ).status_code
++            == status.HTTP_200_OK
++        )
++
++        # Existing Org A records remain EUR/DE (not retroactively changed).
++        old_contact.refresh_from_db()
++        old_account.refresh_from_db()
++        old_invoice.refresh_from_db()
++        assert old_contact.country == "DE"
++        assert old_account.currency == "EUR"
++        assert old_invoice.currency == "EUR"
++
++        # New Org A records inherit JPY/JP immediately (including blank country).
++        assert admin_client.post(
++            "/api/contacts/",
++            {
++                "first_name": "New",
++                "last_name": "Tokyo",
++                "email": "new@orga.com",
++                "country": "",
++            },
++            format="json",
++        ).status_code in (200, 201)
++        assert admin_client.post(
++            "/api/accounts/", {"name": "New OrgA Account"}, format="json"
++        ).status_code in (200, 201)
++        new_contact = Contact.objects.get(email="new@orga.com", org=org_a)
++        new_account = Account.objects.get(name="New OrgA Account", org=org_a)
++        new_inv_resp = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "New OrgA Invoice",
++                "account_id": str(new_account.id),
++                "contact_id": str(new_contact.id),
++            },
++            format="json",
++        )
++        assert new_inv_resp.status_code == status.HTTP_201_CREATED
++        assert new_contact.country == "JP"
++        assert new_account.currency == "JPY"
++        assert new_account.country == "JP"
++        assert new_inv_resp.data["invoice"]["currency"] == "JPY"
++        assert new_inv_resp.data["invoice"]["billing_country"] == "JP"
++
++        # Org B is completely unaffected and still inherits GBP/GB.
++        assert org_b_client.post(
++            "/api/contacts/",
++            {"first_name": "London", "last_name": "Rep", "email": "rep@orgb.com"},
++            format="json",
++        ).status_code in (200, 201)
++        assert org_b_client.post(
++            "/api/accounts/", {"name": "London Ltd"}, format="json"
++        ).status_code in (200, 201)
++        org_b_contact = Contact.objects.get(email="rep@orgb.com", org=org_b)
++        org_b_account = Account.objects.get(name="London Ltd", org=org_b)
++        assert org_b_contact.country == "GB"
++        assert org_b_account.currency == "GBP"
++        assert org_b_account.country == "GB"
++
++    # ------------------------------------------------------------------
++    # Round 5 Invariant 3: Billing snapshot & rendered document parity
++    # ------------------------------------------------------------------
++
++    @patch("invoices.api_views.create_invoice_history.delay")
++    def test_C13_all_invoice_entrypoints_populate_org_billing_address_and_currency_PRVerify(
++        self, _mock_history, admin_client, org_a
++    ):
++        assert (
++            admin_client.patch(
++                "/api/org/settings/",
++                {
++                    "company_name": "Atelier Paris SAS",
++                    "address_line": "12 Rue de Rivoli",
++                    "city": "Paris",
++                    "state": "Ile-de-France",
++                    "postcode": "75001",
++                    "country": "fr",
++                    "default_currency": "eur",
++                    "default_country": "fr",
++                },
++                format="json",
++            ).status_code
++            == status.HTTP_200_OK
++        )
++
++        account = Account.objects.create(name="Client Lyon", currency="EUR", country="FR", org=org_a)
++        contact = Contact.objects.create(
++            first_name="Camille",
++            last_name="Laurent",
++            email="camille@lyon.example",
++            country="BE",
++            org=org_a,
++        )
++
++        # Entrypoint 1a: Direct POST /api/invoices/ omitting billing address & currency.
++        direct_resp = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Direct Invoice",
++                "account_id": str(account.id),
++                "contact_id": str(contact.id),
++            },
++            format="json",
++        )
++        assert direct_resp.status_code == status.HTTP_201_CREATED, direct_resp.data
++        direct = direct_resp.data["invoice"]
++        assert direct["currency"] == "EUR"
++        assert direct["billing_address_line"] == "12 Rue de Rivoli"
++        assert direct["billing_city"] == "Paris"
++        assert direct["billing_state"] == "Ile-de-France"
++        assert direct["billing_postcode"] == "75001"
++        assert direct["billing_country"] == "FR"
++        assert direct["client_country"] == "BE"
++
++        # Entrypoint 1b: Explicit billing address fields take precedence over org defaults.
++        override_resp = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Custom Branch Invoice",
++                "account_id": str(account.id),
++                "contact_id": str(contact.id),
++                "billing_address_line": "Bahnhofstrasse 5",
++                "billing_city": "Zurich",
++                "billing_country": "ch",
++            },
++            format="json",
++        )
++        assert override_resp.status_code == status.HTTP_201_CREATED, override_resp.data
++        override = override_resp.data["invoice"]
++        assert override["billing_address_line"] == "Bahnhofstrasse 5"
++        assert override["billing_city"] == "Zurich"
++        assert override["billing_country"] == "CH"
++        assert override["currency"] == "EUR"
++
++        # Entrypoint 2: Estimate -> Convert to Invoice.
++        est_resp = admin_client.post(
++            "/api/invoices/estimates/",
++            {
++                "title": "French Proposal",
++                "account_id": str(account.id),
++                "contact_id": str(contact.id),
++                "client_name": "Camille Laurent",
++                "client_email": "camille@lyon.example",
++            },
++            format="json",
++        )
++        assert est_resp.status_code == status.HTTP_201_CREATED, est_resp.data
++        est_id = est_resp.data["estimate"]["id"]
++        conv_resp = admin_client.post(f"/api/invoices/estimates/{est_id}/convert/")
++        assert conv_resp.status_code == status.HTTP_201_CREATED, conv_resp.data
++        converted = conv_resp.data["invoice"]
++        assert converted["currency"] == "EUR"
++        assert converted["billing_address_line"] == "12 Rue de Rivoli"
++        assert converted["billing_city"] == "Paris"
++        assert converted["billing_state"] == "Ile-de-France"
++        assert converted["billing_postcode"] == "75001"
++        assert converted["billing_country"] == "FR"
++        assert converted["client_country"] == "BE"
++
++        # Entrypoint 3: Closed-Won Opportunity -> Invoice.
++        opp = Opportunity.objects.create(
++            name="Paris Annual Contract",
++            account=account,
++            stage="CLOSED_WON",
++            currency="",
++            org=org_a,
++        )
++        opp.contacts.add(contact)
++        OpportunityLineItem.objects.create(
++            opportunity=opp,
++            name="Annual Platform License",
++            quantity=Decimal("2"),
++            unit_price=Decimal("400.00"),
++            org=org_a,
++        )
++        opp_inv_resp = admin_client.post(f"/api/invoices/from-opportunity/{opp.id}/")
++        assert opp_inv_resp.status_code == status.HTTP_201_CREATED, opp_inv_resp.data
++        from_opp = opp_inv_resp.data["invoice"]
++        assert from_opp["status"] == "Draft"
++        assert from_opp["currency"] == "EUR"
++        assert from_opp["billing_address_line"] == "12 Rue de Rivoli"
++        assert from_opp["billing_city"] == "Paris"
++        assert from_opp["billing_state"] == "Ile-de-France"
++        assert from_opp["billing_postcode"] == "75001"
++        assert from_opp["billing_country"] == "FR"
++        assert from_opp["client_country"] == "BE"
++
++    @patch("invoices.api_views.create_invoice_history.delay")
++    def test_C14_invoice_snapshot_survives_org_change_in_api_portal_and_rendered_html_PRVerify(
++        self, _mock_history, admin_client, unauthenticated_client, org_a, monkeypatch
++    ):
++        assert (
++            admin_client.patch(
++                "/api/org/settings/",
++                {
++                    "company_name": "Berlin Works GmbH",
++                    "address_line": "Unter den Linden 1",
++                    "city": "Berlin",
++                    "state": "BE",
++                    "postcode": "10117",
++                    "country": "DE",
++                    "default_currency": "EUR",
++                    "default_country": "DE",
++                },
++                format="json",
++            ).status_code
++            == status.HTTP_200_OK
++        )
++
++        account = Account.objects.create(name="DACH Buyer", currency="EUR", country="DE", org=org_a)
++        contact = Contact.objects.create(
++            first_name="Hans",
++            last_name="Schmidt",
++            email="hans@dach.example",
++            country="DE",
++            org=org_a,
++        )
++        create_resp = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Snapshot Invoice",
++                "account_id": str(account.id),
++                "contact_id": str(contact.id),
++                "client_name": "Hans Schmidt",
++                "client_email": "hans@dach.example",
++                "public_link_enabled": True,
++                "line_items": [
++                    {
++                        "name": "Implementation",
++                        "description": "Phase 1",
++                        "quantity": 1,
++                        "unit_price": "1500.00",
++                    }
++                ],
++            },
++            format="json",
++        )
++        assert create_resp.status_code == status.HTTP_201_CREATED, create_resp.data
++        inv1_id = create_resp.data["invoice"]["id"]
++        inv1_token = create_resp.data["invoice"]["public_token"]
++
++        # Relocate the organization to Japan & JPY AFTER inv1 was created.
++        assert (
++            admin_client.patch(
++                "/api/org/settings/",
++                {
++                    "address_line": "Marunouchi 2-7-2",
++                    "city": "Tokyo",
++                    "state": "Tokyo",
++                    "postcode": "100-0005",
++                    "country": "JP",
++                    "default_currency": "JPY",
++                    "default_country": "JP",
++                },
++                format="json",
++            ).status_code
++            == status.HTTP_200_OK
++        )
++
++        # 1. Authenticated detail API still returns original German EUR snapshot.
++        detail_resp = admin_client.get(f"/api/invoices/{inv1_id}/")
++        assert detail_resp.status_code == status.HTTP_200_OK
++        inv1_data = detail_resp.data["invoice"]
++        assert inv1_data["currency"] == "EUR"
++        assert inv1_data["billing_address_line"] == "Unter den Linden 1"
++        assert inv1_data["billing_city"] == "Berlin"
++        assert inv1_data["billing_country"] == "DE"
++
++        # 2. Public client portal still returns original German EUR snapshot.
++        portal_resp = unauthenticated_client.get(f"/api/public/invoice/{inv1_token}/")
++        assert portal_resp.status_code == status.HTTP_200_OK
++        assert portal_resp.data["currency"] == "EUR"
++        assert portal_resp.data["billing_address"]["line"] == "Unter den Linden 1"
++        assert portal_resp.data["billing_address"]["city"] == "Berlin"
++        assert portal_resp.data["billing_address"]["country"] == "DE"
++
++        # 3. Authenticated & Public PDF downloads render original snapshot (not Tokyo!).
++        captured = _capture_weasyprint_html(monkeypatch)
++        auth_pdf = admin_client.get(f"/api/invoices/{inv1_id}/pdf/")
++        assert auth_pdf.status_code == status.HTTP_200_OK
++        assert auth_pdf["Content-Type"] == "application/pdf"
++        assert auth_pdf.content.startswith(b"%PDF-")
++
++        pub_pdf = unauthenticated_client.get(f"/api/public/invoice/{inv1_token}/pdf/")
++        assert pub_pdf.status_code == status.HTTP_200_OK
++        assert pub_pdf["Content-Type"] == "application/pdf"
++        assert pub_pdf.content.startswith(b"%PDF-")
++
++        assert len(captured) == 2
++        for html in captured:
++            assert "Unter den Linden 1" in html
++            assert "Berlin" in html
++            assert "DE" in html
++            assert "€" in html
++            assert "Marunouchi 2-7-2" not in html
++            assert "Tokyo" not in html
++
++        # 4. A brand-new invoice created now captures the new Tokyo / JPY address.
++        inv2_resp = admin_client.post(
++            "/api/invoices/",
++            {
++                "invoice_title": "Post-Relocation Invoice",
++                "account_id": str(account.id),
++                "contact_id": str(contact.id),
++            },
++            format="json",
++        )
++        assert inv2_resp.status_code == status.HTTP_201_CREATED
++        assert inv2_resp.data["invoice"]["currency"] == "JPY"
++        assert inv2_resp.data["invoice"]["billing_address_line"] == "Marunouchi 2-7-2"
++        assert inv2_resp.data["invoice"]["billing_city"] == "Tokyo"
++        assert inv2_resp.data["invoice"]["billing_country"] == "JP"
++
++    @patch("invoices.api_views.create_invoice_history.delay")
++    def test_C15_rendered_documents_use_consistent_currency_symbols_and_billing_country_PRVerify(
++        self, _mock_history, admin_client, unauthenticated_client, org_a, monkeypatch
++    ):
++        account = Account.objects.create(name="Global Client", org=org_a)
++        contact = Contact.objects.create(
++            first_name="Alex",
++            last_name="Rivera",
++            email="alex@global.example",
++            country="US",
++            org=org_a,
++        )
++
++        scenarios = [
++            ("CAD", "CA", "100 King St W", "Toronto", "M5X 1A9"),
++            ("AED", "AE", "Sheikh Zayed Rd 1", "Dubai", "00000"),
++            ("EUR", "FR", "8 Avenue Montaigne", "Paris", "75008"),
++        ]
++
++        captured = _capture_weasyprint_html(monkeypatch)
++
++        for currency_code, country_code, street, city, postcode in scenarios:
++            settings_resp = admin_client.patch(
++                "/api/org/settings/",
++                {
++                    "company_name": f"Entity {country_code}",
++                    "address_line": street,
++                    "city": city,
++                    "postcode": postcode,
++                    "country": country_code,
++                    "default_currency": currency_code,
++                    "default_country": country_code,
++                },
++                format="json",
++            )
++            assert settings_resp.status_code == status.HTTP_200_OK
++            expected_symbol = settings_resp.data["currency_symbol"]
++            assert expected_symbol
++            amount_pattern = re.compile(re.escape(expected_symbol) + r"\s*1,250\.00")
++
++            # Invoice PDF (authenticated + public)
++            inv_resp = admin_client.post(
++                "/api/invoices/",
++                {
++                    "invoice_title": f"Invoice {currency_code}",
++                    "account_id": str(account.id),
++                    "contact_id": str(contact.id),
++                    "client_name": "Alex Rivera",
++                    "client_email": "alex@global.example",
++                    "public_link_enabled": True,
++                    "line_items": [
++                        {
++                            "name": "Service Fee",
++                            "description": "Quarterly",
++                            "quantity": 1,
++                            "unit_price": "1250.00",
++                        }
++                    ],
++                },
++                format="json",
++            )
++            assert inv_resp.status_code == status.HTTP_201_CREATED
++            inv_id = inv_resp.data["invoice"]["id"]
++            inv_token = inv_resp.data["invoice"]["public_token"]
++
++            captured.clear()
++            pdf_auth = admin_client.get(f"/api/invoices/{inv_id}/pdf/")
++            assert pdf_auth.status_code == status.HTTP_200_OK
++            assert pdf_auth.content.startswith(b"%PDF-")
++            pdf_pub = unauthenticated_client.get(f"/api/public/invoice/{inv_token}/pdf/")
++            assert pdf_pub.status_code == status.HTTP_200_OK
++            assert pdf_pub.content.startswith(b"%PDF-")
++            assert len(captured) == 2
++            for html in captured:
++                assert country_code in html, f"{currency_code} invoice HTML missing billing country {country_code}"
++                assert street in html
++                assert amount_pattern.search(html), (
++                    f"{currency_code} invoice HTML did not format 1,250.00 with org symbol {expected_symbol!r}"
++                )
++
++            # Estimate PDF (authenticated + public)
++            est_resp = admin_client.post(
++                "/api/invoices/estimates/",
++                {
++                    "title": f"Estimate {currency_code}",
++                    "account_id": str(account.id),
++                    "contact_id": str(contact.id),
++                    "client_name": "Alex Rivera",
++                    "client_email": "alex@global.example",
++                    "public_link_enabled": True,
++                },
++                format="json",
++            )
++            assert est_resp.status_code == status.HTTP_201_CREATED
++            estimate = Estimate.objects.get(id=est_resp.data["estimate"]["id"])
++            EstimateLineItem.objects.create(
++                estimate=estimate,
++                name="Advisory",
++                description="Scope",
++                quantity=Decimal("1"),
++                unit_price=Decimal("1250.00"),
++                org=org_a,
++            )
++            estimate.save()
++
++            captured.clear()
++            est_pdf_auth = admin_client.get(f"/api/invoices/estimates/{estimate.id}/pdf/")
++            assert est_pdf_auth.status_code == status.HTTP_200_OK
++            assert est_pdf_auth.content.startswith(b"%PDF-")
++            est_pdf_pub = unauthenticated_client.get(
++                f"/api/public/estimate/{estimate.public_token}/pdf/"
++            )
++            assert est_pdf_pub.status_code == status.HTTP_200_OK
++            assert est_pdf_pub.content.startswith(b"%PDF-")
++            assert len(captured) == 2
++            for html in captured:
++                assert country_code in html, f"{currency_code} estimate HTML missing billing country {country_code}"
++                assert street in html
++                assert amount_pattern.search(html), (
++                    f"{currency_code} estimate HTML did not format 1,250.00 with org symbol {expected_symbol!r}"
++                )
++
++
++@pytest.mark.django_db
++class TestOrgSettingsView:
++    """Tests for GET/PATCH /api/org/settings/"""
++
++    url = "/api/org/settings/"
++
++    # P2P from backend/common/tests/test_organizations.py:177
++    def test_get_org_settings_PRVerify(self, admin_client, org_a):
++        """Get organization settings."""
++        response = admin_client.get(self.url)
++        assert response.status_code == status.HTTP_200_OK
++        assert "default_currency" in response.data
++        assert "currency_symbol" in response.data
++
++    # P2P from backend/common/tests/test_organizations.py:184
++    def test_patch_org_settings_PRVerify(self, admin_client, org_a):
++        """Admin can update organization settings."""
++        response = admin_client.patch(
++            self.url,
++            {"default_currency": "EUR"},
++            format="json",
++        )
++        assert response.status_code == status.HTTP_200_OK
++        org_a.refresh_from_db()
++        assert org_a.default_currency == "EUR"
++
++    # P2P from backend/common/tests/test_organizations.py:195
++    def test_patch_org_settings_non_admin_forbidden_PRVerify(
++        self, user_client, org_a, user_profile
++    ):
++        """Non-admin cannot update organization settings."""
++        response = user_client.patch(
++            self.url,
++            {"default_currency": "GBP"},
++            format="json",
++        )
++        assert response.status_code == status.HTTP_403_FORBIDDEN
++
++    # P2P from backend/common/tests/test_organizations.py:206
++    def test_patch_org_settings_company_name_PRVerify(self, admin_client, org_a):
++        """Update company name in org settings."""
++        response = admin_client.patch(
++            self.url,
++            {"company_name": "ACME Corp"},
++            format="json",
++        )
++        assert response.status_code == status.HTTP_200_OK
++        org_a.refresh_from_db()
++        assert org_a.company_name == "ACME Corp"
++
++
++class TestNormalizePhone:
++    """Tests for DuplicateDetector.normalize_phone static method."""
++
++    # P2P from backend/common/tests/test_duplicate_detection.py:23
++    def test_empty_string_PRVerify(self):
++        assert DuplicateDetector.normalize_phone("") == ""

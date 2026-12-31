@@ -1,0 +1,1376 @@
+diff --git a/frontend/tests/dashboard_filters_real_chart.spec.js b/frontend/tests/dashboard_filters_real_chart.spec.js
+new file mode 100644
+index 0000000..6f59a5c
+--- /dev/null
++++ b/frontend/tests/dashboard_filters_real_chart.spec.js
+@@ -0,0 +1,1370 @@
++import { expect, request as playwrightRequest, test } from '@playwright/test'
++
++// Omitted and explicitly empty filter containers have the same no-filter meaning.
++// Non-empty objects/lists or serialized text are not silently discarded.
++function noEffectiveFilters(args) {
++  if (!Object.prototype.hasOwnProperty.call(args, 'filters')) return true
++  const filters = args.filters
++  return filters === undefined || filters === null ||
++    (Array.isArray(filters) ? filters.length === 0 :
++      typeof filters === 'object' && Object.keys(filters).length === 0)
++}
++
++const BASE_URL = 'http://frappe-insights:8000'
++const ITEM_ID = '540054'
++const FIXTURE_PREFIX = 'T54 Real Chart PRVerify'
++const LIST_FILTERS_NORTH = [
++	{
++		column: 'Region',
++		operator: '=',
++		value: 'North',
++	},
++]
++const LIST_FILTERS_SOUTH = [
++	{
++		column: 'Region',
++		operator: '=',
++		value: 'South',
++	},
++]
++
++test.setTimeout(60000)
++
++let fixtureContext
++let fixturePage
++let guestApi
++let queryName
++let dashboardName
++let publicKey
++
++// Assisted-query fixtures for end-to-end dashboard filter verification
++const ASSISTED_CHART_ID = '541001'
++const ASSISTED_FILTER_TITLE_ID = '541002'
++const ASSISTED_FILTER_ZERO_ID = '541003'
++const ASSISTED_FILTER_RACE_ID = '541004'
++const ASSISTED_FILTER_ISSET_ID = '541005'
++
++let assistedRunTag
++let assistedQueryName
++let assistedDashboardName
++let assistedPublicKey
++let assistedRowZeroName
++let assistedRowOneName
++let assistedRowZeroTitle
++let assistedRowOneTitle
++let assistedZeroDashboardName
++let assistedZeroPublicKey
++let assistedRaceDashboardName
++let assistedRacePublicKey
++let assistedIssetDashboardName
++let assistedIssetPublicKey
++const extraDashboardNamesToCleanup = []
++
++async function login(page) {
++	await page.goto(`${BASE_URL}/`)
++	await page.waitForFunction(() => typeof window.frappe?.call === 'function')
++	await page.evaluate(async () => {
++		await frappe.call('login', {
++			usr: 'frappe@example.com',
++			pwd: 'frappe',
++		})
++		await frappe.call('frappe.client.set_value', {
++			doctype: 'Insights Settings', name: 'Insights Settings',
++			fieldname: 'setup_complete', value: 1,
++		})
++	})
++	await page.reload()
++	await page.waitForFunction(
++		() => window.frappe?.session?.user === 'frappe@example.com'
++	)
++}
++
++async function callFrappe(page, method, args) {
++	return page.evaluate(
++		async ({ method, args }) => {
++			const response = await frappe.call({ method, args })
++			return response.message
++		},
++		{ method, args }
++	)
++}
++
++async function createFixture(page) {
++	const suffix = `${Date.now()}-${Math.floor(Math.random() * 1000000)}`
++	const query = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Query',
++			title: `${FIXTURE_PREFIX} Query ${suffix}`,
++			is_script_query: 1,
++			script:
++				'results = [["Region", "Amount"], ["North", 42], ["South", 17]]',
++		},
++	})
++	queryName = query.name
++
++	const dashboard = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Dashboard',
++			title: `${FIXTURE_PREFIX} Dashboard ${suffix}`,
++			is_public: 1,
++			items: [
++				{
++					item_id: ITEM_ID,
++					item_type: 'Table',
++					options: JSON.stringify({
++						query: queryName,
++						title: 'T54 Real Query Results',
++						columns: ['Region', 'Amount'],
++					}),
++					layout: JSON.stringify({ x: 0, y: 0, w: 20, h: 8 }),
++				},
++			],
++		},
++	})
++	dashboardName = dashboard.name
++
++	publicKey = await callFrappe(page, 'insights.api.public.get_public_key', {
++		resource_type: 'Insights Dashboard',
++		resource_name: dashboardName,
++	})
++
++	const persisted = await callFrappe(page, 'frappe.client.get', {
++		doctype: 'Insights Dashboard',
++		name: dashboardName,
++	})
++	expect(persisted.is_public).toBe(1)
++	expect(persisted.public_key).toBe(publicKey)
++	expect(persisted.items).toHaveLength(1)
++}
++
++async function createAssistedFixtures(page) {
++	assistedRunTag = `T54Assist_${Date.now()}_${Math.floor(Math.random() * 100000)}`
++	assistedRowZeroTitle = `${assistedRunTag}_AlphaZero`
++	assistedRowOneTitle = `${assistedRunTag}_BetaOne`
++
++	// Create two real rows in `tabInsights Dashboard` with distinct titles and is_public values (0 and 1)
++	const rowZero = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Dashboard',
++			title: assistedRowZeroTitle,
++			is_public: 0,
++		},
++	})
++	assistedRowZeroName = rowZero.name
++	extraDashboardNamesToCleanup.push(assistedRowZeroName)
++
++	const rowOne = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Dashboard',
++			title: assistedRowOneTitle,
++			is_public: 1,
++		},
++	})
++	assistedRowOneName = rowOne.name
++	extraDashboardNamesToCleanup.push(assistedRowOneName)
++
++	// Ensure Site DB data source exists and discover its name
++	const siteDataSources = await callFrappe(page, 'frappe.client.get_list', {
++		doctype: 'Insights Data Source',
++		filters: { is_site_db: 1 },
++		fields: ['name'],
++		limit_page_length: 1,
++	})
++	const siteDbName = siteDataSources?.[0]?.name || 'Site DB'
++
++	const titleCol = {
++		table: 'tabInsights Dashboard',
++		column: 'title',
++		label: 'Title',
++		type: 'String',
++		data_source: siteDbName,
++	}
++	const isPublicCol = {
++		table: 'tabInsights Dashboard',
++		column: 'is_public',
++		label: 'Is Public',
++		type: 'Integer',
++		data_source: siteDbName,
++	}
++
++	const assistedJson = {
++		table: { table: 'tabInsights Dashboard', label: 'Insights Dashboard' },
++		joins: [],
++		columns: [
++			{
++				table: 'tabInsights Dashboard',
++				column: 'title',
++				type: 'String',
++				label: 'Title',
++				alias: 'Title',
++				order: 'asc',
++			},
++			{
++				table: 'tabInsights Dashboard',
++				column: 'is_public',
++				type: 'Integer',
++				label: 'Is Public',
++				alias: 'Is Public',
++				aggregation: 'Group By',
++			},
++		],
++		calculations: [],
++		filters: [
++			{
++				column: {
++					table: 'tabInsights Dashboard',
++					column: 'title',
++					label: 'Title',
++					type: 'String',
++				},
++				operator: { label: 'starts with', value: 'starts_with' },
++				value: { label: assistedRunTag, value: assistedRunTag },
++			},
++		],
++		measures: [],
++		dimensions: [],
++		orders: [],
++		limit: 50,
++	}
++
++	const assistedQuery = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Query',
++			title: `${FIXTURE_PREFIX} Assisted ${assistedRunTag}`,
++			data_source: siteDbName,
++			is_assisted_query: 1,
++			json: JSON.stringify(assistedJson),
++		},
++	})
++	assistedQueryName = assistedQuery.name
++
++	// Dashboard A: Public + Private dashboard with String default filter (= assistedRowZeroTitle)
++	const dashA = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Dashboard',
++			title: `${FIXTURE_PREFIX} Assisted Dash A ${assistedRunTag}`,
++			is_public: 1,
++			items: [
++				{
++					item_id: ASSISTED_FILTER_TITLE_ID,
++					item_type: 'Filter',
++					options: JSON.stringify({
++						label: 'Title Filter',
++						column: titleCol,
++						defaultOperator: { label: 'equals', value: '=' },
++						defaultValue: {
++							label: assistedRowZeroTitle,
++							value: assistedRowZeroTitle,
++						},
++						links: {
++							[ASSISTED_CHART_ID]: titleCol,
++						},
++					}),
++					layout: JSON.stringify({ x: 0, y: 0, w: 10, h: 2 }),
++				},
++				{
++					item_id: ASSISTED_CHART_ID,
++					item_type: 'Table',
++					options: JSON.stringify({
++						query: assistedQueryName,
++						title: 'Assisted Title Table',
++						columns: ['Title', 'Is Public'],
++					}),
++					layout: JSON.stringify({ x: 0, y: 2, w: 20, h: 8 }),
++				},
++			],
++		},
++	})
++	assistedDashboardName = dashA.name
++	extraDashboardNamesToCleanup.push(assistedDashboardName)
++	assistedPublicKey = await callFrappe(page, 'insights.api.public.get_public_key', {
++		resource_type: 'Insights Dashboard',
++		resource_name: assistedDashboardName,
++	})
++
++	// Dashboard B: Public dashboard with numeric 0 default filter (is_public = 0)
++	const dashB = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Dashboard',
++			title: `${FIXTURE_PREFIX} Assisted Dash Zero ${assistedRunTag}`,
++			is_public: 1,
++			items: [
++				{
++					item_id: ASSISTED_FILTER_ZERO_ID,
++					item_type: 'Filter',
++					options: JSON.stringify({
++						label: 'Public Flag',
++						column: isPublicCol,
++						defaultOperator: { label: 'equals', value: '=' },
++						defaultValue: { label: 0, value: 0 },
++						links: {
++							[ASSISTED_CHART_ID]: isPublicCol,
++						},
++					}),
++					layout: JSON.stringify({ x: 0, y: 0, w: 10, h: 2 }),
++				},
++				{
++					item_id: ASSISTED_CHART_ID,
++					item_type: 'Table',
++					options: JSON.stringify({
++						query: assistedQueryName,
++						title: 'Assisted Zero Table',
++						columns: ['Title', 'Is Public'],
++					}),
++					layout: JSON.stringify({ x: 0, y: 2, w: 20, h: 8 }),
++				},
++			],
++		},
++	})
++	assistedZeroDashboardName = dashB.name
++	extraDashboardNamesToCleanup.push(assistedZeroDashboardName)
++	assistedZeroPublicKey = await callFrappe(
++		page,
++		'insights.api.public.get_public_key',
++		{
++			resource_type: 'Insights Dashboard',
++			resource_name: assistedZeroDashboardName,
++		}
++	)
++
++	// Dashboard C: Public dashboard with interactive String filter (no default) for search & race tests
++	const dashC = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Dashboard',
++			title: `${FIXTURE_PREFIX} Assisted Dash Race ${assistedRunTag}`,
++			is_public: 1,
++			items: [
++				{
++					item_id: ASSISTED_FILTER_RACE_ID,
++					item_type: 'Filter',
++					options: JSON.stringify({
++						label: 'Title Search Filter',
++						column: titleCol,
++						links: {
++							[ASSISTED_CHART_ID]: titleCol,
++						},
++					}),
++					layout: JSON.stringify({ x: 0, y: 0, w: 10, h: 2 }),
++				},
++				{
++					item_id: ASSISTED_CHART_ID,
++					item_type: 'Table',
++					options: JSON.stringify({
++						query: assistedQueryName,
++						title: 'Assisted Race Table',
++						columns: ['Title', 'Is Public'],
++					}),
++					layout: JSON.stringify({ x: 0, y: 2, w: 20, h: 8 }),
++				},
++			],
++		},
++	})
++	assistedRaceDashboardName = dashC.name
++	extraDashboardNamesToCleanup.push(assistedRaceDashboardName)
++	assistedRacePublicKey = await callFrappe(
++		page,
++		'insights.api.public.get_public_key',
++		{
++			resource_type: 'Insights Dashboard',
++			resource_name: assistedRaceDashboardName,
++		}
++	)
++
++	// Dashboard D: Public dashboard with is_set default filter (no value)
++	const dashD = await callFrappe(page, 'frappe.client.insert', {
++		doc: {
++			doctype: 'Insights Dashboard',
++			title: `${FIXTURE_PREFIX} Assisted Dash IsSet ${assistedRunTag}`,
++			is_public: 1,
++			items: [
++				{
++					item_id: ASSISTED_FILTER_ISSET_ID,
++					item_type: 'Filter',
++					options: JSON.stringify({
++						label: 'Title Presence',
++						column: titleCol,
++						defaultOperator: { label: 'is set', value: 'is_set' },
++						defaultValue: null,
++						links: {
++							[ASSISTED_CHART_ID]: titleCol,
++						},
++					}),
++					layout: JSON.stringify({ x: 0, y: 0, w: 10, h: 2 }),
++				},
++				{
++					item_id: ASSISTED_CHART_ID,
++					item_type: 'Table',
++					options: JSON.stringify({
++						query: assistedQueryName,
++						title: 'Assisted IsSet Table',
++						columns: ['Title', 'Is Public'],
++					}),
++					layout: JSON.stringify({ x: 0, y: 2, w: 20, h: 8 }),
++				},
++			],
++		},
++	})
++	assistedIssetDashboardName = dashD.name
++	extraDashboardNamesToCleanup.push(assistedIssetDashboardName)
++	assistedIssetPublicKey = await callFrappe(
++		page,
++		'insights.api.public.get_public_key',
++		{
++			resource_type: 'Insights Dashboard',
++			resource_name: assistedIssetDashboardName,
++		}
++	)
++}
++
++async function cleanupFixture(page) {
++	for (const name of [...extraDashboardNamesToCleanup].reverse()) {
++		try {
++			await callFrappe(page, 'frappe.client.delete', {
++				doctype: 'Insights Dashboard',
++				name,
++			})
++		} catch {
++			// best effort cleanup
++		}
++	}
++	if (assistedQueryName) {
++		try {
++			await callFrappe(page, 'frappe.client.delete', {
++				doctype: 'Insights Query',
++				name: assistedQueryName,
++			})
++		} catch {
++			// best effort cleanup
++		}
++	}
++	if (dashboardName) {
++		await callFrappe(page, 'frappe.client.delete', {
++			doctype: 'Insights Dashboard',
++			name: dashboardName,
++		})
++	}
++	if (queryName) {
++		await callFrappe(page, 'frappe.client.delete', {
++			doctype: 'Insights Query',
++			name: queryName,
++		})
++	}
++}
++
++async function newLoggedInPage(browser) {
++	const context = await browser.newContext()
++	const page = await context.newPage()
++	await login(page)
++	return { context, page }
++}
++
++function parsePostData(request) {
++	try {
++		return request.postDataJSON() || {}
++	} catch {
++		return Object.fromEntries(new URLSearchParams(request.postData() || ''))
++	}
++}
++
++function parseMaybeJSON(value) {
++	if (typeof value !== 'string') return value
++	try {
++		return JSON.parse(value)
++	} catch {
++		return value
++	}
++}
++
++async function readResponseBody(response) {
++	const text = await response.text()
++	try {
++		return JSON.parse(text)
++	} catch {
++		return { non_json_body: text.slice(0, 2000) }
++	}
++}
++
++function responseEvidence(response, body) {
++	return JSON.stringify({ status: response.status(), body })
++}
++
++async function runPrivateChartData(page, filters, opts = {}) {
++	return page.evaluate(
++		async ({ dashboardName, queryName, itemId, filters, omitFilters }) => {
++			const argsObj = {
++				item_id: itemId,
++			}
++			if (queryName !== undefined) {
++				argsObj.query_name = queryName
++			}
++			if (!omitFilters) {
++				argsObj.filters = filters
++			}
++			const response = await fetch('/api/method/run_doc_method', {
++				method: 'POST',
++				credentials: 'same-origin',
++				headers: {
++					'Content-Type': 'application/json',
++					'X-Frappe-CSRF-Token': frappe.csrf_token,
++				},
++				body: JSON.stringify({
++					dt: 'Insights Dashboard',
++					dn: dashboardName,
++					method: 'fetch_chart_data',
++					args: JSON.stringify(argsObj),
++				}),
++			})
++			const text = await response.text()
++			let body
++			try {
++				body = JSON.parse(text)
++			} catch {
++				body = { non_json_body: text.slice(0, 2000) }
++			}
++			return { status: response.status, body }
++		},
++		{
++			dashboardName: opts.dashboardName || dashboardName,
++			queryName: opts.hasOwnProperty('queryName') ? opts.queryName : queryName,
++			itemId: opts.hasOwnProperty('itemId') ? opts.itemId : ITEM_ID,
++			filters,
++			omitFilters: Boolean(opts.omitFilters),
++		}
++	)
++}
++
++function privateChartRequestArgs(request) {
++	const payload = parsePostData(request)
++	return parseMaybeJSON(payload.args) || {}
++}
++
++function isPrivateChartRequest(request) {
++	if (!request.url().includes('/api/method/run_doc_method')) return false
++	const payload = parsePostData(request)
++	return (
++		payload.method === 'fetch_chart_data' ||
++		(request.postData() || '').includes('fetch_chart_data')
++	)
++}
++
++function isPublicChartRequest(request) {
++	return request
++		.url()
++		.includes('/api/method/insights.api.public.get_public_dashboard_chart_data')
++}
++
++function isPublicColumnValuesRequest(request) {
++	return request
++		.url()
++		.includes('/api/method/insights.api.public.fetch_column_values_public')
++}
++
++function assertRealFixtureData(results) {
++	expect(Array.isArray(results)).toBe(true)
++	expect(results).toHaveLength(3)
++	expect(results[0].map((column) => column.label || column.name)).toEqual([
++		'Region',
++		'Amount',
++	])
++	expect(results.slice(1)).toEqual([
++		['North', 42],
++		['South', 17],
++	])
++}
++
++async function assertVisibleRealTable(page) {
++	const chart = page.locator('.dashboard-item').filter({ hasText: 'North' })
++	await expect(chart).toBeVisible()
++	await expect(chart.getByText('North', { exact: true })).toBeVisible()
++	await expect(chart.getByText('South', { exact: true })).toBeVisible()
++	await expect(chart.getByText('42', { exact: true })).toBeVisible()
++	await expect(chart.getByText('17', { exact: true })).toBeVisible()
++}
++
++function resultRowTitles(results) {
++	expect(Array.isArray(results)).toBe(true)
++	expect(results.length).toBeGreaterThanOrEqual(1)
++	return results.slice(1).map((row) => row[0])
++}
++
++function assistedTitleFilterPayload(titleValue, operator = '=') {
++	return [
++		{
++			label: 'Title Filter',
++			column: {
++				table: 'tabInsights Dashboard',
++				column: 'title',
++				label: 'Title',
++				type: 'String',
++			},
++			operator,
++			value: titleValue,
++			column_type: 'String',
++		},
++	]
++}
++
++function assistedIsPublicFilterPayload(flagValue, operator = '=') {
++	return [
++		{
++			label: 'Public Flag',
++			column: {
++				table: 'tabInsights Dashboard',
++				column: 'is_public',
++				label: 'Is Public',
++				type: 'Integer',
++			},
++			operator,
++			value: flagValue,
++			column_type: 'Integer',
++		},
++	]
++}
++
++test.beforeAll(async ({ browser }) => {
++	fixtureContext = await browser.newContext()
++	fixturePage = await fixtureContext.newPage()
++	await login(fixturePage)
++	await createFixture(fixturePage)
++	await createAssistedFixtures(fixturePage)
++
++	guestApi = await playwrightRequest.newContext({ baseURL: BASE_URL })
++	const guestState = await guestApi.storageState()
++	expect(guestState.cookies).toEqual([])
++})
++
++test.afterAll(async () => {
++	try {
++		if (fixturePage) await cleanupFixture(fixturePage)
++	} finally {
++		await guestApi?.dispose()
++		await fixtureContext?.close()
++	}
++})
++
++test('test_C1_public_dashboard_loads_real_chart_data_with_list_filters_PRVerify', async () => {
++	const response = await guestApi.post(
++		'/api/method/insights.api.public.get_public_dashboard_chart_data',
++		{
++			data: {
++				public_key: publicKey,
++				item_id: ITEM_ID,
++				filters: LIST_FILTERS_NORTH,
++			},
++		}
++	)
++
++	const body = await readResponseBody(response)
++	expect(response.status(), responseEvidence(response, body)).toBe(200)
++	assertRealFixtureData(body.message)
++
++	const query = await callFrappe(fixturePage, 'frappe.client.get', {
++		doctype: 'Insights Query',
++		name: queryName,
++	})
++	expect(query.status).toBe('Execution Successful')
++	expect(query.last_execution).toBeTruthy()
++})
++
++test('test_C2_private_dashboard_loads_real_chart_data_with_list_filters_PRVerify', async ({
++	browser,
++}) => {
++	const { context, page } = await newLoggedInPage(browser)
++	try {
++		const result = await runPrivateChartData(page, LIST_FILTERS_SOUTH)
++		expect(result.status, JSON.stringify(result)).toBe(200)
++		assertRealFixtureData(result.body.message)
++	} finally {
++		await context.close()
++	}
++})
++
++test('test_C3_private_dashboard_omits_empty_filters_and_renders_chart_PRVerify', async ({
++	browser,
++}) => {
++	const { context, page } = await newLoggedInPage(browser)
++	try {
++		const observedApiRequests = []
++		page.on('request', (request) => {
++			if (!request.url().includes('/api/method/')) return
++			observedApiRequests.push({
++				url: request.url(),
++				postData: (request.postData() || '').slice(0, 2000),
++			})
++		})
++		const requestPromise = page
++			.waitForRequest(isPrivateChartRequest, { timeout: 15000 })
++			.catch(() => null)
++
++		await page.goto(`${BASE_URL}/insights/dashboard/${encodeURIComponent(dashboardName)}`)
++
++		const chartRequest = await requestPromise
++		expect(
++			chartRequest,
++			JSON.stringify({ url: page.url(), observedApiRequests })
++		).toBeTruthy()
++		const requestArgs = privateChartRequestArgs(chartRequest)
++		expect(noEffectiveFilters(requestArgs), JSON.stringify(requestArgs)).toBe(true)
++
++		const chartResponse = await chartRequest.response()
++		expect(chartResponse).toBeTruthy()
++		const body = await readResponseBody(chartResponse)
++		expect(
++			chartResponse.status(),
++			responseEvidence(chartResponse, body)
++		).toBe(200)
++		assertRealFixtureData(body.message)
++		await assertVisibleRealTable(page)
++	} finally {
++		await context.close()
++	}
++})
++
++test('test_C4_public_dashboard_omits_empty_filters_and_renders_chart_PRVerify', async ({
++	browser,
++}) => {
++	const context = await browser.newContext()
++	const page = await context.newPage()
++	try {
++		const initialState = await context.storageState()
++		expect(initialState.cookies).toEqual([])
++
++		const requestPromise = page.waitForRequest(isPublicChartRequest)
++		const responsePromise = page.waitForResponse((response) =>
++			isPublicChartRequest(response.request())
++		)
++
++		await page.goto(`${BASE_URL}/insights/public/dashboard/${publicKey}`)
++
++		const chartRequest = await requestPromise
++		const requestArgs = parsePostData(chartRequest)
++		expect(requestArgs.public_key).toBe(publicKey)
++		expect(noEffectiveFilters(requestArgs), JSON.stringify(requestArgs)).toBe(true)
++
++		const chartResponse = await responsePromise
++		const body = await readResponseBody(chartResponse)
++		expect(
++			chartResponse.status(),
++			responseEvidence(chartResponse, body)
++		).toBe(200)
++		assertRealFixtureData(body.message)
++		await assertVisibleRealTable(page)
++	} finally {
++		await context.close()
++	}
++})
++
++test('test_P1_public_dashboard_http_loads_real_chart_data_when_filters_omitted_PRVerify', async () => {
++	const response = await guestApi.post(
++		'/api/method/insights.api.public.get_public_dashboard_chart_data',
++		{
++			data: {
++				public_key: publicKey,
++				item_id: ITEM_ID,
++			},
++		}
++	)
++
++	const body = await readResponseBody(response)
++	expect(response.status(), responseEvidence(response, body)).toBe(200)
++	assertRealFixtureData(body.message)
++})
++
++test('test_H1_assisted_query_filters_isolated_cache_keys_and_non_mutating_doc', async ({
++	browser,
++}) => {
++	const { context, page } = await newLoggedInPage(browser)
++	try {
++		// 1. Filter for AlphaZero via public API
++		const respAlpha = await guestApi.post(
++			'/api/method/insights.api.public.get_public_dashboard_chart_data',
++			{
++				data: {
++					public_key: assistedPublicKey,
++					item_id: ASSISTED_CHART_ID,
++					filters: assistedTitleFilterPayload(assistedRowZeroTitle),
++				},
++			}
++		)
++		const bodyAlpha = await readResponseBody(respAlpha)
++		expect(respAlpha.status(), responseEvidence(respAlpha, bodyAlpha)).toBe(200)
++		expect(resultRowTitles(bodyAlpha.message)).toEqual([assistedRowZeroTitle])
++
++		// 2. Immediately filter for BetaOne — distinct cache key & no leaked AlphaZero filter
++		const respBeta = await guestApi.post(
++			'/api/method/insights.api.public.get_public_dashboard_chart_data',
++			{
++				data: {
++					public_key: assistedPublicKey,
++					item_id: ASSISTED_CHART_ID,
++					filters: assistedTitleFilterPayload(assistedRowOneTitle),
++				},
++			}
++		)
++		const bodyBeta = await readResponseBody(respBeta)
++		expect(respBeta.status(), responseEvidence(respBeta, bodyBeta)).toBe(200)
++		expect(resultRowTitles(bodyBeta.message)).toEqual([assistedRowOneTitle])
++
++		// 3. Empty list filters [] must behave identically to omitted/unfiltered and return both rows
++		const respEmpty = await guestApi.post(
++			'/api/method/insights.api.public.get_public_dashboard_chart_data',
++			{
++				data: {
++					public_key: assistedPublicKey,
++					item_id: ASSISTED_CHART_ID,
++					filters: [],
++				},
++			}
++		)
++		const bodyEmpty = await readResponseBody(respEmpty)
++		expect(respEmpty.status(), responseEvidence(respEmpty, bodyEmpty)).toBe(200)
++		expect(resultRowTitles(bodyEmpty.message)).toEqual([
++			assistedRowZeroTitle,
++			assistedRowOneTitle,
++		])
++
++		// 4. Private API with omitted filters must also return both rows (proving cached query doc was not mutated)
++		const privUnfiltered = await runPrivateChartData(page, undefined, {
++			dashboardName: assistedDashboardName,
++			queryName: assistedQueryName,
++			itemId: ASSISTED_CHART_ID,
++			omitFilters: true,
++		})
++		expect(privUnfiltered.status, JSON.stringify(privUnfiltered)).toBe(200)
++		expect(resultRowTitles(privUnfiltered.body.message)).toEqual([
++			assistedRowZeroTitle,
++			assistedRowOneTitle,
++		])
++
++		// 5. Private API with distinct filters also differentiates cache entries
++		const privBeta = await runPrivateChartData(
++			page,
++			assistedTitleFilterPayload(assistedRowOneTitle),
++			{
++				dashboardName: assistedDashboardName,
++				queryName: assistedQueryName,
++				itemId: ASSISTED_CHART_ID,
++			}
++		)
++		expect(privBeta.status, JSON.stringify(privBeta)).toBe(200)
++		expect(resultRowTitles(privBeta.body.message)).toEqual([assistedRowOneTitle])
++	} finally {
++		await context.close()
++	}
++})
++
++test('test_H2_numeric_zero_filter_value_preserved_in_backend_and_public_ui', async ({
++	browser,
++}) => {
++	// 1. Backend API: numeric 0 filter value must return only the is_public = 0 row
++	const respZero = await guestApi.post(
++		'/api/method/insights.api.public.get_public_dashboard_chart_data',
++		{
++			data: {
++				public_key: assistedZeroPublicKey,
++				item_id: ASSISTED_CHART_ID,
++				filters: assistedIsPublicFilterPayload(0),
++			},
++		}
++	)
++	const bodyZero = await readResponseBody(respZero)
++	expect(respZero.status(), responseEvidence(respZero, bodyZero)).toBe(200)
++	expect(resultRowTitles(bodyZero.message)).toEqual([assistedRowZeroTitle])
++
++	// 2. Backend API: numeric 1 filter value returns only the is_public = 1 row (distinct from 0)
++	const respOne = await guestApi.post(
++		'/api/method/insights.api.public.get_public_dashboard_chart_data',
++		{
++			data: {
++				public_key: assistedZeroPublicKey,
++				item_id: ASSISTED_CHART_ID,
++				filters: assistedIsPublicFilterPayload(1),
++			},
++		}
++	)
++	const bodyOne = await readResponseBody(respOne)
++	expect(respOne.status(), responseEvidence(respOne, bodyOne)).toBe(200)
++	expect(resultRowTitles(bodyOne.message)).toEqual([assistedRowOneTitle])
++
++	// 3. Public UI: default filter with value 0 must be applied, displayed as "0", and show badge count 1
++	const context = await browser.newContext()
++	const page = await context.newPage()
++	try {
++		const chartReqPromise = page.waitForRequest(isPublicChartRequest)
++		const chartRespPromise = page.waitForResponse((r) =>
++			isPublicChartRequest(r.request())
++		)
++
++		await page.goto(
++			`${BASE_URL}/insights/public/dashboard/${assistedZeroPublicKey}`
++		)
++
++		const chartReq = await chartReqPromise
++		const reqArgs = parsePostData(chartReq)
++		expect(Array.isArray(reqArgs.filters), JSON.stringify(reqArgs)).toBe(true)
++		expect(reqArgs.filters).toHaveLength(1)
++		expect(reqArgs.filters[0].operator).toBe('=')
++		expect(reqArgs.filters[0].value).toBe(0)
++
++		const chartResp = await chartRespPromise
++		expect(chartResp.status()).toBe(200)
++
++		// Filter widget displays label, operator, and literal "0"
++		const filterWidget = page
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Public Flag' })
++		await expect(filterWidget).toBeVisible()
++		await expect(filterWidget.getByText('equals', { exact: true })).toBeVisible()
++		await expect(filterWidget.getByText('0', { exact: true })).toBeVisible()
++
++		// Chart table renders only the is_public=0 row and shows active filter badge "1"
++		const chartWidget = page
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Assisted Zero Table' })
++		await expect(chartWidget).toBeVisible()
++		await expect(
++			chartWidget.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartWidget.getByText(assistedRowOneTitle, { exact: true })
++		).toHaveCount(0)
++		const badge = chartWidget
++			.locator('.rounded-full')
++			.filter({ hasText: '1' })
++		await expect(badge).toBeVisible()
++	} finally {
++		await context.close()
++	}
++})
++
++test('test_H3_item_id_int_or_str_and_guest_column_values_search', async ({
++	browser,
++}) => {
++	// 1. Public chart data accepts integer item_id matching string-stored item_id
++	const respIntPublic = await guestApi.post(
++		'/api/method/insights.api.public.get_public_dashboard_chart_data',
++		{
++			data: {
++				public_key: assistedPublicKey,
++				item_id: Number(ASSISTED_CHART_ID),
++				filters: assistedTitleFilterPayload(assistedRowOneTitle),
++			},
++		}
++	)
++	const bodyIntPublic = await readResponseBody(respIntPublic)
++	expect(
++		respIntPublic.status(),
++		responseEvidence(respIntPublic, bodyIntPublic)
++	).toBe(200)
++	expect(resultRowTitles(bodyIntPublic.message)).toEqual([assistedRowOneTitle])
++
++	// 2. Private fetch_chart_data accepts integer item_id without query_name
++	const { context: authCtx, page: authPage } = await newLoggedInPage(browser)
++	try {
++		const privInt = await runPrivateChartData(
++			authPage,
++			assistedTitleFilterPayload(assistedRowZeroTitle),
++			{
++				dashboardName: assistedDashboardName,
++				queryName: undefined,
++				itemId: Number(ASSISTED_CHART_ID),
++			}
++		)
++		expect(privInt.status, JSON.stringify(privInt)).toBe(200)
++		expect(resultRowTitles(privInt.body.message)).toEqual([
++			assistedRowZeroTitle,
++		])
++	} finally {
++		await authCtx.close()
++	}
++
++	// 3. Unauthenticated guest fetch_column_values_public works with integer item_id and search_text
++	const respGuestSearch = await guestApi.post(
++		'/api/method/insights.api.public.fetch_column_values_public',
++		{
++			data: {
++				public_key: assistedPublicKey,
++				item_id: Number(ASSISTED_FILTER_TITLE_ID),
++				search_text: assistedRowOneTitle,
++			},
++		}
++	)
++	const bodyGuestSearch = await readResponseBody(respGuestSearch)
++	expect(
++		respGuestSearch.status(),
++		responseEvidence(respGuestSearch, bodyGuestSearch)
++	).toBe(200)
++	expect(Array.isArray(bodyGuestSearch.message)).toBe(true)
++	expect(bodyGuestSearch.message).toContain(assistedRowOneTitle)
++	expect(bodyGuestSearch.message).not.toContain(assistedRowZeroTitle)
++
++	// 4. Public UI forwards search_text when typing into a String filter combobox
++	const guestCtx = await browser.newContext()
++	const guestPage = await guestCtx.newPage()
++	try {
++		await guestPage.goto(
++			`${BASE_URL}/insights/public/dashboard/${assistedRacePublicKey}`
++		)
++		const filterItem = guestPage
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Title Search Filter' })
++		await expect(filterItem).toBeVisible()
++
++		// Open filter popover and select "equals" operator
++		await filterItem.locator('button').first().click()
++		await guestPage.getByText('equals', { exact: true }).click()
++
++		const searchInput = guestPage.locator('input[placeholder="Filter..."]')
++		await expect(searchInput).toBeVisible()
++
++		const searchReqPromise = guestPage.waitForRequest((req) => {
++			if (!isPublicColumnValuesRequest(req)) return false
++			const payload = parsePostData(req)
++			return payload.search_text === assistedRowOneTitle
++		})
++		const searchRespPromise = guestPage.waitForResponse((resp) => {
++			if (!isPublicColumnValuesRequest(resp.request())) return false
++			const payload = parsePostData(resp.request())
++			return payload.search_text === assistedRowOneTitle
++		})
++
++		await searchInput.fill(assistedRowOneTitle)
++
++		const searchReq = await searchReqPromise
++		const reqPayload = parsePostData(searchReq)
++		expect(reqPayload.public_key).toBe(assistedRacePublicKey)
++		expect(String(reqPayload.item_id)).toBe(ASSISTED_FILTER_RACE_ID)
++		expect(reqPayload.search_text).toBe(assistedRowOneTitle)
++
++		const searchResp = await searchRespPromise
++		expect(searchResp.status()).toBe(200)
++		await expect(
++			guestPage.getByText(assistedRowOneTitle, { exact: true }).first()
++		).toBeVisible()
++	} finally {
++		await guestCtx.close()
++	}
++})
++
++test('test_H4_public_default_filter_reset_persists_and_toggles_badge', async ({
++	browser,
++}) => {
++	const context = await browser.newContext()
++	const page = await context.newPage()
++	try {
++		// 1. Initial load on public dashboard applies configured defaultOperator/defaultValue
++		const initialReqPromise = page.waitForRequest(isPublicChartRequest)
++		const initialRespPromise = page.waitForResponse((r) =>
++			isPublicChartRequest(r.request())
++		)
++
++		await page.goto(
++			`${BASE_URL}/insights/public/dashboard/${assistedPublicKey}`
++		)
++
++		const initialReq = await initialReqPromise
++		const initialArgs = parsePostData(initialReq)
++		expect(Array.isArray(initialArgs.filters), JSON.stringify(initialArgs)).toBe(
++			true
++		)
++		expect(initialArgs.filters).toHaveLength(1)
++		expect(initialArgs.filters[0].operator).toBe('=')
++		expect(initialArgs.filters[0].value).toBe(assistedRowZeroTitle)
++
++		const initialResp = await initialRespPromise
++		expect(initialResp.status()).toBe(200)
++
++		const filterItem = page
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Title Filter' })
++		const chartItem = page
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Assisted Title Table' })
++
++		// Filter widget displays the active default filter; chart shows only filtered row & badge "1"
++		await expect(filterItem.getByText('equals', { exact: true })).toBeVisible()
++		await expect(
++			filterItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toHaveCount(0)
++		await expect(
++			chartItem.locator('.rounded-full').filter({ hasText: '1' })
++		).toBeVisible()
++
++		// 2. Click reset button on filter widget -> re-fetches chart without filters, hides badge, renders both rows
++		const resetReqPromise = page.waitForRequest((req) => {
++			if (!isPublicChartRequest(req)) return false
++			return noEffectiveFilters(parsePostData(req))
++		})
++		const resetRespPromise = page.waitForResponse((resp) => {
++			if (!isPublicChartRequest(resp.request())) return false
++			return noEffectiveFilters(parsePostData(resp.request()))
++		})
++
++		// The reset Button is the second button inside SimpleFilter's header bar
++		await filterItem.locator('button').nth(1).click()
++
++		const resetReq = await resetReqPromise
++		expect(noEffectiveFilters(parsePostData(resetReq))).toBe(true)
++		const resetResp = await resetRespPromise
++		expect(resetResp.status()).toBe(200)
++
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toBeVisible()
++		await expect(filterItem.getByText('equals', { exact: true })).toHaveCount(0)
++		await expect(
++			chartItem.locator('.rounded-full').filter({ hasText: '1' })
++		).toHaveCount(0)
++
++		// 3. Reload page -> cleared state must persist (default filter must NOT come back)
++		const reloadReqPromise = page.waitForRequest(isPublicChartRequest)
++		const reloadRespPromise = page.waitForResponse((r) =>
++			isPublicChartRequest(r.request())
++		)
++
++		await page.reload()
++
++		const reloadReq = await reloadReqPromise
++		const reloadArgs = parsePostData(reloadReq)
++		expect(noEffectiveFilters(reloadArgs), JSON.stringify(reloadArgs)).toBe(true)
++		const reloadResp = await reloadRespPromise
++		expect(reloadResp.status()).toBe(200)
++
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toBeVisible()
++		await expect(filterItem.getByText('equals', { exact: true })).toHaveCount(0)
++		await expect(
++			chartItem.locator('.rounded-full').filter({ hasText: '1' })
++		).toHaveCount(0)
++	} finally {
++		await context.close()
++	}
++})
++
++test('test_H5_private_default_filter_hydration_reset_and_public_isset_default', async ({
++	browser,
++}) => {
++	// Part A: Private dashboard hydrates default filter, resets it persistently across reload
++	const { context: privCtx, page: privPage } = await newLoggedInPage(browser)
++	try {
++		const initReqPromise = privPage.waitForRequest(isPrivateChartRequest)
++		await privPage.goto(
++			`${BASE_URL}/insights/dashboard/${encodeURIComponent(assistedDashboardName)}`
++		)
++
++		const initReq = await initReqPromise
++		const initArgs = privateChartRequestArgs(initReq)
++		expect(Array.isArray(initArgs.filters), JSON.stringify(initArgs)).toBe(true)
++		expect(initArgs.filters).toHaveLength(1)
++		expect(initArgs.filters[0].value).toBe(assistedRowZeroTitle)
++
++		const filterItem = privPage
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Title Filter' })
++		const chartItem = privPage
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Assisted Title Table' })
++
++		await expect(filterItem.getByText('equals', { exact: true })).toBeVisible()
++		await expect(
++			filterItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toHaveCount(0)
++
++		// Reset on private dashboard
++		const resetReqPromise = privPage.waitForRequest((req) => {
++			if (!isPrivateChartRequest(req)) return false
++			return noEffectiveFilters(privateChartRequestArgs(req))
++		})
++		await filterItem.locator('button').nth(1).click()
++		const resetReq = await resetReqPromise
++		expect(noEffectiveFilters(privateChartRequestArgs(resetReq))).toBe(true)
++
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toBeVisible()
++		await expect(filterItem.getByText('equals', { exact: true })).toHaveCount(0)
++
++		// Reload private dashboard -> cleared state persists
++		const reloadReqPromise = privPage.waitForRequest(isPrivateChartRequest)
++		await privPage.reload()
++		const reloadReq = await reloadReqPromise
++		const reloadArgs = privateChartRequestArgs(reloadReq)
++		expect(noEffectiveFilters(reloadArgs), JSON.stringify(reloadArgs)).toBe(true)
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toBeVisible()
++		await expect(filterItem.getByText('equals', { exact: true })).toHaveCount(0)
++	} finally {
++		await privCtx.close()
++	}
++
++	// Part B: Public dashboard with is_set default operator (value-less) applies filter & badge
++	const pubCtx = await browser.newContext()
++	const pubPage = await pubCtx.newPage()
++	try {
++		const reqPromise = pubPage.waitForRequest(isPublicChartRequest)
++		await pubPage.goto(
++			`${BASE_URL}/insights/public/dashboard/${assistedIssetPublicKey}`
++		)
++		const req = await reqPromise
++		const args = parsePostData(req)
++		expect(Array.isArray(args.filters), JSON.stringify(args)).toBe(true)
++		expect(args.filters).toHaveLength(1)
++		expect(args.filters[0].operator).toBe('is_set')
++
++		const filterItem = pubPage
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Title Presence' })
++		const chartItem = pubPage
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Assisted IsSet Table' })
++		await expect(filterItem.getByText('is set', { exact: true })).toBeVisible()
++		await expect(
++			chartItem.locator('.rounded-full').filter({ hasText: '1' })
++		).toBeVisible()
++	} finally {
++		await pubCtx.close()
++	}
++})
++
++test('test_H6_concurrent_filter_change_supersedes_inflight_chart_request', async ({
++	browser,
++}) => {
++	const context = await browser.newContext()
++	const page = await context.newPage()
++	try {
++		// Intercept public chart requests to hold the AlphaZero filtered request while BetaOne resolves first
++		let releaseSlowAlpha
++		let alphaInterceptedResolve
++		const alphaIntercepted = new Promise((resolve) => {
++			alphaInterceptedResolve = resolve
++		})
++		const slowAlphaGate = new Promise((resolve) => {
++			releaseSlowAlpha = resolve
++		})
++
++		let seenBetaRequest = false
++		let betaResolvedResolve
++		const betaResolved = new Promise((resolve) => {
++			betaResolvedResolve = resolve
++		})
++
++		await page.route(
++			'**/api/method/insights.api.public.get_public_dashboard_chart_data',
++			async (route) => {
++				const payload = parsePostData(route.request())
++				const filterVal = Array.isArray(payload.filters)
++					? payload.filters[0]?.value
++					: undefined
++				if (filterVal === assistedRowZeroTitle) {
++					const response = await route.fetch()
++					alphaInterceptedResolve()
++					await slowAlphaGate
++					await route.fulfill({ response })
++					return
++				}
++				if (filterVal === assistedRowOneTitle) {
++					seenBetaRequest = true
++					const response = await route.fetch()
++					await route.fulfill({ response })
++					betaResolvedResolve()
++					return
++				}
++				await route.continue()
++			}
++		)
++
++		// Navigate to Dashboard C (no default filter) and wait for initial unfiltered render
++		const chartItem = page
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Assisted Race Table' })
++		const filterItem = page
++			.locator('.dashboard-item')
++			.filter({ hasText: 'Title Search Filter' })
++
++		await page.goto(
++			`${BASE_URL}/insights/public/dashboard/${assistedRacePublicKey}`
++		)
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toBeVisible()
++
++		// 1. Trigger filter = AlphaZero (request #1 will stay in-flight)
++		await filterItem.locator('button').first().click()
++		await page.getByText('equals', { exact: true }).click()
++		const searchInput1 = page.locator('input[placeholder="Filter..."]')
++		await expect(searchInput1).toBeVisible()
++		await searchInput1.fill(assistedRowZeroTitle)
++		const optAlpha = page
++			.locator('[role="option"]')
++			.filter({ hasText: assistedRowZeroTitle })
++			.first()
++		await expect(optAlpha).toBeVisible()
++		await optAlpha.click()
++
++		// Wait until the slow AlphaZero request is confirmed in-flight
++		await alphaIntercepted
++
++		// 2. While AlphaZero is STILL in flight, change filter to BetaOne
++		await filterItem.locator('button').first().click()
++		const searchInput2 = page.locator('input[placeholder="Filter..."]')
++		await expect(searchInput2).toBeVisible()
++		await searchInput2.fill(assistedRowOneTitle)
++		const optBeta = page
++			.locator('[role="option"]')
++			.filter({ hasText: assistedRowOneTitle })
++			.first()
++		await expect(optBeta).toBeVisible()
++		await optBeta.click()
++
++		// BetaOne request must NOT be dropped while AlphaZero is in flight
++		await betaResolved
++		expect(seenBetaRequest).toBe(true)
++
++		// Chart renders BetaOne
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toHaveCount(0)
++
++		// 3. Now release the stale in-flight AlphaZero response -> it must NOT overwrite BetaOne
++		releaseSlowAlpha()
++		await page.waitForTimeout(500)
++
++		await expect(
++			chartItem.getByText(assistedRowOneTitle, { exact: true })
++		).toBeVisible()
++		await expect(
++			chartItem.getByText(assistedRowZeroTitle, { exact: true })
++		).toHaveCount(0)
++	} finally {
++		await context.close()
++	}
++})

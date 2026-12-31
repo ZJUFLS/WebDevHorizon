@@ -1,0 +1,17 @@
+{
+  "fail_to_pass": [
+    "test_C1_production_device_factory_operates_omron_symbolic_tags_PRVerify",
+    "test_C3_ui_creates_omron_device_with_host_and_host_port_PRVerify",
+    "test_C4_ui_reuses_ethernetip_symbolic_tag_editor_PRVerify"
+  ],
+  "instance_id": "t-50b53a85256dd103b055",
+  "log_parser": "tap",
+  "pass_to_pass": [
+    "test_P2P_existing_ethernetip_device_factory_still_works_PRVerify",
+    "test_C2_optional_package_absence_keeps_fuxa_runtime_available_PRVerify"
+  ],
+  "scoped_test_files": [
+    "client/src/app/device/omron-ui.prverify.spec.ts",
+    "server/test/devices/omronEthernetip.prverify.test.js"
+  ]
+}

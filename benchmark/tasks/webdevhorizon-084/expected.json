@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "test_C1_exports_mermaid_language_diagram_PRVerify",
+    "test_C3_editor_mermaid_render_edit_lightbox_insert_and_legacy_PRVerify",
+    "test_H1_code_registry_has_single_canonical_mermaid_entry_and_alias_helpers",
+    "test_H2_recent_and_frequent_languages_normalize_and_merge_legacy_mermaidjs",
+    "test_H3_exports_mixed_mermaid_legacy_and_non_mermaid_blocks_with_single_script",
+    "test_H4_skips_unwrapping_empty_mermaid_blocks_and_omits_script_without_diagrams",
+    "test_H5_code_menu_deduplicates_mermaid_and_marks_legacy_mermaidjs_active",
+    "test_H6_empty_whitespace_and_error_lifecycle_without_invoking_mermaid_render",
+    "test_H7_stale_async_mermaid_render_does_not_overwrite_newer_render",
+    "test_H8_escape_exits_edit_mode_and_language_change_clears_orphaned_editing_state",
+    "test_H9_empty_or_errored_diagram_does_not_open_lightbox_and_svg_download_decodes_utf8"
+  ],
+  "instance_id": "t-cbb20cdd732c54a7f361",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_C2_exports_legacy_mermaidjs_diagram_PRVerify",
+    "should return html_PRVerify"
+  ],
+  "scoped_test_files": [
+    "shared/editor/lib/code.test.ts",
+    "server/models/helpers/DocumentHelper.mermaid.test.ts",
+    "app/editor/Mermaid.PRVerify.test.tsx"
+  ]
+}

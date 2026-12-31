@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_reports_realtime_transcoding_feature_flag_PRVerify",
+    "test_C1_switches_between_streaming_and_direct_video_playback_PRVerify",
+    "test_C2_exposes_automatic_and_manual_video_quality_controls_PRVerify",
+    "test_C3_offers_only_power_efficient_unique_resolutions_PRVerify",
+    "test_C4_commits_one_seek_and_updates_display_time_immediately_PRVerify",
+    "test_C5_releases_streaming_session_when_leaving_viewer_PRVerify",
+    "test_C6_starts_lowest_with_abr_and_resumes_expired_session_PRVerify",
+    "test_C7_keyboard_scrub_commits_once_after_idle_PRVerify",
+    "test_C8_asset_change_releases_previous_streaming_session_PRVerify",
+    "test_C9_closing_viewer_releases_active_session_PRVerify"
+  ],
+  "instance_id": "t-96cc5c3f162ebdc7c3e3",
+  "log_parser": "vitest_browser_contract",
+  "pass_to_pass": [
+    "should respond with pong_PRVerify"
+  ],
+  "scoped_test_files": [
+    "e2e/src/specs/server/api/server-features.prverify.e2e-spec.ts",
+    "web/prverify-browser/Wrapper.svelte"
+  ]
+}

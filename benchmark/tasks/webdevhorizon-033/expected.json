@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "test_C1_returning_via_browser_back_shows_current_envelope_data_PRVerify",
+    "test_C2_edit_made_right_before_leaving_is_saved_and_shown_on_return_PRVerify",
+    "test_C3_return_while_save_is_still_running_waits_and_shows_saved_edit_PRVerify",
+    "test_C4_failed_save_after_leaving_is_reported_and_return_shows_server_data_PRVerify",
+    "test_C5_returning_to_template_editor_via_back_shows_current_template_PRVerify",
+    "test_R5_A1_editor_page_routes_return_no_store_headers_for_documents_and_templates_PRVerify",
+    "test_R5_A2_trpc_editor_get_returns_no_store_and_updated_at_on_load_and_back_PRVerify",
+    "test_R5_A3_api_v2_envelope_get_returns_no_store_for_document_and_template_PRVerify",
+    "test_R5_B1_api_v2_rejects_stale_and_concurrent_envelope_updates_atomically_PRVerify",
+    "test_R5_B2_in_editor_external_edit_triggers_conflict_reconciles_ui_and_recovers_PRVerify",
+    "test_R5_B3_leave_after_edit_on_stale_template_rejects_overwrite_and_reconciles_on_back_PRVerify",
+    "test_R5_B4_external_recipient_change_advances_version_and_blocks_stale_editor_write_PRVerify",
+    "test_R5_C1_edit_during_in_flight_save_then_leave_preserves_latest_edit_on_return_PRVerify",
+    "test_R5_C2_rapid_multi_section_edits_before_leaving_serialize_without_self_conflict_PRVerify",
+    "test_R5_C3_template_overlapping_edits_and_leave_preserve_latest_edit_PRVerify"
+  ],
+  "instance_id": "t-d31db6be70f8ed2c2016",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "[ADMIN]: error handling for invalid organisation_PRVerify",
+    "should block unauthorized access to the draft document edit page_PRVerify",
+    "should block unauthorized access to the template edit page_PRVerify",
+    "download PDF dialog shows envelope items_PRVerify",
+    "duplicate template_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/envelope-editor-v2/envelope-editor-cache.spec.ts"
+  ]
+}

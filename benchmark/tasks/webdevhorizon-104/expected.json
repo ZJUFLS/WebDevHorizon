@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "Spree::Admin::ImportsController public CSV download contract downloads headers-only templates for the selected import type",
+    "Spree::Admin::ImportsController public CSV download contract downloads populated examples matching the installed release",
+    "Spree::Admin::ImportsController public CSV download contract omits example downloads when the selected type has no sample file",
+    "Import downloads public API serves populated CSV content matching each installed sample type",
+    "Import example download guards serves the shipped sample bytes under the shipped filename",
+    "Import example download guards answers missing, unknown, and unsafe types with record_not_found",
+    "Import example download guards does not create an import record",
+    "Import example download guards requires a credential and keeps a scoped key inside its write scope"
+  ],
+  "instance_id": "t-bc98982402fa9e550155",
+  "log_parser": "rspec",
+  "pass_to_pass": [
+    "Spree::Admin::ImportsController GET #new assigns a new import and renders the new template",
+    "Import downloads public API returns 404 when a registered import type has no sample file",
+    "Import downloads public API returns 404 for an unknown import type"
+  ],
+  "scoped_test_files": [
+    "spree/admin/spec/controllers/spree/admin/import_download_contract_prverify_spec.rb",
+    "spree/api/spec/requests/import_download_contract_prverify_spec.rb",
+    "spree/admin/spec/controllers/spree/admin/import_download_surfaces_prverify_spec.rb",
+    "spree/admin/spec/controllers/spree/admin/imports_controller_spec.rb",
+    "spree/api/spec/requests/import_example_guards_prverify_spec.rb"
+  ]
+}

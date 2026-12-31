@@ -1,0 +1,1141 @@
+diff --git a/backend/common/tests/test_error_monitoring.py b/backend/common/tests/test_error_monitoring.py
+new file mode 100644
+index 0000000..610127d
+--- /dev/null
++++ b/backend/common/tests/test_error_monitoring.py
+@@ -0,0 +1,1135 @@
++import base64
++import json
++import math
++import os
++import subprocess
++import tempfile
++import textwrap
++from pathlib import Path
++
++import pytest
++from django.test import RequestFactory
++
++from common.audit_log import AuditLogger, SecurityAuditLog
++
++
++REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
++# SvelteKit's documented hook files. They exist or not at the base commit:
++# frontend/src/hooks.server.js is already there, the client hook and the
++# server instrumentation file are the framework's standard names.
++CLIENT_ENTRYPOINT = REPOSITORY_ROOT / "frontend" / "src" / "hooks.client.js"
++SERVER_ENTRYPOINT = (
++    REPOSITORY_ROOT / "frontend" / "src" / "instrumentation.server.js"
++)
++if not SERVER_ENTRYPOINT.exists():
++    SERVER_ENTRYPOINT = REPOSITORY_ROOT / "frontend" / "src" / "hooks.server.js"
++
++# The official Sentry packages a SvelteKit app may import. All of them are
++# served by the same recording stand-in so that the choice of package does
++# not decide the outcome.
++SENTRY_PACKAGES = (
++    "@sentry/sveltekit",
++    "@sentry/svelte",
++    "@sentry/browser",
++    "@sentry/node",
++)
++
++LOADER_SOURCE = textwrap.dedent(
++    """
++    import { pathToFileURL } from "node:url";
++    import { existsSync } from "node:fs";
++    import { resolve as pathResolve } from "node:path";
++
++    const sentryPackages = new Set(JSON.parse(process.env.MONITORING_PACKAGES));
++    const packageUrl = pathToFileURL(process.env.MONITORING_MOCK).href;
++    const frontendUrl = pathToFileURL(process.env.MONITORING_FRONTEND).href + "/";
++    const isClient = process.env.MONITORING_TARGET === "client";
++
++    function dataModule(source) {
++      return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
++    }
++
++    export async function resolve(specifier, context, nextResolve) {
++      if (specifier === "@sveltejs/kit" || specifier.startsWith("@sveltejs/kit/") || specifier === "@sveltejs/adapter-node" || specifier === "axios") {
++        return nextResolve(specifier, { ...context, parentURL: pathToFileURL(process.env.MONITORING_RUNTIME + "/entry.mjs").href });
++      }
++      if (sentryPackages.has(specifier)) {
++        return { url: packageUrl, shortCircuit: true };
++      }
++      if (specifier.startsWith("$lib/")) {
++        const base = pathResolve(process.env.MONITORING_FRONTEND, "src/lib", specifier.slice(5));
++        const resolved = [base, base + ".js", base + "/index.js"].find(existsSync);
++        if (!resolved) throw new Error("Unresolved SvelteKit alias: " + specifier);
++        return { url: pathToFileURL(resolved).href, shortCircuit: true };
++      }
++      if (specifier === "$app/environment") {
++        return dataModule("export const browser = " + isClient + "; export const dev = false; export const building = false; export const version = 'test';");
++      }
++      if (specifier === "$app/paths") {
++        return dataModule("export const base = ''; export const assets = '';");
++      }
++      if (/^\\$env\\/(dynamic|static)\\/(public|private)$/.test(specifier)) {
++        const values = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
++          !specifier.endsWith("/public") || k.startsWith("PUBLIC_")));
++        const source = specifier.includes("/dynamic/")
++          ? "export const env = " + JSON.stringify(values)
++          : Object.entries(values).filter(([k]) => /^[A-Za-z_$][\\w$]*$/.test(k))
++              .map(([k,v]) => "export const " + k + " = " + JSON.stringify(v)).join(";\\n");
++        return dataModule(source);
++      }
++      return nextResolve(specifier, context, nextResolve);
++    }
++
++    // Vite defines import.meta.env for application code; plain Node does not.
++    // Application files get the same object Vite would give them.
++    export async function load(url, context, nextLoad) {
++      const result = await nextLoad(url, context);
++      if (url.startsWith(frontendUrl) && !url.includes("/node_modules/") &&
++          result.format === "module" && result.source != null) {
++        const text = String(result.source);
++        if (text.includes("import.meta.env")) {
++          return { ...result, source: text.replaceAll("import.meta.env", "globalThis.__viteImportMetaEnv") };
++        }
++      }
++      return result;
++    }
++    """
++)
++
++# Recording stand-in for the Sentry SDK. It follows the published
++# @sentry/sveltekit 10 surface: every public export exists, and the exports
++# that carry behaviour (init, integrations, error hooks, request handles,
++# spans) act the way the SDK documents.
++MOCK_SOURCE = textwrap.dedent(
++    """
++    import { createRequire } from "node:module";
++
++    const events = [];
++    const registered = [];
++    globalThis.__monitoringEvents = events;
++    globalThis.__monitoringRegistered = registered;
++    globalThis.__monitoringPending = [];
++    let client;
++    let clientOptions = {};
++    let clientEnabled = false;
++    let eventCounter = 0;
++    let lastId;
++    const globalProcessors = [];
++
++    // Scope data the SDK merges into every captured event. A request handled
++    // by sentryHandle (or code run in withScope/withIsolationScope) works on
++    // a fork, so data set there does not outlive that request.
++    let scopeData = { user: undefined, tags: {}, processors: [] };
++    // The global scope is shared by every request and is never forked.
++    const globalData = { user: undefined, tags: {}, processors: [] };
++
++    function cloneScope(data) {
++      return { user: data.user ? { ...data.user } : data.user, tags: { ...data.tags },
++        processors: [...data.processors] };
++    }
++
++    function noop() {
++      const target = function () {};
++      return new Proxy(target, {
++        get(_target, property) {
++          if (property === "then" || typeof property === "symbol") return undefined;
++          return noop();
++        },
++        apply() { return noop(); },
++      });
++    }
++
++    function scopeApi(getData) {
++      const api = {
++        setUser(user) { getData().user = user && typeof user === "object" ? { ...user } : undefined; return proxy; },
++        getUser() { return getData().user; },
++        setTag(key, value) { getData().tags[key] = value; return proxy; },
++        setTags(tags) { Object.assign(getData().tags, tags || {}); return proxy; },
++        addEventProcessor(processor) { getData().processors.push(processor); return proxy; },
++        clear() { const data = getData(); data.user = undefined; data.tags = {}; return proxy; },
++      };
++      const proxy = new Proxy(api, {
++        get(target, property) {
++          if (property in target) return target[property];
++          if (property === "then" || typeof property === "symbol") return undefined;
++          return () => proxy;
++        },
++      });
++      return proxy;
++    }
++    const currentScope = scopeApi(() => scopeData);
++    const globalScope = scopeApi(() => globalData);
++
++    // What a captured event starts from: global data, overridden by the
++    // current (request) scope.
++    function mergedScope() {
++      return {
++        user: scopeData.user ? { ...scopeData.user } : (globalData.user ? { ...globalData.user } : undefined),
++        tags: { ...globalData.tags, ...scopeData.tags },
++        processors: [...globalData.processors, ...scopeData.processors],
++      };
++    }
++
++    function forked(callback) {
++      const saved = scopeData;
++      scopeData = cloneScope(saved);
++      let result;
++      try {
++        result = callback(currentScope);
++      } catch (error) {
++        scopeData = saved;
++        throw error;
++      }
++      if (result && typeof result.then === "function") {
++        return Promise.resolve(result).finally(() => { scopeData = saved; });
++      }
++      scopeData = saved;
++      return result;
++    }
++
++    function integrationFactory(name) {
++      return () => ({ kind: "integration", name });
++    }
++
++    function kindOf(integration) {
++      return integration && typeof integration === "object" ? integration.kind : undefined;
++    }
++
++    function register(integration) {
++      if (integration) registered.push(integration);
++    }
++
++    function numberOrUndefined(value) {
++      return typeof value === "number" ? value : undefined;
++    }
++
++    function stringMatches(url, pattern) {
++      if (typeof pattern === "string") return url.includes(pattern);
++      if (pattern instanceof RegExp) { pattern.lastIndex = 0; return pattern.test(url); }
++      return false;
++    }
++
++    // Whether the browser SDK would attach trace headers to a request to
++    // `url` (an absolute URL on another origin than the page).
++    function propagates(options, url) {
++      const targets = options.tracePropagationTargets;
++      if (!Array.isArray(targets)) return false;
++      return targets.some((pattern) => stringMatches(url, pattern));
++    }
++
++    export const init = (options = {}) => {
++      let integrations = options.integrations;
++      if (typeof integrations === "function") integrations = integrations([]);
++      if (!Array.isArray(integrations)) integrations = [];
++      integrations.flat().forEach(register);
++      let samplerResult;
++      if (typeof options.tracesSampler === "function") {
++        try {
++          samplerResult = options.tracesSampler({
++            name: "GET /login", attributes: {}, parentSampled: undefined,
++            inheritOrSampleWith: (fallback) => fallback,
++          });
++        } catch (error) {
++          samplerResult = null;
++        }
++      }
++      const probeUrls = JSON.parse(process.env.MONITORING_PROBE_URLS || "[]");
++      events.push({
++        kind: "init",
++        options: {
++          dsn: options.dsn,
++          enabled: options.enabled,
++          environment: options.environment,
++          sendDefaultPii: options.sendDefaultPii,
++          tracesSampleRate: numberOrUndefined(options.tracesSampleRate),
++          replaysSessionSampleRate: numberOrUndefined(options.replaysSessionSampleRate),
++          replaysOnErrorSampleRate: numberOrUndefined(options.replaysOnErrorSampleRate),
++          enableLogs: options.enableLogs,
++        },
++        tracesSamplerResult: samplerResult,
++        propagation: Object.fromEntries(probeUrls.map((url) => [url, propagates(options, url)])),
++      });
++      clientOptions = options;
++      // Like the SDK: without a DSN, or with enabled: false, nothing is sent.
++      clientEnabled = typeof options.dsn === "string" && options.dsn.trim() !== "" &&
++        options.enabled !== false;
++      client = {
++        addIntegration: addIntegration,
++        getOptions: () => options,
++        getIntegrationByName: () => undefined,
++        getDsn: () => clientEnabled ? { host: "example.invalid" } : undefined,
++        on: () => () => {},
++        emit: () => {},
++        addEventProcessor: (processor) => { globalProcessors.push(processor); },
++        captureException: (error, hint) => captureException(error, hint),
++        flush: async () => true,
++        close: async () => true,
++      };
++      return client;
++    };
++
++    export const addIntegration = (integration) => {
++      register(integration);
++      events.push({ kind: "integration-added", integration: kindOf(integration) });
++    };
++    export const getClient = () => client;
++    export const isInitialized = () => client !== undefined;
++    export const isEnabled = () => client !== undefined && clientEnabled;
++
++    export const replayIntegration = () => {
++      events.push({ kind: "replay-integration" });
++      return { kind: "session-replay", name: "Replay" };
++    };
++    export const browserTracingIntegration = () => ({ kind: "browser-tracing", name: "BrowserTracing" });
++
++    export const setUser = (user) => { currentScope.setUser(user); };
++    export const setTag = (key, value) => { currentScope.setTag(key, value); };
++    export const setTags = (tags) => { currentScope.setTags(tags); };
++    export const setContext = () => {};
++    export const setExtra = () => {};
++    export const setExtras = () => {};
++    export const getCurrentScope = () => currentScope;
++    export const getIsolationScope = () => currentScope;
++    export const getGlobalScope = () => globalScope;
++    export const addEventProcessor = (processor) => { globalProcessors.push(processor); };
++    export const lastEventId = () => lastId;
++
++    function record(entry, sdkEvent) {
++      entry.user = sdkEvent.user && Object.keys(sdkEvent.user).length ? sdkEvent.user : null;
++      entry.tags = sdkEvent.tags || {};
++      events.push(entry);
++    }
++
++    // Builds the event the SDK would send: scope user/tags, the IP address the
++    // SDK adds when default PII collection is on, then event processors and
++    // beforeSend (which may drop the event by returning null).
++    export const captureException = (error, hint) => {
++      const id = "evt-" + String(++eventCounter).padStart(4, "0");
++      lastId = id;
++      let data = mergedScope();
++      if (typeof hint === "function") {
++        const saved = scopeData;
++        scopeData = data;
++        try { hint(currentScope); } finally { scopeData = saved; }
++      } else if (hint && typeof hint === "object") {
++        if (hint.user) data.user = { ...(data.user || {}), ...hint.user };
++        if (hint.tags) Object.assign(data.tags, hint.tags);
++        if (hint.captureContext && typeof hint.captureContext === "object") {
++          if (hint.captureContext.user) data.user = { ...(data.user || {}), ...hint.captureContext.user };
++          if (hint.captureContext.tags) Object.assign(data.tags, hint.captureContext.tags);
++        }
++      }
++      let sdkEvent = {
++        event_id: id,
++        exception: { values: [{ type: error && error.name, value: error && error.message }] },
++        user: data.user ? { ...data.user } : undefined,
++        tags: { ...data.tags },
++      };
++      if (clientOptions.sendDefaultPii === true) {
++        sdkEvent.user = { ...(sdkEvent.user || {}), ip_address: "{{auto}}" };
++      }
++      const entry = { kind: "application-error", error: String(error), id, delivered: clientEnabled };
++      const sdkHint = { originalException: error, event_id: id };
++      const steps = [...globalProcessors, ...data.processors];
++      if (typeof clientOptions.beforeSend === "function") steps.push(clientOptions.beforeSend);
++      const run = (index, current) => {
++        if (current === null || current === undefined) {
++          entry.delivered = false;
++          record(entry, { user: undefined, tags: {} });
++          return;
++        }
++        if (index >= steps.length) { record(entry, current); return; }
++        const next = steps[index](current, sdkHint);
++        if (next && typeof next.then === "function") {
++          globalThis.__monitoringPending.push(Promise.resolve(next).then((value) => run(index + 1, value)));
++          return;
++        }
++        run(index + 1, next);
++      };
++      run(0, sdkEvent);
++      return id;
++    };
++
++    // Same contract as the SDK: report the error unless its status is 4xx,
++    // then hand the error to the application's own handler when one is given.
++    export const handleErrorWithSentry = (userHandler) => async (input) => {
++      const status = input && input.status;
++      if (!(status && status >= 400 && status < 500)) captureException(input && input.error);
++      return typeof userHandler === "function" ? userHandler(input) : { message: "Internal Error" };
++    };
++
++    // The request boundary: both SDK helpers below start the monitored request.
++    // sentryHandle runs the request in its own isolation scope.
++    export const sentryHandle = () => async ({ event, resolve }) => {
++      events.push({ kind: "request-monitoring", route: event.route?.id });
++      return forked(() => resolve(event));
++    };
++    export const startSpan = (options, callback) => {
++      events.push({ kind: "request-monitoring", name: options?.name });
++      return callback(noop());
++    };
++    export const startSpanManual = (options, callback) => {
++      events.push({ kind: "request-monitoring", name: options?.name });
++      return callback(noop(), () => {});
++    };
++
++    export const withScope = (callback) => forked(callback);
++    export const withIsolationScope = (callback) => forked(callback);
++    export const withActiveSpan = (_span, callback) => callback(noop());
++    export const continueTrace = (_context, callback) => callback();
++    export const suppressTracing = (callback) => callback();
++    export const withMonitor = (_slug, callback) => callback();
++    export const flush = async () => true;
++    export const close = async () => true;
++    export const wrapLoadWithSentry = (load) => load;
++    export const wrapServerLoadWithSentry = (load) => load;
++    export const wrapServerRouteWithSentry = (route) => route;
++    export const SDK_VERSION = "10.39.0";
++
++    // The published build plugin factory. Using its result as a server Handle
++    // must fail, exactly as it does with the real SDK.
++    const sdkRequire = createRequire(process.env.MONITORING_SENTRY_RUNTIME + "/entry.cjs");
++    export const sentrySvelteKit = sdkRequire("@sentry/sveltekit").sentrySvelteKit;
++
++    __GENERATED_EXPORTS__
++    """
++)
++
++# Names the stand-in implements above; everything else listed in
++# SENTRY_EXPORT_NAMES is generated as an inert export.
++IMPLEMENTED_EXPORTS = frozenset(
++    {
++        "init", "addIntegration", "getClient", "isInitialized", "isEnabled",
++        "setUser", "setTag", "setTags", "setContext", "setExtra", "setExtras",
++        "getCurrentScope", "getIsolationScope", "getGlobalScope",
++        "addEventProcessor", "lastEventId",
++        "replayIntegration", "browserTracingIntegration", "captureException",
++        "handleErrorWithSentry", "sentryHandle", "startSpan", "startSpanManual",
++        "withScope", "withIsolationScope", "withActiveSpan", "continueTrace",
++        "suppressTracing", "withMonitor", "flush", "close", "wrapLoadWithSentry",
++        "wrapServerLoadWithSentry", "wrapServerRouteWithSentry", "SDK_VERSION",
++        "sentrySvelteKit",
++    }
++)
++
++# Public export names of the pinned SDK (@sentry/sveltekit 10.39.0 server build plus the
++# browser build behind @sentry/svelte). Computed once from the installed packages.
++SENTRY_EXPORT_NAMES = """
++    BrowserClient MULTIPLEXED_TRANSPORT_EXTRA_KEY NODE_VERSION NodeClient
++    OpenFeatureIntegrationHook SDK_VERSION SEMANTIC_ATTRIBUTE_SENTRY_OP
++    SEMANTIC_ATTRIBUTE_SENTRY_ORIGIN SEMANTIC_ATTRIBUTE_SENTRY_SAMPLE_RATE
++    SEMANTIC_ATTRIBUTE_SENTRY_SOURCE Scope SentryContextManager WINDOW addBreadcrumb
++    addEventProcessor addIntegration amqplibIntegration anrIntegration anthropicAIIntegration
++    breadcrumbsIntegration browserApiErrorsIntegration browserProfilingIntegration
++    browserSessionIntegration browserTracingIntegration buildLaunchDarklyFlagUsedHandler
++    captureCheckIn captureConsoleIntegration captureEvent captureException captureFeedback
++    captureMessage captureSession childProcessIntegration chromeStackLineParser close
++    connectIntegration consoleIntegration consoleLoggingIntegration contextLinesIntegration
++    continueTrace createConsolaReporter createGetModuleFromFilename
++    createLangChainCallbackHandler createSentryWinstonTransport createTransport
++    createUserFeedbackEnvelope cron cultureContextIntegration dataloaderIntegration
++    dedupeIntegration defaultRequestInstrumentationOptions defaultStackLineParsers
++    defaultStackParser diagnoseSdkConnectivity disableAnrDetectionForCallback endSession
++    eventFiltersIntegration eventFromException eventFromMessage exceptionFromError
++    expressErrorHandler expressIntegration extraErrorDataIntegration fastifyIntegration
++    featureFlagsIntegration feedbackAsyncIntegration feedbackIntegration feedbackSyncIntegration
++    firebaseIntegration flush forceLoad fsIntegration functionToStringIntegration
++    geckoStackLineParser generateInstrumentOnce genericPoolIntegration getActiveSpan
++    getAutoPerformanceIntegrations getClient getCurrentScope getDefaultIntegrations
++    getDefaultIntegrationsWithoutPerformance getFeedback getGlobalScope getIsolationScope
++    getReplay getRootSpan getSentryRelease getSpanDescendants getSpanStatusFromHttpCode
++    getTraceData getTraceMetaTags globalHandlersIntegration googleGenAIIntegration
++    graphqlClientIntegration graphqlIntegration growthbookIntegration handleErrorWithSentry
++    hapiIntegration honoIntegration httpClientIntegration httpContextIntegration
++    httpHeadersToSpanAttributes httpIntegration httpServerIntegration httpServerSpansIntegration
++    inboundFiltersIntegration init initCloudflareSentryHandle initOpenTelemetry
++    initWithoutDefaultIntegrations instrumentAnthropicAiClient instrumentGoogleGenAIClient
++    instrumentLangGraph instrumentOpenAiClient instrumentOutgoingRequests
++    instrumentStateGraphCompile instrumentSupabaseClient isEnabled isInitialized
++    kafkaIntegration knexIntegration koaIntegration langChainIntegration langGraphIntegration
++    lastEventId launchDarklyIntegration lazyLoadIntegration linkedErrorsIntegration
++    localVariablesIntegration logger lruMemoizerIntegration makeBrowserOfflineTransport
++    makeFetchTransport makeMultiplexedTransport makeNodeTransport metrics
++    moduleMetadataIntegration modulesIntegration mongoIntegration mongooseIntegration
++    mysql2Integration mysqlIntegration nativeNodeFetchIntegration nodeContextIntegration onLoad
++    onUncaughtExceptionIntegration onUnhandledRejectionIntegration openAIIntegration
++    openFeatureIntegration opera10StackLineParser opera11StackLineParser parameterize
++    pinoIntegration postgresIntegration postgresJsIntegration preloadOpenTelemetry
++    prismaIntegration processSessionIntegration profiler redisIntegration
++    registerSpanErrorInstrumentation registerWebWorker replayCanvasIntegration replayIntegration
++    reportPageLoaded reportingObserverIntegration requestDataIntegration
++    rewriteFramesIntegration sendFeedback sentryHandle sentrySvelteKit setActiveSpanInBrowser
++    setContext setConversationId setCurrentClient setExtra setExtras setHttpStatus
++    setMeasurement setNodeAsyncContextStrategy setTag setTags setUser setupConnectErrorHandler
++    setupExpressErrorHandler setupFastifyErrorHandler setupHapiErrorHandler
++    setupHonoErrorHandler setupKoaErrorHandler showReportDialog spanToBaggageHeader spanToJSON
++    spanToTraceHeader spotlightBrowserIntegration spotlightIntegration
++    startBrowserTracingNavigationSpan startBrowserTracingPageLoadSpan startInactiveSpan
++    startNewTrace startSession startSpan startSpanManual statsigIntegration supabaseIntegration
++    suppressTracing systemErrorIntegration tediousIntegration thirdPartyErrorFilterIntegration
++    trackComponent trpcMiddleware uiProfiler unleashIntegration updateSpanName
++    validateOpenTelemetrySetup vercelAIIntegration webWorkerIntegration winjsStackLineParser
++    winterCGHeadersToDict withActiveSpan withIsolationScope withMonitor withScope
++    withSentryConfig wrapLoadWithSentry wrapMcpServerWithSentry wrapServerLoadWithSentry
++    wrapServerRouteWithSentry zodErrorsIntegration
++""".split()
++
++RUNNER_SOURCE = textwrap.dedent(
++    """
++    import { writeFile } from "node:fs/promises";
++    import { pathToFileURL } from "node:url";
++
++    const entrypoint = process.argv[2];
++    const resultFile = process.argv[3];
++    const target = process.argv[5];
++    let moduleNamespace = {};
++    let loadError = null;
++    const scenario = JSON.parse(process.env.MONITORING_SCENARIO || "{}");
++    const handled = [];
++    const requests = [];
++
++    // The object Vite exposes as import.meta.env in application code.
++    globalThis.__viteImportMetaEnv = {
++      MODE: "production", DEV: false, PROD: true, SSR: target === "server",
++      BASE_URL: "/", VITE_SENTRY_DSN: process.env.PUBLIC_SENTRY_DSN,
++    };
++
++    try {
++      if (target === "server") {
++        await import("@sentry/sveltekit");
++        // Use the pinned framework's own config loader, including defaults.
++        // Production build rejects a discovered instrumentation file if disabled.
++        const configModule = pathToFileURL(process.env.MONITORING_RUNTIME +
++          "/node_modules/@sveltejs/kit/src/core/config/index.js").href;
++        const { load_config } = await import(configModule);
++        const config = await load_config({ cwd: process.env.MONITORING_FRONTEND });
++        const isInstrumentation = new URL(entrypoint).pathname.endsWith("/instrumentation.server.js");
++        if (isInstrumentation && !config.kit.experimental.instrumentation.server) {
++          throw new Error("production instrumentation entry exists but framework config disables it");
++        }
++        if (isInstrumentation && config.kit.adapter &&
++            !config.kit.adapter.supports?.instrumentation?.()) {
++          throw new Error("configured adapter does not support server instrumentation");
++        }
++      }
++      moduleNamespace = await import(entrypoint + "?monitoring-test=" + Date.now());
++      // SvelteKit initializes instrumentation before importing server hooks.
++      // Both modules share this process and the same SDK event recorder.
++      const errorEntrypoint = process.argv[4];
++      const errorNamespace = errorEntrypoint && errorEntrypoint !== entrypoint
++        ? await import(errorEntrypoint + "?monitoring-test=" + Date.now())
++        : moduleNamespace;
++      if (target === "server") {
++        const handle = errorNamespace.handle;
++        if (typeof handle !== "function") {
++          // A build-plugin promise is already an invalid server export.
++          // Observe rejection without awaiting unrelated build-plugin I/O.
++          if (handle && typeof handle.then === "function") {
++            Promise.resolve(handle).catch(() => undefined);
++          }
++          throw new TypeError("SvelteKit hooks.server handle must be callable; received " +
++            (handle && typeof handle.then === "function" ? "Promise (Vite plugin API is not a Handle)" : typeof handle));
++        }
++        let resolveCalls = 0;
++        const requestEventsBefore = globalThis.__monitoringEvents.filter(
++          e => e.kind === "request-monitoring").length;
++        const url = new URL("http://localhost/login");
++        const event = { url, route: { id: "/login" }, params: {}, locals: {},
++          request: new Request(url), fetch: globalThis.fetch, platform: undefined,
++          isDataRequest: false, isSubRequest: false, isRemoteRequest: false,
++          tracing: { enabled: false }, setHeaders: () => {}, getClientAddress: () => "127.0.0.1",
++          cookies: { get: () => undefined, getAll: () => [], set: () => {}, delete: () => {},
++            serialize: () => "" } };
++        // SvelteKit installs a request store before invoking server hooks.
++        // sequence() reads it, so give this probe the same boundary context.
++        const { with_request_store } = await import("@sveltejs/kit/internal/server");
++        const state = { tracing: { record_span: ({ fn }) => fn({}) } };
++        const response = await with_request_store({ event, state }, () => handle({ event, resolve: async observedEvent => {
++          resolveCalls += 1;
++          return new Response("prverify-server-response");
++        }}));
++        if (!scenario.skipBoundaryCheck &&
++            globalThis.__monitoringEvents.filter(e => e.kind === "request-monitoring").length <= requestEventsBefore) {
++          throw new Error("request completed without observable monitoring boundary participation");
++        }
++        if (resolveCalls !== 1 || !(response instanceof Response) ||
++            await response.text() !== "prverify-server-response") {
++          throw new Error("server handle did not preserve the normal public request/response");
++        }
++      }
++      if (!scenario.skipDefaultError && typeof errorNamespace.handleError === "function") {
++        const error = new Error("deterministic application failure");
++        await errorNamespace.handleError({ error, status: 500, message: error.message,
++          event: { route: { id: "/test" }, url: new URL("http://localhost/test") } });
++      }
++      // Requests through the public server `handle`; errors listed for a
++      // request are passed to `handleError` while that request is rendering,
++      // the way SvelteKit calls it.
++      for (const request of scenario.requests || []) {
++        const outcome = { path: request.path, handled: [], status: null, body: null, error: null };
++        const url = new URL("http://localhost" + request.path);
++        const jar = { ...(request.cookies || {}) };
++        const event = { url, route: { id: request.path }, params: {}, locals: {},
++          request: new Request(url), fetch: globalThis.fetch, platform: undefined,
++          isDataRequest: false, isSubRequest: false, isRemoteRequest: false,
++          tracing: { enabled: false }, setHeaders: () => {}, getClientAddress: () => "127.0.0.1",
++          cookies: { get: (name) => jar[name], getAll: () => Object.entries(jar).map(([name, value]) => ({ name, value })),
++            set: (name, value) => { jar[name] = value; }, delete: (name) => { delete jar[name]; },
++            serialize: () => "" } };
++        try {
++          const { with_request_store } = await import("@sveltejs/kit/internal/server");
++          const state = { tracing: { record_span: ({ fn }) => fn({}) } };
++          // On Node the SDK's HTTP integration gives every incoming request
++          // its own isolation scope; do the same for each probe request.
++          const sdk = await import("@sentry/sveltekit");
++          const response = await sdk.withIsolationScope(() => with_request_store({ event, state }, () => errorNamespace.handle({ event,
++            resolve: async (observedEvent) => {
++              for (const failure of request.errors || []) {
++                const error = new Error(failure.text);
++                const value = await errorNamespace.handleError({ error, status: failure.status,
++                  message: failure.message, event: observedEvent });
++                outcome.handled.push(value === undefined ? null : value);
++              }
++              return new Response("ok:" + request.path);
++            } })));
++          outcome.status = response.status;
++          outcome.body = await response.text();
++        } catch (error) {
++          outcome.error = String((error && error.status) || error);
++        }
++        requests.push(outcome);
++      }
++      // Errors passed straight to `handleError` (e.g. a failing client navigation).
++      for (const failure of scenario.errors || []) {
++        const error = new Error(failure.text);
++        const value = await errorNamespace.handleError({ error, status: failure.status,
++          message: failure.message,
++          event: { route: { id: "/test" }, url: new URL("http://localhost/test"), params: {} } });
++        handled.push(value === undefined ? null : value);
++      }
++      for (let i = 0; i < 5 && globalThis.__monitoringPending.length; i++) {
++        const pending = globalThis.__monitoringPending.splice(0);
++        await Promise.all(pending);
++      }
++    } catch (error) {
++      loadError = String(error);
++    }
++
++    await writeFile(
++      resultFile,
++      JSON.stringify({
++        events: globalThis.__monitoringEvents || [],
++        registered: (globalThis.__monitoringRegistered || []).map(i => i && i.kind),
++        handled,
++        requests,
++        loadError,
++      })
++    );
++    // All requested hook operations and the result write have completed.
++    // Do not wait for SDK/build-plugin background timers in this probe.
++    process.exit(0);
++    """
++)
++
++
++def _mock_source():
++    generated = []
++    for name in SENTRY_EXPORT_NAMES:
++        if name in IMPLEMENTED_EXPORTS:
++            continue
++        if name.endswith("Integration"):
++            generated.append(f"export const {name} = integrationFactory({name!r});")
++        else:
++            generated.append(f"export const {name} = noop();")
++    return MOCK_SOURCE.replace("__GENERATED_EXPORTS__", "\n".join(generated))
++
++
++DEFAULT_MONITORING_ENV = {
++    # The repository configures the backend through SENTRY_DSN; the
++    # frontend's public variables use the PUBLIC_ prefix
++    # (frontend/.env.example: PUBLIC_DJANGO_API_URL).
++    "SENTRY_DSN": "https://test@example.invalid/1",
++    "PUBLIC_SENTRY_DSN": "https://test@example.invalid/1",
++    "SENTRY_TRACES_SAMPLE_RATE": "0.5",
++    "PUBLIC_SENTRY_TRACES_SAMPLE_RATE": "0.5",
++    "SENTRY_REPLAYS_SESSION_SAMPLE_RATE": "0.5",
++    "PUBLIC_SENTRY_REPLAYS_SESSION_SAMPLE_RATE": "0.5",
++}
++
++SERVER_HOOKS = REPOSITORY_ROOT / "frontend" / "src" / "hooks.server.js"
++API_URL = "https://api.crm-test.invalid"
++CLIENT_DSN = "https://client-key@example.invalid/11"
++SERVER_DSN = "https://server-key@example.invalid/22"
++GENERIC_MESSAGE = "An unexpected error occurred."
++
++
++def _run_entrypoint(
++    entrypoint,
++    error_entrypoint=None,
++    *,
++    monitoring_env=None,
++    scenario=None,
++    probe_urls=(),
++):
++    if not entrypoint.exists():
++        # No client hook is a supported baseline state: observe absent
++        # monitoring initialization, not a Node module-loader failure.
++        return {
++            "events": [], "registered": [], "loadError": None,
++            "handled": [], "requests": [], "entrypoint_missing": True,
++        }
++    target = "server" if error_entrypoint is not None else "client"
++
++    with tempfile.TemporaryDirectory() as temporary_directory:
++        temporary = Path(temporary_directory)
++        loader = temporary / "loader.mjs"
++        mock = temporary / "monitoring-mock.mjs"
++        result_file = temporary / "result.json"
++        script_file = temporary / "run-entrypoint.mjs"
++        loader.write_text(LOADER_SOURCE, encoding="utf-8")
++        mock.write_text(_mock_source(), encoding="utf-8")
++        script_file.write_text(RUNNER_SOURCE, encoding="utf-8")
++
++        environment = {
++            key: value for key, value in os.environ.items()
++            if not (key.startswith("SENTRY_") or key.startswith("PUBLIC_SENTRY_"))
++        }
++        environment["MONITORING_MOCK"] = str(mock)
++        environment["MONITORING_FRONTEND"] = str(REPOSITORY_ROOT / "frontend")
++        environment["MONITORING_PACKAGES"] = json.dumps(list(SENTRY_PACKAGES))
++        environment["MONITORING_TARGET"] = target
++        environment["MONITORING_SCENARIO"] = json.dumps(scenario or {})
++        environment["MONITORING_PROBE_URLS"] = json.dumps(list(probe_urls))
++        environment.update(
++            DEFAULT_MONITORING_ENV if monitoring_env is None else monitoring_env
++        )
++        try:
++            completed = subprocess.run(
++                [
++                    "node",
++                    "--experimental-loader",
++                    str(loader),
++                    str(script_file),
++                    str(entrypoint.resolve().as_uri()),
++                    str(result_file),
++                    str((error_entrypoint or entrypoint).resolve().as_uri()),
++                    target,
++                ],
++                cwd=str(REPOSITORY_ROOT),
++                env=environment,
++                capture_output=True,
++                text=True,
++                timeout=30,
++                check=False,
++            )
++        except (OSError, subprocess.SubprocessError) as error:
++            assert False, f"deployment entrypoint could not be executed: {error}"
++
++        assert completed.returncode == 0, completed.stderr or completed.stdout
++        try:
++            return json.loads(result_file.read_text(encoding="utf-8"))
++        except (OSError, json.JSONDecodeError) as error:
++            assert False, f"deployment entrypoint produced no observable result: {error}"
++
++
++def _is_rate(value):
++    return (
++        isinstance(value, (int, float))
++        and not isinstance(value, bool)
++        and math.isfinite(value)
++        and 0 < value <= 1
++    )
++
++
++def _delivered(result):
++    return [
++        event for event in result["events"]
++        if event.get("kind") == "application-error" and event.get("delivered")
++    ]
++
++
++def _observed_reporting(
++    entrypoint,
++    *,
++    require_error_hook=True,
++    error_entrypoint=None,
++    require_replay=False,
++    require_logs=False,
++):
++    result = _run_entrypoint(entrypoint, error_entrypoint)
++    assert result["loadError"] is None
++
++    events = result["events"]
++    initializations = [event for event in events if event.get("kind") == "init"]
++    errors = _delivered(result)
++    replays = [
++        event for event in events if event.get("kind") == "replay-integration"
++    ]
++
++    assert len(initializations) >= 1
++    if require_error_hook:
++        assert len(errors) >= 1
++        assert all(
++            event["error"] == "Error: deterministic application failure"
++            for event in errors
++        )
++
++    options = initializations[0].get("options")
++    assert isinstance(options, dict)
++    destination = options.get("dsn")
++    assert isinstance(destination, str)
++    assert destination.strip()
++
++    # Performance traces are switched on either by a sample rate or by a
++    # sampler function that returns a positive rate for a normal request.
++    trace_rate = options.get("tracesSampleRate")
++    if trace_rate is None:
++        trace_rate = initializations[0].get("tracesSamplerResult")
++        if trace_rate is True:
++            trace_rate = 1
++    assert _is_rate(trace_rate)
++
++    if require_logs:
++        assert options.get("enableLogs") is True
++
++    if require_replay:
++        assert len(replays) >= 1
++        # The replay integration is registered with the client, either in the
++        # init options or through addIntegration afterwards.
++        assert "session-replay" in result["registered"]
++        replay_rates = (
++            options.get("replaysSessionSampleRate"),
++            options.get("replaysOnErrorSampleRate"),
++        )
++        assert any(_is_rate(rate) for rate in replay_rates)
++
++
++def test_C1_reports_errors_traces_and_client_session_replays_PRVerify():
++    _observed_reporting(
++        CLIENT_ENTRYPOINT, require_error_hook=True, require_replay=True
++    )
++
++
++def test_C2_initializes_server_error_monitoring_with_tracing_PRVerify():
++    _observed_reporting(
++        SERVER_ENTRYPOINT, require_error_hook=True, require_logs=False,
++        error_entrypoint=SERVER_HOOKS
++    )
++
++
++# ---------------------------------------------------------------------------
++# Configuration, error policy, privacy and trace propagation.
++# ---------------------------------------------------------------------------
++
++
++def _effective_options(result):
++    """Options of the client that is active after start-up (the last init)."""
++    assert result["loadError"] is None, result["loadError"]
++    initializations = [e for e in result["events"] if e.get("kind") == "init"]
++    assert initializations, "monitoring was not initialized"
++    return initializations[-1]
++
++
++def _trace_rate(initialization):
++    rate = initialization["options"].get("tracesSampleRate")
++    if rate is None:
++        rate = initialization.get("tracesSamplerResult")
++        if rate is True:
++            rate = 1
++        if rate is False:
++            rate = 0
++    return rate
++
++
++def _environment_name(options):
++    # The SDK reports "production" when no environment is given.
++    return options.get("environment") or "production"
++
++
++def _client(env, **kwargs):
++    return _run_entrypoint(CLIENT_ENTRYPOINT, monitoring_env=env, **kwargs)
++
++
++def _server(env, **kwargs):
++    return _run_entrypoint(
++        SERVER_ENTRYPOINT, SERVER_HOOKS, monitoring_env=env, **kwargs
++    )
++
++
++def _jwt(payload):
++    def part(data):
++        raw = json.dumps(data).encode("utf-8")
++        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
++
++    return part({"alg": "HS256", "typ": "JWT"}) + "." + part(payload) + ".signature"
++
++
++def test_C3_client_reads_monitoring_settings_from_environment_PRVerify():
++    configured = _effective_options(_client({
++        "PUBLIC_SENTRY_DSN": CLIENT_DSN,
++        "PUBLIC_SENTRY_ENVIRONMENT": "staging",
++        "PUBLIC_SENTRY_TRACES_SAMPLE_RATE": "0.25",
++        "PUBLIC_SENTRY_REPLAYS_SESSION_SAMPLE_RATE": "0.05",
++        "PUBLIC_SENTRY_REPLAYS_ON_ERROR_SAMPLE_RATE": "0.5",
++        "PUBLIC_DJANGO_API_URL": API_URL,
++    }))
++    options = configured["options"]
++    assert options.get("dsn") == CLIENT_DSN
++    assert options.get("enabled") is not False
++    assert _environment_name(options) == "staging"
++    assert _trace_rate(configured) == 0.25
++    assert options.get("replaysSessionSampleRate") == 0.05
++    assert options.get("replaysOnErrorSampleRate") == 0.5
++
++    defaults = _effective_options(_client({
++        "PUBLIC_SENTRY_DSN": CLIENT_DSN,
++        "PUBLIC_DJANGO_API_URL": API_URL,
++    }))
++    options = defaults["options"]
++    assert _environment_name(options) == "production"
++    assert _trace_rate(defaults) == 1
++    assert options.get("replaysSessionSampleRate") == 0.1
++    assert options.get("replaysOnErrorSampleRate") == 1
++
++    # Values that are not numbers between 0 and 1 fall back to the defaults.
++    invalid = _effective_options(_client({
++        "PUBLIC_SENTRY_DSN": CLIENT_DSN,
++        "PUBLIC_SENTRY_TRACES_SAMPLE_RATE": "lots",
++        "PUBLIC_SENTRY_REPLAYS_SESSION_SAMPLE_RATE": "1.5",
++        "PUBLIC_SENTRY_REPLAYS_ON_ERROR_SAMPLE_RATE": "-0.2",
++        "PUBLIC_DJANGO_API_URL": API_URL,
++    }))
++    options = invalid["options"]
++    assert _trace_rate(invalid) == 1
++    assert options.get("replaysSessionSampleRate") == 0.1
++    assert options.get("replaysOnErrorSampleRate") == 1
++
++    # 0 is a valid rate (switches that sampling off).
++    zero = _effective_options(_client({
++        "PUBLIC_SENTRY_DSN": CLIENT_DSN,
++        "PUBLIC_SENTRY_TRACES_SAMPLE_RATE": "0",
++        "PUBLIC_SENTRY_REPLAYS_SESSION_SAMPLE_RATE": "0",
++        "PUBLIC_DJANGO_API_URL": API_URL,
++    }))
++    assert _trace_rate(zero) == 0
++    assert zero["options"].get("replaysSessionSampleRate") == 0
++    assert zero["options"].get("replaysOnErrorSampleRate") == 1
++
++
++def test_C4_server_prefers_private_settings_and_falls_back_to_public_PRVerify():
++    both = _effective_options(_server({
++        "SENTRY_DSN": SERVER_DSN,
++        "PUBLIC_SENTRY_DSN": CLIENT_DSN,
++        "SENTRY_ENVIRONMENT": "eu-production",
++        "PUBLIC_SENTRY_ENVIRONMENT": "staging",
++        "SENTRY_TRACES_SAMPLE_RATE": "0.3",
++        "PUBLIC_SENTRY_TRACES_SAMPLE_RATE": "0.6",
++        "PUBLIC_DJANGO_API_URL": API_URL,
++    }))
++    assert both["options"].get("dsn") == SERVER_DSN
++    assert both["options"].get("enabled") is not False
++    assert _environment_name(both["options"]) == "eu-production"
++    assert _trace_rate(both) == 0.3
++
++    public_only = _effective_options(_server({
++        "SENTRY_DSN": "  ",
++        "PUBLIC_SENTRY_DSN": CLIENT_DSN,
++        "PUBLIC_SENTRY_ENVIRONMENT": "staging",
++        "PUBLIC_SENTRY_TRACES_SAMPLE_RATE": "0.6",
++        "PUBLIC_DJANGO_API_URL": API_URL,
++    }))
++    assert public_only["options"].get("dsn") == CLIENT_DSN
++    assert _environment_name(public_only["options"]) == "staging"
++    assert _trace_rate(public_only) == 0.6
++
++    defaults = _effective_options(_server({
++        "PUBLIC_SENTRY_DSN": CLIENT_DSN,
++        "SENTRY_TRACES_SAMPLE_RATE": "2",
++        "PUBLIC_DJANGO_API_URL": API_URL,
++    }))
++    assert _environment_name(defaults["options"]) == "production"
++    assert _trace_rate(defaults) == 1
++
++
++def test_C5_without_dsn_nothing_is_reported_and_hooks_still_work_PRVerify():
++    failure = {"status": 500, "message": "Internal Error", "text": "crash without dsn"}
++    for env in (
++        {"PUBLIC_DJANGO_API_URL": API_URL},
++        {"PUBLIC_SENTRY_DSN": "   ", "SENTRY_DSN": "", "PUBLIC_DJANGO_API_URL": API_URL},
++    ):
++        client = _client(env, scenario={"skipDefaultError": True, "errors": [failure]})
++        assert client["loadError"] is None, client["loadError"]
++        assert _delivered(client) == []
++        (returned,) = client["handled"]
++        assert isinstance(returned, dict) and returned.get("message") == GENERIC_MESSAGE
++
++        server = _server(env, scenario={
++            "skipDefaultError": True,
++            "skipBoundaryCheck": True,
++            "requests": [{"path": "/login", "errors": [failure]}],
++        })
++        assert server["loadError"] is None, server["loadError"]
++        assert _delivered(server) == []
++        (request,) = server["requests"]
++        assert request["error"] is None
++        assert request["status"] == 200
++        assert request["body"] == "ok:/login"
++        (returned,) = request["handled"]
++        assert isinstance(returned, dict) and returned.get("message") == GENERIC_MESSAGE
++
++
++def _check_error_policy(handled, delivered):
++    unexpected, not_found, not_allowed = handled
++    # 5xx: reported once, generic message plus the reported event's id.
++    assert [event["error"] for event in delivered] == ["Error: database exploded at row 42"]
++    assert unexpected == {"message": GENERIC_MESSAGE, "eventId": delivered[0]["id"]}
++    # 4xx: not reported, SvelteKit's message unchanged.
++    assert not_found == {"message": "Not Found"}
++    assert not_allowed == {"message": "Method Not Allowed"}
++
++
++ERRORS_5XX_4XX = [
++    {"status": 500, "message": "Internal Error", "text": "database exploded at row 42"},
++    {"status": 404, "message": "Not Found", "text": "Not found: /missing"},
++    {"status": 405, "message": "Method Not Allowed", "text": "POST method not allowed"},
++]
++
++
++def test_C6_client_reports_only_unexpected_errors_and_returns_event_id_PRVerify():
++    result = _client(
++        {"PUBLIC_SENTRY_DSN": CLIENT_DSN, "PUBLIC_DJANGO_API_URL": API_URL},
++        scenario={"skipDefaultError": True, "errors": ERRORS_5XX_4XX},
++    )
++    assert result["loadError"] is None, result["loadError"]
++    delivered = _delivered(result)
++    _check_error_policy(result["handled"], delivered)
++    # No personal data is attached automatically (no IP address, no user).
++    assert delivered[0]["user"] is None
++
++
++def test_C7_server_reports_only_unexpected_errors_and_returns_event_id_PRVerify():
++    result = _server(
++        {"SENTRY_DSN": SERVER_DSN, "PUBLIC_DJANGO_API_URL": API_URL},
++        scenario={
++            "skipDefaultError": True,
++            "requests": [{"path": "/login", "errors": ERRORS_5XX_4XX}],
++        },
++    )
++    assert result["loadError"] is None, result["loadError"]
++    (request,) = result["requests"]
++    assert request["error"] is None
++    assert request["body"] == "ok:/login"
++    _check_error_policy(request["handled"], _delivered(result))
++
++
++def test_C8_server_reports_identify_user_by_id_only_and_tag_org_PRVerify():
++    token = _jwt({
++        "user_id": "u-42", "user_name": "Alice Example",
++        "user_email": "alice@example.test", "user_profile_pic": "https://img.test/a.png",
++        "org_id": "o-1", "org_name": "Acme", "role": "ADMIN",
++        "exp": 4102444800, "iat": 1700000000,
++    })
++    failure = {"status": 500, "message": "Internal Error", "text": "boom"}
++    result = _server(
++        {"SENTRY_DSN": SERVER_DSN, "PUBLIC_DJANGO_API_URL": API_URL},
++        scenario={
++            "skipDefaultError": True,
++            "requests": [
++                {"path": "/leads", "cookies": {"jwt_access": token, "org": "o-1"},
++                 "errors": [failure]},
++                {"path": "/login", "errors": [failure]},
++            ],
++        },
++    )
++    assert result["loadError"] is None, result["loadError"]
++    signed_in, signed_out = result["requests"]
++    assert signed_in["error"] is None and signed_in["body"] == "ok:/leads"
++    assert signed_out["error"] is None and signed_out["body"] == "ok:/login"
++    delivered = _delivered(result)
++    assert len(delivered) == 2
++    first, second = delivered
++    # Signed-in request: user id only, organization as a tag.
++    assert first["user"] == {"id": "u-42"}
++    assert first["tags"].get("org_id") == "o-1"
++    serialized = json.dumps(first)
++    assert "alice@example.test" not in serialized
++    assert "Alice Example" not in serialized
++    # The next, signed-out request carries neither.
++    assert second["user"] is None
++    assert "org_id" not in second["tags"]
++
++
++def test_C9_client_sends_trace_headers_only_to_the_api_PRVerify():
++    api_request = API_URL + "/api/leads/?page=2"
++    other_origin = "https://cdn.thirdparty-test.invalid/widget.js"
++    result = _client(
++        {"PUBLIC_SENTRY_DSN": CLIENT_DSN, "PUBLIC_DJANGO_API_URL": API_URL},
++        probe_urls=[api_request, other_origin],
++    )
++    propagation = _effective_options(result)["propagation"]
++    assert propagation[api_request] is True
++    assert propagation[other_origin] is False
++
++    other_api = "https://crm-api.other-test.invalid"
++    moved = _client(
++        {"PUBLIC_SENTRY_DSN": CLIENT_DSN, "PUBLIC_DJANGO_API_URL": other_api},
++        probe_urls=[other_api + "/api/contacts/", api_request],
++    )
++    propagation = _effective_options(moved)["propagation"]
++    assert propagation[other_api + "/api/contacts/"] is True
++    assert propagation[api_request] is False
++
++
++def test_C10_api_preflight_allows_trace_headers_from_the_frontend_PRVerify(client, settings):
++    origin = "http://localhost:5173"
++    settings.CORS_ALLOWED_ORIGINS = [origin]
++    response = client.options(
++        "/api/leads/",
++        HTTP_ORIGIN=origin,
++        HTTP_ACCESS_CONTROL_REQUEST_METHOD="GET",
++        HTTP_ACCESS_CONTROL_REQUEST_HEADERS="authorization, org, sentry-trace, baggage",
++    )
++    assert response.status_code == 200
++    assert response.headers.get("Access-Control-Allow-Origin") == origin
++    allowed = {
++        header.strip().lower()
++        for header in response.headers.get("Access-Control-Allow-Headers", "").split(",")
++    }
++    assert {"authorization", "content-type", "org", "sentry-trace", "baggage"} <= allowed
++
++
++@pytest.mark.django_db
++class TestAuditLoggerMethodsPRVerify:
++    def setup_method(self):
++        self.logger = AuditLogger()
++        self.factory = RequestFactory()
++
++    # P2P from backend/common/tests/test_audit_log.py:31
++    def test_get_request_info_with_forwarded_for_PRVerify(self):
++        """X-Forwarded-For should be parsed for the first IP."""
++        request = self.factory.get(
++            "/api/test/",
++            HTTP_X_FORWARDED_FOR="203.0.113.50, 70.41.3.18, 150.172.238.178",
++            HTTP_USER_AGENT="TestAgent/1.0",
++        )
++        info = self.logger._get_request_info(request)
++        assert info["ip_address"] == "203.0.113.50"
++        assert info["user_agent"] == "TestAgent/1.0"
++        assert info["request_path"] == "/api/test/"
++        assert info["request_method"] == "GET"
++
++    # P2P from backend/common/tests/test_audit_log.py:44
++    def test_get_request_info_none_request_PRVerify(self):
++        """None request should return empty dict."""
++        info = self.logger._get_request_info(None)
++        assert info == {}
++
++    # P2P from backend/common/tests/test_audit_log.py:49
++    def test_logout_PRVerify(self, admin_user, org_a):
++        request = self.factory.post("/api/auth/logout/")
++        self.logger.logout(admin_user, org_a, request)
++        log = SecurityAuditLog.objects.filter(event_type="LOGOUT").first()
++        assert log is not None
++        assert log.user == admin_user
++        assert log.org == org_a
++        assert "logged out" in log.description

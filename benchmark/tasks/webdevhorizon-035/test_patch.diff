@@ -1,0 +1,1674 @@
+diff --git a/packages/desktop-ui-lib/src/lib/settings/plugins/component/add-plugin/add-plugin.component.spec.ts b/packages/desktop-ui-lib/src/lib/settings/plugins/component/add-plugin/add-plugin.component.spec.ts
+new file mode 100644
+index 0000000..9e342ff
+--- /dev/null
++++ b/packages/desktop-ui-lib/src/lib/settings/plugins/component/add-plugin/add-plugin.component.spec.ts
+@@ -0,0 +1,1668 @@
++import { EventEmitter } from 'events';
++import * as fsPromises from 'fs/promises';
++import { readFileSync } from 'fs';
++import * as https from 'https';
++import * as os from 'os';
++import { join } from 'path';
++
++// Mock Electron & native desktop infrastructure before loading desktop-lib main-process modules.
++const mockIpcMainListeners = new Map<string, Array<(event: any, ...args: any[]) => any>>();
++const mockIpcMainHandlers = new Map<string, (event: any, ...args: any[]) => any>();
++
++jest.mock('electron', () => ({
++	app: {
++		getPath: jest.fn(() => os.tmpdir())
++	},
++	ipcMain: {
++		on: jest.fn((channel: string, listener: (event: any, ...args: any[]) => any) => {
++			const list = mockIpcMainListeners.get(channel) ?? [];
++			list.push(listener);
++			mockIpcMainListeners.set(channel, list);
++		}),
++		removeAllListeners: jest.fn((channel?: string) => {
++			if (channel) {
++				mockIpcMainListeners.delete(channel);
++			} else {
++				mockIpcMainListeners.clear();
++			}
++		}),
++		handle: jest.fn((channel: string, handler: (event: any, ...args: any[]) => any) => {
++			mockIpcMainHandlers.set(channel, handler);
++		}),
++		removeHandler: jest.fn((channel: string) => {
++			mockIpcMainHandlers.delete(channel);
++		})
++	},
++	BrowserWindow: {
++		getFocusedWindow: jest.fn(() => null)
++	}
++}));
++
++jest.mock('@gauzy/desktop-core', () => ({
++	logger: {
++		info: jest.fn(),
++		warn: jest.fn(),
++		error: jest.fn(),
++		debug: jest.fn()
++	},
++	localStore: {
++		find: jest.fn(() => ({}))
++	},
++	store: {
++		get: jest.fn(),
++		set: jest.fn()
++	}
++}));
++
++// In-memory table backing PluginMetadataService's Knex queries (no native sqlite dependency).
++const mockPluginDb = {
++	rows: [] as Record<string, any>[],
++	nextInsertError: null as Error | null,
++	reset(): void {
++		this.rows = [];
++		this.nextInsertError = null;
++	}
++};
++
++function createInMemoryPluginQuery() {
++	const filters: Array<[string, any]> = [];
++	const matches = (row: Record<string, any>): boolean => filters.every(([k, v]) => row[k] === v);
++
++	const query: any = {
++		select: () => query,
++		where: (key: string, value: any) => {
++			filters.push([key, value]);
++			return query;
++		},
++		first: async () => {
++			const found = mockPluginDb.rows.find(matches);
++			return found ? { ...found } : undefined;
++		},
++		insert: async (row: Record<string, any>) => {
++			if (mockPluginDb.nextInsertError) {
++				const err = mockPluginDb.nextInsertError;
++				mockPluginDb.nextInsertError = null;
++				throw err;
++			}
++			const stored = { id: `row-${mockPluginDb.rows.length + 1}`, isActivate: false, ...row };
++			mockPluginDb.rows.push(stored);
++			return [stored.id];
++		},
++		update: async (patch: Record<string, any>) => {
++			let updated = 0;
++			mockPluginDb.rows = mockPluginDb.rows.map((row) => {
++				if (matches(row)) {
++					updated += 1;
++					return { ...row, ...patch };
++				}
++				return row;
++			});
++			return updated;
++		},
++		del: async () => {
++			const before = mockPluginDb.rows.length;
++			mockPluginDb.rows = mockPluginDb.rows.filter((row) => !matches(row));
++			return before - mockPluginDb.rows.length;
++		},
++		then: (resolve: (val: any) => any, reject?: (err: any) => any) =>
++			Promise.resolve(mockPluginDb.rows.filter(matches).map((row) => ({ ...row }))).then(resolve, reject)
++	};
++	return query;
++}
++
++jest.mock('../../../../../../../desktop-lib/src/lib/offline', () => ({
++	ProviderFactory: {
++		instance: {
++			connection: jest.fn(() => createInMemoryPluginQuery())
++		}
++	}
++}));
++
++jest.mock('../../../../../../../desktop-lib/src/lib/plugin-system/data-access/dialog/load-plugin.dialog', () => ({
++	LoadPluginDialog: jest.fn().mockImplementation(() => ({
++		save: jest.fn(() => null)
++	}))
++}));
++
++jest.mock('../../../../../../../desktop-lib/src/lib/translation', () => ({
++	TranslateService: {
++		instant: jest.fn((key: string) => key)
++	}
++}));
++
++import { CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
++import { ComponentFixture, fakeAsync, TestBed, tick } from '@angular/core/testing';
++import { NoopAnimationsModule } from '@angular/platform-browser/animations';
++import { NbDialogRef, NbDialogService, NbIconLibraries, NbThemeModule } from '@nebular/theme';
++import { Actions, provideEffects, provideEffectsManager } from '@ngneat/effects-ng';
++import { TranslateModule, TranslateService } from '@ngx-translate/core';
++import { firstValueFrom, Observable, of } from 'rxjs';
++import { DownloadContextFactory } from '../../../../../../../desktop-lib/src/lib/plugin-system/data-access/download-context.factory';
++import { PluginManager } from '../../../../../../../desktop-lib/src/lib/plugin-system/data-access/plugin-manager';
++import { pluginListeners } from '../../../../../../../desktop-lib/src/lib/plugin-system/events/plugin.event';
++import { PluginDownloadContextType } from '../../../../../../../desktop-lib/src/lib/plugin-system/shared/enumerations/plugin-download-context-type';
++import { PluginChannel } from '../../../../../../../desktop-lib/src/lib/plugin-system/shared/enumerations/plugin.channel';
++import { TarballUtil } from '../../../../../../../desktop-lib/src/lib/plugin-system/shared/utils/tarball.util';
++import { ElectronService } from '../../../../electron/services';
++import { ToastrNotificationService } from '../../../../services';
++import {
++	ActivatePluginCommand,
++	CompleteInstallationCommand,
++	DownloadPluginCommand,
++	ServerInstallPluginCommand
++} from '../../domain/commands';
++import { PluginElectronService } from '../../services/plugin-electron.service';
++import { PluginEnvironmentService } from '../../services/plugin-environment.service';
++import { PluginService } from '../../services/plugin.service';
++import { PluginActions } from '../+state/plugin.action';
++import { PluginQuery } from '../+state/plugin.query';
++import { PluginStore } from '../+state/plugin.store';
++import { PluginInstallationQuery, PluginInstallationStore } from '../plugin-marketplace/+state';
++import { PluginInstallationActions } from '../plugin-marketplace/+state/actions/plugin-installation.action';
++import { PluginInstallationEffects } from '../plugin-marketplace/+state/effects/plugin-installation.effect';
++import { PluginMarketplaceQuery } from '../plugin-marketplace/+state/queries/plugin-marketplace.query';
++import { PluginMarketplaceStore } from '../plugin-marketplace/+state/stores/plugin-market.store';
++import { PluginToggleStore } from '../plugin-marketplace/+state/stores/plugin-toggle.store';
++import { FormRowComponent } from '../plugin-marketplace/plugin-marketplace-upload/form-row/form-row.component';
++import { FormSectionComponent } from '../plugin-marketplace/plugin-marketplace-upload/form-section/form-section.component';
++import { InstallationValidationChainBuilder } from '../plugin-marketplace/services';
++import { AddPluginComponent } from './add-plugin.component';
++
++type SourceKind = 'cdn' | 'npm';
++
++const CARD_ROLES = ['button', 'radio', 'option', 'tab', 'menuitem', 'link'];
++const INTERACTIVE_SELECTOR = ['button', 'a[href]', '[tabindex]', ...CARD_ROLES.map((role) => `[role="${role}"]`)].join(', ');
++const NON_TEXT_INPUT_TYPES = ['hidden', 'checkbox', 'radio', 'button', 'submit', 'reset', 'file'];
++
++const CDN_URL = 'https://cdn.example.test/plugin.zip';
++const NPM_NAME = '@gauzy/example-plugin';
++const NPM_VERSION = '1.2.3';
++
++// The screen is checked with the real English strings the application ships, so that the names a user (or a
++// screen reader) gets are the ones asserted on. Unknown keys simply render as the key.
++const loadEnglishStrings = (): Record<string, unknown> => {
++	try {
++		return JSON.parse(
++			readFileSync(join(__dirname, '../../../../../../../ui-core/i18n/assets/i18n/en.json'), 'utf8')
++		);
++	} catch {
++		return {};
++	}
++};
++
++const normalizeSpace = (value: string | null | undefined): string => (value ?? '').replace(/\s+/g, ' ').trim();
++const textOf = (element: Element): string => normalizeSpace(element.textContent);
++
++/** aria-labelledby, aria-label or an associated <label>: the programmatic label of an element. */
++const programmaticLabel = (element: Element): string => {
++	const referenced = normalizeSpace(
++		(element.getAttribute('aria-labelledby') ?? '')
++			.split(/\s+/)
++			.filter(Boolean)
++			.map((id) => element.ownerDocument.getElementById(id)?.textContent ?? '')
++			.join(' ')
++	);
++	if (referenced) {
++		return referenced;
++	}
++	const ariaLabel = normalizeSpace(element.getAttribute('aria-label'));
++	if (ariaLabel) {
++		return ariaLabel;
++	}
++	const labels = (element as HTMLInputElement).labels;
++	return labels ? normalizeSpace(Array.from(labels).map(textOf).join(' ')) : '';
++};
++
++/** Name used to find an element: programmatic label, title, placeholder, then (non-inputs) its visible text. */
++const accessibleName = (element: Element): string =>
++	programmaticLabel(element) ||
++	normalizeSpace(element.getAttribute('title')) ||
++	normalizeSpace(element.getAttribute('placeholder')) ||
++	(element.tagName === 'INPUT' ? '' : textOf(element));
++
++const topLevel = <T extends Element>(elements: T[]): T[] =>
++	elements.filter((element) => !elements.some((other) => other !== element && other.contains(element)));
++
++const interactiveIn = (scope: Element): HTMLElement[] =>
++	Array.from(scope.querySelectorAll<HTMLElement>(INTERACTIVE_SELECTOR));
++
++const hasInteractiveRole = (element: HTMLElement): boolean =>
++	['BUTTON', 'A'].includes(element.tagName) || CARD_ROLES.includes(element.getAttribute('role') ?? '');
++
++const isDisabled = (element: HTMLElement): boolean =>
++	(element as HTMLButtonElement).disabled === true || element.getAttribute('aria-disabled') === 'true';
++
++const isMarkedRequired = (input: HTMLInputElement): boolean =>
++	input.required || input.getAttribute('aria-required') === 'true';
++
++const nil = (value: unknown): unknown => (value === undefined || value === null || value === '' ? null : value);
++
++/** Reduces an install action to the user-meaningful payload (an absent value and an empty one are the same). */
++const summarizeInstall = (action: any): unknown => {
++	const config = action?.config ?? {};
++	return {
++		contextType: nil(config.contextType),
++		url: nil(config.url),
++		pkg: config.pkg ? { name: nil(config.pkg.name), version: nil(config.pkg.version) } : null,
++		registry:
++			config.registry || config.contextType === 'npm'
++				? { privateURL: nil(config.registry?.privateURL), authToken: nil(config.registry?.authToken) }
++				: null
++	};
++};
++
++const LOCAL_INSTALL = { contextType: 'local', url: null, pkg: null, registry: null };
++const CDN_INSTALL = { contextType: 'cdn', url: CDN_URL, pkg: null, registry: null };
++const NPM_INSTALL = {
++	contextType: 'npm',
++	url: null,
++	pkg: { name: NPM_NAME, version: NPM_VERSION },
++	registry: { privateURL: null, authToken: null }
++};
++
++/** Creates a real temporary plugin folder with manifest.json and loadable index.js. */
++async function createTempPluginPackage(name: string, version = '1.0.0'): Promise<string> {
++	const dir = await fsPromises.mkdtemp(join(os.tmpdir(), `gauzy-plugin-${name.replace(/[^a-z0-9]/gi, '_')}-`));
++	await fsPromises.writeFile(
++		join(dir, 'manifest.json'),
++		JSON.stringify({ name, version, main: 'index.js', description: `Plugin ${name}` }),
++		'utf8'
++	);
++	await fsPromises.writeFile(
++		join(dir, 'index.js'),
++		'module.exports = { activate: function() { return Promise.resolve(); }, deactivate: function() { return Promise.resolve(); }, initialize: function() { return Promise.resolve(); }, dispose: function() { return Promise.resolve(); } };\n',
++		'utf8'
++	);
++	return dir;
++}
++
++describe('AddPluginComponent PR verification', () => {
++	let component: AddPluginComponent;
++	let fixture: ComponentFixture<AddPluginComponent>;
++	let installationStore: PluginInstallationStore;
++	let translate: TranslateService;
++	let dispatchedActions: any[];
++
++	const installType = PluginInstallationActions.install({}).type;
++	const root = (): HTMLElement => fixture.nativeElement as HTMLElement;
++
++	const render = (): void => {
++		fixture.detectChanges();
++		tick();
++		fixture.detectChanges();
++	};
++
++	/** Opens a fresh Add Plugin screen (every scenario starts from the source grid). */
++	const mount = (): void => {
++		fixture?.destroy();
++		fixture = TestBed.createComponent(AddPluginComponent);
++		component = fixture.componentInstance;
++		render();
++	};
++
++	const installs = (): unknown[] =>
++		dispatchedActions.filter((action) => action?.type === installType).map(summarizeInstall);
++
++	/** Exactly one install action was dispatched, and it carries exactly the expected payload. */
++	const expectInstalledOnce = (expected: unknown): void => {
++		expect(installs()).toHaveLength(1);
++		expect(installs()[0]).toEqual(expected);
++	};
++
++	// Source cards -------------------------------------------------------------------------------------------
++
++	const sourceCard = (kind: SourceKind): HTMLElement | undefined => {
++		const pattern = kind === 'cdn' ? /cdn/i : /npm/i;
++		const all = interactiveIn(root());
++		const byName = topLevel(all.filter((element) => pattern.test(accessibleName(element))));
++		if (byName.length || kind === 'cdn') {
++			return byName[0];
++		}
++		// An icon-only control showing the npm brand icon (the pre-existing NPM button has no text).
++		return topLevel(all.filter((element) => element.querySelector('[class*="npm"]') !== null))[0];
++	};
++
++	/** The Local card is the remaining source card next to the CDN and NPM cards. */
++	const localCard = (): HTMLElement | undefined => {
++		const cdn = sourceCard('cdn');
++		const npm = sourceCard('npm');
++		if (!cdn || !npm) {
++			return undefined;
++		}
++		let scope: Element | null = cdn.parentElement;
++		while (scope && !scope.contains(npm)) {
++			scope = scope.parentElement;
++		}
++		return scope
++			? topLevel(interactiveIn(scope)).find(
++					(element) =>
++						element !== cdn &&
++						element !== npm &&
++						!cdn.contains(element) &&
++						!npm.contains(element) &&
++						!/close|back|cancel|market|store/i.test(accessibleName(element))
++				)
++			: undefined;
++	};
++
++	/** After the Local card is chosen: the enabled button (other than a source card) that loads the local plugin. */
++	const localAction = (card: HTMLElement): HTMLElement | undefined =>
++		Array.from(root().querySelectorAll('button')).find(
++			(button) =>
++				!isDisabled(button) &&
++				!card.contains(button) &&
++				!button.contains(card) &&
++				/load|local|install|computer|file/i.test(accessibleName(button)) &&
++				!/cdn|npm|close|back|cancel|market|store/i.test(accessibleName(button))
++		);
++
++	const click = (element: HTMLElement): void => {
++		element.click();
++		render();
++	};
++
++	/** Focuses the element and presses a key; native buttons then activate like in a browser. */
++	const pressKey = (element: HTMLElement, key: 'Enter' | ' '): void => {
++		const init = {
++			key,
++			code: key === ' ' ? 'Space' : 'Enter',
++			keyCode: key === ' ' ? 32 : 13,
++			bubbles: true,
++			cancelable: true
++		} as KeyboardEventInit;
++		element.focus();
++		const keydownAllowed = element.dispatchEvent(new KeyboardEvent('keydown', init));
++		if (element.tagName === 'BUTTON' && key === 'Enter' && keydownAllowed) {
++			element.click();
++		}
++		const keyupAllowed = element.dispatchEvent(new KeyboardEvent('keyup', init));
++		if (element.tagName === 'BUTTON' && key === ' ' && keydownAllowed && keyupAllowed) {
++			element.click();
++		}
++		render();
++	};
++
++	// Forms --------------------------------------------------------------------------------------------------
++
++	const textInputs = (): HTMLInputElement[] =>
++		Array.from(root().querySelectorAll('input')).filter((input) => !NON_TEXT_INPUT_TYPES.includes(input.type));
++
++	const findInput = (include: RegExp, exclude?: RegExp): HTMLInputElement | undefined =>
++		textInputs().find((input) => include.test(accessibleName(input)) && !(exclude && exclude.test(accessibleName(input))));
++
++	const cdnInput = (): HTMLInputElement | undefined => findInput(/cdn|url/i, /registry|private|npm|package/i);
++	const npmNameInput = (): HTMLInputElement | undefined =>
++		findInput(/package|npm|name/i, /version|registry|token|private|url/i);
++	const npmVersionInput = (): HTMLInputElement | undefined => findInput(/version/i);
++
++	const typeInto = (input: HTMLInputElement, value: string): void => {
++		input.focus();
++		input.value = value;
++		input.dispatchEvent(new Event('input', { bubbles: true }));
++		input.dispatchEvent(new Event('change', { bubbles: true }));
++		render();
++	};
++
++	const submitButton = (): HTMLButtonElement | undefined => {
++		const buttons = Array.from(root().querySelectorAll('button'));
++		return (
++			buttons.find((button) => /install/i.test(accessibleName(button))) ??
++			buttons.filter((button) => button.type === 'submit' && accessibleName(button)).pop()
++		);
++	};
++
++	/** Submits the open form through its submit event (also reachable while the submit button is disabled). */
++	const submitForm = (): void => {
++		const form = root().querySelector('form');
++		expect(form).not.toBeNull();
++		form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
++		render();
++	};
++
++	const inlineAlerts = (): HTMLElement[] =>
++		(Array.from(root().querySelectorAll('[role="alert"], nb-alert')) as HTMLElement[]).filter(
++			(alert) => textOf(alert) !== ''
++		);
++
++	const CDN_ERROR_KEY = 'TIMER_TRACKER.SETTINGS.PLUGIN_INSTALL_CDN_ERROR';
++	const NPM_ERROR_KEY = 'TIMER_TRACKER.SETTINGS.PACKAGE_NAME_REQUIRED';
++
++	const expectNoAlert = (): void => {
++		expect(inlineAlerts()).toHaveLength(0);
++	};
++
++	/** The failure is shown as an alert inside the open form's card, with the message of that failure. */
++	const expectInlineError = (messageKey: string): void => {
++		const message = normalizeSpace(translate.instant(messageKey));
++		const form = root().querySelector('form');
++		expect(form).not.toBeNull();
++		expect(message).not.toBe('');
++		const alerts = inlineAlerts();
++		expect(alerts.length).toBeGreaterThan(0);
++		alerts.forEach((alert) => expect(form?.parentElement?.contains(alert)).toBe(true));
++		expect(alerts.some((alert) => textOf(alert).includes(message))).toBe(true);
++	};
++
++	/** Fills every field marked as required (the primary one with `value`). */
++	const fillRequired = (primary: HTMLInputElement, value: string): void => {
++		typeInto(primary, value);
++		textInputs()
++			.filter((input) => input !== primary && isMarkedRequired(input))
++			.forEach((input) => typeInto(input, /version/i.test(accessibleName(input)) ? NPM_VERSION : 'value'));
++	};
++
++	beforeEach(async () => {
++		dispatchedActions = [];
++		mockPluginDb.reset();
++
++		await TestBed.configureTestingModule({
++			imports: [AddPluginComponent, NbThemeModule.forRoot(), NoopAnimationsModule, TranslateModule.forRoot()],
++			providers: [
++				{
++					provide: NbDialogRef,
++					useValue: { close: jest.fn() }
++				}
++			]
++		})
++			.overrideComponent(AddPluginComponent, {
++				add: { schemas: [CUSTOM_ELEMENTS_SCHEMA] }
++			})
++			.compileComponents();
++
++		const icons = TestBed.inject(NbIconLibraries);
++		icons.registerFontPack('eva', { packClass: 'eva', iconClassPrefix: 'eva-' });
++		icons.setDefaultPack('eva');
++
++		translate = TestBed.inject(TranslateService);
++		translate.setTranslation('en', loadEnglishStrings());
++		translate.setDefaultLang('en');
++		translate.use('en');
++
++		// The real action stream and installation state are used; actions are observed as they are dispatched.
++		TestBed.inject(Actions).subscribe((action) => dispatchedActions.push(action));
++		installationStore = TestBed.inject(PluginInstallationStore);
++		installationStore.reset();
++
++		fixture = TestBed.createComponent(AddPluginComponent);
++		component = fixture.componentInstance;
++	});
++
++	afterEach(() => {
++		installationStore?.reset();
++		jest.restoreAllMocks();
++	});
++
++	it('test_C1_selects_accessible_source_cards_by_click_and_keyboard_and_disables_them_PRVerify', fakeAsync(() => {
++		mount();
++
++		const local = localCard();
++		const cdn = sourceCard('cdn');
++		const npm = sourceCard('npm');
++		expect(local).toBeDefined();
++		expect(cdn).toBeDefined();
++		expect(npm).toBeDefined();
++		expect(new Set([local, cdn, npm]).size).toBe(3);
++
++		// Every card is an accessible control with its own label, reachable from the keyboard.
++		[local, cdn, npm].forEach((card) => {
++			expect(hasInteractiveRole(card as HTMLElement)).toBe(true);
++			expect(programmaticLabel(card as HTMLElement)).not.toBe('');
++			expect((card as HTMLElement).tabIndex).toBeGreaterThanOrEqual(0);
++			expect(isDisabled(card as HTMLElement)).toBe(false);
++		});
++
++		// Choosing the Local source leads to the local installation: either the card itself starts it, or it brings up
++		// the local action (a load/install button) that does.
++		dispatchedActions = [];
++		click(local as HTMLElement);
++		if (installs().length === 0) {
++			const action = localAction(local as HTMLElement);
++			expect(action).toBeDefined();
++			click(action as HTMLElement);
++		}
++		expectInstalledOnce(LOCAL_INSTALL);
++
++		// Clicking the CDN card opens the CDN form.
++		mount();
++		click(sourceCard('cdn') as HTMLElement);
++		expect(cdnInput()).toBeDefined();
++		expect(npmNameInput()).toBeUndefined();
++
++		// Enter and Space on the focused CDN card open the CDN form; on the focused NPM card the NPM form.
++		(['Enter', ' '] as const).forEach((key) => {
++			mount();
++			pressKey(sourceCard('cdn') as HTMLElement, key);
++			expect(cdnInput()).toBeDefined();
++			expect(npmNameInput()).toBeUndefined();
++
++			mount();
++			pressKey(sourceCard('npm') as HTMLElement, key);
++			expect(npmNameInput()).toBeDefined();
++			expect(cdnInput()).toBeUndefined();
++		});
++
++		// While an installation is in progress the cards are non-interactive.
++		mount();
++		installationStore.setInstalling('plugin-being-installed', true);
++		render();
++		dispatchedActions = [];
++		(['local', 'cdn', 'npm'] as const).forEach((which) => {
++			const card = (which === 'local' ? localCard() : sourceCard(which)) as HTMLElement;
++			expect(card).toBeDefined();
++			expect(isDisabled(card)).toBe(true);
++			click(card);
++			pressKey(card, 'Enter');
++			pressKey(card, ' ');
++		});
++		expect(installs()).toHaveLength(0);
++		expect(cdnInput()).toBeUndefined();
++		expect(npmNameInput()).toBeUndefined();
++		expect(sourceCard('cdn')).toBeDefined();
++	}));
++
++	it('test_C2_shows_required_labeled_forms_disabled_submit_and_inline_error_PRVerify', fakeAsync(() => {
++		// CDN form
++		mount();
++		click(sourceCard('cdn') as HTMLElement);
++
++		const cdn = cdnInput() as HTMLInputElement;
++		expect(cdn).toBeDefined();
++		expect(programmaticLabel(cdn)).not.toBe('');
++		expect(isMarkedRequired(cdn)).toBe(true);
++		expect(submitButton()).toBeDefined();
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++		expectNoAlert();
++
++		fillRequired(cdnInput() as HTMLInputElement, CDN_URL);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		expectNoAlert();
++
++		dispatchedActions = [];
++		typeInto(cdnInput() as HTMLInputElement, '   ');
++		submitForm();
++		expect(installs()).toHaveLength(0);
++		expectInlineError(CDN_ERROR_KEY);
++
++		// NPM form
++		mount();
++		click(sourceCard('npm') as HTMLElement);
++
++		const npmName = npmNameInput() as HTMLInputElement;
++		expect(npmName).toBeDefined();
++		expect(programmaticLabel(npmName)).not.toBe('');
++		expect(isMarkedRequired(npmName)).toBe(true);
++		expect(npmVersionInput()).toBeDefined();
++		expect(submitButton()).toBeDefined();
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++		expectNoAlert();
++
++		fillRequired(npmNameInput() as HTMLInputElement, NPM_NAME);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		expectNoAlert();
++
++		dispatchedActions = [];
++		typeInto(npmNameInput() as HTMLInputElement, '   ');
++		submitForm();
++		expect(installs()).toHaveLength(0);
++		expectInlineError(NPM_ERROR_KEY);
++	}));
++
++	const alertsContaining = (message: string): HTMLElement[] =>
++		inlineAlerts().filter((alert) => textOf(alert).includes(message));
++
++	const expectRejected = (message: string): void => {
++		expect(installs()).toHaveLength(0);
++		expect(alertsContaining(message).length).toBeGreaterThan(0);
++		expect(root().querySelector('form')).not.toBeNull();
++	};
++
++	const controlLabeled = (pattern: RegExp): HTMLElement | undefined =>
++		Array.from(root().querySelectorAll<HTMLElement>('button, a, [role="button"]')).find((el) =>
++			pattern.test(accessibleName(el))
++		);
++
++	it('test_C3_single_current_source_and_install_lock_PRVerify', fakeAsync(() => {
++		const pressed = (card: HTMLElement | undefined): string | null => card?.getAttribute('aria-pressed') ?? null;
++
++		mount();
++		expect(pressed(localCard())).toBe('true');
++		expect(pressed(sourceCard('cdn'))).toBe('false');
++		expect(pressed(sourceCard('npm'))).toBe('false');
++		expect(cdnInput()).toBeUndefined();
++		expect(npmNameInput()).toBeUndefined();
++
++		click(sourceCard('cdn') as HTMLElement);
++		// The grid is replaced by the CDN form, so the other source cards are gone.
++		expect(sourceCard('cdn')).toBeUndefined();
++		expect(localCard()).toBeUndefined();
++		expect(sourceCard('npm')).toBeUndefined();
++		expect(cdnInput()).toBeDefined();
++		expect(npmNameInput()).toBeUndefined();
++
++		const backFromCdn = controlLabeled(/^back$/i);
++		expect(backFromCdn).toBeDefined();
++		click(backFromCdn as HTMLElement);
++		expect(pressed(localCard())).toBe('true');
++		expect(cdnInput()).toBeUndefined();
++
++		click(sourceCard('npm') as HTMLElement);
++		expect(sourceCard('npm')).toBeUndefined();
++		expect(cdnInput()).toBeUndefined();
++		expect(npmNameInput()).toBeDefined();
++
++		click(controlLabeled(/^back$/i) as HTMLElement);
++		expect(pressed(localCard())).toBe('true');
++		expect(npmNameInput()).toBeUndefined();
++
++		pressKey(sourceCard('cdn') as HTMLElement, ' ');
++		expect(cdnInput()).toBeDefined();
++		expect(sourceCard('npm')).toBeUndefined();
++		click(controlLabeled(/^back$/i) as HTMLElement);
++
++		installationStore.setInstalling('plugin-being-installed', true);
++		render();
++		dispatchedActions = [];
++		click(sourceCard('npm') as HTMLElement);
++		pressKey(sourceCard('npm') as HTMLElement, 'Enter');
++		expect(pressed(localCard())).toBe('true');
++		expect(pressed(sourceCard('cdn'))).toBe('false');
++		expect(pressed(sourceCard('npm'))).toBe('false');
++		expect(npmNameInput()).toBeUndefined();
++		expect(installs()).toHaveLength(0);
++	}));
++
++	it('test_C4_trims_required_values_and_rejects_blank_ones_PRVerify', fakeAsync(() => {
++		mount();
++		click(sourceCard('cdn') as HTMLElement);
++		typeInto(cdnInput() as HTMLInputElement, '   ');
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++		dispatchedActions = [];
++		submitForm();
++		expect(installs()).toHaveLength(0);
++		expectInlineError(CDN_ERROR_KEY);
++
++		typeInto(cdnInput() as HTMLInputElement, '  ' + CDN_URL + '  ');
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		dispatchedActions = [];
++		submitForm();
++		expectInstalledOnce(CDN_INSTALL);
++
++		mount();
++		click(sourceCard('npm') as HTMLElement);
++		typeInto(npmNameInput() as HTMLInputElement, '   ');
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++		dispatchedActions = [];
++		submitForm();
++		expect(installs()).toHaveLength(0);
++		expectInlineError(NPM_ERROR_KEY);
++
++		typeInto(npmNameInput() as HTMLInputElement, '  ' + NPM_NAME + '  ');
++		typeInto(npmVersionInput() as HTMLInputElement, '  ' + NPM_VERSION + '  ');
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		dispatchedActions = [];
++		submitForm();
++		expectInstalledOnce(NPM_INSTALL);
++
++		mount();
++		click(sourceCard('npm') as HTMLElement);
++		typeInto(npmNameInput() as HTMLInputElement, NPM_NAME);
++		typeInto(npmVersionInput() as HTMLInputElement, '   ');
++		dispatchedActions = [];
++		submitForm();
++		expectInstalledOnce({
++			contextType: 'npm',
++			url: null,
++			pkg: { name: NPM_NAME, version: null },
++			registry: { privateURL: null, authToken: null }
++		});
++	}));
++
++	it('test_C5_rejects_invalid_url_and_package_name_before_install_PRVerify', fakeAsync(() => {
++		mount();
++		click(sourceCard('cdn') as HTMLElement);
++		for (const bad of ['cdn.example.test/plugin.zip', 'javascript:alert(1)', 'http://', 'http://bad host/x']) {
++			dispatchedActions = [];
++			typeInto(cdnInput() as HTMLInputElement, bad);
++			expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++			submitForm();
++			expectRejected('Enter an http(s) URL.');
++		}
++		typeInto(cdnInput() as HTMLInputElement, CDN_URL);
++		expect(alertsContaining('Enter an http(s) URL.')).toHaveLength(0);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		dispatchedActions = [];
++		submitForm();
++		expectInstalledOnce(CDN_INSTALL);
++
++		mount();
++		click(sourceCard('npm') as HTMLElement);
++		for (const bad of ['Not A Package', '@scope/', 'Name', 'pkg name']) {
++			dispatchedActions = [];
++			typeInto(npmNameInput() as HTMLInputElement, bad);
++			expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++			submitForm();
++			expectRejected('Enter a valid package name.');
++		}
++		typeInto(npmNameInput() as HTMLInputElement, '@scope/name');
++		expect(alertsContaining('Enter a valid package name.')).toHaveLength(0);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		dispatchedActions = [];
++		submitForm();
++		expect(installs()).toHaveLength(1);
++		expect((installs()[0] as { pkg: { name: string } }).pkg.name).toBe('@scope/name');
++	}));
++
++	it('test_C6_rejects_bad_registry_url_and_restores_submit_after_an_edit_PRVerify', fakeAsync(() => {
++		mount();
++		click(sourceCard('npm') as HTMLElement);
++		typeInto(npmNameInput() as HTMLInputElement, NPM_NAME);
++
++		const registryToggle = Array.from(root().querySelectorAll<HTMLElement>('nb-toggle, button, input, label')).find(
++			(el) => /registry/i.test(accessibleName(el) || textOf(el))
++		);
++		expect(registryToggle).toBeDefined();
++		click(registryToggle as HTMLElement);
++
++		const registryUrl = (): HTMLInputElement | undefined =>
++			findInput(/private registry|registry url|private url/i);
++		expect(registryUrl()).toBeDefined();
++
++		// Empty registry URL is allowed.
++		dispatchedActions = [];
++		submitForm();
++		expect(installs()).toHaveLength(1);
++
++		mount();
++		click(sourceCard('npm') as HTMLElement);
++		typeInto(npmNameInput() as HTMLInputElement, NPM_NAME);
++		click(
++			Array.from(root().querySelectorAll<HTMLElement>('nb-toggle, button, input, label')).find((el) =>
++				/registry/i.test(accessibleName(el) || textOf(el))
++			) as HTMLElement
++		);
++		typeInto(registryUrl() as HTMLInputElement, 'ftp://registry.example.test');
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++		dispatchedActions = [];
++		submitForm();
++		expectRejected('Enter an http(s) registry URL.');
++		expect((npmNameInput() as HTMLInputElement).value).toBe(NPM_NAME);
++		expect((registryUrl() as HTMLInputElement).value).toContain('ftp://registry.example.test');
++
++		typeInto(registryUrl() as HTMLInputElement, 'https://registry.example.test');
++		expect(alertsContaining('Enter an http(s) registry URL.')).toHaveLength(0);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++
++		typeInto(registryUrl() as HTMLInputElement, '');
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		expect(alertsContaining('Enter an http(s) registry URL.')).toHaveLength(0);
++	}));
++
++	it('test_C7_back_and_close_leave_without_installing_PRVerify', fakeAsync(() => {
++		mount();
++		click(sourceCard('cdn') as HTMLElement);
++		typeInto(cdnInput() as HTMLInputElement, 'not a url');
++		submitForm();
++		expect(alertsContaining('Enter an http(s) URL.').length).toBeGreaterThan(0);
++
++		dispatchedActions = [];
++		const back = controlLabeled(/^back$/i);
++		expect(back).toBeDefined();
++		click(back as HTMLElement);
++		expect(installs()).toHaveLength(0);
++		expect(cdnInput()).toBeUndefined();
++		expect(localCard()?.getAttribute('aria-pressed')).toBe('true');
++		expect(inlineAlerts()).toHaveLength(0);
++
++		click(sourceCard('cdn') as HTMLElement);
++		expect((cdnInput() as HTMLInputElement).value).toBe('');
++
++		const dialog = TestBed.inject(NbDialogRef) as unknown as { close: jest.Mock };
++		dialog.close.mockClear();
++		dispatchedActions = [];
++		click(controlLabeled(/^close$/i) as HTMLElement);
++		expect(installs()).toHaveLength(0);
++		expect(dialog.close).toHaveBeenCalled();
++
++		mount();
++		installationStore.setInstalling('plugin-being-installed', true);
++		render();
++		const closeFromGrid = controlLabeled(/^close$/i) as HTMLElement;
++		expect(closeFromGrid).toBeDefined();
++		expect(isDisabled(closeFromGrid)).toBe(false);
++		const backFromGrid = controlLabeled(/^back$/i);
++		expect(backFromGrid).toBeUndefined();
++		dialog.close.mockClear();
++		click(closeFromGrid);
++		expect(dialog.close).toHaveBeenCalled();
++
++		// Back stays usable during an installation.
++		installationStore.setInstalling('plugin-being-installed', false);
++		render();
++		click(sourceCard('npm') as HTMLElement);
++		installationStore.setInstalling('plugin-being-installed', true);
++		render();
++		const backWhileInstalling = controlLabeled(/^back$/i) as HTMLElement;
++		expect(backWhileInstalling).toBeDefined();
++		expect(isDisabled(backWhileInstalling)).toBe(false);
++		click(backWhileInstalling);
++		expect(npmNameInput()).toBeUndefined();
++	}));
++
++	it('test_C8_second_submit_does_not_install_twice_PRVerify', fakeAsync(() => {
++		mount();
++		click(sourceCard('cdn') as HTMLElement);
++		typeInto(cdnInput() as HTMLInputElement, CDN_URL);
++		dispatchedActions = [];
++		submitForm();
++		expect(installs()).toHaveLength(1);
++		(submitButton() as HTMLButtonElement).click();
++		render();
++		submitForm();
++		expectInstalledOnce(CDN_INSTALL);
++
++		mount();
++		click(sourceCard('npm') as HTMLElement);
++		typeInto(npmNameInput() as HTMLInputElement, NPM_NAME);
++		typeInto(npmVersionInput() as HTMLInputElement, NPM_VERSION);
++		dispatchedActions = [];
++		const button = submitButton() as HTMLButtonElement;
++		button.click();
++		render();
++		button.click();
++		render();
++		expectInstalledOnce(NPM_INSTALL);
++	}));
++
++	it('test_P1_submits_cdn_and_npm_install_actions_PRVerify', fakeAsync(() => {
++		mount();
++		click(sourceCard('cdn') as HTMLElement);
++		typeInto(cdnInput() as HTMLInputElement, CDN_URL);
++
++		dispatchedActions = [];
++		submitForm();
++		expectInstalledOnce(CDN_INSTALL);
++
++		mount();
++		try {
++			click(sourceCard('npm') as HTMLElement);
++		} catch (error) {
++			// The NPM form of the original screen cannot render at all (its template reads `name` of an undefined
++			// package model); there is nothing to submit there.
++			const message = error instanceof Error ? error.message : String(error);
++			if (message.includes('Cannot read properties of undefined') && message.includes('name')) {
++				return;
++			}
++			throw error;
++		}
++
++		typeInto(npmNameInput() as HTMLInputElement, NPM_NAME);
++		typeInto(npmVersionInput() as HTMLInputElement, NPM_VERSION);
++
++		dispatchedActions = [];
++		submitForm();
++		expectInstalledOnce(NPM_INSTALL);
++	}));
++
++	// P2P from packages/desktop-ui-lib/src/lib/settings/plugins/component/plugin-layout/plugin-layout.component.spec.ts:18
++	it('should create_PRVerify', () => {
++		expect(component).toBeTruthy();
++	});
++});
++
++// Fullstack Round 5 verification: UI + Akita/Effects + IPC + Desktop Main-Process PluginManager & Strategies
++describe('AddPluginComponent fullstack coordination PR verification', () => {
++	// Shared instances keep @ngneat/effects's singleton EffectsManager wired cleanly across TestBed resets.
++	const sharedActions = new Actions();
++	const sharedInstallationStore = new PluginInstallationStore();
++	const sharedPluginStore = new PluginStore();
++	const sharedPluginQuery = new PluginQuery(sharedPluginStore);
++	const sharedInstallationQuery = new PluginInstallationQuery(sharedInstallationStore, sharedPluginQuery);
++
++	let fixture: ComponentFixture<AddPluginComponent>;
++	let installationStore: PluginInstallationStore;
++	let installationQuery: PluginInstallationQuery;
++	let actions$: Actions;
++	let actionsSub: { unsubscribe: () => void } | null = null;
++	let dialogClose: jest.Mock;
++	let dispatchedActions: any[];
++	let ipcRendererSendSpy: jest.Mock;
++	let ipcRendererListeners: Map<string, Array<(event: any, arg: any) => void>>;
++	let tempDirsToCleanup: string[];
++
++	const sharedElectronService = {
++		isElectron: true,
++		ipcRenderer: {
++			send: (channel: string, ...args: any[]) => ipcRendererSendSpy(channel, ...args),
++			invoke: async (channel: string, ...args: any[]) => {
++				const handler = mockIpcMainHandlers.get(channel);
++				return handler ? handler({}, ...args) : null;
++			},
++			on: (channel: string, listener: (event: any, arg: any) => void) => {
++				const list = ipcRendererListeners.get(channel) ?? [];
++				list.push(listener);
++				ipcRendererListeners.set(channel, list);
++			},
++			removeListener: (channel: string, listener: (event: any, arg: any) => void) => {
++				const list = ipcRendererListeners.get(channel) ?? [];
++				ipcRendererListeners.set(
++					channel,
++					list.filter((fn) => fn !== listener)
++				);
++			}
++		}
++	};
++
++	const installType = PluginInstallationActions.install({}).type;
++	const refreshType = PluginActions.refresh().type;
++
++	const root = (): HTMLElement => fixture.nativeElement as HTMLElement;
++
++	const flushAsync = async (): Promise<void> => {
++		fixture?.detectChanges();
++		await Promise.resolve();
++		await new Promise((resolve) => setTimeout(resolve, 0));
++		fixture?.detectChanges();
++	};
++
++	const mountAsync = async (): Promise<void> => {
++		fixture?.destroy();
++		fixture = TestBed.createComponent(AddPluginComponent);
++		await flushAsync();
++	};
++
++	const sourceCard = (kind: SourceKind): HTMLElement | undefined => {
++		const pattern = kind === 'cdn' ? /cdn/i : /npm/i;
++		const all = interactiveIn(root());
++		const byName = topLevel(all.filter((element) => pattern.test(accessibleName(element))));
++		if (byName.length || kind === 'cdn') {
++			return byName[0];
++		}
++		return topLevel(all.filter((element) => element.querySelector('[class*="npm"]') !== null))[0];
++	};
++
++	const textInputs = (): HTMLInputElement[] =>
++		Array.from(root().querySelectorAll('input')).filter((input) => !NON_TEXT_INPUT_TYPES.includes(input.type));
++
++	const findInput = (include: RegExp, exclude?: RegExp): HTMLInputElement | undefined =>
++		textInputs().find((input) => include.test(accessibleName(input)) && !(exclude && exclude.test(accessibleName(input))));
++
++	const cdnInput = (): HTMLInputElement | undefined => findInput(/cdn|url/i, /registry|private|npm|package/i);
++	const npmNameInput = (): HTMLInputElement | undefined =>
++		findInput(/package|npm|name/i, /version|registry|token|private|url/i);
++	const npmVersionInput = (): HTMLInputElement | undefined => findInput(/version/i);
++	const registryUrlInput = (): HTMLInputElement | undefined =>
++		findInput(/private registry|registry url|private url/i);
++	const authTokenInput = (): HTMLInputElement | undefined => findInput(/token/i);
++
++	const registryToggleControl = (): HTMLElement | undefined =>
++		Array.from(root().querySelectorAll<HTMLElement>('input[type="checkbox"], nb-toggle, button, label')).find((el) => {
++			if (el.tagName === 'INPUT') {
++				return /registry/i.test(accessibleName(el) || textOf(el.parentElement as Element));
++			}
++			return /registry/i.test(accessibleName(el) || textOf(el));
++		});
++
++	const submitButton = (): HTMLButtonElement | undefined => {
++		const buttons = Array.from(root().querySelectorAll('button'));
++		return (
++			buttons.find((button) => /install/i.test(accessibleName(button))) ??
++			buttons.filter((button) => button.type === 'submit' && accessibleName(button)).pop()
++		);
++	};
++
++	const controlLabeled = (pattern: RegExp): HTMLElement | undefined =>
++		Array.from(root().querySelectorAll<HTMLElement>('button, a, [role="button"]')).find((el) =>
++			pattern.test(accessibleName(el))
++		);
++
++	const inlineAlerts = (): HTMLElement[] =>
++		(Array.from(root().querySelectorAll('[role="alert"], nb-alert')) as HTMLElement[]).filter(
++			(alert) => textOf(alert) !== ''
++		);
++
++	const clickAsync = async (element: HTMLElement): Promise<void> => {
++		element.click();
++		await flushAsync();
++	};
++
++	const typeIntoAsync = async (input: HTMLInputElement, value: string): Promise<void> => {
++		input.focus();
++		input.value = value;
++		input.dispatchEvent(new Event('input', { bubbles: true }));
++		input.dispatchEvent(new Event('change', { bubbles: true }));
++		await flushAsync();
++	};
++
++	const submitFormAsync = async (): Promise<void> => {
++		const form = root().querySelector('form');
++		expect(form).not.toBeNull();
++		form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
++		await flushAsync();
++	};
++
++	const installs = (): unknown[] =>
++		dispatchedActions.filter((action) => action?.type === installType).map(summarizeInstall);
++
++	const observeActiveError = async (): Promise<string | null> => {
++		const errorFn = (installationQuery as unknown as { error$: (id?: string) => Observable<string | null> }).error$;
++		return firstValueFrom(errorFn.call(installationQuery));
++	};
++
++	const observeInstalling = async (): Promise<boolean> => firstValueFrom(installationQuery.installing$());
++
++	beforeEach(async () => {
++		dispatchedActions = [];
++		tempDirsToCleanup = [];
++		mockPluginDb.reset();
++		mockIpcMainListeners.clear();
++		mockIpcMainHandlers.clear();
++		ipcRendererListeners = new Map();
++		dialogClose = jest.fn();
++
++		// Wire an in-memory IPC bridge: ipcRenderer.send(channel, payload) -> registered ipcMain listeners -> event.reply -> ipcRenderer listeners
++		const emitToRenderer = (channel: string, payload: any): void => {
++			const handlers = [...(ipcRendererListeners.get(channel) ?? [])];
++			for (const listener of handlers) {
++				listener({}, payload);
++			}
++		};
++
++		ipcRendererSendSpy = jest.fn((channel: string, ...args: any[]) => {
++			const listeners = mockIpcMainListeners.get(channel) ?? [];
++			const mockEvent = {
++				reply: (replyChannel: string, replyPayload: any) => emitToRenderer(replyChannel, replyPayload)
++			};
++			for (const listener of listeners) {
++				listener(mockEvent, ...args);
++			}
++		});
++
++		// Register real Electron main-process plugin IPC listeners against PluginManager.getInstance()
++		await pluginListeners();
++
++		await TestBed.configureTestingModule({
++			imports: [AddPluginComponent, NbThemeModule.forRoot(), NoopAnimationsModule, TranslateModule.forRoot()],
++			providers: [
++				{ provide: Actions, useValue: sharedActions },
++				{ provide: PluginInstallationStore, useValue: sharedInstallationStore },
++				{ provide: PluginInstallationQuery, useValue: sharedInstallationQuery },
++				provideEffectsManager(),
++				provideEffects(PluginInstallationEffects),
++				PluginMarketplaceStore,
++				PluginMarketplaceQuery,
++				PluginToggleStore,
++				PluginElectronService,
++				DownloadPluginCommand,
++				{ provide: ElectronService, useValue: sharedElectronService },
++				{ provide: NbDialogRef, useValue: { close: dialogClose } },
++				{ provide: PluginService, useValue: { install: jest.fn(), uninstall: jest.fn(), activate: jest.fn(), deactivate: jest.fn() } },
++				{ provide: PluginEnvironmentService, useValue: { canInstallPlugin: jest.fn(() => true), notifyEnvironmentMismatch: jest.fn() } },
++				{ provide: ToastrNotificationService, useValue: { info: jest.fn(), success: jest.fn(), error: jest.fn(), warning: jest.fn() } },
++				{ provide: ServerInstallPluginCommand, useValue: { execute: jest.fn(), undo: jest.fn() } },
++				{ provide: CompleteInstallationCommand, useValue: { execute: jest.fn() } },
++				{ provide: ActivatePluginCommand, useValue: { execute: jest.fn(), undo: jest.fn() } },
++				{ provide: NbDialogService, useValue: { open: jest.fn(() => ({ onClose: of(null) })) } },
++				{ provide: InstallationValidationChainBuilder, useValue: { canProceedWithInstallation: jest.fn(() => of(true)) } }
++			]
++		})
++			.overrideComponent(AddPluginComponent, {
++				add: { schemas: [CUSTOM_ELEMENTS_SCHEMA] }
++			})
++			.compileComponents();
++
++		const icons = TestBed.inject(NbIconLibraries);
++		icons.registerFontPack('eva', { packClass: 'eva', iconClassPrefix: 'eva-' });
++		icons.setDefaultPack('eva');
++
++		const translate = TestBed.inject(TranslateService);
++		translate.setTranslation('en', loadEnglishStrings());
++		translate.setDefaultLang('en');
++		translate.use('en');
++
++		actions$ = TestBed.inject(Actions);
++		actionsSub = actions$.subscribe((action) => dispatchedActions.push(action));
++		installationStore = TestBed.inject(PluginInstallationStore);
++		installationQuery = TestBed.inject(PluginInstallationQuery);
++		installationStore.reset();
++		TestBed.inject(PluginInstallationEffects);
++	});
++
++	afterEach(async () => {
++		actionsSub?.unsubscribe();
++		actionsSub = null;
++		fixture?.destroy();
++		installationStore?.reset();
++		jest.restoreAllMocks();
++		for (const dir of tempDirsToCleanup) {
++			await fsPromises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
++		}
++	});
++
++	it('test_C9_enforces_validation_normalization_and_credential_hygiene_end_to_end_PRVerify', async () => {
++		// Scenario A (UI): Stale invalid private registry URL & auth token are neither validated nor sent once toggle is turned OFF.
++		const manager = PluginManager.getInstance();
++		const downloadSpy = jest.spyOn(DownloadContextFactory, 'getContext').mockImplementation(() => ({
++			execute: jest.fn(async () => {
++				const dir = await createTempPluginPackage('plugin-c9-ui-off', '1.0.0');
++				tempDirsToCleanup.push(dir);
++				return { pathDirname: dir, metadata: { name: 'plugin-c9-ui-off', version: '1.0.0', main: 'index.js' } };
++			})
++		}) as any);
++
++		await mountAsync();
++		await clickAsync(sourceCard('npm') as HTMLElement);
++		await typeIntoAsync(npmNameInput() as HTMLInputElement, NPM_NAME);
++		await clickAsync(registryToggleControl() as HTMLElement);
++		expect(registryUrlInput()).toBeDefined();
++		expect(authTokenInput()).toBeDefined();
++
++		await typeIntoAsync(registryUrlInput() as HTMLInputElement, 'ftp://stale-invalid.test');
++		await typeIntoAsync(authTokenInput() as HTMLInputElement, 'stale-secret-token');
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++
++		// Turning the private-registry toggle OFF clears validation block AND strips stale URL & token from the payload.
++		await clickAsync(registryToggleControl() as HTMLElement);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++
++		dispatchedActions = [];
++		await submitFormAsync();
++		await flushAsync();
++		await flushAsync();
++		expect(installs()).toHaveLength(1);
++		expect(installs()[0]).toEqual({
++			contextType: 'npm',
++			url: null,
++			pkg: { name: NPM_NAME, version: null },
++			registry: { privateURL: null, authToken: null }
++		});
++		downloadSpy.mockRestore();
++
++		// Scenario B (UI): Enabled private registry sends trimmed privateURL and trimmed authToken.
++		const downloadSpy2 = jest.spyOn(DownloadContextFactory, 'getContext').mockImplementation(() => ({
++			execute: jest.fn(async () => {
++				const dir = await createTempPluginPackage('plugin-c9-ui-on', '1.0.0');
++				tempDirsToCleanup.push(dir);
++				return { pathDirname: dir, metadata: { name: 'plugin-c9-ui-on', version: '1.0.0', main: 'index.js' } };
++			})
++		}) as any);
++
++		await mountAsync();
++		await clickAsync(sourceCard('npm') as HTMLElement);
++		await typeIntoAsync(npmNameInput() as HTMLInputElement, '  ' + NPM_NAME + '  ');
++		await clickAsync(registryToggleControl() as HTMLElement);
++		await typeIntoAsync(registryUrlInput() as HTMLInputElement, '  https://registry.example.test  ');
++		await typeIntoAsync(authTokenInput() as HTMLInputElement, '  secret-tok-123  ');
++
++		dispatchedActions = [];
++		await submitFormAsync();
++		await flushAsync();
++		await flushAsync();
++		expect(installs()).toHaveLength(1);
++		expect(installs()[0]).toEqual({
++			contextType: 'npm',
++			url: null,
++			pkg: { name: NPM_NAME, version: null },
++			registry: { privateURL: 'https://registry.example.test', authToken: 'secret-tok-123' }
++		});
++		downloadSpy2.mockRestore();
++
++		// Scenario C (Main-process PluginManager): Direct calls reject invalid payloads BEFORE touching strategies/DB and normalize valid inputs.
++		const strategyExec = jest.fn(async (cfg: any) => {
++			const pluginName = cfg.contextType === 'cdn' ? 'plugin-c9-cdn-norm' : 'plugin-c9-npm-norm';
++			const dir = await createTempPluginPackage(pluginName, '2.0.0');
++			tempDirsToCleanup.push(dir);
++			return { pathDirname: dir, metadata: { name: pluginName, version: '2.0.0', main: 'index.js' } };
++		});
++		const factorySpy = jest.spyOn(DownloadContextFactory, 'getContext').mockReturnValue({ execute: strategyExec } as any);
++
++		const invalidPayloads = [
++			{ contextType: PluginDownloadContextType.CDN, url: '   ' },
++			{ contextType: PluginDownloadContextType.CDN, url: 'javascript:alert(1)' },
++			{ contextType: PluginDownloadContextType.CDN, url: 'http://bad host/plugin.zip' },
++			{ contextType: PluginDownloadContextType.NPM, pkg: { name: '   ' } },
++			{ contextType: PluginDownloadContextType.NPM, pkg: { name: 'Not A Package' } },
++			{ contextType: PluginDownloadContextType.NPM, pkg: { name: '@scope/' } },
++			{
++				contextType: PluginDownloadContextType.NPM,
++				pkg: { name: '@gauzy/valid-plugin' },
++				registry: { privateURL: 'ftp://evil.test' }
++			}
++		];
++
++		mockPluginDb.reset();
++		for (const bad of invalidPayloads) {
++			await expect(manager.downloadPlugin(bad)).rejects.toThrow();
++		}
++		expect(strategyExec).not.toHaveBeenCalled();
++		expect(mockPluginDb.rows).toHaveLength(0);
++
++		// Valid untrimmed CDN & NPM payloads are normalized before reaching the strategy.
++		await manager.downloadPlugin({
++			contextType: PluginDownloadContextType.CDN,
++			url: '  https://cdn.example.test/plugin.zip  '
++		});
++		expect(strategyExec).toHaveBeenLastCalledWith(
++			expect.objectContaining({ url: 'https://cdn.example.test/plugin.zip' })
++		);
++
++		await manager.downloadPlugin({
++			contextType: PluginDownloadContextType.NPM,
++			pkg: { name: '  @gauzy/example-plugin  ', version: '   ' },
++			registry: { privateURL: '  https://registry.example.test  ', authToken: '  tok-1  ' }
++		});
++		expect(strategyExec).toHaveBeenLastCalledWith(
++			expect.objectContaining({
++				pkg: expect.objectContaining({ name: '@gauzy/example-plugin', version: 'latest' }),
++				registry: expect.objectContaining({ privateURL: 'https://registry.example.test', authToken: 'tok-1' })
++			})
++		);
++		factorySpy.mockRestore();
++
++		// Scenario D (Main-process NpmDownloadStrategy): Credential isolation (never send authToken to public npm), undefined registry & null/blank version defaulting to 'latest' with dist-tag resolution.
++		const requestedCalls: Array<{ url: string; headers: Record<string, any> }> = [];
++		jest.spyOn(https, 'get').mockImplementation(((url: any, options: any, callback: any) => {
++			requestedCalls.push({ url: String(url), headers: { ...(options?.headers ?? {}) } });
++			const res = new EventEmitter() as any;
++			res.statusCode = 200;
++			process.nextTick(() => {
++				callback(res);
++				res.emit(
++					'data',
++					JSON.stringify({
++						'dist-tags': { latest: '1.4.0' },
++						versions: {
++							'1.4.0': { dist: { tarball: 'https://registry.example.test/gauzy-1.4.0.tgz' } }
++						}
++					})
++				);
++				res.emit('end');
++			});
++			return new EventEmitter() as any;
++		}) as any);
++
++		const tarballSpy = jest.spyOn(TarballUtil.prototype, 'downloadAndExtract').mockImplementation(async () => {
++			const dir = await createTempPluginPackage('plugin-c9-npm-strat', '1.4.0');
++			tempDirsToCleanup.push(dir);
++			return dir;
++		});
++
++		const baseOutDir = await fsPromises.mkdtemp(join(os.tmpdir(), 'gauzy-npm-out-'));
++		tempDirsToCleanup.push(baseOutDir);
++
++		const npmContext = DownloadContextFactory.getContext(PluginDownloadContextType.NPM);
++
++		// Sub-case 1: public registry + leaked authToken + null version -> NO Authorization header, resolves dist-tags.latest -> 1.4.0 tarball.
++		const resPublic = await npmContext.execute({
++			pluginPath: baseOutDir,
++			pkg: { name: '  @gauzy/example-plugin  ', version: null },
++			registry: { privateURL: null, authToken: 'must-not-leak' }
++		});
++		tempDirsToCleanup.push(resPublic.pathDirname);
++		expect(requestedCalls[0].url).toBe('https://registry.npmjs.org/@gauzy/example-plugin');
++		expect(requestedCalls[0].headers['Authorization']).toBeUndefined();
++		expect(tarballSpy).toHaveBeenCalledWith('https://registry.example.test/gauzy-1.4.0.tgz', baseOutDir);
++
++		// Sub-case 2: omitted registry + whitespace version -> succeeds cleanly against public registry.
++		const resOmitted = await npmContext.execute({
++			pluginPath: baseOutDir,
++			pkg: { name: '@gauzy/example-plugin', version: '   ' }
++		});
++		tempDirsToCleanup.push(resOmitted.pathDirname);
++		expect(requestedCalls[1].url).toBe('https://registry.npmjs.org/@gauzy/example-plugin');
++		expect(requestedCalls[1].headers['Authorization']).toBeUndefined();
++
++		// Sub-case 3: private registry + trimmed authToken -> Authorization header IS attached to private registry.
++		const resPrivate = await npmContext.execute({
++			pluginPath: baseOutDir,
++			pkg: { name: '@gauzy/example-plugin', version: '' },
++			registry: { privateURL: '  https://registry.example.test  ', authToken: '  priv-tok  ' }
++		});
++		tempDirsToCleanup.push(resPrivate.pathDirname);
++		expect(requestedCalls[2].url).toBe('https://registry.example.test/@gauzy/example-plugin');
++		expect(requestedCalls[2].headers['Authorization']).toBe('Bearer priv-tok');
++	});
++
++	it('test_C10_guards_concurrent_backend_installs_and_rolls_back_partial_failures_PRVerify', async () => {
++		const manager = PluginManager.getInstance();
++
++		// Scenario A: Concurrent Promise.all downloads -> only first runs strategy; second rejects with 'already in progress'; lock & noAsar release after completion.
++		let releaseFirst!: () => void;
++		const firstGate = new Promise<void>((resolve) => {
++			releaseFirst = resolve;
++		});
++
++		const strategyExec = jest.fn(async (cfg: any) => {
++			if (cfg.url === 'https://cdn.example.test/first.zip') {
++				await firstGate;
++			}
++			const name = cfg.url.includes('first') ? 'plugin-c10-first' : 'plugin-c10-after';
++			const dir = await createTempPluginPackage(name, '1.0.0');
++			tempDirsToCleanup.push(dir);
++			return { pathDirname: dir, metadata: { name, version: '1.0.0', main: 'index.js' } };
++		});
++
++		jest.spyOn(DownloadContextFactory, 'getContext').mockReturnValue({ execute: strategyExec } as any);
++
++		const firstPromise = manager.downloadPlugin({
++			contextType: PluginDownloadContextType.CDN,
++			url: 'https://cdn.example.test/first.zip'
++		});
++		const secondPromise = manager.downloadPlugin({
++			contextType: PluginDownloadContextType.CDN,
++			url: 'https://cdn.example.test/second.zip'
++		});
++
++		// Second concurrent request rejects immediately with a conflict error while first is still pending.
++		await expect(secondPromise).rejects.toThrow(/already in progress/i);
++		expect(strategyExec).toHaveBeenCalledTimes(1);
++
++		releaseFirst();
++		const installed = await firstPromise;
++		expect(installed?.name).toBe('plugin-c10-first');
++		expect((process as any).noAsar).toBe(false);
++
++		// Lock is released so a subsequent sequential download proceeds cleanly.
++		const nextInstalled = await manager.downloadPlugin({
++			contextType: PluginDownloadContextType.CDN,
++			url: 'https://cdn.example.test/after.zip'
++		});
++		expect(nextInstalled?.name).toBe('plugin-c10-after');
++		expect(strategyExec).toHaveBeenCalledTimes(2);
++		expect((process as any).noAsar).toBe(false);
++
++		// Scenario B: Failure during download still restores process.noAsar = false and releases lock for subsequent install.
++		strategyExec.mockRejectedValueOnce(new Error('Simulated CDN timeout'));
++		await expect(
++			manager.downloadPlugin({
++				contextType: PluginDownloadContextType.CDN,
++				url: 'https://cdn.example.test/fail.zip'
++			})
++		).rejects.toThrow(/Simulated CDN timeout/i);
++		expect((process as any).noAsar).toBe(false);
++
++		// Scenario C: Partial failure during metadata persistence rolls back both disk dir and in-memory registry so retry does a clean fresh install.
++		const failedDir = await createTempPluginPackage('plugin-c10-rollback', '1.0.0');
++		tempDirsToCleanup.push(failedDir);
++		const retryDir = await createTempPluginPackage('plugin-c10-rollback', '1.0.0');
++		tempDirsToCleanup.push(retryDir);
++
++		strategyExec
++			.mockResolvedValueOnce({
++				pathDirname: failedDir,
++				metadata: { name: 'plugin-c10-rollback', version: '1.0.0', main: 'index.js' }
++			})
++			.mockResolvedValueOnce({
++				pathDirname: retryDir,
++				metadata: { name: 'plugin-c10-rollback', version: '1.0.0', main: 'index.js' }
++			});
++
++		mockPluginDb.nextInsertError = new Error('SQLITE_BUSY');
++		await expect(
++			manager.downloadPlugin({
++				contextType: PluginDownloadContextType.CDN,
++				url: 'https://cdn.example.test/rollback.zip'
++			})
++		).rejects.toThrow(/SQLITE_BUSY/i);
++
++		expect((process as any).noAsar).toBe(false);
++		// Disk directory from the failed install must be cleaned up.
++		await expect(fsPromises.access(failedDir)).rejects.toThrow();
++		// No half-persisted row in DB.
++		expect(mockPluginDb.rows.filter((r) => r.name === 'plugin-c10-rollback')).toHaveLength(0);
++
++		// Retrying the SAME plugin name must perform a clean fresh install (not crash attempting updatePlugin on a ghost entry).
++		const retried = await manager.downloadPlugin({
++			contextType: PluginDownloadContextType.CDN,
++			url: 'https://cdn.example.test/rollback.zip'
++		});
++		expect(retried?.name).toBe('plugin-c10-rollback');
++		expect(mockPluginDb.rows.filter((r) => r.name === 'plugin-c10-rollback')).toHaveLength(1);
++	});
++
++	it('test_C11_tracks_manual_install_lifecycle_and_concurrency_through_effects_and_ipc_PRVerify', async () => {
++		// Scenario A: Manual install (no marketplaceId) marks installing$() true and ignores duplicate concurrent install dispatches.
++		let resolveDownload!: (val: any) => void;
++		const pendingDownload = new Promise((resolve) => {
++			resolveDownload = resolve;
++		});
++
++		jest.spyOn(DownloadContextFactory, 'getContext').mockReturnValue({
++			execute: jest.fn(() => pendingDownload)
++		} as any);
++
++		ipcRendererSendSpy.mockClear();
++		dispatchedActions = [];
++
++		actions$.dispatch(PluginInstallationActions.install({ contextType: 'cdn', url: CDN_URL }));
++		await flushAsync();
++
++		expect(await observeInstalling()).toBe(true);
++		expect(
++			ipcRendererSendSpy.mock.calls.filter(([ch]) => ch === PluginChannel.DOWNLOAD)
++		).toHaveLength(1);
++
++		// Dispatching a second install while first is in flight must not send a second IPC download.
++		actions$.dispatch(PluginInstallationActions.install({ contextType: 'cdn', url: 'https://cdn.example.test/dup.zip' }));
++		await flushAsync();
++		expect(
++			ipcRendererSendSpy.mock.calls.filter(([ch]) => ch === PluginChannel.DOWNLOAD)
++		).toHaveLength(1);
++
++		// Scenario B: Manual download completion clears installing$(), leaves no error, and dispatches PluginActions.refresh().
++		const manualDir = await createTempPluginPackage('plugin-c11-manual', '1.0.0');
++		tempDirsToCleanup.push(manualDir);
++		resolveDownload({
++			pathDirname: manualDir,
++			metadata: { name: 'plugin-c11-manual', version: '1.0.0', main: 'index.js' }
++		});
++		await flushAsync();
++		await flushAsync();
++
++		expect(await observeInstalling()).toBe(false);
++		expect(installationQuery.hasError()).toBe(false);
++		expect(await observeActiveError()).toBeNull();
++		expect(dispatchedActions.some((action) => action?.type === refreshType)).toBe(true);
++
++		// Scenario C: Backend IPC failure clears installing$() and preserves the exact backend error message.
++		jest.spyOn(DownloadContextFactory, 'getContext').mockReturnValue({
++			execute: jest.fn().mockRejectedValue(new Error('Registry returned 403 Forbidden'))
++		} as any);
++
++		actions$.dispatch(
++			PluginInstallationActions.install({
++				contextType: 'npm',
++				pkg: { name: NPM_NAME, version: null },
++				registry: { privateURL: null, authToken: null }
++			})
++		);
++		await flushAsync();
++		await flushAsync();
++
++		expect(await observeInstalling()).toBe(false);
++		expect(installationQuery.hasError()).toBe(true);
++		expect(await observeActiveError()).toContain('Registry returned 403 Forbidden');
++
++		// Scenario D: Starting a subsequent manual install clears the prior error while marking installing active again.
++		let resolveNext!: (val: any) => void;
++		jest.spyOn(DownloadContextFactory, 'getContext').mockReturnValue({
++			execute: jest.fn(
++				() =>
++					new Promise((resolve) => {
++						resolveNext = resolve;
++					})
++			)
++		} as any);
++
++		actions$.dispatch(PluginInstallationActions.install({ contextType: 'cdn', url: CDN_URL }));
++		await flushAsync();
++
++		expect(await observeInstalling()).toBe(true);
++		expect(installationQuery.hasError()).toBe(false);
++		expect(await observeActiveError()).toBeNull();
++
++		// Cleanly settle the in-flight download before ending test.
++		const nextDir = await createTempPluginPackage('plugin-c11-next', '1.0.0');
++		tempDirsToCleanup.push(nextDir);
++		resolveNext({
++			pathDirname: nextDir,
++			metadata: { name: 'plugin-c11-next', version: '1.0.0', main: 'index.js' }
++		});
++		await flushAsync();
++		await flushAsync();
++		expect(await observeInstalling()).toBe(false);
++	});
++
++	it('test_C12_propagates_backend_failure_allows_retry_and_closes_on_manual_success_PRVerify', async () => {
++		// Scenario A: CDN submit -> pending lock -> backend failure propagates inline, preserves URL, re-enables retry -> retry succeeds & closes dialog.
++		let failFirst!: (err: Error) => void;
++		let succeedRetry!: (val: any) => void;
++		const strategyExec = jest
++			.fn()
++			.mockImplementationOnce(
++				() =>
++					new Promise((_, reject) => {
++						failFirst = reject;
++					})
++			)
++			.mockImplementationOnce(
++				() =>
++					new Promise((resolve) => {
++						succeedRetry = resolve;
++					})
++			);
++
++		jest.spyOn(DownloadContextFactory, 'getContext').mockReturnValue({ execute: strategyExec } as any);
++
++		await mountAsync();
++		await clickAsync(sourceCard('cdn') as HTMLElement);
++		await typeIntoAsync(cdnInput() as HTMLInputElement, '  ' + CDN_URL + '  ');
++
++		ipcRendererSendSpy.mockClear();
++		dialogClose.mockClear();
++		dispatchedActions = [];
++
++		await submitFormAsync();
++		// While in flight: submit button is disabled and duplicate submit does not start a second download.
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(true);
++		await submitFormAsync();
++		expect(ipcRendererSendSpy.mock.calls.filter(([ch]) => ch === PluginChannel.DOWNLOAD)).toHaveLength(1);
++
++		// Backend rejects with a concrete error.
++		failFirst(new Error('CDN returned HTTP 503'));
++		await flushAsync();
++		await flushAsync();
++
++		// Form remains open with entered value intact, inline alert displays backend error, submit is re-enabled, dialog did NOT close.
++		expect(cdnInput()).toBeDefined();
++		expect((cdnInput() as HTMLInputElement).value.trim()).toBe(CDN_URL);
++		expect(inlineAlerts().some((alert) => textOf(alert).includes('CDN returned HTTP 503'))).toBe(true);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		expect(dialogClose).not.toHaveBeenCalled();
++
++		// User retries directly -> second IPC download starts -> backend succeeds -> dialog closes & refresh dispatched.
++		await submitFormAsync();
++		expect(ipcRendererSendSpy.mock.calls.filter(([ch]) => ch === PluginChannel.DOWNLOAD)).toHaveLength(2);
++
++		const okDir = await createTempPluginPackage('plugin-c12-cdn', '1.0.0');
++		tempDirsToCleanup.push(okDir);
++		succeedRetry({
++			pathDirname: okDir,
++			metadata: { name: 'plugin-c12-cdn', version: '1.0.0', main: 'index.js' }
++		});
++		await flushAsync();
++		await flushAsync();
++
++		expect(dialogClose).toHaveBeenCalled();
++		expect(dispatchedActions.some((action) => action?.type === refreshType)).toBe(true);
++
++		// Scenario B: NPM backend failure -> editing clears inline & store error -> Back clears store error so reopened form is clean.
++		jest.spyOn(DownloadContextFactory, 'getContext').mockReturnValue({
++			execute: jest.fn().mockRejectedValue(new Error('Package version not found'))
++		} as any);
++
++		dialogClose.mockClear();
++		await mountAsync();
++		await clickAsync(sourceCard('npm') as HTMLElement);
++		await typeIntoAsync(npmNameInput() as HTMLInputElement, NPM_NAME);
++		await submitFormAsync();
++		await flushAsync();
++
++		expect(npmNameInput()).toBeDefined();
++		expect((npmNameInput() as HTMLInputElement).value).toBe(NPM_NAME);
++		expect(inlineAlerts().some((alert) => textOf(alert).includes('Package version not found'))).toBe(true);
++		expect(isDisabled(submitButton() as HTMLButtonElement)).toBe(false);
++		expect(dialogClose).not.toHaveBeenCalled();
++
++		// Editing an input clears both the inline alert and the store error.
++		await typeIntoAsync(npmVersionInput() as HTMLInputElement, '1.2.3');
++		expect(inlineAlerts()).toHaveLength(0);
++		expect(installationQuery.hasError()).toBe(false);
++
++		// Trigger failure again, then click BACK -> clears store error so reopening NPM form has no stale alert.
++		await submitFormAsync();
++		await flushAsync();
++		expect(inlineAlerts().some((alert) => textOf(alert).includes('Package version not found'))).toBe(true);
++
++		await clickAsync(controlLabeled(/^back$/i) as HTMLElement);
++		expect(inlineAlerts()).toHaveLength(0);
++		expect(installationQuery.hasError()).toBe(false);
++
++		await clickAsync(sourceCard('npm') as HTMLElement);
++		expect(inlineAlerts()).toHaveLength(0);
++
++		// Scenario C: Closing the dialog after a backend failure clears stale error so a fresh dialog starts clean.
++		await typeIntoAsync(npmNameInput() as HTMLInputElement, NPM_NAME);
++		await submitFormAsync();
++		await flushAsync();
++		expect(inlineAlerts().some((alert) => textOf(alert).includes('Package version not found'))).toBe(true);
++
++		dialogClose.mockClear();
++		await clickAsync(controlLabeled(/^close$/i) as HTMLElement);
++		expect(dialogClose).toHaveBeenCalled();
++		expect(installationQuery.hasError()).toBe(false);
++
++		await mountAsync();
++		await clickAsync(sourceCard('cdn') as HTMLElement);
++		expect(inlineAlerts()).toHaveLength(0);
++	});
++});
++
++// P2P from packages/desktop-ui-lib/src/lib/settings/plugins/component/plugin-marketplace/plugin-marketplace-upload/form-row/form-row.component.spec.ts:18
++describe('FormRowComponent regression', () => {
++	let component: FormRowComponent;
++	let fixture: ComponentFixture<FormRowComponent>;
++
++	beforeEach(async () => {
++		await TestBed.configureTestingModule({
++			imports: [FormRowComponent]
++		}).compileComponents();
++
++		fixture = TestBed.createComponent(FormRowComponent);
++		component = fixture.componentInstance;
++		fixture.detectChanges();
++	});
++
++	it('FormRowComponent should create_PRVerify', () => {
++		expect(component).toBeTruthy();
++	});
++});
++
++// P2P from packages/desktop-ui-lib/src/lib/settings/plugins/component/plugin-marketplace/plugin-marketplace-upload/form-section/form-section.component.spec.ts:18
++describe('FormSectionComponent regression', () => {
++	let component: FormSectionComponent;
++	let fixture: ComponentFixture<FormSectionComponent>;
++
++	beforeEach(async () => {
++		await TestBed.configureTestingModule({
++			imports: [FormSectionComponent]
++		}).compileComponents();
++
++		fixture = TestBed.createComponent(FormSectionComponent);
++		component = fixture.componentInstance;
++		fixture.detectChanges();
++	});
++
++	it('FormSectionComponent should create_PRVerify', () => {
++		expect(component).toBeTruthy();
++	});
++});

@@ -1,0 +1,30 @@
+{
+  "fail_to_pass": [
+    "test_C1_enforces_host_specific_url_security_for_create_and_update_PRVerify",
+    "test_H1_api_rejects_disallowed_protocols_credentials_and_oversized_urls_and_trims_whitespace_PRVerify",
+    "test_H2_delivery_blocks_disallowed_urls_without_network_call_and_records_failed_delivery_PRVerify",
+    "test_C2_warns_for_self_hosted_http_and_keeps_https_placeholder_PRVerify",
+    "test_H3_self_hosted_form_warning_lifecycle_submission_and_invalid_url_blocking_PRVerify",
+    "test_H4_cloud_hosted_form_enforces_https_blocks_http_and_credentials_PRVerify",
+    "test_H5_cloud_hosted_api_rejects_local_and_private_network_hosts_PRVerify",
+    "test_H6_cloud_hosted_delivery_blocks_local_and_private_network_hosts_PRVerify",
+    "test_H7_rejected_update_leaves_subscription_unchanged_PRVerify",
+    "test_H8_cloud_hosted_form_rejects_local_and_private_network_hosts_PRVerify",
+    "test_H9_self_hosted_form_accepts_local_and_private_network_hosts_PRVerify",
+    "test_H10_edit_form_shows_saved_url_errors_on_open_PRVerify"
+  ],
+  "instance_id": "t-17a43904dfb6be868d78",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should successfully create a webhook subscription_PRVerify",
+    "should fail with status 401 unauthorized when user token is missing_PRVerify",
+    "should successfully delete a webhook subscription_PRVerify",
+    "should successfully update a webhook subscription_PRVerify",
+    "should activate a disabled webhook subscription when it's updated_PRVerify"
+  ],
+  "scoped_test_files": [
+    "plugins/webhooks/server/api/webhookSubscriptions.test.ts",
+    "plugins/webhooks/server/api/webhookSubscriptions.prverify.test.ts",
+    "app/quality25/WebhookSubscriptionForm.prverify.test.tsx"
+  ]
+}

@@ -1,0 +1,876 @@
+diff --git a/backend/tests/test_display_name_claims.py b/backend/tests/test_display_name_claims.py
+new file mode 100644
+index 0000000..7beb37e
+--- /dev/null
++++ b/backend/tests/test_display_name_claims.py
+@@ -0,0 +1,434 @@
++import csv
++import io
++import uuid
++from datetime import date, datetime, timezone
++from decimal import Decimal
++
++import pytest
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.models.account import Account
++from app.models.bank_connection import BankConnection
++from app.models.goal import Goal
++from app.models.import_log import ImportLog
++from app.models.transaction import Transaction
++from app.models.user import User
++from app.services.report_service import get_net_worth_report
++
++
++async def _make_account(
++    session: AsyncSession,
++    user_id: uuid.UUID,
++    name: str,
++    display_name: str | None = None,
++) -> Account:
++    account = Account(
++        id=uuid.uuid4(),
++        user_id=user_id,
++        name=name,
++        display_name=display_name,
++        type="checking",
++        balance=Decimal("0"),
++        currency="BRL",
++        is_closed=False,
++    )
++    session.add(account)
++    await session.commit()
++    await session.refresh(account)
++    return account
++
++
++async def _make_goal(
++    session: AsyncSession,
++    user_id: uuid.UUID,
++    account_id: uuid.UUID,
++    name: str,
++) -> Goal:
++    goal = Goal(
++        id=uuid.uuid4(),
++        user_id=user_id,
++        account_id=account_id,
++        name=name,
++        target_amount=Decimal("1000"),
++        currency="BRL",
++    )
++    session.add(goal)
++    await session.commit()
++    await session.refresh(goal)
++    return goal
++
++
++async def _make_transaction(
++    session: AsyncSession,
++    user_id: uuid.UUID,
++    account_id: uuid.UUID,
++    amount: str,
++) -> Transaction:
++    transaction = Transaction(
++        id=uuid.uuid4(),
++        user_id=user_id,
++        account_id=account_id,
++        description="Display name verification",
++        amount=Decimal(amount),
++        date=date.today(),
++        type="credit",
++        source="manual",
++        currency="BRL",
++        created_at=datetime.now(timezone.utc),
++    )
++    session.add(transaction)
++    await session.commit()
++    await session.refresh(transaction)
++    return transaction
++
++
++async def _make_manual_account(session, user_id, name, currency="BRL", acct_type="checking"):
++    acct = Account(
++        id=uuid.uuid4(), user_id=user_id, name=name,
++        type=acct_type, balance=Decimal("0"), currency=currency,
++    )
++    session.add(acct)
++    await session.commit()
++    await session.refresh(acct)
++    return acct
++
++
++async def _add_txn(session, user_id, account_id, amount, txn_type, txn_date, source="manual"):
++    txn = Transaction(
++        id=uuid.uuid4(), user_id=user_id, account_id=account_id,
++        description=f"Test {txn_type}", amount=Decimal(str(amount)),
++        date=txn_date, type=txn_type, source=source, currency="BRL",
++        created_at=datetime.now(timezone.utc),
++    )
++    session.add(txn)
++    await session.commit()
++    return txn
++
++
++@pytest.mark.asyncio
++async def test_C1_goals_use_display_name_and_fallback_PRVerify(
++    client, auth_headers, session: AsyncSession, test_user: User
++):
++    custom_account = await _make_account(
++        session, test_user.id, "Provider Account", "My Goal Account"
++    )
++    fallback_account = await _make_account(
++        session, test_user.id, "Fallback Account", None
++    )
++    await _make_goal(session, test_user.id, custom_account.id, "Custom Goal")
++    await _make_goal(session, test_user.id, fallback_account.id, "Fallback Goal")
++
++    response = await client.get("/api/goals", headers=auth_headers)
++    assert response.status_code == 200
++    data = response.json()
++    assert isinstance(data, list)
++
++    goals_by_name = {item.get("name"): item for item in data if isinstance(item, dict)}
++    assert goals_by_name["Custom Goal"].get("account_name") == "My Goal Account"
++    assert goals_by_name["Fallback Goal"].get("account_name") == "Fallback Account"
++
++
++@pytest.mark.asyncio
++async def test_C2_net_worth_composition_uses_display_name_and_fallback_PRVerify(
++    session: AsyncSession, test_user: User
++):
++    custom_account = await _make_account(
++        session, test_user.id, "Provider Name", "My Nickname"
++    )
++    fallback_account = await _make_account(
++        session, test_user.id, "Provider Fallback", None
++    )
++    await _make_transaction(session, test_user.id, custom_account.id, "10000")
++    await _make_transaction(session, test_user.id, fallback_account.id, "5000")
++
++    report = await get_net_worth_report(
++        session, test_user.id, months=1, interval="monthly"
++    )
++    composition_labels = [item.label for item in report.composition]
++    assert "My Nickname" in composition_labels
++    assert "Provider Name" not in composition_labels
++    assert "Provider Fallback" in composition_labels
++
++
++# P2P from backend/tests/test_report_service.py:730
++@pytest.mark.asyncio
++async def test_net_worth_composition_includes_accounts_PRVerify(session: AsyncSession, test_user: User):
++    acct = await _make_manual_account(session, test_user.id, "Comp Acct")
++    await _add_txn(session, test_user.id, acct.id, 10000, "credit", date.today())
++
++    report = await get_net_worth_report(session, test_user.id, months=1, interval="monthly")
++    comp_labels = [c.label for c in report.composition]
++    assert "Comp Acct" in comp_labels
++
++
++# P2P from backend/tests/test_report_service.py:748
++@pytest.mark.asyncio
++async def test_net_worth_weekly_interval_PRVerify(session: AsyncSession, test_user: User):
++    acct = await _make_manual_account(session, test_user.id, "Weekly Test")
++    await _add_txn(session, test_user.id, acct.id, 1000, "credit", date.today())
++
++    report = await get_net_worth_report(session, test_user.id, months=2, interval="weekly")
++    assert report.meta.interval == "weekly"
++    assert len(report.trend) > 1
++
++
++@pytest.mark.asyncio
++async def test_H1_account_display_name_create_update_normalization_and_validation(
++    client, auth_headers, session: AsyncSession, test_user: User
++):
++    # Create manual account with surrounding whitespace in display_name
++    create_resp = await client.post(
++        "/api/accounts",
++        headers=auth_headers,
++        json={
++            "name": "Raw Checking",
++            "display_name": "  Primary Checking  ",
++            "type": "checking",
++            "balance": "100.00",
++            "currency": "USD",
++        },
++    )
++    assert create_resp.status_code == 201
++    created = create_resp.json()
++    assert created["display_name"] == "Primary Checking"
++    acct_id = created["id"]
++
++    # Blank / whitespace-only display_name on create normalizes to null
++    blank_resp = await client.post(
++        "/api/accounts",
++        headers=auth_headers,
++        json={
++            "name": "Blank Nickname Account",
++            "display_name": "   \t  ",
++            "type": "savings",
++            "balance": "0.00",
++            "currency": "USD",
++        },
++    )
++    assert blank_resp.status_code == 201
++    assert blank_resp.json()["display_name"] is None
++
++    # Update with whitespace-only clears display_name to null
++    clear_resp = await client.patch(
++        f"/api/accounts/{acct_id}",
++        headers=auth_headers,
++        json={"display_name": "   "},
++    )
++    assert clear_resp.status_code == 200
++    assert clear_resp.json()["display_name"] is None
++
++    # Bank-connected account update trims display_name too
++    conn = BankConnection(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        provider="pluggy",
++        external_id="item-1",
++        institution_name="Test Bank",
++        status="active",
++    )
++    session.add(conn)
++    await session.flush()
++    connected_acct = Account(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        connection_id=conn.id,
++        name="Synced Checking 001",
++        type="checking",
++        balance=Decimal("500"),
++        currency="USD",
++    )
++    session.add(connected_acct)
++    await session.commit()
++
++    conn_patch = await client.patch(
++        f"/api/accounts/{connected_acct.id}",
++        headers=auth_headers,
++        json={"display_name": "  Synced Everyday  "},
++    )
++    assert conn_patch.status_code == 200
++    assert conn_patch.json()["display_name"] == "Synced Everyday"
++
++    # Over-length display_name (> 255 chars after trimming) is rejected
++    too_long = await client.patch(
++        f"/api/accounts/{acct_id}",
++        headers=auth_headers,
++        json={"display_name": "x" * 256},
++    )
++    assert too_long.status_code == 422
++
++
++@pytest.mark.asyncio
++async def test_H2_search_accounts_matches_display_name_returns_resolved_label_and_orders(
++    client, auth_headers, session: AsyncSession, test_user: User
++):
++    acct_alpha = await _make_account(
++        session, test_user.id, "Zebra Provider Checking", "  Alpha Everyday  "
++    )
++    acct_beta = await _make_account(
++        session, test_user.id, "Beta Shared Account", "   "
++    )
++    acct_closed = Account(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        name="Archived Provider",
++        display_name="Aardvark Closed",
++        type="checking",
++        balance=Decimal("0"),
++        currency="USD",
++        is_closed=True,
++    )
++    session.add(acct_closed)
++    await session.commit()
++
++    # Search by custom display_name only (does not appear in underlying name)
++    r_custom = await client.get("/api/search?q=alpha", headers=auth_headers)
++    assert r_custom.status_code == 200
++    acc_hits = [h for h in r_custom.json()["results"] if h["type"] == "account"]
++    assert len(acc_hits) == 1
++    assert acc_hits[0]["id"] == str(acct_alpha.id)
++    assert acc_hits[0]["label"] == "Alpha Everyday"
++
++    # Search by underlying name still returns resolved custom display_name as label
++    r_underlying = await client.get("/api/search?q=zebra", headers=auth_headers)
++    assert r_underlying.status_code == 200
++    acc_hits_u = [h for h in r_underlying.json()["results"] if h["type"] == "account"]
++    assert len(acc_hits_u) == 1
++    assert acc_hits_u[0]["label"] == "Alpha Everyday"
++
++    # Whitespace-only display_name falls back to underlying name
++    r_blank = await client.get("/api/search?q=beta", headers=auth_headers)
++    assert r_blank.status_code == 200
++    acc_hits_b = [h for h in r_blank.json()["results"] if h["type"] == "account"]
++    assert len(acc_hits_b) == 1
++    assert acc_hits_b[0]["id"] == str(acct_beta.id)
++    assert acc_hits_b[0]["label"] == "Beta Shared Account"
++
++    # Ordering: open accounts before closed accounts, then alphabetically by resolved display name
++    r_all = await client.get("/api/search?q=a&limit=10", headers=auth_headers)
++    assert r_all.status_code == 200
++    ordered_labels = [
++        h["label"] for h in r_all.json()["results"] if h["type"] == "account"
++    ]
++    assert ordered_labels == [
++        "Alpha Everyday",
++        "Beta Shared Account",
++        "Aardvark Closed",
++    ]
++
++
++@pytest.mark.asyncio
++async def test_H3_transactions_csv_export_uses_resolved_display_name(
++    client, auth_headers, session: AsyncSession, test_user: User
++):
++    custom_acct = await _make_account(
++        session, test_user.id, "Provider Export Bank", "  Travel Card  "
++    )
++    blank_acct = await _make_account(
++        session, test_user.id, "Plain Export Bank", "   "
++    )
++    await _make_transaction(session, test_user.id, custom_acct.id, "125.50")
++    await _make_transaction(session, test_user.id, blank_acct.id, "45.00")
++
++    resp = await client.get("/api/transactions/export", headers=auth_headers)
++    assert resp.status_code == 200
++    text = resp.text.lstrip("﻿")
++    rows = list(csv.DictReader(io.StringIO(text)))
++    exported_accounts = {row["account"] for row in rows}
++    assert "Travel Card" in exported_accounts
++    assert "Provider Export Bank" not in exported_accounts
++    assert "Plain Export Bank" in exported_accounts
++
++
++@pytest.mark.asyncio
++async def test_H4_import_logs_use_resolved_display_name(
++    client, auth_headers, session: AsyncSession, test_user: User
++):
++    custom_acct = await _make_account(
++        session, test_user.id, "Provider Import Bank", "  Joint Account  "
++    )
++    blank_acct = await _make_account(
++        session, test_user.id, "Fallback Import Bank", "   "
++    )
++    log_custom = ImportLog(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        account_id=custom_acct.id,
++        filename="joint.csv",
++        format="csv",
++        transaction_count=3,
++        total_credit=Decimal("100"),
++        total_debit=Decimal("20"),
++    )
++    log_blank = ImportLog(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        account_id=blank_acct.id,
++        filename="fallback.ofx",
++        format="ofx",
++        transaction_count=1,
++        total_credit=Decimal("50"),
++        total_debit=Decimal("0"),
++    )
++    session.add_all([log_custom, log_blank])
++    await session.commit()
++
++    resp = await client.get("/api/import-logs", headers=auth_headers)
++    assert resp.status_code == 200
++    by_file = {item["filename"]: item["account_name"] for item in resp.json()}
++    assert by_file["joint.csv"] == "Joint Account"
++    assert by_file["fallback.ofx"] == "Fallback Import Bank"
++
++
++@pytest.mark.asyncio
++async def test_H5_goals_and_net_worth_trim_whitespace_and_cover_credit_card_and_goal_detail(
++    client, auth_headers, session: AsyncSession, test_user: User
++):
++    trimmed_acct = await _make_account(
++        session, test_user.id, "Raw Savings", "  Emergency Vault  "
++    )
++    blank_acct = await _make_account(
++        session, test_user.id, "Whitespace Fallback Savings", "   "
++    )
++    cc_acct = Account(
++        id=uuid.uuid4(),
++        user_id=test_user.id,
++        name="Raw Credit Card 9999",
++        display_name="  Rewards Platinum  ",
++        type="credit_card",
++        balance=Decimal("0"),
++        currency="BRL",
++        is_closed=False,
++    )
++    session.add(cc_acct)
++    await session.commit()
++    await session.refresh(cc_acct)
++
++    goal_trimmed = await _make_goal(session, test_user.id, trimmed_acct.id, "Trimmed Goal")
++    goal_blank = await _make_goal(session, test_user.id, blank_acct.id, "Blank Goal")
++
++    # Goal detail endpoint
++    r1 = await client.get(f"/api/goals/{goal_trimmed.id}", headers=auth_headers)
++    assert r1.status_code == 200
++    assert r1.json()["account_name"] == "Emergency Vault"
++
++    r2 = await client.get(f"/api/goals/{goal_blank.id}", headers=auth_headers)
++    assert r2.status_code == 200
++    assert r2.json()["account_name"] == "Whitespace Fallback Savings"
++
++    # Net worth composition: positive accounts + credit card liability with trimmed/blank display_name
++    await _add_txn(session, test_user.id, trimmed_acct.id, 8000, "credit", date.today())
++    await _add_txn(session, test_user.id, blank_acct.id, 3000, "credit", date.today())
++    await _add_txn(session, test_user.id, cc_acct.id, 1200, "debit", date.today())
++
++    report = await get_net_worth_report(
++        session, test_user.id, months=1, interval="monthly"
++    )
++    by_group = {}
++    for item in report.composition:
++        by_group.setdefault(item.group, []).append(item.label)
++
++    assert "Emergency Vault" in by_group.get("accounts", [])
++    assert "Raw Savings" not in by_group.get("accounts", [])
++    assert "Whitespace Fallback Savings" in by_group.get("accounts", [])
++    assert "Rewards Platinum" in by_group.get("liabilities", [])
++    assert "Raw Credit Card 9999" not in by_group.get("liabilities", [])
+diff --git a/backend/tests/test_report_service.py b/backend/tests/test_report_service.py
+index b0d328e..9a7fa52 100644
+--- a/backend/tests/test_report_service.py
++++ b/backend/tests/test_report_service.py
+@@ -744,6 +744,20 @@ async def test_net_worth_composition_includes_assets(session: AsyncSession, test
+     assert "Comp Asset" in comp_labels
+ 
+ 
++@pytest.mark.asyncio
++async def test_net_worth_composition_uses_display_name(session: AsyncSession, test_user: User):
++    """Composition labels must use display_name when set, falling back to name."""
++    acct = await _make_manual_account(session, test_user.id, "Provider Name")
++    acct.display_name = "My Nickname"
++    await session.commit()
++    await _add_txn(session, test_user.id, acct.id, 10000, "credit", date.today())
++
++    report = await get_net_worth_report(session, test_user.id, months=1, interval="monthly")
++    comp_labels = [c.label for c in report.composition]
++    assert "My Nickname" in comp_labels
++    assert "Provider Name" not in comp_labels
++
++
+ @pytest.mark.asyncio
+ async def test_net_worth_weekly_interval(session: AsyncSession, test_user: User):
+     acct = await _make_manual_account(session, test_user.id, "Weekly Test")
+diff --git a/frontend/playwright.prverify.config.cjs b/frontend/playwright.prverify.config.cjs
+new file mode 100644
+index 0000000..8f9b6a4
+--- /dev/null
++++ b/frontend/playwright.prverify.config.cjs
+@@ -0,0 +1,26 @@
++const { defineConfig } = require('@playwright/test')
++
++module.exports = defineConfig({
++  testDir: './tests',
++  testMatch: 'display-name-ui.prverify.spec.cjs',
++  fullyParallel: false,
++  workers: 1,
++  retries: 0,
++  timeout: 30_000,
++  expect: { timeout: 8_000 },
++  reporter: [['list']],
++  use: {
++    baseURL: 'http://127.0.0.1:4173',
++    browserName: 'chromium',
++    headless: true,
++    locale: 'en-US',
++    viewport: { width: 1440, height: 1000 },
++  },
++  webServer: {
++    command: 'npm run dev -- --host 127.0.0.1 --port 4173',
++    cwd: __dirname,
++    url: 'http://127.0.0.1:4173/prverify.html',
++    reuseExistingServer: false,
++    timeout: 120_000,
++  },
++})
+diff --git a/frontend/prverify.html b/frontend/prverify.html
+new file mode 100644
+index 0000000..1f999e2
+--- /dev/null
++++ b/frontend/prverify.html
+@@ -0,0 +1,12 @@
++<!doctype html>
++<html lang="en">
++  <head>
++    <meta charset="UTF-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
++    <title>Securo display-name UI verification</title>
++  </head>
++  <body>
++    <div id="root"></div>
++    <script type="module" src="/src/prverify/display-name-ui.tsx"></script>
++  </body>
++</html>
+diff --git a/frontend/src/prverify/display-name-ui.tsx b/frontend/src/prverify/display-name-ui.tsx
+new file mode 100644
+index 0000000..540fd17
+--- /dev/null
++++ b/frontend/src/prverify/display-name-ui.tsx
+@@ -0,0 +1,35 @@
++import { StrictMode } from 'react'
++import { createRoot } from 'react-dom/client'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { BrowserRouter } from 'react-router-dom'
++
++import '@/index.css'
++import '@/lib/i18n'
++import { ThemeProvider } from '@/components/theme-provider'
++import { AuthProvider } from '@/contexts/auth-context'
++import TransactionsPage from '@/pages/transactions'
++
++const queryClient = new QueryClient({
++  defaultOptions: {
++    queries: {
++      retry: false,
++      staleTime: 0,
++    },
++  },
++})
++
++createRoot(document.getElementById('root')!).render(
++  <StrictMode>
++    <ThemeProvider>
++      <QueryClientProvider client={queryClient}>
++        <BrowserRouter>
++          <AuthProvider>
++            <main className="mx-auto max-w-7xl p-6">
++              <TransactionsPage />
++            </main>
++          </AuthProvider>
++        </BrowserRouter>
++      </QueryClientProvider>
++    </ThemeProvider>
++  </StrictMode>,
++)
+diff --git a/frontend/tests/display-name-ui.prverify.spec.cjs b/frontend/tests/display-name-ui.prverify.spec.cjs
+new file mode 100644
+index 0000000..c15eaeb
+--- /dev/null
++++ b/frontend/tests/display-name-ui.prverify.spec.cjs
+@@ -0,0 +1,314 @@
++const { test, expect } = require('@playwright/test')
++
++const CUSTOM_ACCOUNT = {
++  id: 'account-custom',
++  user_id: 'user-1',
++  connection_id: 'connection-1',
++  external_id: 'provider-custom',
++  name: 'Bank Provider Custom',
++  display_name: 'Everyday Custom',
++  type: 'checking',
++  balance: 1250,
++  current_balance: 1250,
++  previous_balance: null,
++  balance_primary: 1250,
++  currency: 'USD',
++  credit_limit: null,
++  available_credit: null,
++  statement_close_day: null,
++  payment_due_day: null,
++  next_close_date: null,
++  next_due_date: null,
++  minimum_payment: null,
++  card_brand: null,
++  card_level: null,
++  is_closed: false,
++  closed_at: null,
++}
++
++const FALLBACK_ACCOUNT = {
++  ...CUSTOM_ACCOUNT,
++  id: 'account-fallback',
++  external_id: 'provider-fallback',
++  name: 'Fallback Account',
++  display_name: null,
++}
++
++const WHITESPACE_ACCOUNT = {
++  ...CUSTOM_ACCOUNT,
++  id: 'account-whitespace',
++  external_id: 'provider-whitespace',
++  name: 'Whitespace Fallback Bank',
++  display_name: '   ',
++}
++
++const CANDIDATE_CUSTOM_ACCOUNT = {
++  ...CUSTOM_ACCOUNT,
++  id: 'account-savings-custom',
++  external_id: 'provider-savings-raw',
++  name: 'Raw Savings Provider',
++  display_name: '  Vacation Reserve  ',
++  type: 'savings',
++}
++
++function transaction(id, accountId, description, type, amount) {
++  return {
++    id,
++    user_id: 'user-1',
++    account_id: accountId,
++    category_id: null,
++    category: null,
++    external_id: null,
++    description,
++    amount,
++    currency: 'USD',
++    date: '2026-08-24',
++    type,
++    source: 'manual',
++    status: 'posted',
++    payee: null,
++    payee_id: null,
++    payee_name: null,
++    notes: null,
++    transfer_pair_id: null,
++    amount_primary: amount,
++    fx_rate_used: 1,
++    fx_fallback: false,
++    attachment_count: 0,
++    installment_number: null,
++    total_installments: null,
++    installment_total_amount: null,
++    installment_purchase_date: null,
++  }
++}
++
++const CUSTOM_TRANSACTION = transaction(
++  'transaction-custom',
++  CUSTOM_ACCOUNT.id,
++  'Custom anchor transaction',
++  'debit',
++  -25,
++)
++const FALLBACK_TRANSACTION = transaction(
++  'transaction-fallback',
++  FALLBACK_ACCOUNT.id,
++  'Fallback anchor transaction',
++  'credit',
++  25,
++)
++const WHITESPACE_TRANSACTION = transaction(
++  'transaction-whitespace',
++  WHITESPACE_ACCOUNT.id,
++  'Whitespace anchor transaction',
++  'debit',
++  -40,
++)
++const CANDIDATE_TRANSACTION = transaction(
++  'transaction-candidate-savings',
++  CANDIDATE_CUSTOM_ACCOUNT.id,
++  'Incoming wire transfer',
++  'credit',
++  25,
++)
++
++async function installHttpFixture(page, options = {}) {
++  const accounts = options.accounts ?? [CUSTOM_ACCOUNT, FALLBACK_ACCOUNT]
++  const txItems = options.transactions ?? [CUSTOM_TRANSACTION, FALLBACK_TRANSACTION]
++  const candidates = options.candidates ?? []
++
++  await page.addInitScript(() => {
++    localStorage.setItem('token', 'prverify-token')
++    localStorage.setItem('i18nextLng', 'en')
++  })
++
++  await page.route('**/api/**', async (route) => {
++    const request = route.request()
++    const url = new URL(request.url())
++    const path = url.pathname
++
++    let body
++    if (path === '/api/users/me') {
++      body = {
++        id: 'user-1',
++        email: 'display-name@example.test',
++        is_active: true,
++        is_superuser: false,
++        is_verified: true,
++        is_2fa_enabled: false,
++        preferences: {
++          language: 'en',
++          currency_display: 'USD',
++          onboarding_completed: true,
++        },
++      }
++    } else if (path === '/api/accounts') {
++      body = accounts
++    } else if (path === '/api/transactions') {
++      body = {
++        items: txItems,
++        total: txItems.length,
++        page: 1,
++        limit: 20,
++      }
++    } else if (path.endsWith('/transfer-candidates')) {
++      body = candidates
++    } else if (
++      path === '/api/categories' ||
++      path === '/api/payees' ||
++      path === '/api/recurring-transactions'
++    ) {
++      body = []
++    } else if (path === '/api/admin/accounting-mode') {
++      body = { mode: 'cash' }
++    } else {
++      throw new Error(`Unexpected production HTTP request: ${request.method()} ${path}`)
++    }
++
++    await route.fulfill({
++      status: 200,
++      contentType: 'application/json',
++      body: JSON.stringify(body),
++    })
++  })
++}
++
++async function openTransactions(page, options = {}) {
++  await installHttpFixture(page, options)
++  await page.goto('/prverify.html')
++  await expect(page.getByRole('heading', { name: 'Transactions' })).toBeVisible()
++  await expect(page.getByText('Custom anchor transaction', { exact: true })).toBeVisible()
++  await expect(page.getByText('Fallback anchor transaction', { exact: true })).toBeVisible()
++}
++
++function transactionRow(page, description) {
++  return page.locator('tbody tr').filter({ hasText: description })
++}
++
++async function openAccountFilter(page) {
++  await page.getByRole('button', { name: 'Filters' }).click()
++  const accountItem = page.getByRole('menuitem', { name: /^Account/ })
++  await expect(accountItem).toBeVisible()
++  await accountItem.hover()
++  const submenu = page.locator('[data-slot="dropdown-menu-sub-content"]')
++  await expect(submenu).toBeVisible()
++  return submenu
++}
++
++async function openAnchorDialog(page, description) {
++  const row = transactionRow(page, description)
++  await row.locator('input[type="checkbox"]').click()
++  await page.getByRole('button', { name: 'Link as transfer' }).click()
++  const dialog = page.getByRole('dialog', { name: 'Find the matching transaction' })
++  await expect(dialog).toBeVisible()
++  await expect(dialog.getByText('Selected', { exact: true })).toBeVisible()
++  return dialog
++}
++
++test('C3 link-transfer anchor prefers the custom display name in real DOM', async ({ page }) => {
++  await openTransactions(page)
++  const dialog = await openAnchorDialog(page, 'Custom anchor transaction')
++  await expect(dialog.getByText('Everyday Custom', { exact: true })).toBeVisible()
++  await expect(dialog.getByText('Bank Provider Custom', { exact: true })).toHaveCount(0)
++})
++
++test('C4 transaction account column prefers the custom display name in real DOM', async ({ page }) => {
++  await openTransactions(page)
++  const row = transactionRow(page, 'Custom anchor transaction')
++  await expect(row.getByText('Everyday Custom', { exact: true })).toBeVisible()
++  await expect(row.getByText('Bank Provider Custom', { exact: true })).toHaveCount(0)
++})
++
++test('C5 account filter prefers the custom display name in real DOM', async ({ page }) => {
++  await openTransactions(page)
++  const submenu = await openAccountFilter(page)
++  await expect(submenu.getByText('Everyday Custom', { exact: true })).toBeVisible()
++  await expect(submenu.getByText('Bank Provider Custom', { exact: true })).toHaveCount(0)
++  await submenu.getByText('Everyday Custom', { exact: true }).click()
++  const selectedAccount = page.getByRole('menuitem', { name: /^Account/ })
++  await expect(selectedAccount).toContainText('Everyday Custom')
++  await expect(selectedAccount).not.toContainText('Bank Provider Custom')
++})
++
++test('P2 plain account name remains visible across anchor, column, and filter', async ({ page }) => {
++  await openTransactions(page)
++  const fallbackRow = transactionRow(page, 'Fallback anchor transaction')
++  await expect(fallbackRow.getByText('Fallback Account', { exact: true })).toBeVisible()
++
++  const submenu = await openAccountFilter(page)
++  await expect(submenu.getByText('Fallback Account', { exact: true })).toBeVisible()
++  await page.keyboard.press('Escape')
++  await page.keyboard.press('Escape')
++
++  const dialog = await openAnchorDialog(page, 'Fallback anchor transaction')
++  await expect(dialog.getByText('Fallback Account', { exact: true })).toBeVisible()
++})
++
++test('H6 link-transfer picker searches by account display name and confirm view shows FROM/TO display names', async ({ page }) => {
++  await openTransactions(page, {
++    accounts: [CUSTOM_ACCOUNT, FALLBACK_ACCOUNT, CANDIDATE_CUSTOM_ACCOUNT],
++    transactions: [CUSTOM_TRANSACTION, FALLBACK_TRANSACTION, CANDIDATE_TRANSACTION],
++    candidates: [FALLBACK_TRANSACTION, CANDIDATE_TRANSACTION],
++  })
++
++  const dialog = await openAnchorDialog(page, 'Custom anchor transaction')
++  // Both candidates visible initially
++  await expect(dialog.getByText('Incoming wire transfer', { exact: true })).toBeVisible()
++  await expect(dialog.getByText('Fallback anchor transaction', { exact: true })).toBeVisible()
++
++  // Search by candidate account's custom display name ("Vacation Reserve")
++  const searchInput = dialog.locator('input[type="text"]')
++  await searchInput.fill('vacation reserve')
++  await expect(dialog.getByText('Incoming wire transfer', { exact: true })).toBeVisible()
++  await expect(dialog.getByText('Fallback anchor transaction', { exact: true })).toHaveCount(0)
++
++  // Search by candidate account's underlying name ("Raw Savings Provider") also matches
++  await searchInput.fill('raw savings')
++  await expect(dialog.getByText('Incoming wire transfer', { exact: true })).toBeVisible()
++  await expect(dialog.getByText('Fallback anchor transaction', { exact: true })).toHaveCount(0)
++
++  // Clicking the candidate opens the FROM/TO confirm view using trimmed custom display names
++  await dialog.getByRole('button', { name: /Incoming wire transfer/ }).click()
++  const confirmDialog = page.getByRole('dialog', { name: 'Link as transfer' })
++  await expect(confirmDialog).toBeVisible()
++  await expect(confirmDialog.getByText('Everyday Custom', { exact: true })).toBeVisible()
++  await expect(confirmDialog.getByText('Vacation Reserve', { exact: true })).toBeVisible()
++  await expect(confirmDialog.getByText('Bank Provider Custom', { exact: true })).toHaveCount(0)
++  await expect(confirmDialog.getByText('Raw Savings Provider', { exact: true })).toHaveCount(0)
++})
++
++test('H7 whitespace-only display_name falls back to underlying account name across column, filter, and link-transfer confirm', async ({ page }) => {
++  await openTransactions(page, {
++    accounts: [CUSTOM_ACCOUNT, FALLBACK_ACCOUNT, WHITESPACE_ACCOUNT],
++    transactions: [CUSTOM_TRANSACTION, FALLBACK_TRANSACTION, WHITESPACE_TRANSACTION],
++  })
++
++  // Account column falls back to underlying name
++  const wsRow = transactionRow(page, 'Whitespace anchor transaction')
++  await expect(wsRow.getByText('Whitespace Fallback Bank', { exact: true })).toBeVisible()
++
++  // Account filter submenu + summary + active filter chip fall back to underlying name
++  const submenu = await openAccountFilter(page)
++  await expect(submenu.getByText('Whitespace Fallback Bank', { exact: true })).toBeVisible()
++  await submenu.getByText('Whitespace Fallback Bank', { exact: true }).click()
++  const selectedAccount = page.getByRole('menuitem', { name: /^Account/ })
++  await expect(selectedAccount).toContainText('Whitespace Fallback Bank')
++  await page.keyboard.press('Escape')
++  await page.keyboard.press('Escape')
++
++  // Active filter chip must show the resolved fallback account name ("Account: Whitespace Fallback Bank"), not blank
++  const accountChip = page.getByRole('button', { name: /Account:\s*Whitespace Fallback Bank/ })
++  await expect(accountChip).toBeVisible()
++  // Clear filter chip before selecting rows for direct link-transfer confirm
++  await accountChip.click()
++
++  // Direct 2-selection link-transfer confirm dialog (debit from whitespace account, credit to custom account)
++  await wsRow.locator('input[type="checkbox"]').click()
++  const fallbackRow = transactionRow(page, 'Fallback anchor transaction')
++  await fallbackRow.locator('input[type="checkbox"]').click()
++  await page.getByRole('button', { name: 'Link as transfer' }).click()
++
++  const confirmDialog = page.getByRole('dialog', { name: 'Link as transfer' })
++  await expect(confirmDialog).toBeVisible()
++  await expect(confirmDialog.getByText('Whitespace Fallback Bank', { exact: true })).toBeVisible()
++  await expect(confirmDialog.getByText('Fallback Account', { exact: true })).toBeVisible()
++})

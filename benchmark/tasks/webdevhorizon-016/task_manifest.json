@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-016",
+  "ordinal": 16,
+  "instance_id": "directus_directus_v11.16.1_t12",
+  "source_task_key": "t-ee354ed556cd597c2f44",
+  "repository": "directus/directus",
+  "upstream_url": "https://github.com/directus/directus",
+  "upstream_license": "BSL-1.1 (source-available)",
+  "base_commit": "fba89ef4d862b0a410bd7f5ff439501ce807a2b1",
+  "release_tag": "v11.16.1",
+  "release_date": "2026-03-10",
+  "release_url": "https://github.com/directus/directus/releases/tag/v11.16.1",
+  "pr_urls": [
+    "https://github.com/directus/directus/pull/26870"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 211,
+  "reference_patch_files_nontest": 10,
+  "reference_patch_lines_nontest": 294,
+  "target_check_count": 11,
+  "regression_check_count": 2,
+  "log_parser": "vitest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

@@ -1,0 +1,1084 @@
+diff --git a/src/main/webapp/app/quiz/manage/lifecyle-buttons/quiz-exercise-lifecycle-buttons.pr-verify.spec.ts b/src/main/webapp/app/quiz/manage/lifecyle-buttons/quiz-exercise-lifecycle-buttons.pr-verify.spec.ts
+new file mode 100644
+index 0000000..b0df941
+--- /dev/null
++++ b/src/main/webapp/app/quiz/manage/lifecyle-buttons/quiz-exercise-lifecycle-buttons.pr-verify.spec.ts
+@@ -0,0 +1,785 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { setupTestBed } from '@analogjs/vitest-angular/setup-testbed';
++import { By } from '@angular/platform-browser';
++import { ComponentFixture, TestBed } from '@angular/core/testing';
++import { HttpErrorResponse, HttpHeaders, HttpResponse, provideHttpClient } from '@angular/common/http';
++import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
++import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
++import { TranslateService } from '@ngx-translate/core';
++import { of, throwError } from 'rxjs';
++import dayjs from 'dayjs/esm';
++import { LocalStorageService } from 'app/shared/service/local-storage.service';
++import { SessionStorageService } from 'app/shared/service/session-storage.service';
++import { QuizExerciseService } from 'app/quiz/manage/service/quiz-exercise.service';
++import { QuizBatch, QuizExercise, QuizMode, QuizStatus } from 'app/quiz/shared/entities/quiz-exercise.model';
++import { Course } from 'app/core/course/shared/entities/course.model';
++import { MockTranslateService } from 'test/helpers/mocks/service/mock-translate.service';
++import { QuizExerciseLifecycleButtonsComponent } from 'app/quiz/manage/lifecyle-buttons/quiz-exercise-lifecycle-buttons.component';
++import { AlertService } from 'app/shared/service/alert.service';
++import { MockAlertService } from 'test/helpers/mocks/service/mock-alert.service';
++import { AccountService } from 'app/core/auth/account.service';
++import { MockAccountService } from 'test/helpers/mocks/service/mock-account.service';
++import { QuizExerciseComponent } from 'app/quiz/manage/exercise/quiz-exercise.component';
++import { ExerciseFilter } from 'app/exercise/shared/entities/exercise/exercise-filter.model';
++import { EventManager } from 'app/shared/service/event-manager.service';
++import { DeleteDialogService } from 'app/shared/delete-dialog/service/delete-dialog.service';
++import { MockComponent, MockProvider } from 'ng-mocks';
++import { ArtemisDatePipe } from 'app/shared/pipes/artemis-date.pipe';
++import { QuizExerciseDetailComponent } from 'app/quiz/manage/detail/quiz-exercise-detail.component';
++import { ExerciseDetailStatisticsComponent } from 'app/exercise/statistics/exercise-detail-statistic/exercise-detail-statistics.component';
++import { DetailOverviewListComponent } from 'app/shared/detail-overview-list/detail-overview-list.component';
++import { DocumentationButtonComponent } from 'app/shared/components/buttons/documentation-button/documentation-button.component';
++import { StatisticsService } from 'app/shared/statistics-graph/service/statistics.service';
++import { ExerciseManagementStatisticsDto } from 'app/exercise/statistics/exercise-management-statistics-dto';
++
++const course = { id: 123 } as Course;
++const route = { snapshot: { paramMap: convertToParamMap({ courseId: course.id }) } } as any as ActivatedRoute;
++
++const makeQuizExercise = () => {
++    const exercise = new QuizExercise(course, undefined);
++    exercise.id = 456;
++    exercise.title = 'Quiz Exercise';
++    exercise.quizQuestions = [];
++    exercise.quizMode = QuizMode.SYNCHRONIZED;
++    exercise.quizBatches = [{ id: 567, started: false } as QuizBatch];
++    exercise.visibleToStudents = false;
++    exercise.quizStarted = false;
++    exercise.quizEnded = false;
++    exercise.status = QuizStatus.INVISIBLE;
++    return exercise;
++};
++
++describe('Quiz lifecycle in-place updates PR verification', () => {
++    setupTestBed({ zoneless: true });
++
++    let comp: QuizExerciseLifecycleButtonsComponent;
++    let fixture: ComponentFixture<QuizExerciseLifecycleButtonsComponent>;
++    let quizExerciseService: QuizExerciseService;
++    let httpMock: HttpTestingController;
++    let quizExercise: QuizExercise;
++
++    beforeEach(() => {
++        TestBed.configureTestingModule({
++            providers: [
++                { provide: ActivatedRoute, useValue: route },
++                LocalStorageService,
++                SessionStorageService,
++                { provide: TranslateService, useClass: MockTranslateService },
++                { provide: AlertService, useClass: MockAlertService },
++                { provide: AccountService, useClass: MockAccountService },
++                provideHttpClient(),
++                provideHttpClientTesting(),
++                provideRouter([]),
++                MockProvider(EventManager),
++                MockProvider(DeleteDialogService),
++            ],
++        }).compileComponents();
++
++        fixture = TestBed.createComponent(QuizExerciseLifecycleButtonsComponent);
++        comp = fixture.componentInstance;
++        quizExerciseService = TestBed.inject(QuizExerciseService);
++        httpMock = TestBed.inject(HttpTestingController);
++        quizExercise = makeQuizExercise();
++        fixture.componentRef.setInput('quizExercise', quizExercise);
++    });
++
++    afterEach(() => {
++        try {
++            httpMock.verify();
++        } finally {
++            vi.restoreAllMocks();
++            vi.useRealTimers();
++            TestBed.resetTestingModule();
++        }
++    });
++
++    function renderList(exercise: QuizExercise, instructor = false) {
++        const account = TestBed.inject(AccountService);
++        vi.spyOn(account, 'isAtLeastTutorInCourse').mockReturnValue(true);
++        vi.spyOn(account, 'isAtLeastEditorInCourse').mockReturnValue(true);
++        vi.spyOn(account, 'isAtLeastInstructorInCourse').mockReturnValue(instructor);
++        exercise.isAtLeastTutor = true;
++        exercise.isAtLeastEditor = true;
++        exercise.isAtLeastInstructor = instructor;
++        exercise.duration = 600;
++        const listFixture = TestBed.createComponent(QuizExerciseComponent);
++        const list = listFixture.componentInstance;
++        list.course = course;
++        list.filter = new ExerciseFilter();
++        vi.spyOn(quizExerciseService, 'findForCourse').mockReturnValue(of(new HttpResponse({ body: [exercise] })));
++        listFixture.detectChanges();
++        const buttons = listFixture.debugElement.query(By.directive(QuizExerciseLifecycleButtonsComponent)).componentInstance as QuizExerciseLifecycleButtonsComponent;
++        return { listFixture, list, buttons };
++    }
++
++    function expectDates(exercise: any, dates: any) {
++        expect(exercise?.releaseDate).toEqual(dates.releaseDate);
++        const start = exercise?.startDate ?? exercise?.startTime ?? exercise?.quizBatches?.[0]?.startTime;
++        expect(start).toEqual(dates.startDate);
++        expect(exercise?.dueDate).toEqual(dates.dueDate);
++    }
++
++    it('test_C1_lifecycle_actions_return_only_dates_PRVerify', async () => {
++        const responseDates = {
++            releaseDate: '2025-01-02T10:00:00.000Z',
++            startDate: '2025-01-02T10:05:00.000Z',
++            startTime: '2025-01-02T10:05:00.000Z',
++            dueDate: '2025-01-02T10:35:00.000Z',
++        };
++        const actions = [
++            { invoke: () => quizExerciseService.start(456), suffix: '/start-now' },
++            { invoke: () => quizExerciseService.end(456), suffix: '/end-now' },
++            { invoke: () => quizExerciseService.setVisible(456), suffix: '/set-visible' },
++        ];
++
++        for (const action of actions) {
++            let receivedBody: any;
++            const completion = new Promise<void>((resolve) => {
++                action.invoke().subscribe((response) => {
++                    receivedBody = response.body;
++                    resolve();
++                });
++            });
++
++            const request = httpMock.expectOne((candidate) => candidate.method === 'PUT' && candidate.url.endsWith(action.suffix));
++            request.flush(responseDates);
++            await completion;
++
++            expect(receivedBody).toBeDefined();
++            // Check the serializable date-only client result; undefined intermediate keys are not payload fields.
++            const wire = JSON.parse(JSON.stringify(receivedBody));
++            expect(Object.keys(wire).filter((key) => !['releaseDate', 'startDate', 'startTime', 'dueDate'].includes(key))).toEqual([]);
++            // The client may hold a date as a dayjs object, a Date or an ISO string; only the instant it represents is part of the contract.
++            const sameInstant = (actual: any, expected: string) => actual !== undefined && actual !== null && dayjs(actual).isSame(dayjs(expected));
++            expect(sameInstant(receivedBody?.releaseDate, responseDates.releaseDate)).toBe(true);
++            expect(sameInstant(receivedBody?.startDate, responseDates.startDate) || sameInstant(receivedBody?.startTime, responseDates.startTime)).toBe(true);
++            expect(sameInstant(receivedBody?.dueDate, responseDates.dueDate)).toBe(true);
++        }
++    });
++
++    it('test_C2_lifecycle_actions_update_list_entry_without_reload_PRVerify', () => {
++        vi.useFakeTimers({ toFake: ['Date'] });
++        vi.setSystemTime(new Date('2025-02-01T09:10:00.000Z'));
++        const releaseDate = dayjs('2025-02-01T09:00:00.000Z');
++        const startDate = dayjs('2025-02-01T09:05:00.000Z');
++        const dueDate = dayjs('2025-02-01T09:35:00.000Z');
++        const find = vi.spyOn(quizExerciseService, 'find');
++        for (const action of ['showQuiz', 'startQuiz', 'endQuiz'] as const) {
++            const exercise = makeQuizExercise();
++            if (action === 'endQuiz') {
++                exercise.quizMode = QuizMode.INDIVIDUAL;
++                exercise.releaseDate = releaseDate;
++                exercise.startDate = startDate;
++                exercise.dueDate = dueDate;
++                exercise.visibleToStudents = true;
++                exercise.quizStarted = true;
++                exercise.quizBatches = [{ id: 567, started: true } as QuizBatch];
++            }
++            const dates = {
++                releaseDate,
++                startDate: action === 'showQuiz' ? dayjs('2025-02-01T09:15:00.000Z') : startDate,
++                startTime: action === 'showQuiz' ? dayjs('2025-02-01T09:15:00.000Z') : startDate,
++                // the server sets the due date to the moment of the request, so it is already in the past when the client receives it
++                dueDate: action === 'endQuiz' ? dayjs('2025-02-01T09:09:30.000Z') : dueDate,
++            };
++            const { listFixture, list, buttons } = renderList(exercise, action === 'endQuiz');
++            const courseFetches = vi.mocked(quizExerciseService.findForCourse).mock.calls.length;
++            const serviceAction = action === 'showQuiz' ? 'setVisible' : action === 'startQuiz' ? 'start' : 'end';
++            const selector = action === 'showQuiz' ? '#quiz-set-visible-456' : action === 'startQuiz' ? '#instructor-quiz-start-456' : '#quiz-set-end-456';
++            expect(listFixture.nativeElement.querySelector(selector)).not.toBeNull();
++            vi.spyOn(quizExerciseService, serviceAction).mockReturnValue(of(new HttpResponse({ body: dates as any })));
++            // End confirmation is an existing directive boundary; the real
++            // production action and parent/child templates remain in use.
++            buttons[action]();
++            listFixture.detectChanges();
++            expectDates(list.quizExercises()[0], dates);
++            const row = listFixture.nativeElement.querySelector('#exercise-card-456') as HTMLTableRowElement;
++            expect(row).not.toBeNull();
++            const status = action === 'showQuiz' ? 'visible' : action === 'startQuiz' ? 'active' : 'openForPractice';
++            const idCell = row.querySelector('#exercise-id-456') as HTMLTableCellElement;
++            expect(idCell).not.toBeNull();
++            const statusColumn = idCell.cellIndex + 2;
++            expect(row.cells[statusColumn].textContent).toContain(`artemisApp.quizExercise.quizStatus.${status}`);
++            for (const column of [statusColumn + 1, statusColumn + 2, statusColumn + 3]) {
++                expect(row.cells[column].textContent?.trim()).not.toBe('');
++                expect(row.cells[column].textContent?.trim()).not.toBe('-');
++            }
++            expect(row.querySelector(selector)).toBeNull();
++            expect(find).not.toHaveBeenCalled();
++            expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(courseFetches);
++            listFixture.destroy();
++        }
++    });
++
++    it('test_C3_batch_actions_update_batch_list_without_reload_PRVerify', () => {
++        const addedBatch = { id: 890, password: '12345678', started: false } as QuizBatch;
++        const exercise = makeQuizExercise();
++        exercise.quizMode = QuizMode.BATCHED;
++        exercise.releaseDate = dayjs().subtract(1, 'minute');
++        exercise.visibleToStudents = true;
++        // the server reports a visible quiz with quizStarted = visibleToStudents (QuizExercise.isQuizStarted); the list derives the status from it
++        exercise.quizStarted = true;
++        const { listFixture, list } = renderList(exercise);
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const courseFetches = vi.mocked(quizExerciseService.findForCourse).mock.calls.length;
++        const add = listFixture.nativeElement.querySelector('#instructor-quiz-add-456') as HTMLButtonElement;
++        expect(add).not.toBeNull();
++        expect(listFixture.nativeElement.querySelector('#instructor-quiz-start-456-890')).toBeNull();
++        add.click();
++        httpMock.expectOne(request => request.method === 'PUT' && request.url.endsWith('/456/add-batch')).flush(addedBatch);
++        listFixture.detectChanges();
++        expect(list.quizExercises()[0].quizBatches?.map((batch) => batch.id).sort()).toEqual([567, 890]);
++        const start = listFixture.nativeElement.querySelector('#instructor-quiz-start-456-890') as HTMLButtonElement;
++        expect(start).not.toBeNull();
++        expect(start.parentElement?.textContent).toMatch(/ID:\s*890\b/);
++        expect(start.parentElement?.textContent).toContain('12345678');
++        expect(start.parentElement?.textContent).not.toContain('Running');
++        start.click();
++        httpMock.expectOne(request => request.method === 'PUT' && request.url.endsWith('/890/start-batch')).flush({ ...addedBatch, started: true });
++        listFixture.detectChanges();
++        expect(list.quizExercises()[0].quizBatches?.find((batch) => batch.id === 890)?.started).toBe(true);
++        expect(list.quizExercises()[0].quizBatches?.find((batch) => batch.id === 567)?.started).toBe(false);
++        const batchRegion = (Array.from(listFixture.nativeElement.querySelectorAll('jhi-quiz-exercise-lifecycle-buttons div')) as HTMLElement[])
++            .find(element => /ID:\s*890\b/.test(element.textContent ?? ''));
++        expect(batchRegion).toBeDefined();
++        expect(batchRegion?.textContent).toContain('Running');
++        expect(listFixture.nativeElement.querySelector('#instructor-quiz-start-456-890')).toBeNull();
++        expect(listFixture.nativeElement.querySelector('#instructor-quiz-start-456-567')).not.toBeNull();
++        expect(find).not.toHaveBeenCalled();
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(courseFetches);
++        listFixture.destroy();
++    });
++
++    it('test_C4_rendered_quiz_list_shows_updated_dates_status_and_hides_lifecycle_button_PRVerify', () => {
++        vi.useFakeTimers({ toFake: ['Date'] });
++        vi.setSystemTime(new Date('2025-03-01T09:10:00.000Z'));
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const accountService = TestBed.inject(AccountService);
++        vi.spyOn(accountService, 'isAtLeastTutorInCourse').mockReturnValue(true);
++        vi.spyOn(accountService, 'isAtLeastEditorInCourse').mockReturnValue(true);
++        vi.spyOn(accountService, 'isAtLeastInstructorInCourse').mockReturnValue(false);
++
++        const listFixture = TestBed.createComponent(QuizExerciseComponent);
++        const listComponent = listFixture.componentInstance;
++        const listedQuiz = makeQuizExercise();
++        listedQuiz.course = course;
++        listedQuiz.isAtLeastTutor = true;
++        listedQuiz.isAtLeastEditor = true;
++        listedQuiz.isAtLeastInstructor = false;
++        listedQuiz.duration = 600;
++        listComponent.course = course;
++        listComponent.filter = new ExerciseFilter();
++        vi.spyOn(quizExerciseService, 'findForCourse').mockReturnValue(of(new HttpResponse({ body: [listedQuiz] })));
++
++        const dates = {
++            releaseDate: dayjs('2025-03-01T09:00:00.000Z'),
++            startDate: dayjs('2025-03-01T09:05:00.000Z'),
++            startTime: dayjs('2025-03-01T09:05:00.000Z'),
++            dueDate: dayjs('2025-03-01T09:35:00.000Z'),
++        };
++        vi.spyOn(quizExerciseService, 'start').mockReturnValue(of(new HttpResponse({ body: dates as any })));
++
++        listFixture.detectChanges();
++        const rowBefore = listFixture.nativeElement.querySelector('#exercise-card-456') as HTMLTableRowElement;
++        expect(rowBefore).not.toBeNull();
++        expect(rowBefore.cells[3].textContent?.trim()).toBe('-');
++        expect(rowBefore.cells[4].textContent?.trim()).toBe('-');
++        expect(rowBefore.cells[5].textContent?.trim()).toBe('-');
++
++        const startButton = rowBefore.querySelector('#instructor-quiz-start-456') as HTMLButtonElement;
++        expect(startButton).not.toBeNull();
++        startButton.click();
++        listFixture.detectChanges();
++
++        const rowAfter = listFixture.nativeElement.querySelector('#exercise-card-456') as HTMLTableRowElement;
++        expect(rowAfter.cells[2].textContent).toContain('artemisApp.quizExercise.quizStatus.active');
++        expect(rowAfter.cells[3].textContent?.trim()).not.toBe('-');
++        expect(rowAfter.cells[4].textContent?.trim()).not.toBe('-');
++        // Match one representative rendered updated date using the same public
++        // pipe options as the real row, including locale and viewport behavior.
++        const datePipe = TestBed.runInInjectionContext(() => new ArtemisDatePipe());
++        try {
++            expect(rowAfter.cells[4].textContent?.trim()).toBe(datePipe.transform(dates.startDate, 'long', true));
++        } finally {
++            datePipe.ngOnDestroy();
++        }
++        expect(rowAfter.cells[5].textContent?.trim()).not.toBe('-');
++        expect(rowAfter.querySelector('#instructor-quiz-start-456')).toBeNull();
++        expectDates(listComponent.quizExercises()[0], dates);
++        expect(find).not.toHaveBeenCalled();
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(1);
++        listFixture.destroy();
++    });
++
++    const NOW = dayjs('2025-05-01T09:10:00.000Z');
++
++    function freezeClock() {
++        vi.useFakeTimers({ toFake: ['Date'] });
++        vi.setSystemTime(NOW.toDate());
++    }
++
++    function visibleBatchedQuiz(batches: QuizBatch[]) {
++        const exercise = makeQuizExercise();
++        exercise.quizMode = QuizMode.BATCHED;
++        exercise.releaseDate = NOW.subtract(1, 'hour');
++        exercise.dueDate = NOW.add(1, 'day');
++        exercise.visibleToStudents = true;
++        exercise.quizStarted = batches.some((batch) => batch.started);
++        exercise.quizBatches = batches;
++        exercise.status = exercise.quizStarted ? QuizStatus.ACTIVE : QuizStatus.VISIBLE;
++        return exercise;
++    }
++
++    function renderRows(exercises: QuizExercise[], instructor = false) {
++        const account = TestBed.inject(AccountService);
++        vi.spyOn(account, 'isAtLeastTutorInCourse').mockReturnValue(true);
++        vi.spyOn(account, 'isAtLeastEditorInCourse').mockReturnValue(true);
++        vi.spyOn(account, 'isAtLeastInstructorInCourse').mockReturnValue(instructor);
++        exercises.forEach((exercise) => {
++            exercise.isEditable = undefined;
++            exercise.isAtLeastTutor = true;
++            exercise.isAtLeastEditor = true;
++            exercise.isAtLeastInstructor = instructor;
++            exercise.duration = 600;
++        });
++        const listFixture = TestBed.createComponent(QuizExerciseComponent);
++        const list = listFixture.componentInstance;
++        list.course = course;
++        list.filter = new ExerciseFilter();
++        vi.spyOn(quizExerciseService, 'findForCourse').mockReturnValue(of(new HttpResponse({ body: exercises })));
++        listFixture.detectChanges();
++        return { listFixture, list };
++    }
++
++    function renderDetail(exercise: QuizExercise, instructor = false) {
++        TestBed.resetTestingModule();
++        const detailRoute = { snapshot: { paramMap: convertToParamMap({ courseId: course.id, exerciseId: exercise.id }) } } as any as ActivatedRoute;
++        TestBed.configureTestingModule({
++            providers: [
++                LocalStorageService,
++                SessionStorageService,
++                { provide: TranslateService, useClass: MockTranslateService },
++                { provide: AlertService, useClass: MockAlertService },
++                { provide: AccountService, useClass: MockAccountService },
++                provideHttpClient(),
++                provideHttpClientTesting(),
++                provideRouter([]),
++                MockProvider(EventManager),
++                MockProvider(DeleteDialogService),
++                // registered after provideRouter, which provides an empty ActivatedRoute itself
++                { provide: ActivatedRoute, useValue: detailRoute },
++            ],
++        })
++            // The real detail template with its real management and lifecycle buttons is used; the statistics chart,
++            // the overview list and the documentation tooltip are unrelated to the quiz lifecycle.
++            .overrideComponent(QuizExerciseDetailComponent, {
++                remove: { imports: [ExerciseDetailStatisticsComponent, DetailOverviewListComponent, DocumentationButtonComponent] },
++                add: { imports: [MockComponent(ExerciseDetailStatisticsComponent), MockComponent(DetailOverviewListComponent), MockComponent(DocumentationButtonComponent)] },
++            })
++            .compileComponents();
++        const detailFixture = TestBed.createComponent(QuizExerciseDetailComponent);
++        const detail = detailFixture.componentInstance;
++        const service = TestBed.inject(QuizExerciseService);
++        const http = TestBed.inject(HttpTestingController);
++        exercise.isEditable = undefined;
++        exercise.isAtLeastTutor = true;
++        exercise.isAtLeastEditor = true;
++        exercise.isAtLeastInstructor = instructor;
++        exercise.duration = 600;
++        vi.spyOn(TestBed.inject(AccountService), 'isAtLeastTutorInCourse').mockReturnValue(true);
++        vi.spyOn(TestBed.inject(AccountService), 'isAtLeastEditorInCourse').mockReturnValue(true);
++        vi.spyOn(TestBed.inject(AccountService), 'isAtLeastInstructorInCourse').mockReturnValue(instructor);
++        vi.spyOn(TestBed.inject(StatisticsService), 'getExerciseStatistics').mockReturnValue(of({} as ExerciseManagementStatisticsDto));
++        const find = vi.spyOn(service, 'find').mockReturnValue(of(new HttpResponse({ body: exercise })));
++        detailFixture.detectChanges();
++        const buttons = detailFixture.debugElement.query(By.directive(QuizExerciseLifecycleButtonsComponent)).componentInstance as QuizExerciseLifecycleButtonsComponent;
++        return { detailFixture, detail, service, http, find, buttons };
++    }
++
++    const element = (root: { nativeElement: any }, selector: string) => root.nativeElement.querySelector(selector) as HTMLElement | null;
++    const rowOf = (listFixture: { nativeElement: any }, id: number) => element(listFixture, `#exercise-card-${id}`) as HTMLTableRowElement | null;
++    const rowOrder = (listFixture: { nativeElement: any }) =>
++        (Array.from(listFixture.nativeElement.querySelectorAll('tr[id^="exercise-card-"]')) as HTMLElement[]).map((row) => row.id.replace('exercise-card-', ''));
++    const statusOf = (row: HTMLElement | null, id: number) => {
++        const idCell = row?.querySelector(`#exercise-id-${id}`) as HTMLTableCellElement | null;
++        return idCell ? (row!.cells[idCell.cellIndex + 2].textContent ?? '') : '';
++    };
++    const linkWithText = (root: HTMLElement | null, key: string) => (Array.from(root?.querySelectorAll('a') ?? []) as HTMLAnchorElement[]).find((a) => a.textContent?.includes(key)) ?? null;
++    const batchLine = (row: HTMLElement | null, batchId: number) =>
++        (Array.from(row?.querySelectorAll('jhi-quiz-exercise-lifecycle-buttons div') ?? []) as HTMLElement[]).find((div) => new RegExp(`ID:\\s*${batchId}\\b`).test(div.textContent ?? ''));
++    const lifecycleButtonsOf = (fixture: ComponentFixture<unknown>, id: number) =>
++        fixture.debugElement
++            .queryAll(By.directive(QuizExerciseLifecycleButtonsComponent))
++            .map((debugElement) => debugElement.componentInstance as QuizExerciseLifecycleButtonsComponent)
++            .find((component) => component.quizExercise().id === id)!;
++    const putTo = (http: HttpTestingController, suffix: string) => http.expectOne((request) => request.method === 'PUT' && request.url.endsWith(suffix));
++    const rejected = (key: string, status = 400) =>
++        throwError(() => new HttpErrorResponse({ status, headers: new HttpHeaders({ 'X-artemisApp-error': `error.quizExercise.${key}` }) }));
++    const sameInstant = (actual: any, expected: dayjs.Dayjs) => actual !== undefined && actual !== null && dayjs(actual).isSame(expected);
++
++    it('test_R1_rejected_action_shows_error_and_rereads_only_that_quiz_PRVerify', () => {
++        freezeClock();
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const alert = vi.spyOn(TestBed.inject(AlertService), 'error');
++        const listed = makeQuizExercise();
++        const other = makeQuizExercise();
++        other.id = 789;
++        other.title = 'Other quiz';
++        other.releaseDate = NOW.add(5, 'days');
++        // the server state of quiz 456 when it is re-read: somebody else has started it in the meantime
++        const startedOnServer = makeQuizExercise();
++        startedOnServer.visibleToStudents = true;
++        startedOnServer.quizStarted = true;
++        startedOnServer.quizEnded = false;
++        startedOnServer.quizBatches = [{ id: 567, started: true, startTime: NOW.subtract(1, 'minute') } as QuizBatch];
++        const { listFixture, list } = renderRows([other, listed]);
++
++        // another quiz is updated in place first
++        vi.spyOn(quizExerciseService, 'setVisible').mockReturnValue(of(new HttpResponse({ body: { releaseDate: NOW } as any })));
++        rowOf(listFixture, 789)!.querySelector('#quiz-set-visible-789')!.click();
++        listFixture.detectChanges();
++        expect(statusOf(rowOf(listFixture, 789), 789)).toContain('artemisApp.quizExercise.quizStatus.visible');
++        expect(rowOf(listFixture, 789)!.querySelector('#quiz-set-visible-789')).toBeNull();
++        expect(find).not.toHaveBeenCalled();
++
++        // starting quiz 456 is rejected by the server
++        const otherRowBefore = rowOf(listFixture, 789)!.outerHTML;
++        vi.spyOn(quizExerciseService, 'start').mockReturnValue(rejected('quizAlreadyStarted'));
++        find.mockReturnValue(of(new HttpResponse({ body: startedOnServer })));
++        rowOf(listFixture, 456)!.querySelector('#instructor-quiz-start-456')!.click();
++        listFixture.detectChanges();
++
++        expect(alert).toHaveBeenCalledTimes(1);
++        expect(alert).toHaveBeenCalledWith(expect.stringContaining('quizAlreadyStarted'));
++        expect(find).toHaveBeenCalledTimes(1);
++        expect(find).toHaveBeenCalledWith(456);
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(1);
++        const row = rowOf(listFixture, 456);
++        expect(statusOf(row, 456)).toContain('artemisApp.quizExercise.quizStatus.active');
++        expect(row!.querySelector('#instructor-quiz-start-456')).toBeNull();
++        expect(row!.querySelector('#quiz-set-visible-456')).toBeNull();
++        expect(rowOrder(listFixture).sort()).toEqual(['456', '789']);
++        expect(list.quizExercises()).toHaveLength(2);
++        expect(rowOf(listFixture, 789)!.outerHTML).toBe(otherRowBefore);
++        listFixture.destroy();
++    });
++
++    it('test_R2_second_action_for_same_quiz_is_not_sent_while_first_is_pending_PRVerify', () => {
++        freezeClock();
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const exercise = visibleBatchedQuiz([{ id: 567, started: false, password: '11111111' } as QuizBatch]);
++        const { listFixture, list } = renderRows([exercise]);
++        const add = () => rowOf(listFixture, 456)!.querySelector('#instructor-quiz-add-456') as HTMLButtonElement | null;
++        const start = (batchId: number) => rowOf(listFixture, 456)!.querySelector(`#instructor-quiz-start-456-${batchId}`) as HTMLButtonElement | null;
++        const batchIds = () => (list.quizExercises()[0].quizBatches ?? []).map((batch) => batch.id).sort((a, b) => a! - b!);
++
++        add()!.click();
++        listFixture.detectChanges();
++        add()!.click();
++        putTo(httpMock, '/456/add-batch').flush({ id: 890, password: '12345678', startTime: null, started: false, ended: false });
++        listFixture.detectChanges();
++        expect(batchIds()).toEqual([567, 890]);
++
++        // the response arrived: the next action is sent again
++        add()!.click();
++        putTo(httpMock, '/456/add-batch').flush({ id: 891, password: '87654321', startTime: null, started: false, ended: false });
++        listFixture.detectChanges();
++        expect(batchIds()).toEqual([567, 890, 891]);
++
++        expect(start(890)).not.toBeNull();
++        start(890)!.click();
++        listFixture.detectChanges();
++        start(890)!.click();
++        putTo(httpMock, '/890/start-batch').flush({ id: 890, startTime: NOW.toISOString(), started: true, ended: false });
++        listFixture.detectChanges();
++        expect(list.quizExercises()[0].quizBatches?.find((batch) => batch.id === 890)?.started).toBe(true);
++        expect(batchLine(rowOf(listFixture, 456), 890)?.textContent).toContain('Running');
++        expect(start(890)).toBeNull();
++        expect(start(567)).not.toBeNull();
++        expect(find).not.toHaveBeenCalled();
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(1);
++        listFixture.destroy();
++    });
++
++    it('test_R3_failed_action_keeps_row_until_server_state_known_and_can_be_retried_PRVerify', () => {
++        freezeClock();
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const alert = vi.spyOn(TestBed.inject(AlertService), 'error');
++        const listed = makeQuizExercise();
++        const { listFixture, list } = renderRows([listed]);
++        vi.spyOn(quizExerciseService, 'start').mockReturnValue(rejected('http.500', 500));
++        find.mockReturnValue(of(new HttpResponse({ body: makeQuizExercise() })));
++        const start = () => rowOf(listFixture, 456)!.querySelector('#instructor-quiz-start-456');
++        expect(start()).not.toBeNull();
++
++        start()!.click();
++        listFixture.detectChanges();
++        expect(alert).toHaveBeenCalledTimes(1);
++        expect(find).toHaveBeenCalledTimes(1);
++        expect(find).toHaveBeenCalledWith(456);
++        expect(statusOf(rowOf(listFixture, 456), 456)).toContain('artemisApp.quizExercise.quizStatus.invisible');
++        expect(start()).not.toBeNull();
++        expect(rowOf(listFixture, 456)!.querySelector('#quiz-set-visible-456')).not.toBeNull();
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(1);
++
++        // the retry succeeds and is applied in place
++        vi.spyOn(quizExerciseService, 'start').mockReturnValue(
++            of(new HttpResponse({ body: { releaseDate: NOW, startDate: NOW, startTime: NOW, dueDate: NOW.add(10, 'minutes') } as any })),
++        );
++        start()!.click();
++        listFixture.detectChanges();
++        expect(alert).toHaveBeenCalledTimes(1);
++        expect(find).toHaveBeenCalledTimes(1);
++        expect(statusOf(rowOf(listFixture, 456), 456)).toContain('artemisApp.quizExercise.quizStatus.active');
++        expect(start()).toBeNull();
++        expect(rowOf(listFixture, 456)!.querySelector('#quiz-set-visible-456')).toBeNull();
++        expect(rowOrder(listFixture)).toEqual(['456']);
++        expect(list.quizExercises()).toHaveLength(1);
++        listFixture.destroy();
++    });
++
++    it('test_R4_ended_quiz_row_matches_reloaded_state_and_leaves_other_rows_alone_PRVerify', () => {
++        freezeClock();
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const ended = visibleBatchedQuiz([
++            { id: 567, started: true, startTime: NOW.subtract(5, 'minute'), password: '11111111' } as QuizBatch,
++            { id: 890, started: false, password: '22222222' } as QuizBatch,
++        ]);
++        const untouched = makeQuizExercise();
++        untouched.id = 999;
++        untouched.title = 'Untouched quiz';
++        untouched.releaseDate = NOW.subtract(2, 'days');
++        untouched.visibleToStudents = true;
++        untouched.status = QuizStatus.VISIBLE;
++        const { listFixture } = renderRows([ended, untouched], true);
++        const row = () => rowOf(listFixture, 456);
++        const untouchedRowBefore = rowOf(listFixture, 999)!.outerHTML;
++        expect(row()!.querySelector('#quiz-set-end-456')).not.toBeNull();
++        expect(row()!.querySelector('#instructor-quiz-add-456')).not.toBeNull();
++        expect(batchLine(row(), 567)?.textContent).toContain('Running');
++        expect(linkWithText(row(), 'entity.action.edit')?.classList.contains('disabled')).toBe(true);
++        expect(linkWithText(row(), 'entity.action.re-evaluate')).toBeNull();
++
++        // End confirmation is an existing directive boundary; the real production action and parent/child templates remain in use.
++        vi.spyOn(quizExerciseService, 'end').mockReturnValue(
++            of(new HttpResponse({ body: { releaseDate: ended.releaseDate, startDate: NOW.subtract(5, 'minute'), dueDate: NOW.subtract(30, 'second') } as any })),
++        );
++        lifecycleButtonsOf(listFixture, 456).endQuiz();
++        listFixture.detectChanges();
++
++        expect(statusOf(row(), 456)).toContain('artemisApp.quizExercise.quizStatus.openForPractice');
++        expect(row()!.querySelector('#quiz-set-end-456')).toBeNull();
++        expect(row()!.querySelector('#instructor-quiz-add-456')).toBeNull();
++        expect(row()!.querySelector('[id^="instructor-quiz-start-456-"]')).toBeNull();
++        expect(row()!.textContent).not.toContain('Running');
++        expect(row()!.textContent).not.toMatch(/PW:/);
++        expect(linkWithText(row(), 'entity.action.edit')).toBeNull();
++        expect(linkWithText(row(), 'entity.action.re-evaluate')).not.toBeNull();
++        expect(rowOf(listFixture, 999)!.outerHTML).toBe(untouchedRowBefore);
++        expect(find).not.toHaveBeenCalled();
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(1);
++        listFixture.destroy();
++    });
++
++    it('test_R5_first_batch_of_batched_quiz_updates_batch_list_and_edit_state_PRVerify', () => {
++        freezeClock();
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const exercise = visibleBatchedQuiz([]);
++        const { listFixture } = renderRows([exercise]);
++        const row = () => rowOf(listFixture, 456);
++        const editDisabled = () => linkWithText(row(), 'entity.action.edit')?.classList.contains('disabled');
++        expect(editDisabled()).toBe(false);
++        expect(batchLine(row(), 890)).toBeUndefined();
++
++        row()!.querySelector('#instructor-quiz-add-456')!.click();
++        putTo(httpMock, '/456/add-batch').flush({ id: 890, password: '12345678', startTime: null, started: false, ended: false });
++        listFixture.detectChanges();
++        expect(batchLine(row(), 890)?.textContent).toContain('12345678');
++        expect(batchLine(row(), 890)?.textContent).not.toContain('Running');
++        expect(row()!.querySelector('#instructor-quiz-start-456-890')).not.toBeNull();
++        expect(editDisabled()).toBe(true);
++
++        row()!.querySelector('#instructor-quiz-start-456-890')!.click();
++        putTo(httpMock, '/890/start-batch').flush({ id: 890, startTime: NOW.toISOString(), started: true, ended: false });
++        listFixture.detectChanges();
++        expect(statusOf(row(), 456)).toContain('artemisApp.quizExercise.quizStatus.active');
++        expect(batchLine(row(), 890)?.textContent).toContain('Running');
++        expect(row()!.querySelector('#instructor-quiz-start-456-890')).toBeNull();
++        expect(row()!.querySelector('#quiz-set-end-456')).toBeNull();
++        expect(editDisabled()).toBe(true);
++        expect(find).not.toHaveBeenCalled();
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(1);
++        listFixture.destroy();
++    });
++
++    it('test_R6_updated_row_keeps_the_position_of_the_current_sort_order_PRVerify', () => {
++        freezeClock();
++        const find = vi.spyOn(quizExerciseService, 'find');
++        const late = makeQuizExercise();
++        late.releaseDate = NOW.add(5, 'days');
++        const past = makeQuizExercise();
++        past.id = 457;
++        past.releaseDate = NOW.subtract(1, 'day');
++        past.visibleToStudents = true;
++        past.status = QuizStatus.VISIBLE;
++        const soon = makeQuizExercise();
++        soon.id = 458;
++        soon.releaseDate = NOW.add(1, 'day');
++        const { listFixture } = renderRows([late, past, soon]);
++        expect(rowOrder(listFixture)).toEqual(['456', '457', '458']);
++
++        const releaseHeader = (Array.from(listFixture.nativeElement.querySelectorAll('th')) as HTMLElement[]).find((th) => th.textContent?.includes('artemisApp.exercise.release'))!;
++        releaseHeader.click();
++        listFixture.detectChanges();
++        expect(rowOrder(listFixture)).toEqual(['457', '458', '456']);
++
++        vi.spyOn(quizExerciseService, 'setVisible').mockReturnValue(of(new HttpResponse({ body: { releaseDate: NOW } as any })));
++        rowOf(listFixture, 456)!.querySelector('#quiz-set-visible-456')!.click();
++        listFixture.detectChanges();
++        expect(statusOf(rowOf(listFixture, 456), 456)).toContain('artemisApp.quizExercise.quizStatus.visible');
++        expect(rowOrder(listFixture)).toEqual(['457', '456', '458']);
++        expect(find).not.toHaveBeenCalled();
++        expect(quizExerciseService.findForCourse).toHaveBeenCalledTimes(1);
++        listFixture.destroy();
++    });
++
++    it('test_R7_detail_page_applies_start_now_in_place_PRVerify', () => {
++        freezeClock();
++        const listed = makeQuizExercise();
++        listed.releaseDate = NOW.add(5, 'days');
++        const dueDate = NOW.add(10, 'minutes');
++        const { detailFixture, service, find, buttons } = renderDetail(listed);
++        const page = detailFixture.nativeElement as HTMLElement;
++        expect(page.querySelector('#instructor-quiz-start-456')).not.toBeNull();
++        expect(linkWithText(page, 'entity.action.edit')?.classList.contains('disabled')).toBe(false);
++
++        vi.spyOn(service, 'start').mockReturnValue(
++            of(new HttpResponse({ body: { releaseDate: NOW, startDate: NOW, startTime: NOW, dueDate } as any })),
++        );
++        page.querySelector('#instructor-quiz-start-456')!.click();
++        detailFixture.detectChanges();
++
++        expect(find).toHaveBeenCalledTimes(1);
++        expect(page.querySelector('#instructor-quiz-start-456')).toBeNull();
++        expect(page.querySelector('#quiz-set-visible-456')).toBeNull();
++        expect(linkWithText(page, 'entity.action.edit')?.classList.contains('disabled')).toBe(true);
++        expect(sameInstant(buttons.quizExercise().dueDate, dueDate)).toBe(true);
++        expect(sameInstant(buttons.quizExercise().releaseDate, NOW)).toBe(true);
++    });
++
++    it('test_R8_detail_page_applies_end_now_in_place_PRVerify', () => {
++        freezeClock();
++        const listed = visibleBatchedQuiz([{ id: 567, started: true, startTime: NOW.subtract(5, 'minute'), password: '11111111' } as QuizBatch]);
++        const { detailFixture, service, find, buttons } = renderDetail(listed, true);
++        const page = detailFixture.nativeElement as HTMLElement;
++        expect(page.querySelector('#quiz-set-end-456')).not.toBeNull();
++        // End confirmation is an existing directive boundary; the real production action and parent/child templates remain in use.
++        vi.spyOn(service, 'end').mockReturnValue(
++            of(new HttpResponse({ body: { releaseDate: listed.releaseDate, startDate: NOW.subtract(5, 'minute'), dueDate: NOW.subtract(30, 'second') } as any })),
++        );
++        buttons.endQuiz();
++        detailFixture.detectChanges();
++
++        expect(find).toHaveBeenCalledTimes(1);
++        expect(page.querySelector('#quiz-set-end-456')).toBeNull();
++        expect(linkWithText(page, 'entity.action.edit')).toBeNull();
++        expect(linkWithText(page, 'entity.action.re-evaluate')).not.toBeNull();
++        expect(page.querySelector('#instructor-quiz-add-456')).toBeNull();
++        expect(sameInstant(buttons.quizExercise().dueDate, NOW.subtract(30, 'second'))).toBe(true);
++    });
++
++    it('test_R9_detail_page_applies_batch_actions_in_place_PRVerify', () => {
++        freezeClock();
++        const listed = visibleBatchedQuiz([]);
++        const { detailFixture, service, http, find, buttons } = renderDetail(listed);
++        const page = () => detailFixture.nativeElement as HTMLElement;
++        const editDisabled = () => linkWithText(page(), 'entity.action.edit')?.classList.contains('disabled');
++        expect(editDisabled()).toBe(false);
++
++        page().querySelector('#instructor-quiz-add-456')!.click();
++        putTo(http, '/456/add-batch').flush({ id: 890, password: '12345678', startTime: null, started: false, ended: false });
++        detailFixture.detectChanges();
++        expect(page().textContent).toMatch(/ID:\s*890\b/);
++        expect(page().textContent).toContain('12345678');
++        expect(page().querySelector('#instructor-quiz-start-456-890')).not.toBeNull();
++        expect(editDisabled()).toBe(true);
++
++        page().querySelector('#instructor-quiz-start-456-890')!.click();
++        putTo(http, '/890/start-batch').flush({ id: 890, startTime: NOW.toISOString(), started: true, ended: false });
++        detailFixture.detectChanges();
++        expect(page().textContent).toContain('Running');
++        expect(page().querySelector('#instructor-quiz-start-456-890')).toBeNull();
++        expect(buttons.quizExercise().quizBatches?.find((batch) => batch.id === 890)?.started).toBe(true);
++        expect(find).toHaveBeenCalledTimes(1);
++        http.verify();
++    });
++
++    it('test_R10_detail_page_rejected_action_shows_error_and_reloads_that_quiz_PRVerify', () => {
++        freezeClock();
++        const listed = makeQuizExercise();
++        listed.releaseDate = NOW.add(5, 'days');
++        const startedOnServer = makeQuizExercise();
++        startedOnServer.visibleToStudents = true;
++        startedOnServer.quizStarted = true;
++        startedOnServer.quizBatches = [{ id: 567, started: true, startTime: NOW.subtract(1, 'minute') } as QuizBatch];
++        const { detailFixture, service, find } = renderDetail(listed);
++        const page = detailFixture.nativeElement as HTMLElement;
++        const alert = vi.spyOn(TestBed.inject(AlertService), 'error');
++
++        // a successful action is applied in place
++        vi.spyOn(service, 'setVisible').mockReturnValue(of(new HttpResponse({ body: { releaseDate: NOW } as any })));
++        page.querySelector('#quiz-set-visible-456')!.click();
++        detailFixture.detectChanges();
++        expect(page.querySelector('#quiz-set-visible-456')).toBeNull();
++        expect(find).toHaveBeenCalledTimes(1);
++
++        // a rejected action shows the error and re-reads the quiz exactly once
++        vi.spyOn(service, 'start').mockReturnValue(rejected('quizAlreadyStarted'));
++        find.mockReturnValue(of(new HttpResponse({ body: startedOnServer })));
++        page.querySelector('#instructor-quiz-start-456')!.click();
++        detailFixture.detectChanges();
++        expect(alert).toHaveBeenCalledTimes(1);
++        expect(alert).toHaveBeenCalledWith(expect.stringContaining('quizAlreadyStarted'));
++        expect(find).toHaveBeenCalledTimes(2);
++        expect(find).toHaveBeenCalledWith(456);
++        expect(page.querySelector('#instructor-quiz-start-456')).toBeNull();
++        expect(page.querySelector('#quiz-set-visible-456')).toBeNull();
++    });
++
++    // P2P from src/main/webapp/app/quiz/manage/exercise/quiz-exercise.component.spec.ts:97
++    it('should return quiz id_PRVerify', () => {
++        const listFixture = TestBed.createComponent(QuizExerciseComponent);
++        expect(listFixture.componentInstance.trackId(0, quizExercise)).toBe(456);
++    });
++
++    // P2P from src/main/webapp/app/quiz/manage/exercise/quiz-exercise.component.spec.ts:102
++    it('should show all exercises_PRVerify', () => {
++        const listFixture = TestBed.createComponent(QuizExerciseComponent);
++        const list = listFixture.componentInstance;
++        list.course = course;
++        list.filter = new ExerciseFilter();
++        list.quizExercises.set([quizExercise]);
++        // WHEN
++        list.exerciseFilter = new ExerciseFilter('Quiz', '', 'quiz');
++
++        // THEN
++        expect(list.quizExercises()).toHaveLength(1);
++        expect(list.filteredQuizExercises).toHaveLength(1);
++    });
++
++    // P2P from src/main/webapp/app/quiz/manage/lifecyle-buttons/quiz-exercise-lifecycle-buttons.component.spec.ts:89
++    it('should start quiz_PRVerify', () => {
++        vi.spyOn(quizExerciseService, 'start').mockReturnValue(
++            of(
++                new HttpResponse({
++                    body: quizExercise,
++                }),
++            ),
++        );
++
++        fixture.componentRef.setInput('quizExercise', quizExercise);
++        comp.startQuiz();
++        expect(quizExerciseService.start).toHaveBeenCalledWith(456);
++        expect(quizExerciseService.start).toHaveBeenCalledOnce();
++    });
++});
+diff --git a/src/test/java/de/tum/cit/aet/artemis/quiz/QuizExerciseActionResponseContractPRVerifyTest.java b/src/test/java/de/tum/cit/aet/artemis/quiz/QuizExerciseActionResponseContractPRVerifyTest.java
+new file mode 100644
+index 0000000..597135d
+--- /dev/null
++++ b/src/test/java/de/tum/cit/aet/artemis/quiz/QuizExerciseActionResponseContractPRVerifyTest.java
+@@ -0,0 +1,287 @@
++package de.tum.cit.aet.artemis.quiz;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyLong;
++import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.Mockito.*;
++
++import java.time.ZonedDateTime;
++import java.time.temporal.ChronoUnit;
++import java.util.HashSet;
++import java.util.Optional;
++import java.util.Set;
++
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.http.ResponseEntity;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.fasterxml.jackson.databind.SerializationFeature;
++
++import de.tum.cit.aet.artemis.communication.service.notifications.GroupNotificationService;
++import de.tum.cit.aet.artemis.core.domain.User;
++import de.tum.cit.aet.artemis.core.repository.UserRepository;
++import de.tum.cit.aet.artemis.core.service.AuthorizationCheckService;
++import de.tum.cit.aet.artemis.core.service.messaging.InstanceMessageSendService;
++import de.tum.cit.aet.artemis.exercise.service.ExerciseVersionService;
++import de.tum.cit.aet.artemis.quiz.domain.QuizAction;
++import de.tum.cit.aet.artemis.quiz.domain.QuizBatch;
++import de.tum.cit.aet.artemis.quiz.domain.QuizExercise;
++import de.tum.cit.aet.artemis.quiz.domain.QuizMode;
++import de.tum.cit.aet.artemis.quiz.repository.QuizBatchRepository;
++import de.tum.cit.aet.artemis.quiz.repository.QuizExerciseRepository;
++import de.tum.cit.aet.artemis.quiz.service.QuizBatchService;
++import de.tum.cit.aet.artemis.quiz.service.QuizExerciseService;
++import de.tum.cit.aet.artemis.quiz.service.QuizMessagingService;
++import de.tum.cit.aet.artemis.quiz.service.QuizSubmissionService;
++import de.tum.cit.aet.artemis.quiz.web.QuizExerciseBatchResource;
++import de.tum.cit.aet.artemis.quiz.web.QuizExerciseResource;
++
++/** Tests the actual public action response; database and notification services are boundaries. */
++class QuizExerciseActionResponseContractPRVerifyTest {
++
++    private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
++    private QuizExercise quiz;
++    private QuizExerciseRepository quizRepository;
++    private QuizBatchRepository batchRepository;
++    private UserRepository userRepository;
++    private QuizExerciseService exerciseService;
++    private QuizBatchService batchService;
++    private QuizMessagingService messagingService;
++    private InstanceMessageSendService instanceMessageSendService;
++    private QuizSubmissionService quizSubmissionService;
++    private ExerciseVersionService exerciseVersionService;
++    private QuizExerciseResource resource;
++
++    @BeforeEach
++    void setup() {
++        quiz = new QuizExercise();
++        quiz.setId(7101L);
++        quiz.setTitle("Full quiz metadata must not be returned by lifecycle actions");
++        quiz.setDuration(120);
++        quiz.setQuizMode(QuizMode.SYNCHRONIZED);
++        quiz.setReleaseDate(ZonedDateTime.now().plusDays(1).truncatedTo(ChronoUnit.SECONDS));
++        quiz.setStartDate(ZonedDateTime.now().plusDays(2).truncatedTo(ChronoUnit.SECONDS));
++        quiz.setDueDate(ZonedDateTime.now().plusDays(3).truncatedTo(ChronoUnit.SECONDS));
++        quizRepository = mock(QuizExerciseRepository.class);
++        when(quizRepository.findByIdWithQuestionsAndStatisticsElseThrow(quiz.getId())).thenReturn(quiz);
++        when(quizRepository.saveAndFlush(any(QuizExercise.class))).thenAnswer(call -> call.getArgument(0));
++        when(quizRepository.save(any(QuizExercise.class))).thenAnswer(call -> call.getArgument(0));
++        batchRepository = mock(QuizBatchRepository.class);
++        when(batchRepository.save(any(QuizBatch.class))).thenAnswer(call -> call.getArgument(0));
++        userRepository = mock(UserRepository.class);
++        when(userRepository.getUserWithGroupsAndAuthorities()).thenReturn(new User());
++        exerciseService = mock(QuizExerciseService.class);
++        batchService = mock(QuizBatchService.class);
++        when(batchService.save(any(QuizBatch.class))).thenAnswer(call -> call.getArgument(0));
++        when(batchService.getQuizBatchForStudentByLogin(quiz, "any")).thenReturn(Optional.empty());
++        messagingService = mock(QuizMessagingService.class);
++        instanceMessageSendService = mock(InstanceMessageSendService.class);
++        quizSubmissionService = mock(QuizSubmissionService.class);
++        exerciseVersionService = mock(ExerciseVersionService.class);
++        resource = new QuizExerciseResource(exerciseService, messagingService, quizRepository, userRepository, instanceMessageSendService,
++                mock(AuthorizationCheckService.class), mock(GroupNotificationService.class), batchService, batchRepository, quizSubmissionService,
++                exerciseVersionService);
++    }
++
++    private QuizExerciseBatchResource batchResource() {
++        return new QuizExerciseBatchResource(messagingService, quizRepository, userRepository, instanceMessageSendService, mock(AuthorizationCheckService.class),
++                batchService, batchRepository);
++    }
++
++    /**
++     * A rejected action answers 400 with the usual error header (X-artemisApp-error: error.<key>) and leaves no trace: nothing is persisted, nobody is notified, no results are calculated and no
++     * exercise version is created.
++     */
++    private void assertRejectedWithoutTrace(ResponseEntity<?> response, String errorKey) {
++        assertEquals(400, response.getStatusCode().value());
++        assertNull(response.getBody());
++        String error = response.getHeaders().entrySet().stream().filter(entry -> entry.getKey().toLowerCase().endsWith("-error"))
++                .flatMap(entry -> entry.getValue().stream()).findFirst().orElse("");
++        assertTrue(error.endsWith("error." + errorKey), () -> "Unexpected error header: " + error);
++        verify(quizRepository, never()).saveAndFlush(any(QuizExercise.class));
++        verify(quizRepository, never()).save(any(QuizExercise.class));
++        verify(batchRepository, never()).save(any(QuizBatch.class));
++        verify(batchService, never()).save(any(QuizBatch.class));
++        verify(exerciseService, never()).endQuiz(any(QuizExercise.class));
++        verify(messagingService, never()).sendQuizExerciseToSubscribedClients(any(), any(), any());
++        verify(instanceMessageSendService, never()).sendQuizExerciseStartSchedule(anyLong());
++        verify(quizSubmissionService, never()).calculateAllResults(anyLong());
++        verify(exerciseVersionService, never()).createExerciseVersion(any(), any());
++    }
++
++    private JsonNode datesResponse(ResponseEntity<?> response, ZonedDateTime expectedStart) throws Exception {
++        assertEquals(200, response.getStatusCode().value());
++        assertNotNull(response.getBody());
++        JsonNode json = mapper.readTree(mapper.writeValueAsBytes(response.getBody()));
++        assertTrue(json.isObject(), "Action response must be a dates object");
++        Set<String> fields = new HashSet<>();
++        json.fieldNames().forEachRemaining(fields::add);
++        assertTrue(Set.of("releaseDate", "startDate", "startTime", "dueDate").containsAll(fields),
++                () -> "Full quiz fields leaked through the action response: " + fields);
++        assertTrue(json.hasNonNull("releaseDate"));
++        assertTrue(json.hasNonNull("dueDate"));
++        assertTrue(json.hasNonNull("startDate") || json.hasNonNull("startTime"));
++        assertDate(json.get("releaseDate"), quiz.getReleaseDate());
++        assertDate(json.get("dueDate"), quiz.getDueDate());
++        if (json.hasNonNull("startDate")) assertDate(json.get("startDate"), expectedStart);
++        if (json.hasNonNull("startTime")) assertDate(json.get("startTime"), expectedStart);
++        return json;
++    }
++
++    private JsonNode jsonBody(ResponseEntity<?> response) throws Exception {
++        assertEquals(200, response.getStatusCode().value());
++        assertNotNull(response.getBody());
++        return mapper.readTree(mapper.writeValueAsBytes(response.getBody()));
++    }
++
++    private QuizBatch pendingBatch(long id, QuizExercise batchQuiz, long creatorId) {
++        var batch = new QuizBatch();
++        batch.setId(id);
++        batch.setQuizExercise(batchQuiz);
++        batch.setCreator(creatorId);
++        return batch;
++    }
++
++    private void givenBatchUser(long userId) {
++        var user = new User();
++        user.setId(userId);
++        when(userRepository.getUserWithGroupsAndAuthorities()).thenReturn(user);
++        when(batchService.quizBatchStartDate(any(QuizExercise.class), any())).thenAnswer(call -> call.getArgument(1));
++    }
++
++    @Test
++    void test_C8_end_now_is_rejected_before_release_and_after_end_without_trace_PRVerify() throws Exception {
++        quiz.setQuizMode(QuizMode.INDIVIDUAL);
++        quiz.setReleaseDate(ZonedDateTime.now().plusHours(1).truncatedTo(ChronoUnit.SECONDS));
++        ZonedDateTime plannedDueDate = quiz.getDueDate();
++
++        // the quiz has not been released yet: ending it is rejected and nothing changes
++        assertRejectedWithoutTrace(resource.performActionForQuizExercise(quiz.getId(), QuizAction.END_NOW), "quizNotVisible");
++        assertEquals(plannedDueDate, quiz.getDueDate());
++
++        // the quiz is released: ending it works exactly once
++        quiz.setReleaseDate(ZonedDateTime.now().minusMinutes(3));
++        ZonedDateTime ended = ZonedDateTime.now().truncatedTo(ChronoUnit.SECONDS);
++        doAnswer(call -> { quiz.setDueDate(ended); return null; }).when(exerciseService).endQuiz(quiz);
++        datesResponse(resource.performActionForQuizExercise(quiz.getId(), QuizAction.END_NOW), quiz.getStartDate());
++        assertEquals(ended, quiz.getDueDate());
++        verify(quizSubmissionService).calculateAllResults(quiz.getId());
++        verify(exerciseVersionService).createExerciseVersion(any(QuizExercise.class), any(User.class));
++
++        // the quiz has ended in the meantime: a repeated request is rejected and leaves the state alone
++        quiz.setDueDate(ZonedDateTime.now().minusMinutes(1).truncatedTo(ChronoUnit.SECONDS));
++        ZonedDateTime dueDateAfterEnd = quiz.getDueDate();
++        var repeated = resource.performActionForQuizExercise(quiz.getId(), QuizAction.END_NOW);
++        assertEquals(400, repeated.getStatusCode().value());
++        assertEquals(dueDateAfterEnd, quiz.getDueDate());
++        verify(exerciseService, times(1)).endQuiz(any(QuizExercise.class));
++        verify(quizRepository, times(1)).saveAndFlush(any(QuizExercise.class));
++        verify(quizSubmissionService, times(1)).calculateAllResults(anyLong());
++        verify(exerciseVersionService, times(1)).createExerciseVersion(any(), any());
++    }
++
++    @Test
++    void test_C9_start_batch_is_rejected_for_started_batch_and_keeps_its_start_time_PRVerify() throws Exception {
++        var batchQuiz = new QuizExercise();
++        batchQuiz.setId(7102L);
++        batchQuiz.setDuration(120);
++        batchQuiz.setQuizMode(QuizMode.BATCHED);
++        batchQuiz.setReleaseDate(ZonedDateTime.now().minusHours(1));
++        when(quizRepository.findByIdWithQuestionsElseThrow(batchQuiz.getId())).thenReturn(batchQuiz);
++        givenBatchUser(99L);
++        var batchResource = batchResource();
++        var startedBatch = pendingBatch(900L, batchQuiz, 99L);
++        ZonedDateTime originalStart = ZonedDateTime.now().minusMinutes(1).truncatedTo(ChronoUnit.SECONDS);
++        startedBatch.setStartTime(originalStart);
++        when(batchRepository.findByIdElseThrow(900L)).thenReturn(startedBatch);
++
++        // a batch that already started is not started again and keeps its start time
++        assertRejectedWithoutTrace(batchResource.startBatch(900L), "quizBatchAlreadyStarted");
++        assertEquals(originalStart, startedBatch.getStartTime());
++        verify(batchService, never()).quizBatchStartDate(any(), any());
++
++        // a batch that has not started yet is started and returned with its state
++        var pendingBatch = pendingBatch(901L, batchQuiz, 99L);
++        when(batchRepository.findByIdElseThrow(901L)).thenReturn(pendingBatch);
++        JsonNode json = jsonBody(batchResource.startBatch(901L));
++        assertEquals(901L, json.get("id").asLong());
++        assertTrue(json.hasNonNull("startTime"));
++        assertTrue(json.has("started"));
++        assertTrue(json.has("ended"));
++        assertNotNull(pendingBatch.getStartTime());
++        verify(batchService).save(pendingBatch);
++        verify(instanceMessageSendService).sendQuizExerciseStartSchedule(batchQuiz.getId());
++    }
++
++    @Test
++    void test_C10_add_batch_is_rejected_for_quiz_without_batched_mode_PRVerify() throws Exception {
++        var batchQuiz = new QuizExercise();
++        batchQuiz.setId(7103L);
++        batchQuiz.setDuration(120);
++        batchQuiz.setQuizMode(QuizMode.SYNCHRONIZED);
++        batchQuiz.setReleaseDate(ZonedDateTime.now().minusHours(1));
++        when(quizRepository.findByIdWithBatchesElseThrow(batchQuiz.getId())).thenReturn(batchQuiz);
++        givenBatchUser(99L);
++        var batchResource = batchResource();
++
++        // a synchronized quiz has no batches to add
++        assertRejectedWithoutTrace(batchResource.addBatch(batchQuiz.getId()), "quizNotBatched");
++        verify(batchService, never()).createBatch(any(), any());
++
++        // a batched quiz gets its new batch, including the password
++        batchQuiz.setQuizMode(QuizMode.BATCHED);
++        var createdBatch = pendingBatch(902L, batchQuiz, 99L);
++        createdBatch.setPassword("12345678");
++        when(batchService.createBatch(eq(batchQuiz), any(User.class))).thenReturn(createdBatch);
++        JsonNode json = jsonBody(batchResource.addBatch(batchQuiz.getId()));
++        assertEquals(902L, json.get("id").asLong());
++        assertEquals("12345678", json.get("password").asText());
++        assertTrue(json.has("started"));
++        assertTrue(json.has("ended"));
++        verify(batchService).save(createdBatch);
++    }
++
++    private void assertDate(JsonNode value, ZonedDateTime expected) {
++        assertTrue(value.isTextual(), "Dates use the existing public ISO date representation");
++        assertEquals(expected.toInstant(), ZonedDateTime.parse(value.asText()).toInstant());
++    }
++
++    @Test
++    void test_C5_server_set_visible_returns_only_dates_PRVerify() throws Exception {
++        ZonedDateTime before = ZonedDateTime.now().truncatedTo(ChronoUnit.SECONDS);
++        datesResponse(resource.performActionForQuizExercise(quiz.getId(), QuizAction.SET_VISIBLE), quiz.getStartDate());
++        assertFalse(quiz.getReleaseDate().isBefore(before));
++        assertFalse(quiz.getReleaseDate().isAfter(ZonedDateTime.now()));
++    }
++
++    @Test
++    void test_C6_server_start_now_returns_only_dates_PRVerify() throws Exception {
++        var batch = new QuizBatch();
++        batch.setQuizExercise(quiz);
++        when(batchService.getOrCreateSynchronizedQuizBatch(quiz)).thenReturn(batch);
++        when(batchService.getQuizBatchForStudentByLogin(quiz, "any")).thenReturn(Optional.of(batch));
++        ZonedDateTime before = ZonedDateTime.now().truncatedTo(ChronoUnit.SECONDS);
++        var response = resource.performActionForQuizExercise(quiz.getId(), QuizAction.START_NOW);
++        assertNotNull(batch.getStartTime());
++        assertFalse(batch.getStartTime().isBefore(before));
++        assertFalse(batch.getStartTime().isAfter(ZonedDateTime.now()));
++        datesResponse(response, batch.getStartTime());
++        assertTrue(quiz.getDueDate().isAfter(batch.getStartTime()));
++    }
++
++    @Test
++    void test_C7_server_end_now_returns_only_dates_PRVerify() throws Exception {
++        quiz.setQuizMode(QuizMode.INDIVIDUAL);
++        quiz.setReleaseDate(ZonedDateTime.now().minusMinutes(3));
++        quiz.setStartDate(ZonedDateTime.now().minusMinutes(2));
++        ZonedDateTime ended = ZonedDateTime.now().truncatedTo(ChronoUnit.SECONDS);
++        doAnswer(call -> { quiz.setDueDate(ended); return null; }).when(exerciseService).endQuiz(quiz);
++        datesResponse(resource.performActionForQuizExercise(quiz.getId(), QuizAction.END_NOW), quiz.getStartDate());
++        verify(exerciseService).endQuiz(quiz);
++        assertEquals(ended, quiz.getDueDate());
++    }
++}

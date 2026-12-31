@@ -1,0 +1,27 @@
+{
+  "fail_to_pass": [
+    "test_C1_selects_accessible_source_cards_by_click_and_keyboard_and_disables_them_PRVerify",
+    "test_C2_shows_required_labeled_forms_disabled_submit_and_inline_error_PRVerify",
+    "test_C3_single_current_source_and_install_lock_PRVerify",
+    "test_C4_trims_required_values_and_rejects_blank_ones_PRVerify",
+    "test_C5_rejects_invalid_url_and_package_name_before_install_PRVerify",
+    "test_C6_rejects_bad_registry_url_and_restores_submit_after_an_edit_PRVerify",
+    "test_C7_back_and_close_leave_without_installing_PRVerify",
+    "test_C8_second_submit_does_not_install_twice_PRVerify",
+    "test_C9_enforces_validation_normalization_and_credential_hygiene_end_to_end_PRVerify",
+    "test_C10_guards_concurrent_backend_installs_and_rolls_back_partial_failures_PRVerify",
+    "test_C11_tracks_manual_install_lifecycle_and_concurrency_through_effects_and_ipc_PRVerify",
+    "test_C12_propagates_backend_failure_allows_retry_and_closes_on_manual_success_PRVerify"
+  ],
+  "instance_id": "t-1049cc547e726664d635",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_P1_submits_cdn_and_npm_install_actions_PRVerify",
+    "should create_PRVerify",
+    "FormRowComponent should create_PRVerify",
+    "FormSectionComponent should create_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/desktop-ui-lib/src/lib/settings/plugins/component/add-plugin/add-plugin.component.spec.ts"
+  ]
+}

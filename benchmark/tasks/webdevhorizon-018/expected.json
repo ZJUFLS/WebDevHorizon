@@ -1,0 +1,39 @@
+{
+  "fail_to_pass": [
+    "test_cmsnavigationnode_attr",
+    "test_C1_navigation_nodes_expose_redirect_targets_PRVerify",
+    "test_C2_empty_whitespace_and_relative_redirects_PRVerify",
+    "test_C3_redirect_follows_the_rendered_language_PRVerify",
+    "test_C4_child_redirects_are_independent_and_hidden_pages_kept_PRVerify",
+    "test_C5_menu_links_redirect_target_and_updates_after_save_PRVerify",
+    "test_C6_soft_root_keeps_each_child_redirect_PRVerify",
+    "test_C7_unsafe_redirect_schemes_are_not_linked_PRVerify",
+    "test_C8_edit_and_preview_mode_link_entries_to_their_own_url_PRVerify",
+    "test_C9_adding_and_removing_a_language_version_refreshes_redirect_PRVerify",
+    "test_C10_other_menu_tags_follow_the_same_link_rule_PRVerify",
+    "test_C11_protocol_relative_and_control_char_redirects_blocked_across_templates_PRVerify",
+    "test_C12_direct_public_page_requests_and_toolbar_notice_follow_usability_rule_PRVerify",
+    "test_C13_admin_page_settings_form_enforces_redirect_usability_PRVerify",
+    "test_C14_login_required_redirect_protected_in_views_and_menus_PRVerify",
+    "test_C15_page_view_permission_blocks_redirect_on_direct_visit_and_menu_PRVerify",
+    "test_C16_protected_redirect_never_leaks_across_user_sessions_or_caches_PRVerify",
+    "test_C17_page_cache_refreshes_on_redirect_save_and_language_add_delete_PRVerify",
+    "test_C18_bulk_update_translations_refreshes_menu_and_page_cache_PRVerify",
+    "test_C19_access_boundary_changes_invalidate_cached_menus_and_pages_PRVerify"
+  ],
+  "instance_id": "t-c6d328aa9bdb29b02c2f",
+  "log_parser": "unittest",
+  "pass_to_pass": [
+    "test_build_nodes_inner_for_circular_menu",
+    "test_levelize_path_PRVerify",
+    "test_urljoin_PRVerify",
+    "test_default_language_changer_PRVerify",
+    "test_find_selected_PRVerify",
+    "test_external_redirect_PRVerify",
+    "test_redirect_to_self_PRVerify"
+  ],
+  "scoped_test_files": [
+    "cms/tests/test_menu.py",
+    "cms/tests/test_menu_redirect_attributes.py"
+  ]
+}

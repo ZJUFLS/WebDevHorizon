@@ -1,0 +1,1036 @@
+diff --git a/packages/app-tests/e2e/documents/rename-envelopes.spec.ts b/packages/app-tests/e2e/documents/rename-envelopes.spec.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/packages/app-tests/e2e/documents/rename-envelopes.spec.ts
+@@ -0,0 +1,1030 @@
++import type { Page } from '@playwright/test';
++import { expect, test } from '@playwright/test';
++import { DocumentStatus, TeamMemberRole, TemplateType } from '@prisma/client';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { createTeam } from '@documenso/lib/server-only/team/create-team';
++import {
++  mapSecondaryIdToDocumentId,
++  mapSecondaryIdToTemplateId,
++} from '@documenso/lib/utils/envelope';
++import { prisma } from '@documenso/prisma';
++import {
++  seedBlankDocument,
++  seedCompletedDocument,
++  seedPendingDocument,
++} from '@documenso/prisma/seed/documents';
++import { seedTeam, seedTeamMember } from '@documenso/prisma/seed/teams';
++import { seedBlankTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin, apiSignout } from '../fixtures/authentication';
++import { openDropdownMenu } from '../fixtures/generic';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++// Keeps the whole file within the verifier time budget (the config default on CI is 4 retries).
++test.describe.configure({ retries: 1 });
++
++const trpcQuery = async (
++  page: Page,
++  procedure: string,
++  input: Record<string, unknown>,
++  teamId?: number,
++) => {
++  const inputParam = encodeURIComponent(JSON.stringify({ json: input }));
++  const url = `${WEBAPP_BASE_URL}/api/trpc/${procedure}?input=${inputParam}`;
++  const headers: Record<string, string> = {};
++
++  if (teamId) {
++    headers['x-team-id'] = teamId.toString();
++  }
++
++  const res = await page.context().request.get(url, { headers });
++
++  return {
++    res,
++    json: res.ok() ? await res.json() : null,
++  };
++};
++
++const trpcMutation = async (
++  page: Page,
++  procedure: string,
++  input: Record<string, unknown>,
++  teamId?: number,
++) => {
++  const url = `${WEBAPP_BASE_URL}/api/trpc/${procedure}`;
++  const headers: Record<string, string> = {
++    'content-type': 'application/json',
++  };
++
++  if (teamId) {
++    headers['x-team-id'] = teamId.toString();
++  }
++
++  const res = await page.context().request.post(url, {
++    data: JSON.stringify({ json: input }),
++    headers,
++  });
++
++  return {
++    res,
++    json: res.ok() ? await res.json() : null,
++  };
++};
++
++const trpcTemplateSearch = async (page: Page, query: string) => {
++  const inputParam = encodeURIComponent(JSON.stringify({ json: { query } }));
++  const url = `${WEBAPP_BASE_URL}/api/trpc/template.search?input=${inputParam}`;
++
++  const res = await page.context().request.get(url);
++
++  return {
++    res,
++    data: res.ok()
++      ? // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
++        ((await res.json()).result.data.json as Array<{
++          title: string;
++          path: string;
++          value: string;
++        }>)
++      : null,
++  };
++};
++
++type ItemKind = 'document' | 'template';
++
++const getTableRow = (page: Page, title: string) =>
++  page.locator('tr').filter({ hasText: title }).first();
++
++// The action menu trigger already exists at base on both list tables.
++const openTableRowActions = async (page: Page, kind: ItemKind, title: string) => {
++  const row = getTableRow(page, title);
++
++  await expect(row).toBeVisible();
++
++  await openDropdownMenu(page, row.getByTestId(`${kind}-table-action-btn`));
++
++  return row;
++};
++
++const getRenameMenuItem = (page: Page) => page.getByRole('menuitem', { name: /rename/i });
++
++// The rename dialog is located by role only: its text input and the confirm button
++// (the dialog button that is neither "Cancel" nor the "Close" icon button).
++const getRenameDialogControls = (page: Page) => {
++  const dialog = page.getByRole('dialog');
++
++  return {
++    dialog,
++    titleInput: dialog.getByRole('textbox').first(),
++    cancelButton: dialog.getByRole('button', { name: /cancel/i }).first(),
++    confirmButton: dialog
++      .getByRole('button')
++      .filter({ hasNotText: /cancel|close|dismiss/i })
++      .first(),
++  };
++};
++
++// Opens the row action menu, picks the rename action, checks the dialog is pre-filled and
++// confirms with a new title. The list tables can re-render right after the first load, which
++// detaches an open menu or dialog, so the whole interaction is retried from a clean state.
++const renameViaDialog = async (
++  page: Page,
++  kind: ItemKind,
++  currentTitle: string,
++  newTitle: string,
++  options: { checkEmptyAndUnchanged?: boolean } = {},
++) => {
++  await expect(async () => {
++    if (await page.getByRole('dialog').isVisible()) {
++      await page.keyboard.press('Escape');
++      await expect(page.getByRole('dialog')).toHaveCount(0);
++    }
++
++    await openTableRowActions(page, kind, currentTitle);
++
++    const renameMenuItem = getRenameMenuItem(page);
++    await expect(renameMenuItem).toBeVisible();
++    await renameMenuItem.click({ timeout: 5_000 });
++
++    const { dialog, titleInput, confirmButton } = getRenameDialogControls(page);
++    await expect(dialog).toBeVisible();
++
++    await expect(titleInput).toHaveValue(currentTitle);
++    await expect(confirmButton).toBeDisabled();
++
++    if (options.checkEmptyAndUnchanged) {
++      await titleInput.fill('');
++      await expect(confirmButton).toBeDisabled();
++
++      await titleInput.fill(currentTitle);
++      await expect(confirmButton).toBeDisabled();
++    }
++
++    await titleInput.fill(newTitle);
++    await expect(confirmButton).toBeEnabled();
++    await confirmButton.click({ timeout: 5_000 });
++  }).toPass({ timeout: 45_000 });
++
++  // Confirming closes the dialog (kept from the original check).
++  await expect(page.getByRole('dialog')).not.toBeVisible({ timeout: 10_000 });
++};
++
++test('test_C1_document_rename_updates_list_and_document_view_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const originalTitle = 'Document Rename Original';
++  const renamedTitle = 'Document Rename Updated';
++
++  await seedBlankDocument(user, team.id, {
++    createDocumentOptions: { title: originalTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  await renameViaDialog(page, 'document', originalTitle, renamedTitle, {
++    checkEmptyAndUnchanged: true,
++  });
++
++  const renamedRow = getTableRow(page, renamedTitle);
++  await expect(renamedRow).toBeVisible({ timeout: 10_000 });
++  await expect(getTableRow(page, originalTitle)).not.toBeVisible();
++
++  // The document title in the list links to the document view.
++  const documentLink = renamedRow.getByRole('link', { name: renamedTitle, exact: true }).first();
++  await expect(documentLink).toBeVisible();
++  await documentLink.click();
++
++  await expect(page).toHaveURL(new RegExp(`/t/${team.url}/documents/[^/]+`));
++  await expect(page.getByText(renamedTitle, { exact: true }).first()).toBeVisible();
++  await expect(page.getByText(originalTitle, { exact: true })).toHaveCount(0);
++});
++
++test('test_C2_rename_action_respects_management_and_title_state_PRVerify', async ({ page }) => {
++  const { user: owner, team } = await seedUser({ setTeamEmailAsOwner: true });
++  const editableTitle = 'Editable Owner Document';
++  const completedTitle = 'Completed Locked Document';
++  const restrictedTemplateTitle = 'Member Visible Template';
++
++  await seedBlankDocument(owner, team.id, {
++    createDocumentOptions: { title: editableTitle },
++  });
++
++  await seedCompletedDocument(owner, team.id, [], {
++    createDocumentOptions: { title: completedTitle },
++  });
++
++  await seedBlankTemplate(owner, team.id, {
++    createTemplateOptions: {
++      title: restrictedTemplateTitle,
++      visibility: 'EVERYONE',
++    },
++  });
++
++  const member = await seedTeamMember({
++    teamId: team.id,
++    role: TeamMemberRole.MEMBER,
++  });
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  await openTableRowActions(page, 'document', editableTitle);
++  await expect(getRenameMenuItem(page)).toBeVisible();
++  await page.keyboard.press('Escape');
++
++  await openTableRowActions(page, 'document', completedTitle);
++  await expect(getRenameMenuItem(page)).toHaveCount(0);
++  await page.keyboard.press('Escape');
++
++  await apiSignin({
++    page,
++    email: member.email,
++    redirectPath: `/t/${team.url}/templates`,
++  });
++
++  await openTableRowActions(page, 'template', restrictedTemplateTitle);
++  await expect(getRenameMenuItem(page)).toBeVisible();
++  await page.keyboard.press('Escape');
++
++  // Receiving a document does not make this user its owner/current-team manager.
++  const { user: sender, team: senderTeam } = await seedUser();
++  const receivedTitle = `Received non-manageable document ${Date.now()}`;
++  const received = await seedPendingDocument(sender, senderTeam.id, [owner], {
++    createDocumentOptions: { title: receivedTitle, visibility: 'EVERYONE' },
++  });
++  expect(received.userId).not.toBe(owner.id);
++  expect(received.teamId).not.toBe(team.id);
++  expect(received.status).toBe('PENDING');
++  await apiSignin({ page, email: owner.email, redirectPath: `/t/${team.url}/documents` });
++  await openTableRowActions(page, 'document', receivedTitle);
++  await expect(getRenameMenuItem(page)).toHaveCount(0);
++});
++
++test('test_C3_template_rename_updates_template_list_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const originalTitle = 'Template Rename Original';
++  const renamedTitle = 'Template Rename Updated';
++
++  await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { title: originalTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/templates`,
++  });
++
++  await renameViaDialog(page, 'template', originalTitle, renamedTitle);
++
++  await expect(getTableRow(page, renamedTitle)).toBeVisible({ timeout: 10_000 });
++  await expect(getTableRow(page, originalTitle)).not.toBeVisible();
++});
++
++test('test_C4_document_view_rename_updates_heading_recent_activity_and_list_PRVerify', async ({
++  page,
++}) => {
++  const { user, team } = await seedUser();
++  const originalTitle = `Pending View Original ${Date.now()}`;
++  const renamedTitle = `Pending View Renamed ${Date.now()}`;
++
++  const pendingDoc = await seedPendingDocument(user, team.id, ['signer-c4@test.documenso.com'], {
++    createDocumentOptions: { title: originalTitle },
++  });
++  const legacyDocumentId = mapSecondaryIdToDocumentId(pendingDoc.secondaryId);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${pendingDoc.id}`,
++  });
++
++  await expect(page.getByRole('heading', { name: originalTitle })).toBeVisible();
++
++  await openDropdownMenu(page, page.getByTestId('document-page-view-action-btn'));
++  await expect(getRenameMenuItem(page)).toBeVisible();
++  await getRenameMenuItem(page).click();
++
++  const { dialog, titleInput, confirmButton } = getRenameDialogControls(page);
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(originalTitle);
++
++  // Trim whitespace on save and support confirming via keyboard Enter.
++  await titleInput.fill(`   ${renamedTitle}   `);
++  await expect(confirmButton).toBeEnabled();
++  await titleInput.press('Enter');
++
++  await expect(dialog).not.toBeVisible({ timeout: 10_000 });
++
++  // Heading and Recent Activity must update immediately without reload.
++  await expect(page.getByRole('heading', { name: renamedTitle })).toBeVisible({ timeout: 10_000 });
++  await expect(page.getByRole('heading', { name: originalTitle })).toHaveCount(0);
++  await expect(page.getByText('You updated the document title')).toBeVisible({ timeout: 10_000 });
++
++  // Verify recent activity API includes DOCUMENT_TITLE_UPDATED with from/to payload.
++  const { res: auditRes, json: auditJson } = await trpcQuery(
++    page,
++    'document.auditLog.find',
++    {
++      documentId: legacyDocumentId,
++      filterForRecentActivity: true,
++      orderByColumn: 'createdAt',
++      orderByDirection: 'asc',
++      perPage: 20,
++    },
++    team.id,
++  );
++  expect(auditRes.ok()).toBeTruthy();
++
++  const logs = auditJson.result.data.json.data as Array<{
++    type: string;
++    data: { from?: string; to?: string };
++  }>;
++  const titleLog = logs.find((entry) => entry.type === 'DOCUMENT_TITLE_UPDATED');
++  expect(titleLog).toBeDefined();
++  expect(titleLog?.data).toMatchObject({
++    from: originalTitle,
++    to: renamedTitle,
++  });
++
++  // Reload and verify heading, recent activity, PENDING status, and recipient persist.
++  await page.reload();
++  await expect(page.getByRole('heading', { name: renamedTitle })).toBeVisible();
++  await expect(page.getByText('You updated the document title')).toBeVisible();
++
++  const persisted = await prisma.envelope.findUniqueOrThrow({
++    where: { id: pendingDoc.id },
++    include: { recipients: true },
++  });
++  expect(persisted.title).toBe(renamedTitle);
++  expect(persisted.status).toBe(DocumentStatus.PENDING);
++  expect(persisted.recipients).toHaveLength(1);
++
++  // Navigate back to Documents list and confirm the list reflects the renamed title.
++  await page.getByRole('link', { name: /^Documents$/i }).first().click();
++  await expect(page).toHaveURL(new RegExp(`/t/${team.url}/documents`));
++  await expect(getTableRow(page, renamedTitle)).toBeVisible({ timeout: 10_000 });
++  await expect(getTableRow(page, originalTitle)).toHaveCount(0);
++});
++
++test('test_C5_template_detail_rename_updates_heading_list_and_search_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const suffix = `${Date.now()}`;
++  const originalTitle = `Detail Template Original ${suffix}`;
++  const renamedTitle = `Detail Template Renamed ${suffix}`;
++
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: { title: originalTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/templates/${template.id}`,
++  });
++
++  await expect(page.getByRole('heading', { name: originalTitle })).toBeVisible();
++
++  await openDropdownMenu(page, page.getByTestId('template-table-action-btn'));
++  await expect(getRenameMenuItem(page)).toBeVisible();
++  await getRenameMenuItem(page).click();
++
++  const { dialog, titleInput, confirmButton } = getRenameDialogControls(page);
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(originalTitle);
++  await expect(confirmButton).toBeDisabled();
++
++  await titleInput.fill(renamedTitle);
++  await expect(confirmButton).toBeEnabled();
++  await confirmButton.click();
++
++  await expect(dialog).not.toBeVisible({ timeout: 10_000 });
++
++  // Heading on template detail view must update immediately without reload.
++  await expect(page.getByRole('heading', { name: renamedTitle })).toBeVisible({ timeout: 10_000 });
++  await expect(page.getByRole('heading', { name: originalTitle })).toHaveCount(0);
++
++  // Reload to verify persistence.
++  await page.reload();
++  await expect(page.getByRole('heading', { name: renamedTitle })).toBeVisible();
++
++  // Template search API should return the renamed title and not the old title.
++  const { res: newSearchRes, data: newSearchData } = await trpcTemplateSearch(page, renamedTitle);
++  expect(newSearchRes.ok()).toBeTruthy();
++  expect(newSearchData?.some((item) => item.title === renamedTitle)).toBe(true);
++
++  const { res: oldSearchRes, data: oldSearchData } = await trpcTemplateSearch(page, originalTitle);
++  expect(oldSearchRes.ok()).toBeTruthy();
++  expect(oldSearchData?.some((item) => item.title === originalTitle)).toBe(false);
++
++  // Navigate back to Templates list and verify updated title.
++  await page.getByRole('link', { name: /^Templates$/i }).first().click();
++  await expect(page).toHaveURL(new RegExp(`/t/${team.url}/templates`));
++  await expect(getTableRow(page, renamedTitle)).toBeVisible({ timeout: 10_000 });
++  await expect(getTableRow(page, originalTitle)).toHaveCount(0);
++});
++
++test('test_C6_rename_dialog_validation_cancel_reset_and_error_recovery_PRVerify', async ({
++  page,
++}) => {
++  const { user, team } = await seedUser();
++  const originalTitle = `Validation Doc ${Date.now()}`;
++  const attemptedTitle = `Concurrent Locked Title ${Date.now()}`;
++
++  const doc = await seedBlankDocument(user, team.id, {
++    createDocumentOptions: { title: originalTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${doc.id}`,
++  });
++
++  await expect(page.getByRole('heading', { name: originalTitle })).toBeVisible();
++
++  // Open rename dialog and verify whitespace-only and whitespace-padded unchanged titles stay disabled.
++  await openDropdownMenu(page, page.getByTestId('document-page-view-action-btn'));
++  await getRenameMenuItem(page).click();
++
++  const { dialog, titleInput, cancelButton, confirmButton } = getRenameDialogControls(page);
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(originalTitle);
++
++  await titleInput.fill('     ');
++  await expect(confirmButton).toBeDisabled();
++  await titleInput.press('Enter');
++  await expect(dialog).toBeVisible();
++
++  await titleInput.fill(`  ${originalTitle}  `);
++  await expect(confirmButton).toBeDisabled();
++  await titleInput.press('Enter');
++  await expect(dialog).toBeVisible();
++
++  // Type a draft edit, cancel, and verify title is unchanged and input resets on reopen.
++  await titleInput.fill('Unsaved Draft Edit');
++  await expect(confirmButton).toBeEnabled();
++  await cancelButton.click();
++  await expect(dialog).not.toBeVisible();
++
++  await expect(page.getByRole('heading', { name: originalTitle })).toBeVisible();
++
++  // Reopen dialog: input must reset to saved title.
++  await openDropdownMenu(page, page.getByTestId('document-page-view-action-btn'));
++  await getRenameMenuItem(page).click();
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(originalTitle);
++
++  // Simulate concurrent soft-deletion / lock while dialog is open.
++  await prisma.envelope.update({
++    where: { id: doc.id },
++    data: { deletedAt: new Date() },
++  });
++
++  await titleInput.fill(attemptedTitle);
++  await expect(confirmButton).toBeEnabled();
++  await confirmButton.click();
++
++  // Server rejects: error toast is shown, dialog stays open with typed title preserved, DB unchanged.
++  await expect(page.locator('[role="status"]').first()).toBeVisible({ timeout: 10_000 });
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(attemptedTitle);
++
++  await cancelButton.click();
++  await expect(dialog).not.toBeVisible();
++
++  const unchanged = await prisma.envelope.findUniqueOrThrow({ where: { id: doc.id } });
++  expect(unchanged.title).toBe(originalTitle);
++});
++
++test('test_C7_server_and_ui_enforce_lifecycle_and_cross_team_permissions_PRVerify', async ({
++  page,
++}) => {
++  const { user: ownerA, organisation, team: teamA } = await seedUser();
++  const suffix = `${Date.now()}`;
++
++  const draftDoc = await seedBlankDocument(ownerA, teamA.id, {
++    createDocumentOptions: { title: `Draft API Doc ${suffix}` },
++  });
++
++  const softDeletedDoc = await seedBlankDocument(ownerA, teamA.id, {
++    createDocumentOptions: {
++      title: `Soft Deleted Doc ${suffix}`,
++      deletedAt: new Date(),
++    },
++  });
++
++  const completedDoc = await seedCompletedDocument(ownerA, teamA.id, [], {
++    createDocumentOptions: { title: `Completed API Doc ${suffix}` },
++  });
++
++  const rejectedDoc = await seedBlankDocument(ownerA, teamA.id, {
++    createDocumentOptions: {
++      title: `Rejected API Doc ${suffix}`,
++      status: DocumentStatus.REJECTED,
++    },
++  });
++
++  // Create sibling team B in the same organisation and an organisation-shared template on team A.
++  const teamBUrl = `team-b-rename-${suffix}`;
++  await createTeam({
++    userId: ownerA.id,
++    teamName: `Team B ${suffix}`,
++    teamUrl: teamBUrl,
++    organisationId: organisation.id,
++    inheritMembers: false,
++  });
++  const teamB = await prisma.team.findFirstOrThrow({ where: { url: teamBUrl } });
++  const memberB = await seedTeamMember({ teamId: teamB.id, role: TeamMemberRole.MEMBER });
++
++  const orgTemplateTitle = `Org Shared Template ${suffix}`;
++  const orgTemplate = await seedBlankTemplate(ownerA, teamA.id, {
++    createTemplateOptions: {
++      title: orgTemplateTitle,
++      templateType: TemplateType.ORGANISATION,
++    },
++  });
++
++  // Sign in as ownerA and verify server rejects locked states and invalid titles.
++  await apiSignin({
++    page,
++    email: ownerA.email,
++    redirectPath: `/t/${teamA.url}/documents/${rejectedDoc.id}`,
++  });
++
++  // UI hides rename on rejected document detail view.
++  await openDropdownMenu(page, page.getByTestId('document-page-view-action-btn'));
++  await expect(getRenameMenuItem(page)).toHaveCount(0);
++  await page.keyboard.press('Escape');
++
++  // UI hides rename on soft-deleted document detail view.
++  await page.goto(`/t/${teamA.url}/documents/${softDeletedDoc.id}`);
++  await openDropdownMenu(page, page.getByTestId('document-page-view-action-btn'));
++  await expect(getRenameMenuItem(page)).toHaveCount(0);
++  await page.keyboard.press('Escape');
++
++  // Server rejects renaming soft-deleted, completed, and rejected documents via envelope.update.
++  for (const lockedDoc of [softDeletedDoc, completedDoc, rejectedDoc]) {
++    const { res } = await trpcMutation(
++      page,
++      'envelope.update',
++      {
++        envelopeId: lockedDoc.id,
++        data: { title: `Should Not Update ${suffix}` },
++      },
++      teamA.id,
++    );
++    expect(res.ok()).toBeFalsy();
++
++    const dbRow = await prisma.envelope.findUniqueOrThrow({ where: { id: lockedDoc.id } });
++    expect(dbRow.title).toBe(lockedDoc.title);
++
++    const titleAuditLogs = await prisma.documentAuditLog.count({
++      where: {
++        envelopeId: lockedDoc.id,
++        type: 'DOCUMENT_TITLE_UPDATED',
++      },
++    });
++    expect(titleAuditLogs).toBe(0);
++  }
++
++  // Server also rejects renaming soft-deleted doc via document.update.
++  const { res: docUpdateRes } = await trpcMutation(
++    page,
++    'document.update',
++    {
++      documentId: mapSecondaryIdToDocumentId(softDeletedDoc.secondaryId),
++      data: { title: `Should Not Update Legacy ${suffix}` },
++    },
++    teamA.id,
++  );
++  expect(docUpdateRes.ok()).toBeFalsy();
++
++  // Server rejects whitespace-only and >255-char titles on a draft document.
++  const { res: emptyRes } = await trpcMutation(
++    page,
++    'envelope.update',
++    {
++      envelopeId: draftDoc.id,
++      data: { title: '    ' },
++    },
++    teamA.id,
++  );
++  expect(emptyRes.ok()).toBeFalsy();
++
++  const { res: longRes } = await trpcMutation(
++    page,
++    'envelope.update',
++    {
++      envelopeId: draftDoc.id,
++      data: { title: 'A'.repeat(256) },
++    },
++    teamA.id,
++  );
++  expect(longRes.ok()).toBeFalsy();
++
++  const draftAfterInvalid = await prisma.envelope.findUniqueOrThrow({ where: { id: draftDoc.id } });
++  expect(draftAfterInvalid.title).toBe(draftDoc.title);
++
++  // Sign in as memberB (sibling team): verify UI hides Rename on org template and server rejects API rename.
++  await apiSignin({
++    page,
++    email: memberB.email,
++    redirectPath: `/t/${teamB.url}/templates?view=organisation`,
++  });
++
++  await openTableRowActions(page, 'template', orgTemplateTitle);
++  await expect(getRenameMenuItem(page)).toHaveCount(0);
++  await page.keyboard.press('Escape');
++
++  const { res: crossTeamRes } = await trpcMutation(
++    page,
++    'envelope.update',
++    {
++      envelopeId: orgTemplate.id,
++      data: { title: `Unauthorized Org Rename ${suffix}` },
++    },
++    teamB.id,
++  );
++  expect(crossTeamRes.ok()).toBeFalsy();
++
++  const orgTemplateDb = await prisma.envelope.findUniqueOrThrow({ where: { id: orgTemplate.id } });
++  expect(orgTemplateDb.title).toBe(orgTemplateTitle);
++
++  // Also verify non-managing recipient cannot rename received pending document via API.
++  const receivedPending = await seedPendingDocument(ownerA, teamA.id, [memberB], {
++    createDocumentOptions: { title: `Recipient Only Doc ${suffix}` },
++  });
++
++  const { res: recipientRenameRes } = await trpcMutation(
++    page,
++    'envelope.update',
++    {
++      envelopeId: receivedPending.id,
++      data: { title: `Unauthorized Recipient Rename ${suffix}` },
++    },
++    teamB.id,
++  );
++  expect(recipientRenameRes.ok()).toBeFalsy();
++
++  const receivedDb = await prisma.envelope.findUniqueOrThrow({
++    where: { id: receivedPending.id },
++  });
++  expect(receivedDb.title).toBe(receivedPending.title);
++});
++
++test('test_C8_rejected_rename_refreshes_document_view_state_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const suffix = `${Date.now()}`;
++  const originalTitle = `Refresh View Doc ${suffix}`;
++  const attemptedTitle = `Refresh View Attempt ${suffix}`;
++
++  const doc = await seedBlankDocument(user, team.id, {
++    createDocumentOptions: { title: originalTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${doc.id}`,
++  });
++
++  await expect(page.getByRole('heading', { name: originalTitle })).toBeVisible();
++  await expect(page.getByRole('heading', { name: 'Document draft' })).toBeVisible();
++
++  await openDropdownMenu(page, page.getByTestId('document-page-view-action-btn'));
++  await expect(getRenameMenuItem(page)).toBeVisible();
++  await getRenameMenuItem(page).click();
++
++  const { dialog, titleInput, cancelButton, confirmButton } = getRenameDialogControls(page);
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(originalTitle);
++
++  // The document gets completed elsewhere while the rename dialog is open.
++  await prisma.envelope.update({
++    where: { id: doc.id },
++    data: { status: DocumentStatus.COMPLETED, completedAt: new Date() },
++  });
++
++  await titleInput.fill(attemptedTitle);
++  await expect(confirmButton).toBeEnabled();
++  await confirmButton.click();
++
++  // Rejected: error notification, dialog kept open with the typed title.
++  await expect(page.locator('[role="status"]').first()).toBeVisible({ timeout: 20_000 });
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(attemptedTitle);
++
++  await cancelButton.click();
++  await expect(dialog).not.toBeVisible({ timeout: 20_000 });
++
++  // Without a reload the view now shows the document's current state ...
++  await expect(page.getByRole('heading', { name: 'Document completed' })).toBeVisible({
++    timeout: 20_000,
++  });
++  await expect(page.getByRole('heading', { name: originalTitle })).toBeVisible();
++  await expect(page.getByRole('heading', { name: attemptedTitle })).toHaveCount(0);
++
++  // ... and no longer offers Rename for it.
++  await openDropdownMenu(page, page.getByTestId('document-page-view-action-btn'));
++  await expect(getRenameMenuItem(page)).toHaveCount(0);
++  await page.keyboard.press('Escape');
++
++  const stored = await prisma.envelope.findUniqueOrThrow({ where: { id: doc.id } });
++  expect(stored.title).toBe(originalTitle);
++});
++
++test('test_C9_rejected_rename_refreshes_documents_list_row_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const suffix = `${Date.now()}`;
++  const originalTitle = `Refresh List Doc ${suffix}`;
++  const attemptedTitle = `Refresh List Attempt ${suffix}`;
++
++  const doc = await seedBlankDocument(user, team.id, {
++    createDocumentOptions: { title: originalTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  await expect(getTableRow(page, originalTitle)).toContainText('Draft', { timeout: 20_000 });
++
++  const { dialog, titleInput, cancelButton, confirmButton } = getRenameDialogControls(page);
++
++  // Open the rename dialog from the row action menu (retried: the table can re-render on load).
++  await expect(async () => {
++    if (await dialog.isVisible()) {
++      await page.keyboard.press('Escape');
++      await expect(dialog).toHaveCount(0);
++    }
++
++    await openTableRowActions(page, 'document', originalTitle);
++
++    const renameMenuItem = getRenameMenuItem(page);
++    await expect(renameMenuItem).toBeVisible();
++    await renameMenuItem.click({ timeout: 5_000 });
++
++    await expect(dialog).toBeVisible();
++    await expect(titleInput).toHaveValue(originalTitle);
++  }).toPass({ timeout: 45_000 });
++
++  // The document gets completed elsewhere while the rename dialog is open.
++  await prisma.envelope.update({
++    where: { id: doc.id },
++    data: { status: DocumentStatus.COMPLETED, completedAt: new Date() },
++  });
++
++  await titleInput.fill(attemptedTitle);
++  await expect(confirmButton).toBeEnabled();
++  await confirmButton.click();
++
++  await expect(page.locator('[role="status"]').first()).toBeVisible({ timeout: 20_000 });
++  await expect(dialog).toBeVisible();
++  await expect(titleInput).toHaveValue(attemptedTitle);
++
++  await cancelButton.click();
++  await expect(dialog).not.toBeVisible({ timeout: 20_000 });
++
++  // Without a reload the row shows the document's current status and keeps its saved title ...
++  const row = getTableRow(page, originalTitle);
++  await expect(row).toContainText('Completed', { timeout: 20_000 });
++  await expect(getTableRow(page, attemptedTitle)).toHaveCount(0);
++
++  // ... and its action menu no longer offers Rename.
++  await openTableRowActions(page, 'document', originalTitle);
++  await expect(getRenameMenuItem(page)).toHaveCount(0);
++  await page.keyboard.press('Escape');
++
++  const stored = await prisma.envelope.findUniqueOrThrow({ where: { id: doc.id } });
++  expect(stored.title).toBe(originalTitle);
++});
++
++test('test_C10_concurrent_title_updates_keep_audit_trail_consistent_PRVerify', async ({
++  page,
++}) => {
++  const { user, team } = await seedUser();
++  const suffix = `${Date.now()}`;
++  const originalTitle = `Concurrent Original ${suffix}`;
++
++  const doc = await seedBlankDocument(user, team.id, {
++    createDocumentOptions: { title: originalTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const attemptedTitles = Array.from(
++    { length: 6 },
++    (_, index) => `Concurrent Rename ${index + 1} ${suffix}`,
++  );
++
++  // Submit several different title changes for the same document at the same time.
++  const results = await Promise.all(
++    attemptedTitles.map(async (title) =>
++      trpcMutation(page, 'envelope.update', { envelopeId: doc.id, data: { title } }, team.id),
++    ),
++  );
++
++  const acceptedCount = results.filter(({ res }) => res.ok()).length;
++  expect(acceptedCount).toBeGreaterThanOrEqual(1);
++
++  const stored = await prisma.envelope.findUniqueOrThrow({ where: { id: doc.id } });
++  expect(attemptedTitles).toContain(stored.title);
++
++  const titleLogs = await prisma.documentAuditLog.findMany({
++    where: { envelopeId: doc.id, type: 'DOCUMENT_TITLE_UPDATED' },
++  });
++
++  // Exactly one entry per accepted change, none for rejected ones.
++  expect(titleLogs).toHaveLength(acceptedCount);
++
++  // The entries form one unbroken history: each "from" is the title stored right before it,
++  // starting at the original title and ending at the stored title.
++  // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
++  const remaining = titleLogs.map((log) => log.data as { from?: string; to?: string });
++  let currentTitle = originalTitle;
++
++  while (remaining.length > 0) {
++    const nextIndex = remaining.findIndex((entry) => entry.from === currentTitle);
++    expect(
++      nextIndex,
++      `expected exactly one title change recorded from "${currentTitle}", got ${JSON.stringify(remaining)}`,
++    ).toBeGreaterThanOrEqual(0);
++
++    currentTitle = remaining[nextIndex].to ?? '';
++    remaining.splice(nextIndex, 1);
++  }
++
++  expect(stored.title).toBe(currentTitle);
++});
++
++test('test_C11_title_only_updates_leave_other_settings_unchanged_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const suffix = `${Date.now()}`;
++  const authOptions = { globalAccessAuth: ['ACCOUNT'], globalActionAuth: [] };
++
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: {
++      title: `Settings Template ${suffix}`,
++      externalId: `tpl-ext-${suffix}`,
++      visibility: 'MANAGER_AND_ABOVE',
++      authOptions,
++    },
++  });
++
++  const viaEnvelope = await seedBlankDocument(user, team.id, {
++    createDocumentOptions: {
++      title: `Settings Doc Envelope ${suffix}`,
++      externalId: `doc-env-ext-${suffix}`,
++      visibility: 'MANAGER_AND_ABOVE',
++      authOptions,
++    },
++  });
++
++  const viaDocument = await seedBlankDocument(user, team.id, {
++    createDocumentOptions: {
++      title: `Settings Doc Legacy ${suffix}`,
++      externalId: `doc-legacy-ext-${suffix}`,
++      visibility: 'MANAGER_AND_ABOVE',
++      authOptions,
++    },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const expectOnlyTitleChanged = async (
++    envelopeId: string,
++    expectedTitle: string,
++    externalId: string,
++  ) => {
++    const stored = await prisma.envelope.findUniqueOrThrow({ where: { id: envelopeId } });
++
++    expect(stored.title).toBe(expectedTitle);
++    expect(stored.externalId).toBe(externalId);
++    expect(stored.visibility).toBe('MANAGER_AND_ABOVE');
++    expect(stored.authOptions).toMatchObject({ globalAccessAuth: ['ACCOUNT'] });
++  };
++
++  // Template renamed through template.updateTemplate with only a title.
++  const templateTitle = `Settings Template Renamed ${suffix}`;
++  const { res: templateRes } = await trpcMutation(
++    page,
++    'template.updateTemplate',
++    {
++      templateId: mapSecondaryIdToTemplateId(template.secondaryId),
++      data: { title: templateTitle },
++    },
++    team.id,
++  );
++  expect(templateRes.ok()).toBeTruthy();
++  await expectOnlyTitleChanged(template.id, templateTitle, `tpl-ext-${suffix}`);
++
++  // Document renamed through envelope.update with only a title.
++  const envelopeTitle = `Settings Doc Envelope Renamed ${suffix}`;
++  const { res: envelopeRes } = await trpcMutation(
++    page,
++    'envelope.update',
++    { envelopeId: viaEnvelope.id, data: { title: envelopeTitle } },
++    team.id,
++  );
++  expect(envelopeRes.ok()).toBeTruthy();
++  await expectOnlyTitleChanged(viaEnvelope.id, envelopeTitle, `doc-env-ext-${suffix}`);
++
++  // Document renamed through document.update with only a title.
++  const documentTitle = `Settings Doc Legacy Renamed ${suffix}`;
++  const { res: documentRes } = await trpcMutation(
++    page,
++    'document.update',
++    {
++      documentId: mapSecondaryIdToDocumentId(viaDocument.secondaryId),
++      data: { title: documentTitle },
++    },
++    team.id,
++  );
++  expect(documentRes.ok()).toBeTruthy();
++  await expectOnlyTitleChanged(viaDocument.id, documentTitle, `doc-legacy-ext-${suffix}`);
++
++  // For documents the title change is the only audit log entry that was recorded.
++  for (const envelopeId of [viaEnvelope.id, viaDocument.id]) {
++    const logs = await prisma.documentAuditLog.findMany({ where: { envelopeId } });
++    expect(logs.map((log) => log.type)).toEqual(['DOCUMENT_TITLE_UPDATED']);
++  }
++});
++
++// P2P from packages/app-tests/e2e/api/trpc/search-templates.spec.ts:258
++test('should reject unauthenticated requests_PRVerify', async ({ page }) => {
++  const { res } = await trpcTemplateSearch(page, 'anything');
++
++  expect(res.ok()).toBeFalsy();
++  expect(res.status()).toBe(401);
++});
++
++// P2P from packages/app-tests/e2e/documents/test-unauthorized-document-access.spec.ts:18
++test('should block unauthorized access to the draft document page_PRVerify', async ({ page }) => {
++  const { user, team } = await seedUser();
++  const document = await seedBlankDocument(user, team.id);
++
++  const { user: unauthorizedUser } = await seedUser();
++
++  await apiSignin({
++    page,
++    email: unauthorizedUser.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  await page.goto(`${NEXT_PUBLIC_WEBAPP_URL()}/t/${team.url}/documents/${document.id}`);
++  await expect(page.getByRole('heading', { name: 'Team not found' })).toBeVisible();
++});
++
++// P2P from packages/app-tests/e2e/api/trpc/search-templates.spec.ts:115
++test('should not reveal templates from other teams_PRVerify', async ({ page }) => {
++  const { team: teamA, owner: ownerA } = await seedTeam();
++  const { team: teamB, owner: ownerB } = await seedTeam();
++
++  const memberA = await seedTeamMember({ teamId: teamA.id, role: TeamMemberRole.MEMBER });
++
++  await seedBlankTemplate(ownerA, teamA.id, {
++    createTemplateOptions: {
++      visibility: 'EVERYONE',
++      title: 'Unique Team A Template',
++    },
++  });
++
++  await seedBlankTemplate(ownerB, teamB.id, {
++    createTemplateOptions: {
++      visibility: 'EVERYONE',
++      title: 'Unique Team B Template',
++    },
++  });
++
++  await apiSignin({ page, email: memberA.email });
++
++  const { data } = await trpcTemplateSearch(page, 'Unique');
++
++  expect(data).not.toBeNull();
++  const titles = data!.map((d) => d.title);
++
++  expect(titles).toContain('Unique Team A Template');
++  expect(titles).not.toContain('Unique Team B Template');
++
++  await apiSignout({ page });
++});

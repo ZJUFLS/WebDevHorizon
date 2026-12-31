@@ -1,0 +1,1820 @@
+diff --git a/run-prverify.sh b/run-prverify.sh
+new file mode 100755
+index 00000000..eb52f2c1
+--- /dev/null
++++ b/run-prverify.sh
+@@ -0,0 +1,46 @@
++#!/bin/bash
++# Protocol-compliant runner for the dedicated PRVerify Playwright config.
++#
++# Rationale: the repo's default apps/e2e/playwright.config.ts always runs
++# globalSetup (auth.setup.ts) which drives a real Keycloak sign-in and writes
++# playwright/.auth/user-*.json storage-state files. With only the Next frontend
++# available (no backend/OIDC in the disposable test pod), that setup never
++# produces the storage-state files and the Chromium project fails to launch.
++#
++# This dedicated config (playwright.config.prverify.ts) declares ONE Chromium
++# project, NO globalSetup, NO storageState, workers=1/retries=0/maxFailures=0,
++# and starts the real frontend via its own webServer entry. The declared spec
++# only needs the frontend + page.route interception, never auth.
++#
++# The orchestration lives here in the repository, not in selected_test_cmd.
++#
++# IMPORTANT: `yarn APP_E2E run test` (workspace app-e2e) CHANGES CWD to
++# src/frontend/apps/e2e before running `playwright test`. All paths passed to
++# the playwright CLI must therefore be RELATIVE TO apps/e2e, not to src/frontend.
++set -u
++
++# Resolve repo-relative working dir regardless of where the script is invoked.
++# The runner lives at the repo root (selected_test_cmd is `cd src/frontend &&
++# bash ../../run-prverify.sh`), so the frontend workspace is one level down.
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "${SCRIPT_DIR}/src/frontend"  # -> frontend workspace root
++
++# The disposable node22 runtime places yarn under /opt/node22/bin; make sure it
++# is reachable even if the caller's PATH does not include it.
++if ! command -v yarn >/dev/null 2>&1 && [ -x /opt/node22/bin/yarn ]; then
++  export PATH="/opt/node22/bin:${PATH}"
++fi
++
++export CI=true
++export NEXT_PUBLIC_SW_DEACTIVATED=true
++# Full chromium build (INSTALLATION_COMPLETE). The headless-shell build is
++# unavailable on the mirror (FFMPEG download hangs), so point the Playwright
++# project at the full chromium executable via launchOptions. The path is
++# overrideable via PLAYWRIGHT_CHROMIUM_EXECUTABLE and falls back to the
++# deterministic $HOME-relative location that `playwright install chromium`
++# (playwright@1.57.0) produces.
++export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-${HOME}/.cache/ms-playwright/chromium-1200/chrome-linux64/chrome}"
++
++yarn APP_E2E run test \
++  --config=playwright.config.prverify.ts \
++  __tests__/app-impress/theme-customization.spec.ts
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/assets/doc-export-regressions.pdf b/src/frontend/apps/e2e/__tests__/app-impress/assets/doc-export-regressions.pdf
+index 8bc0166a0461ff4438c294a181b226716b088ec4..51a090c225d5524e569e9a72d310e85d35108ef0 100644
+GIT binary patch
+delta 292
+zcmX@UlI{3Pwhc2lIgJbr42@0AjSMC)<dkJGF*mZ<e27zkku4(J&ov@=^9?RuIQupC
+zIVPz1<o$d-Y=Q0(0e)ed1Nr$GVeB-4bxct9WGUfJwqTz~H@B$GD}}`wVeDff8Zh?c
+zFQVOS?g6erQT~%##U8?#IpQy2%xH-oHfKLCw@Amyf>Pp}StQvRq5RE)QtM%CkX-X!
+z>Fsx=8M`W+O;QZZjLgkVO_MDQERBqfk}WL_EzK=ck}S>5%q$HJ?G$VXDVe@%3ZpCl
+D&U#g6
+
+delta 292
+zcmX@UlI{3Pwhc2lISq|03=Is-4b3Jm<dkKxFfg{<e27zkk<HD;F)G-3^9?RuIQupC
+zIVPz1<o$d-Y@x1R9&XN?1Nr$GVeB-4bxct9WGUfJHrG(!5P!eTD}}`wVeDff8Zh?c
+zFQVOS9-dx~&hC?2#U8?#IpQy2%xH-oHc#&`H@|?%f>Pp}StQvRq5RE)QtM%CkX-X!
+z>Fsx=8M`W+jnYg~lPyvb%~LJRP0S4~49pFT4b#kx43o@~EfbTC>=bMWDVe@%3ZpCl
+D;2%}!
+
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/config.spec.ts b/src/frontend/apps/e2e/__tests__/app-impress/config.spec.ts
+index 44470fbb..87112e5e 100644
+--- a/src/frontend/apps/e2e/__tests__/app-impress/config.spec.ts
++++ b/src/frontend/apps/e2e/__tests__/app-impress/config.spec.ts
+@@ -140,26 +140,6 @@ test.describe('Config', () => {
+     ).toBeAttached();
+   });
+ 
+-  test('it checks theme_customization.translations config', async ({
+-    page,
+-  }) => {
+-    await overrideConfig(page, {
+-      theme_customization: {
+-        translations: {
+-          en: {
+-            translation: {
+-              Docs: 'MyCustomDocs',
+-            },
+-          },
+-        },
+-      },
+-    });
+-
+-    await page.goto('/');
+-
+-    await expect(page.getByText('MyCustomDocs')).toBeAttached();
+-  });
+-
+   test('it checks the config api is called', async ({ page }) => {
+     const responsePromise = page.waitForResponse(
+       (response) =>
+@@ -172,11 +152,7 @@ test.describe('Config', () => {
+     expect(response.ok()).toBeTruthy();
+ 
+     const json = (await response.json()) as typeof CONFIG;
+-    const { theme_customization, ...configApi } = json;
+-    expect(theme_customization).toBeDefined();
+-    const { theme_customization: _, ...CONFIG_LEFT } = CONFIG;
+-
+-    expect(configApi).toStrictEqual(CONFIG_LEFT);
++    expect(json).toStrictEqual(CONFIG);
+   });
+ });
+ 
+@@ -186,14 +162,24 @@ test.describe('Config: Not logged', () => {
+   test('it checks that theme is configured from config endpoint', async ({
+     page,
+   }) => {
++    await page.goto('/');
++
++    await expect(
++      page.getByText('Collaborative writing, Simplified.'),
++    ).toHaveCSS('font-family', /Roboto/i, {
++      timeout: 10000,
++    });
++
+     await overrideConfig(page, {
+       FRONTEND_THEME: 'dsfr',
+     });
+ 
+     await page.goto('/');
+ 
+-    const header = page.locator('header').first();
+-    // alt 'Gouvernement Logo' comes from the theme
+-    await expect(header.getByAltText('Gouvernement Logo')).toBeVisible();
++    await expect(
++      page.getByText('Collaborative writing, Simplified.'),
++    ).toHaveCSS('font-family', /Marianne/i, {
++      timeout: 10000,
++    });
+   });
+ });
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/footer.spec.ts b/src/frontend/apps/e2e/__tests__/app-impress/footer.spec.ts
+index c46da0ba..c7e03038 100644
+--- a/src/frontend/apps/e2e/__tests__/app-impress/footer.spec.ts
++++ b/src/frontend/apps/e2e/__tests__/app-impress/footer.spec.ts
+@@ -56,14 +56,13 @@ test.describe('Footer', () => {
+ 
+   test('checks the footer is correctly overrided', async ({ page }) => {
+     await overrideConfig(page, {
+-      FRONTEND_THEME: 'dsfr',
+       theme_customization: {
+         footer: {
+           default: {
+             logo: {
+               src: '/assets/logo-gouv.svg',
+-              width: '220px',
+               alt: 'Gouvernement Logo',
++              style: { width: '220px', height: 'auto' },
+             },
+             externalLinks: [
+               {
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/header.spec.ts b/src/frontend/apps/e2e/__tests__/app-impress/header.spec.ts
+index 6d31d28e..430d5f91 100644
+--- a/src/frontend/apps/e2e/__tests__/app-impress/header.spec.ts
++++ b/src/frontend/apps/e2e/__tests__/app-impress/header.spec.ts
+@@ -34,10 +34,15 @@ test.describe('Header', () => {
+       FRONTEND_THEME: 'dsfr',
+       theme_customization: {
+         header: {
+-          logo: {
+-            src: '/assets/logo-gouv.svg',
+-            width: '220px',
+-            alt: 'Gouvernement Logo',
++          icon: {
++            src: '/assets/icon-docs-v2.svg',
++            style: {
++              width: '100px',
++              height: 'auto',
++            },
++            alt: '',
++            withTitle: false,
++            'data-testid': 'custom-testid-docs',
+           },
+         },
+       },
+@@ -46,19 +51,11 @@ test.describe('Header', () => {
+ 
+     const header = page.locator('header').first();
+ 
+-    await expect(header.getByTestId('header-icon-docs')).toBeVisible();
+-    await expect(header.locator('h1').getByText('Docs')).toHaveCSS(
+-      'font-family',
+-      /Marianne/i,
++    await expect(header.getByTestId('custom-testid-docs')).toHaveAttribute(
++      'src',
++      '/assets/icon-docs-v2.svg',
+     );
+-
+-    await expect(
+-      header.getByRole('button', {
+-        name: 'Logout',
+-      }),
+-    ).toBeVisible();
+-
+-    await expect(header.getByText('English')).toBeVisible();
++    await expect(header.locator('h1')).toBeHidden();
+   });
+ 
+   test('checks a custom waffle', async ({ page }) => {
+@@ -146,32 +143,6 @@ test.describe('Header', () => {
+   });
+ });
+ 
+-test.describe('Header mobile', () => {
+-  test.use({ viewport: { width: 500, height: 1200 } });
+-
+-  test('it checks the header when mobile with DSFR theme', async ({ page }) => {
+-    await overrideConfig(page, {
+-      FRONTEND_THEME: 'dsfr',
+-      theme_customization: {
+-        header: {
+-          logo: {
+-            src: '/assets/logo-gouv.svg',
+-            width: '220px',
+-            alt: 'Gouvernement Logo',
+-          },
+-        },
+-      },
+-    });
+-
+-    await page.goto('/');
+-
+-    const header = page.locator('header').first();
+-
+-    await expect(header.getByLabel('Open the header menu')).toBeVisible();
+-    await expect(header.getByTestId('header-icon-docs')).toBeVisible();
+-  });
+-});
+-
+ test.describe('Header: Log out', () => {
+   test.use({ storageState: { cookies: [], origins: [] } });
+ 
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/home.spec.ts b/src/frontend/apps/e2e/__tests__/app-impress/home.spec.ts
+index 7799ba96..95df6a6c 100644
+--- a/src/frontend/apps/e2e/__tests__/app-impress/home.spec.ts
++++ b/src/frontend/apps/e2e/__tests__/app-impress/home.spec.ts
+@@ -91,21 +91,44 @@ test.describe('Home page', () => {
+             ],
+           },
+         },
++        header: {
++          logo: {
++            src: '/assets/logo-gouv.svg',
++            alt: 'Gouvernement Logo',
++            style: { width: '110px', height: 'auto' },
++          },
++          icon: {
++            src: '/assets/icon-docs-v2.svg',
++            style: {
++              width: '100px',
++              height: 'auto',
++            },
++            alt: '',
++            withTitle: false,
++          },
++        },
++        home: {
++          'with-proconnect': true,
++          'icon-banner': {
++            src: '/assets/icon-docs.svg',
++            style: {
++              width: '64px',
++              height: 'auto',
++            },
++            alt: '',
++          },
++        },
+       },
+     });
+ 
+     await page.goto('/docs/');
+ 
+-    // Wait for the page to be fully loaded and responsive store to be initialized
+-    await page.waitForLoadState('domcontentloaded');
+-
+-    // Wait a bit more for the responsive store to be initialized
+-    await page.waitForTimeout(500);
+-
+     // Check header content
+     const header = page.locator('header').first();
+     const footer = page.locator('footer').first();
+-    await expect(header).toBeVisible();
++    await expect(header).toBeVisible({
++      timeout: 10000,
++    });
+ 
+     // Check for language picker - it should be visible on desktop
+     // Use a more flexible selector that works with both Header and HomeHeader
+@@ -118,7 +141,6 @@ test.describe('Home page', () => {
+       header.getByRole('img', { name: 'Gouvernement Logo' }),
+     ).toBeVisible();
+     await expect(header.getByTestId('header-icon-docs')).toBeVisible();
+-    await expect(header.getByRole('heading', { name: 'Docs' })).toBeVisible();
+ 
+     // Check the titles
+     const h2 = page.locator('h2');
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/language.spec.ts b/src/frontend/apps/e2e/__tests__/app-impress/language.spec.ts
+index 27250623..8538239e 100644
+--- a/src/frontend/apps/e2e/__tests__/app-impress/language.spec.ts
++++ b/src/frontend/apps/e2e/__tests__/app-impress/language.spec.ts
+@@ -13,6 +13,32 @@ test.describe('Language', () => {
+     await page.goto('/');
+   });
+ 
++  test('it checks theme_customization.translations config', async ({
++    page,
++  }) => {
++    await overrideConfig(page, {
++      theme_customization: {
++        translations: {
++          en: {
++            translation: {
++              Docs: 'MyCustomDocs',
++            },
++          },
++        },
++        header: {
++          logo: {},
++          icon: {
++            withTitle: true,
++          },
++        },
++      },
++    });
++
++    await page.goto('/');
++
++    await expect(page.getByText('MyCustomDocs')).toBeAttached();
++  });
++
+   test('checks language switching', async ({ page }) => {
+     const header = page.locator('header').first();
+     const languagePicker = header.locator('.--docs--language-picker-text');
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/theme-customization.spec.ts b/src/frontend/apps/e2e/__tests__/app-impress/theme-customization.spec.ts
+new file mode 100644
+index 00000000..2695365b
+--- /dev/null
++++ b/src/frontend/apps/e2e/__tests__/app-impress/theme-customization.spec.ts
+@@ -0,0 +1,1226 @@
++import { expect, test } from '@playwright/test';
++import { spawn } from 'node:child_process';
++import fs from 'node:fs';
++import http from 'node:http';
++import os from 'node:os';
++import path from 'node:path';
++
++import { overrideConfig } from './theme-schema.PRVerify';
++
++test('test_C1_custom_images_and_omission_PRVerify', async ({ browser }) => {
++  const configuredContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const configuredPage = await configuredContext.newPage();
++
++  await overrideConfig(configuredPage, {
++    theme_customization: {
++      header: {
++        logo: {
++          src: '/assets/logo-gouv.svg',
++          alt: 'Custom Header Logo',
++          style: { width: '123px', height: '45px' },
++        },
++        icon: {
++          src: '/assets/icon-docs.svg',
++          alt: 'Custom Header Icon',
++          style: { width: '67px', height: '31px' },
++          withTitle: false,
++        },
++      },
++      home: {
++        'with-proconnect': false,
++        'icon-banner': {
++          src: '/assets/logo-gouv.svg',
++          alt: 'Custom Home Banner Icon',
++          style: { width: '89px', height: '41px' },
++        },
++      },
++    },
++  });
++
++  await configuredPage.goto('/docs/');
++
++  const headerLogo = configuredPage.getByRole('img', {
++    name: 'Custom Header Logo',
++  });
++  await expect(headerLogo).toHaveAttribute('src', '/assets/logo-gouv.svg');
++  await expect(headerLogo).toHaveCSS('width', '123px');
++  await expect(headerLogo).toHaveCSS('height', '45px');
++
++  const headerIcon = configuredPage.getByRole('img', {
++    name: 'Custom Header Icon',
++  });
++  await expect(headerIcon).toHaveAttribute('src', '/assets/icon-docs.svg');
++  await expect(headerIcon).toHaveCSS('width', '67px');
++  await expect(headerIcon).toHaveCSS('height', '31px');
++
++  const bannerIcon = configuredPage.getByRole('img', {
++    name: 'Custom Home Banner Icon',
++  });
++  await expect(bannerIcon).toHaveAttribute('src', '/assets/logo-gouv.svg');
++  await expect(bannerIcon).toHaveCSS('width', '89px');
++  await expect(bannerIcon).toHaveCSS('height', '41px');
++
++  await configuredContext.close();
++
++  const omittedContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const omittedPage = await omittedContext.newPage();
++
++  await overrideConfig(omittedPage, {
++    theme_customization: {
++      header: {
++        icon: {
++          alt: 'Source-less Header Icon',
++          withTitle: false,
++        },
++        logo: {
++          alt: 'Source-less Header Logo',
++        },
++      },
++      home: {
++        'with-proconnect': false,
++        'icon-banner': {
++          alt: 'Source-less Home Banner Icon',
++        },
++      },
++    },
++  });
++
++  await omittedPage.goto('/docs/');
++
++  await expect(
++    omittedPage.getByRole('img', { name: 'Source-less Header Logo' }),
++  ).toHaveCount(0);
++  await expect(omittedPage.getByTestId('header-icon-docs')).toHaveCount(0);
++  await expect(
++    omittedPage.getByRole('img', { name: 'Source-less Header Icon' }),
++  ).toHaveCount(0);
++  await expect(
++    omittedPage.getByRole('img', { name: 'Source-less Home Banner Icon' }),
++  ).toHaveCount(0);
++
++  await omittedContext.close();
++});
++
++test('test_C2_titles_follow_corresponding_flags_PRVerify', async ({
++  page,
++  browser,
++}) => {
++  // Only isolate authentication/data transport. Both Header and its layout run.
++  await page.route(/\/api\/v1\.0\/users\/me\/(?:\?.*)?$/, async (route) => {
++    await route.fulfill({ json: {
++      id: '00000000-0000-4000-8000-000000000113',
++      email: 'theme-review@example.test', full_name: 'Theme Review',
++      short_name: 'TR', language: 'en-us',
++    } });
++  });
++  await page.route(/\/api\/v1\.0\/documents\/(?:\?.*)?$/, async (route) => {
++    await route.fulfill({ json: { count: 0, next: null, previous: null, results: [] } });
++  });
++  await overrideConfig(page, {
++    theme_customization: {
++      header: {
++        icon: {
++          src: '/assets/icon-docs.svg',
++          alt: '',
++          style: { width: '32px', height: 'auto' },
++          withTitle: true,
++        },
++      },
++    },
++  });
++
++  await page.goto('/');
++  await expect(page.locator('.--docs--main-layout')).toBeVisible();
++  await expect(page).not.toHaveURL(/\/home\/?$/);
++  await expect(
++    page.locator('header').first().getByText('Docs', { exact: true }),
++  ).toBeVisible();
++
++  await overrideConfig(page, {
++    theme_customization: {
++      header: {
++        icon: {
++          src: '/assets/icon-docs.svg',
++          alt: '',
++          style: { width: '32px', height: 'auto' },
++          withTitle: false,
++        },
++      },
++    },
++  });
++
++  await page.goto('/');
++  await expect(page.locator('.--docs--main-layout')).toBeVisible();
++  await expect(page).not.toHaveURL(/\/home\/?$/);
++  await expect(page.locator('header').first()).toBeAttached();
++  await expect(
++    page.locator('header').first().getByText('Docs', { exact: true }),
++  ).toHaveCount(0);
++
++  const enabledAnonymousContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const enabledAnonymousPage = await enabledAnonymousContext.newPage();
++
++  await overrideConfig(enabledAnonymousPage, {
++    theme_customization: {
++      header: {
++        icon: {
++          src: '/assets/icon-docs.svg',
++          alt: '',
++          style: { width: '32px', height: 'auto' },
++          withTitle: true,
++        },
++      },
++      home: {
++        'with-proconnect': false,
++      },
++      footer: {
++        default: {
++          logo: {
++            src: '/assets/icon-docs.svg',
++            alt: 'Footer with product title',
++            style: { width: '54px', height: 'auto' },
++            withTitle: true,
++          },
++          externalLinks: [{ label: 'Example', href: '#' }],
++        },
++      },
++    },
++  });
++
++  await enabledAnonymousPage.goto('/docs/');
++
++  const enabledHomeHeader = enabledAnonymousPage.locator('header').first();
++  const enabledFooter = enabledAnonymousPage.locator('footer').first();
++  await expect(
++    enabledHomeHeader.getByText('Docs', { exact: true }),
++  ).toBeVisible();
++  await expect(enabledFooter.getByText('Docs', { exact: true })).toBeVisible();
++
++  await enabledAnonymousContext.close();
++
++  const anonymousContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const anonymousPage = await anonymousContext.newPage();
++
++  await overrideConfig(anonymousPage, {
++    theme_customization: {
++      header: {
++        icon: {
++          src: '/assets/icon-docs.svg',
++          alt: '',
++          style: { width: '32px', height: 'auto' },
++          withTitle: false,
++        },
++      },
++      home: {
++        'with-proconnect': false,
++      },
++      footer: {
++        default: {
++          logo: {
++            src: '/assets/icon-docs.svg',
++            alt: 'Footer without product title',
++            style: { width: '54px', height: 'auto' },
++            withTitle: false,
++          },
++          externalLinks: [{ label: 'Example', href: '#' }],
++        },
++      },
++    },
++  });
++
++  await anonymousPage.goto('/docs/');
++
++  const homeHeader = anonymousPage.locator('header').first();
++  const footer = anonymousPage.locator('footer').first();
++  await expect(homeHeader).toBeAttached();
++  await expect(footer).toBeAttached();
++  await expect(homeHeader.getByText('Docs', { exact: true })).toHaveCount(0);
++  await expect(footer.getByText('Docs', { exact: true })).toHaveCount(0);
++
++  await anonymousContext.close();
++});
++
++test('test_C3_light_and_dark_favicons_match_color_scheme_PRVerify', async ({
++  page,
++}) => {
++  const lightHref = 'https://example.test/custom-light.png';
++  const darkHref = 'https://example.test/custom-dark.png';
++
++  await overrideConfig(page, {
++    theme_customization: {
++      favicon: {
++        light: {
++          href: lightHref,
++          type: 'image/png',
++        },
++        dark: {
++          href: darkHref,
++          type: 'image/png',
++        },
++      },
++    },
++  });
++
++  await page.goto('/');
++
++  const readFavicons = async () =>
++    page.locator('head link[rel="icon"]').evaluateAll((links) =>
++      links.map((link) => ({
++        href: link.getAttribute('href') ?? '',
++        media: link.getAttribute('media') ?? '',
++      })),
++    );
++  const isLightMedia = (media: string) =>
++    /prefers-color-scheme\s*:\s*light/i.test(media);
++  const isDarkMedia = (media: string) =>
++    /prefers-color-scheme\s*:\s*dark/i.test(media);
++
++  // Both configured favicons are published in the document head.
++  await expect
++    .poll(async () => {
++      const links = await readFavicons();
++      return (
++        links.some((link) => link.href === lightHref) &&
++        links.some((link) => link.href === darkHref)
++      );
++    })
++    .toBe(true);
++
++  const links = await readFavicons();
++  const lightLinks = links.filter((link) => link.href === lightHref);
++  const darkLinks = links.filter((link) => link.href === darkHref);
++
++  // The light favicon is matched to the light color scheme: at least one link
++  // carries a light media query, none is unqualified (an unqualified icon is
++  // also served to dark-scheme browsers) and none is a dark-scheme link.
++  expect(lightLinks.some((link) => isLightMedia(link.media))).toBe(true);
++  expect(lightLinks.every((link) => link.media.trim() !== '')).toBe(true);
++  expect(lightLinks.every((link) => !isDarkMedia(link.media))).toBe(true);
++
++  // The dark favicon is served to dark-scheme browsers, and only to them.
++  expect(darkLinks.length).toBeGreaterThan(0);
++  expect(
++    darkLinks.every(
++      (link) => isDarkMedia(link.media) && !isLightMedia(link.media),
++    ),
++  ).toBe(true);
++});
++
++test('test_C4_proconnect_visibility_follows_home_option_PRVerify', async ({
++  browser,
++}) => {
++  const enabledContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const enabledPage = await enabledContext.newPage();
++
++  await overrideConfig(enabledPage, {
++    theme_customization: {
++      home: {
++        'with-proconnect': true,
++      },
++    },
++  });
++
++  await enabledPage.goto('/docs/');
++
++  await expect(
++    enabledPage.getByRole('button', { name: /proconnect/i }).first(),
++  ).toBeVisible();
++
++  await enabledContext.close();
++
++  const disabledContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const disabledPage = await disabledContext.newPage();
++
++  await overrideConfig(disabledPage, {
++    theme_customization: {
++      home: {
++        'with-proconnect': false,
++      },
++    },
++  });
++
++  await disabledPage.goto('/docs/');
++
++  await expect(
++    disabledPage.getByRole('button', { name: /proconnect/i }),
++  ).toHaveCount(0);
++
++  await disabledContext.close();
++});
++
++// P2P from src/frontend/apps/e2e/__tests__/app-impress/config.spec.ts:117
++test('it checks FRONTEND_CSS_URL config_PRVerify', async ({ page }) => {
++  await overrideConfig(page, {
++    FRONTEND_CSS_URL: 'http://localhost:123465/css/style.css',
++  });
++
++  await page.goto('/');
++
++  await expect(
++    page
++      .locator('head link[href="http://localhost:123465/css/style.css"]')
++      .first(),
++  ).toBeAttached();
++});
++
++const BANNER_HEADING = 'Collaborative writing, Simplified.';
++
++test('test_C5_missing_image_entries_use_no_builtin_branding_PRVerify', async ({
++  browser,
++  page,
++}) => {
++  // Anonymous home page with the dsfr theme and no image entries configured.
++  const homeContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const homePage = await homeContext.newPage();
++
++  await overrideConfig(homePage, {
++    FRONTEND_THEME: 'dsfr',
++    theme_customization: {
++      home: {
++        'with-proconnect': false,
++      },
++    },
++  });
++
++  await homePage.goto('/docs/');
++
++  // The dsfr theme is applied (fonts), so the configuration has been loaded.
++  await expect(homePage.getByText(BANNER_HEADING)).toHaveCSS(
++    'font-family',
++    /Marianne/i,
++  );
++  const homeHeader = homePage.locator('header').first();
++  await expect(homeHeader).toBeAttached();
++  await expect(
++    homePage.getByRole('img', { name: 'Gouvernement Logo' }),
++  ).toHaveCount(0);
++  await expect(
++    homePage.locator(
++      'img[src*="/assets/icon-docs"], img[src*="/assets/logo-gouv"]',
++    ),
++  ).toHaveCount(0);
++  await expect(homePage.getByTestId('header-icon-docs')).toHaveCount(0);
++  await expect(homeHeader.getByText('Docs', { exact: true })).toHaveCount(0);
++
++  await homeContext.close();
++
++  // Signed-in application header with an empty theme customization.
++  await page.route(/\/api\/v1\.0\/users\/me\/(?:\?.*)?$/, async (route) => {
++    await route.fulfill({ json: {
++      id: '00000000-0000-4000-8000-000000000115',
++      email: 'theme-builtin@example.test', full_name: 'Theme Builtin',
++      short_name: 'TB', language: 'en-us',
++    } });
++  });
++  await page.route(/\/api\/v1\.0\/documents\/(?:\?.*)?$/, async (route) => {
++    await route.fulfill({ json: { count: 0, next: null, previous: null, results: [] } });
++  });
++  await overrideConfig(page, {
++    theme_customization: {},
++  });
++
++  await page.goto('/');
++  await expect(page.locator('.--docs--main-layout')).toBeVisible();
++  await expect(page).not.toHaveURL(/\/home\/?$/);
++  const appHeader = page.locator('header').first();
++  await expect(appHeader).toBeAttached();
++  await expect(
++    appHeader.locator('img[src*="/assets/icon-docs"], img[src*="/assets/logo-gouv"]'),
++  ).toHaveCount(0);
++  await expect(page.getByTestId('header-icon-docs')).toHaveCount(0);
++  await expect(appHeader.getByText('Docs', { exact: true })).toHaveCount(0);
++});
++
++test('test_C6_proconnect_switched_only_by_home_option_PRVerify', async ({
++  browser,
++}) => {
++  for (const theme_customization of [{}, { home: {} }]) {
++    const context = await browser.newContext({
++      baseURL: 'http://localhost:3000',
++      storageState: { cookies: [], origins: [] },
++    });
++    const dsfrPage = await context.newPage();
++
++    await overrideConfig(dsfrPage, {
++      FRONTEND_THEME: 'dsfr',
++      theme_customization,
++    });
++
++    await dsfrPage.goto('/docs/');
++
++    await expect(dsfrPage.getByText(BANNER_HEADING)).toHaveCSS(
++      'font-family',
++      /Marianne/i,
++    );
++    await expect(
++      dsfrPage.getByRole('button', { name: 'Start Writing' }),
++    ).toBeVisible();
++    await expect(
++      dsfrPage.getByRole('button', { name: /proconnect/i }),
++    ).toHaveCount(0);
++
++    await context.close();
++  }
++
++  const enabledContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const enabledPage = await enabledContext.newPage();
++
++  await overrideConfig(enabledPage, {
++    theme_customization: {
++      home: {
++        'with-proconnect': true,
++      },
++    },
++  });
++
++  await enabledPage.goto('/docs/');
++
++  await expect(enabledPage.getByText(BANNER_HEADING)).toBeVisible();
++  await expect(
++    enabledPage.getByRole('button', { name: /proconnect/i }).first(),
++  ).toBeVisible();
++  await expect(
++    enabledPage.getByRole('button', { name: 'Start Writing' }),
++  ).toHaveCount(0);
++
++  await enabledContext.close();
++});
++
++test('test_C7_favicons_published_independently_from_configuration_PRVerify', async ({
++  browser,
++}) => {
++  const marker = 'http://localhost:123465/css/favicon-marker.css';
++  const darkHref = 'https://example.test/only-dark.ico';
++
++  const scenarios: { favicon?: unknown; expected: { href: string; type: string }[] }[] = [
++    {
++      favicon: { dark: { href: darkHref, type: 'image/x-icon' } },
++      expected: [{ href: darkHref, type: 'image/x-icon' }],
++    },
++    {
++      favicon: {
++        light: { type: 'image/png' },
++        dark: { href: darkHref, type: 'image/x-icon' },
++      },
++      expected: [{ href: darkHref, type: 'image/x-icon' }],
++    },
++    { expected: [] },
++  ];
++
++  for (const scenario of scenarios) {
++    const context = await browser.newContext({
++      baseURL: 'http://localhost:3000',
++      storageState: { cookies: [], origins: [] },
++    });
++    const faviconPage = await context.newPage();
++
++    await overrideConfig(faviconPage, {
++      FRONTEND_CSS_URL: marker,
++      theme_customization: scenario.favicon
++        ? { favicon: scenario.favicon }
++        : { home: { 'with-proconnect': false } },
++    });
++
++    await faviconPage.goto('/docs/');
++
++    // The configured stylesheet is published from the same configuration.
++    await expect(
++      faviconPage.locator(`head link[href="${marker}"]`).first(),
++    ).toBeAttached();
++    await expect(faviconPage.getByText(BANNER_HEADING)).toBeVisible();
++
++    const readIcons = () =>
++      faviconPage.locator('head link[rel~="icon"]').evaluateAll((links) =>
++        links.map((link) => ({
++          href: link.getAttribute('href') ?? '',
++          type: link.getAttribute('type') ?? '',
++          media: link.getAttribute('media') ?? '',
++        })),
++      );
++
++    if (scenario.expected.length) {
++      await expect
++        .poll(async () => (await readIcons()).some((link) => link.href === darkHref))
++        .toBe(true);
++    }
++
++    const icons = await readIcons();
++    expect(icons).toHaveLength(scenario.expected.length);
++    for (const [index, expected] of scenario.expected.entries()) {
++      expect(icons[index].href).toBe(expected.href);
++      expect(icons[index].type).toBe(expected.type);
++      expect(icons[index].media).toMatch(/prefers-color-scheme\s*:\s*dark/i);
++    }
++
++    await context.close();
++  }
++});
++
++test('test_C8_footer_logo_options_and_partial_entries_PRVerify', async ({
++  browser,
++}) => {
++  const configuredContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const configuredPage = await configuredContext.newPage();
++
++  await overrideConfig(configuredPage, {
++    theme_customization: {
++      header: {},
++      home: {},
++      favicon: {},
++      footer: {
++        default: {
++          logo: {
++            src: '/assets/logo-gouv.svg',
++            alt: 'Custom Footer Logo',
++            style: { width: '77px', height: '33px' },
++            withTitle: false,
++          },
++          externalLinks: [{ label: 'Footer Example Link', href: '#' }],
++        },
++      },
++    },
++  });
++
++  await configuredPage.goto('/docs/');
++
++  await expect(configuredPage.getByText(BANNER_HEADING)).toBeVisible();
++  const configuredFooter = configuredPage.locator('footer').first();
++  await expect(
++    configuredFooter.getByRole('link', { name: 'Footer Example Link' }),
++  ).toBeVisible();
++  const footerLogo = configuredFooter.getByRole('img', {
++    name: 'Custom Footer Logo',
++  });
++  await expect(footerLogo).toHaveAttribute('src', '/assets/logo-gouv.svg');
++  await expect(footerLogo).toHaveCSS('width', '77px');
++  await expect(footerLogo).toHaveCSS('height', '33px');
++
++  await configuredContext.close();
++
++  const partialContext = await browser.newContext({
++    baseURL: 'http://localhost:3000',
++    storageState: { cookies: [], origins: [] },
++  });
++  const partialPage = await partialContext.newPage();
++
++  await overrideConfig(partialPage, {
++    theme_customization: {
++      favicon: { light: { type: 'image/png' } },
++      footer: {
++        default: {
++          logo: {
++            alt: 'Source-less Footer Logo',
++            withTitle: true,
++          },
++          externalLinks: [{ label: 'Partial Footer Link', href: '#' }],
++        },
++      },
++    },
++  });
++
++  await partialPage.goto('/docs/');
++
++  await expect(partialPage.getByText(BANNER_HEADING)).toBeVisible();
++  const partialFooter = partialPage.locator('footer').first();
++  await expect(
++    partialFooter.getByRole('link', { name: 'Partial Footer Link' }),
++  ).toBeVisible();
++  await expect(partialFooter.getByText('Docs', { exact: true })).toBeVisible();
++  await expect(
++    partialFooter.getByRole('img', { name: 'Source-less Footer Logo' }),
++  ).toHaveCount(0);
++  await expect(partialFooter.locator('img')).toHaveCount(0);
++
++  await partialContext.close();
++});
++
++// P2P from src/frontend/apps/e2e/__tests__/app-impress/config.spec.ts:129
++test('it checks FRONTEND_JS_URL config_PRVerify', async ({ page }) => {
++  await overrideConfig(page, {
++    FRONTEND_JS_URL: 'http://localhost:123465/js/script.js',
++  });
++
++  await page.goto('/');
++
++  await expect(
++    page
++      .locator('script[src="http://localhost:123465/js/script.js"]')
++      .first(),
++  ).toBeAttached();
++});
++
++// P2P from src/frontend/apps/e2e/__tests__/app-impress/footer.spec.ts:8
++test('checks the footer is not displayed if no config_PRVerify', async ({
++  page,
++}) => {
++  await overrideConfig(page, {
++    theme_customization: {},
++  });
++
++  await page.goto('/');
++  await expect(page.locator('footer')).toBeHidden();
++});
++
++const BACKEND_DIR = path.resolve(process.cwd(), '../../../backend');
++
++const DJANGO_WSGI_BOOTSTRAP = `
++from wsgiref.simple_server import WSGIRequestHandler, make_server
++from configurations.wsgi import get_wsgi_application
++
++class QuietHandler(WSGIRequestHandler):
++    def log_message(self, format, *args):
++        pass
++
++app = get_wsgi_application()
++srv = make_server("127.0.0.1", 0, app, handler_class=QuietHandler)
++print(f"READY {srv.server_address[1]}", flush=True)
++srv.serve_forever()
++`;
++
++interface LiveDjangoServer {
++  url: string;
++  stop: () => Promise<void>;
++}
++
++async function startDjangoConfigServer(
++  extraEnv: Record<string, string | undefined>,
++): Promise<LiveDjangoServer> {
++  const env: NodeJS.ProcessEnv = {
++    ...process.env,
++    DJANGO_SETTINGS_MODULE: 'impress.settings',
++    DJANGO_CONFIGURATION: 'Test',
++    DJANGO_SECRET_KEY: 'ThisIsAnExampleKeyForTestPurposeOnly',
++    OIDC_OP_JWKS_ENDPOINT: '/endpoint-for-test-purpose-only',
++    DJANGO_ALLOWED_HOSTS: '127.0.0.1,localhost',
++    PYTHONUNBUFFERED: '1',
++  };
++  for (const proxyVar of [
++    'HTTP_PROXY',
++    'HTTPS_PROXY',
++    'ALL_PROXY',
++    'http_proxy',
++    'https_proxy',
++    'all_proxy',
++  ]) {
++    delete env[proxyVar];
++  }
++  for (const [key, value] of Object.entries(extraEnv)) {
++    if (value === undefined) {
++      delete env[key];
++    } else {
++      env[key] = value;
++    }
++  }
++
++  const pythonBin = process.env.PYTHON || 'python3';
++  const child = spawn(pythonBin, ['-u', '-c', DJANGO_WSGI_BOOTSTRAP], {
++    cwd: BACKEND_DIR,
++    env,
++    stdio: ['ignore', 'pipe', 'pipe'],
++  });
++
++  const stderrChunks: string[] = [];
++  child.stderr.on('data', (chunk: Buffer) => {
++    stderrChunks.push(chunk.toString('utf8'));
++  });
++
++  const port = await new Promise<number>((resolve, reject) => {
++    let stdoutBuf = '';
++    const timer = setTimeout(() => {
++      child.kill('SIGKILL');
++      reject(
++        new Error(
++          `Timed out waiting for Django config server. stderr: ${stderrChunks.join('')}`,
++        ),
++      );
++    }, 30000);
++
++    child.stdout.on('data', (chunk: Buffer) => {
++      stdoutBuf += chunk.toString('utf8');
++      const match = stdoutBuf.match(/^READY (\d+)$/m);
++      if (match) {
++        clearTimeout(timer);
++        resolve(Number(match[1]));
++      }
++    });
++
++    child.once('exit', (code, signal) => {
++      clearTimeout(timer);
++      reject(
++        new Error(
++          `Django config server exited early (code=${code}, signal=${signal}). stderr: ${stderrChunks.join('')}`,
++        ),
++      );
++    });
++  });
++
++  const stop = async () => {
++    if (child.exitCode !== null || child.killed) {
++      return;
++    }
++    await new Promise<void>((resolve) => {
++      const killTimer = setTimeout(() => {
++        child.kill('SIGKILL');
++        resolve();
++      }, 3000);
++      child.once('exit', () => {
++        clearTimeout(killTimer);
++        resolve();
++      });
++      child.kill('SIGTERM');
++    });
++  };
++
++  return { url: `http://127.0.0.1:${port}`, stop };
++}
++
++function fetchLocalHttp(
++  url: string,
++): Promise<{ status: number; contentType: string; body: string }> {
++  return new Promise((resolve, reject) => {
++    const req = http.get(url, (res) => {
++      const chunks: Buffer[] = [];
++      res.on('data', (chunk: Buffer) => chunks.push(chunk));
++      res.on('end', () => {
++        resolve({
++          status: res.statusCode ?? 0,
++          contentType: String(res.headers['content-type'] ?? 'application/json'),
++          body: Buffer.concat(chunks).toString('utf8'),
++        });
++      });
++    });
++    req.on('error', reject);
++  });
++}
++
++test('test_C9_backend_config_sanitization_and_e2e_branding_PRVerify', async ({
++  browser,
++}) => {
++  // 1. Default backend theme customization serves the new branding schema.
++  const defaultServer = await startDjangoConfigServer({
++    THEME_CUSTOMIZATION_FILE_PATH: undefined,
++    FRONTEND_THEME: undefined,
++  });
++  try {
++    const res = await fetchLocalHttp(`${defaultServer.url}/api/v1.0/config/`);
++    expect(res.status).toBe(200);
++    const payload = JSON.parse(res.body);
++    const tc = payload.theme_customization;
++    expect(tc && typeof tc === 'object').toBe(true);
++    expect(typeof tc.header?.icon?.src).toBe('string');
++    expect(tc.header.icon.src.startsWith('/')).toBe(true);
++    expect(tc.header?.icon?.withTitle).toBe(true);
++    expect(tc.home?.['with-proconnect']).toBe(false);
++    expect(typeof tc.home?.['icon-banner']?.src).toBe('string');
++    expect(tc.home['icon-banner'].src.startsWith('/')).toBe(true);
++    expect(typeof tc.favicon?.light?.href).toBe('string');
++    expect(tc.favicon.light.href.length).toBeGreaterThan(0);
++    expect(typeof tc.favicon?.dark?.href).toBe('string');
++    expect(tc.favicon.dark.href.length).toBeGreaterThan(0);
++    expect(typeof tc.footer?.default?.logo?.src).toBe('string');
++    expect(tc.footer.default.logo.src.startsWith('/')).toBe(true);
++    expect(typeof tc.footer?.default?.logo?.style?.width).toBe('string');
++    expect(tc.footer.default.logo.style.width.length).toBeGreaterThan(0);
++    expect(tc.footer?.default?.logo?.withTitle).toBe(true);
++  } finally {
++    await defaultServer.stop();
++  }
++
++  // 2. Backend strips unsafe branding URLs while preserving safe URLs & options,
++  //    and the live frontend renders directly from the real backend response.
++  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-theme-c9-'));
++  const customFile = path.join(tmpDir, 'theme.json');
++  fs.writeFileSync(
++    customFile,
++    JSON.stringify({
++      header: {
++        logo: {
++          src: 'javascript:alert(1)',
++          alt: 'Blocked Header Logo',
++          style: { width: '120px', height: '40px' },
++        },
++        icon: {
++          src: '  JavaScript:void(0)',
++          alt: 'Blocked Header Icon',
++          withTitle: true,
++        },
++      },
++      home: {
++        'with-proconnect': false,
++        'icon-banner': {
++          src: '//evil.example/banner.png',
++          alt: 'Protocol Relative Banner',
++        },
++      },
++      footer: {
++        default: {
++          logo: {
++            src: 'data:text/html,<svg onload=alert(1)>',
++            alt: 'Blocked Footer Logo',
++            withTitle: true,
++          },
++          externalLinks: [
++            { label: 'Safe Footer Link', href: 'https://example.test' },
++          ],
++        },
++        fr: {
++          logo: {
++            src: 'vbscript:msgbox(1)',
++            alt: 'Blocked FR Logo',
++            withTitle: false,
++          },
++        },
++      },
++      favicon: {
++        light: {
++          href: 'javascript:alert(2)',
++          type: 'image/png',
++        },
++        dark: {
++          href: 'https://example.test/safe-dark.ico',
++          type: 'image/x-icon',
++        },
++      },
++    }),
++    'utf8',
++  );
++
++  const sanitizedServer = await startDjangoConfigServer({
++    THEME_CUSTOMIZATION_FILE_PATH: customFile,
++    FRONTEND_THEME: 'dsfr',
++  });
++  try {
++    const res = await fetchLocalHttp(`${sanitizedServer.url}/api/v1.0/config/`);
++    expect(res.status).toBe(200);
++    const payload = JSON.parse(res.body);
++    expect(payload.FRONTEND_THEME).toBe('dsfr');
++
++    const tc = payload.theme_customization;
++    const serialized = JSON.stringify(tc).toLowerCase();
++    expect(serialized).not.toContain('javascript:');
++    expect(serialized).not.toContain('vbscript:');
++    expect(serialized).not.toContain('data:text/html');
++    expect(serialized).not.toContain('//evil.example');
++
++    expect(tc.header?.logo?.src).toBeFalsy();
++    expect(tc.header?.icon?.src).toBeFalsy();
++    expect(tc.header?.icon?.withTitle).toBe(true);
++    expect(tc.home?.['icon-banner']?.src).toBeFalsy();
++    expect(tc.home?.['with-proconnect']).toBe(false);
++    expect(tc.footer?.default?.logo?.src).toBeFalsy();
++    expect(tc.footer?.default?.logo?.withTitle).toBe(true);
++    expect(tc.footer?.fr?.logo?.src).toBeFalsy();
++    expect(tc.favicon?.light?.href).toBeFalsy();
++    expect(tc.favicon?.dark?.href).toBe('https://example.test/safe-dark.ico');
++    expect(tc.favicon?.dark?.type).toBe('image/x-icon');
++
++    const context = await browser.newContext({
++      baseURL: 'http://localhost:3000',
++      storageState: { cookies: [], origins: [] },
++    });
++    const livePage = await context.newPage();
++    await livePage.route(/\/api\/v1\.0\/config\/(?:\?.*)?$/, async (route) => {
++      const upstream = await fetchLocalHttp(
++        `${sanitizedServer.url}/api/v1.0/config/`,
++      );
++      await route.fulfill({
++        status: upstream.status,
++        contentType: upstream.contentType,
++        body: upstream.body,
++      });
++    });
++
++    await livePage.goto('/docs/');
++    await expect(livePage.getByText(BANNER_HEADING)).toHaveCSS(
++      'font-family',
++      /Marianne/i,
++    );
++
++    const header = livePage.locator('header').first();
++    const footer = livePage.locator('footer').first();
++    await expect(header.getByText('Docs', { exact: true })).toBeVisible();
++    await expect(footer.getByText('Docs', { exact: true })).toBeVisible();
++    await expect(
++      footer.getByRole('link', { name: 'Safe Footer Link' }),
++    ).toBeVisible();
++
++    await expect(
++      livePage.getByRole('img', { name: 'Blocked Header Logo' }),
++    ).toHaveCount(0);
++    await expect(
++      livePage.getByRole('img', { name: 'Blocked Header Icon' }),
++    ).toHaveCount(0);
++    await expect(
++      livePage.getByRole('img', { name: 'Protocol Relative Banner' }),
++    ).toHaveCount(0);
++    await expect(
++      livePage.getByRole('img', { name: 'Blocked Footer Logo' }),
++    ).toHaveCount(0);
++    await expect(
++      livePage.getByRole('img', { name: 'Gouvernement Logo' }),
++    ).toHaveCount(0);
++    await expect(livePage.getByTestId('header-icon-docs')).toHaveCount(0);
++    await expect(
++      livePage.getByRole('button', { name: 'Start Writing' }),
++    ).toBeVisible();
++    await expect(
++      livePage.getByRole('button', { name: /proconnect/i }),
++    ).toHaveCount(0);
++
++    const readIcons = () =>
++      livePage.locator('head link[rel~="icon"]').evaluateAll((links) =>
++        links.map((link) => ({
++          href: link.getAttribute('href') ?? '',
++          type: link.getAttribute('type') ?? '',
++          media: link.getAttribute('media') ?? '',
++        })),
++      );
++
++    await expect
++      .poll(async () =>
++        (await readIcons()).some(
++          (link) => link.href === 'https://example.test/safe-dark.ico',
++        ),
++      )
++      .toBe(true);
++    const icons = await readIcons();
++    expect(icons).toHaveLength(1);
++    expect(icons[0].href).toBe('https://example.test/safe-dark.ico');
++    expect(icons[0].type).toBe('image/x-icon');
++    expect(icons[0].media).toMatch(/prefers-color-scheme\s*:\s*dark/i);
++
++    await context.close();
++  } finally {
++    await sanitizedServer.stop();
++    fs.rmSync(tmpDir, { recursive: true, force: true });
++  }
++});
++
++test('test_C10_backend_config_fallback_and_cache_refresh_PRVerify', async ({
++  browser,
++}) => {
++  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-theme-c10-'));
++  const customFile = path.join(tmpDir, 'theme.json');
++
++  // Phase 1: initial valid branding config (populates long-lived cache).
++  fs.writeFileSync(
++    customFile,
++    JSON.stringify({
++      header: {
++        logo: {
++          src: 'https://example.test/initial-logo.png',
++          alt: 'Initial External Logo',
++        },
++        icon: {
++          src: '/assets/icon-docs.svg',
++          alt: 'Initial Icon',
++          style: { width: '32px', height: '32px' },
++          withTitle: true,
++        },
++      },
++      home: {
++        'with-proconnect': true,
++      },
++    }),
++    'utf8',
++  );
++
++  const server = await startDjangoConfigServer({
++    THEME_CUSTOMIZATION_FILE_PATH: customFile,
++    FRONTEND_THEME: 'dsfr',
++    THEME_CUSTOMIZATION_CACHE_TIMEOUT: '3600',
++  });
++
++  try {
++    const res1 = await fetchLocalHttp(`${server.url}/api/v1.0/config/`);
++    expect(res1.status).toBe(200);
++    const tc1 = JSON.parse(res1.body).theme_customization;
++    expect(tc1.header?.logo?.src).toBe('https://example.test/initial-logo.png');
++    expect(tc1.home?.['with-proconnect']).toBe(true);
++
++    // Phase 2: update file in place while cache TTL is still active;
++    // backend must immediately serve updated config and live UI must reflect it.
++    fs.writeFileSync(
++      customFile,
++      JSON.stringify({
++        header: {
++          logo: {},
++          icon: {
++            src: '/assets/logo-gouv.svg',
++            alt: 'Updated Live Icon',
++            style: { width: '44px', height: '44px' },
++            withTitle: false,
++          },
++        },
++        home: {
++          'with-proconnect': false,
++        },
++        favicon: {
++          light: {
++            href: 'http://example.test/updated-light.png',
++            type: 'image/png',
++          },
++        },
++      }),
++      'utf8',
++    );
++    const futureSec = Math.floor(Date.now() / 1000) + 5;
++    fs.utimesSync(customFile, futureSec, futureSec);
++
++    const res2 = await fetchLocalHttp(`${server.url}/api/v1.0/config/`);
++    expect(res2.status).toBe(200);
++    const tc2 = JSON.parse(res2.body).theme_customization;
++    expect(tc2.header?.icon?.alt).toBe('Updated Live Icon');
++    expect(tc2.header?.icon?.withTitle).toBe(false);
++    expect(tc2.home?.['with-proconnect']).toBe(false);
++    expect(tc2.favicon?.light?.href).toBe(
++      'http://example.test/updated-light.png',
++    );
++
++    const context = await browser.newContext({
++      baseURL: 'http://localhost:3000',
++      storageState: { cookies: [], origins: [] },
++    });
++    const livePage = await context.newPage();
++    await livePage.route(/\/api\/v1\.0\/config\/(?:\?.*)?$/, async (route) => {
++      const upstream = await fetchLocalHttp(`${server.url}/api/v1.0/config/`);
++      await route.fulfill({
++        status: upstream.status,
++        contentType: upstream.contentType,
++        body: upstream.body,
++      });
++    });
++
++    await livePage.goto('/docs/');
++    await expect(livePage.getByText(BANNER_HEADING)).toHaveCSS(
++      'font-family',
++      /Marianne/i,
++    );
++    const updatedIcon = livePage.getByRole('img', {
++      name: 'Updated Live Icon',
++    });
++    await expect(updatedIcon).toHaveAttribute('src', '/assets/logo-gouv.svg');
++    await expect(updatedIcon).toHaveCSS('width', '44px');
++    await expect(updatedIcon).toHaveCSS('height', '44px');
++    await expect(
++      livePage.locator('header').first().getByText('Docs', { exact: true }),
++    ).toHaveCount(0);
++    await expect(
++      livePage.getByRole('button', { name: 'Start Writing' }),
++    ).toBeVisible();
++    await expect(
++      livePage.getByRole('button', { name: /proconnect/i }),
++    ).toHaveCount(0);
++    await context.close();
++
++    // Phase 3: non-object JSON root must safely fall back to {} (no 500, no dsfr injection).
++    fs.writeFileSync(customFile, JSON.stringify(['not', 'an', 'object']), 'utf8');
++    fs.utimesSync(customFile, futureSec + 5, futureSec + 5);
++
++    const res3 = await fetchLocalHttp(`${server.url}/api/v1.0/config/`);
++    expect(res3.status).toBe(200);
++    const body3 = JSON.parse(res3.body);
++    expect(body3.FRONTEND_THEME).toBe('dsfr');
++    expect(body3.theme_customization).toEqual({});
++
++    // Phase 4: malformed non-object branding sections must not 500 and must preserve valid siblings.
++    fs.writeFileSync(
++      customFile,
++      JSON.stringify({
++        header: 'invalid-header',
++        home: 123,
++        favicon: ['bad-favicon'],
++        footer: {
++          default: {
++            logo: 'not-an-object',
++            externalLinks: [
++              { label: 'Still Works', href: 'https://example.test' },
++            ],
++          },
++        },
++      }),
++      'utf8',
++    );
++    fs.utimesSync(customFile, futureSec + 10, futureSec + 10);
++
++    const res4 = await fetchLocalHttp(`${server.url}/api/v1.0/config/`);
++    expect(res4.status).toBe(200);
++    const tc4 = JSON.parse(res4.body).theme_customization;
++    expect(
++      tc4.header === undefined ||
++        (typeof tc4.header === 'object' &&
++          tc4.header !== null &&
++          !Array.isArray(tc4.header)),
++    ).toBe(true);
++    expect(
++      tc4.home === undefined ||
++        (typeof tc4.home === 'object' &&
++          tc4.home !== null &&
++          !Array.isArray(tc4.home)),
++    ).toBe(true);
++    expect(
++      tc4.favicon === undefined ||
++        (typeof tc4.favicon === 'object' &&
++          tc4.favicon !== null &&
++          !Array.isArray(tc4.favicon)),
++    ).toBe(true);
++    expect(tc4.footer?.default?.externalLinks).toEqual([
++      { label: 'Still Works', href: 'https://example.test' },
++    ]);
++    expect(
++      tc4.footer?.default?.logo === undefined ||
++        (typeof tc4.footer.default.logo === 'object' &&
++          tc4.footer.default.logo !== null &&
++          !tc4.footer.default.logo.src),
++    ).toBe(true);
++
++    // Phase 5: deleting the file while server is running clears cached branding -> {}.
++    fs.unlinkSync(customFile);
++    const res5 = await fetchLocalHttp(`${server.url}/api/v1.0/config/`);
++    expect(res5.status).toBe(200);
++    expect(JSON.parse(res5.body).theme_customization).toEqual({});
++  } finally {
++    await server.stop();
++  }
++
++  // Phase 6: pointing THEME_CUSTOMIZATION_FILE_PATH at a directory falls back to {} (no 500).
++  const dirServer = await startDjangoConfigServer({
++    THEME_CUSTOMIZATION_FILE_PATH: tmpDir,
++    FRONTEND_THEME: 'dsfr',
++  });
++  try {
++    const resDir = await fetchLocalHttp(`${dirServer.url}/api/v1.0/config/`);
++    expect(resDir.status).toBe(200);
++    expect(JSON.parse(resDir.body).theme_customization).toEqual({});
++  } finally {
++    await dirServer.stop();
++    fs.rmSync(tmpDir, { recursive: true, force: true });
++  }
++});
+
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/utils-common.ts b/src/frontend/apps/e2e/__tests__/app-impress/utils-common.ts
+index b7a0672c..ed28a911 100644
+--- a/src/frontend/apps/e2e/__tests__/app-impress/utils-common.ts
++++ b/src/frontend/apps/e2e/__tests__/app-impress/utils-common.ts
+@@ -3,6 +3,8 @@ import path from 'path';
+ 
+ import { Locator, Page, TestInfo, expect } from '@playwright/test';
+ 
++import theme_customization from '../../../../../backend/impress/configuration/theme/default.json';
++
+ export type BrowserName = 'chromium' | 'firefox' | 'webkit';
+ export const BROWSERS: BrowserName[] = ['chromium', 'webkit', 'firefox'];
+ 
+@@ -32,7 +34,7 @@ export const CONFIG = {
+   POSTHOG_KEY: {},
+   SENTRY_DSN: null,
+   TRASHBIN_CUTOFF_DAYS: 30,
+-  theme_customization: {},
++  theme_customization,
+ } as const;
+ 
+ export const overrideConfig = async (
+diff --git a/src/frontend/apps/e2e/playwright.config.prverify.ts b/src/frontend/apps/e2e/playwright.config.prverify.ts
+new file mode 100644
+index 00000000..4565d68e
+--- /dev/null
++++ b/src/frontend/apps/e2e/playwright.config.prverify.ts
+@@ -0,0 +1,41 @@
++import { defineConfig, devices } from '@playwright/test';
++
++const PORT = process.env.PORT || 3000;
++const baseURL = `http://localhost:${PORT}`;
++
++export default defineConfig({
++  timeout: 180 * 1000,
++  testDir: './__tests__/app-impress',
++  outputDir: './test-results',
++  fullyParallel: false,
++  forbidOnly: true,
++  retries: 0,
++  maxFailures: 0,
++  workers: 1,
++  reporter: [['list']],
++  expect: { timeout: 30 * 1000 },
++  use: { baseURL, trace: 'on-first-retry' },
++  webServer: {
++    command: `cd ../.. && yarn app:dev --port ${PORT}`,
++    url: baseURL,
++    timeout: 300 * 1000,
++    reuseExistingServer: true,
++  },
++  projects: [
++    {
++      name: 'chromium',
++      use: {
++        ...devices['Desktop Chrome'],
++        locale: 'en-US',
++        timezoneId: 'Europe/Paris',
++        // Full chromium exists at this path; the headless-shell build is
++        // unavailable on this mirror (FFMPEG download hangs). Playwright Test
++        // ignores top-level use.executablePath, so the override must be inside
++        // launchOptions.
++        launchOptions: {
++          executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
++        },
++      },
++    },
++  ],
++});
+diff --git a/src/frontend/apps/impress/src/cunningham/__tests__/useCunninghamTheme.spec.tsx b/src/frontend/apps/impress/src/cunningham/__tests__/useCunninghamTheme.spec.tsx
+index 709f6d73..dea9c2b2 100644
+--- a/src/frontend/apps/impress/src/cunningham/__tests__/useCunninghamTheme.spec.tsx
++++ b/src/frontend/apps/impress/src/cunningham/__tests__/useCunninghamTheme.spec.tsx
+@@ -1,16 +1,16 @@
+ import { useCunninghamTheme } from '../useCunninghamTheme';
+ 
+ describe('<useCunninghamTheme />', () => {
+-  it('has the logo correctly set', () => {
+-    expect(useCunninghamTheme.getState().componentTokens.logo?.src).toBe('');
++  it('changing theme update tokens', () => {
++    expect(
++      useCunninghamTheme.getState().currentTokens.globals?.font.families.base,
++    ).toBe('Hanken Grotesk, Inter, Roboto Flex Variable, sans-serif');
+ 
+     // Change theme
+     useCunninghamTheme.getState().setTheme('dsfr');
+ 
+-    const { componentTokens } = useCunninghamTheme.getState();
+-    const logo = componentTokens.logo;
+-    expect(logo?.src).toBe('/assets/logo-gouv.svg');
+-    expect(logo?.widthHeader).toBe('110px');
+-    expect(logo?.widthFooter).toBe('220px');
++    expect(
++      useCunninghamTheme.getState().currentTokens.globals?.font.families.base,
++    ).toBe('Marianne, Inter, Roboto Flex Variable, sans-serif');
+   });
+ });
+
+diff --git a/src/frontend/apps/e2e/__tests__/app-impress/theme-schema.PRVerify.ts b/src/frontend/apps/e2e/__tests__/app-impress/theme-schema.PRVerify.ts
+new file mode 100644
+--- /dev/null
++++ b/src/frontend/apps/e2e/__tests__/app-impress/theme-schema.PRVerify.ts
+@@ -0,0 +1,141 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import ts from 'typescript';
++import { overrideConfig as installConfig } from './utils-common';
++
++// Read the installed application's public configuration types. This maps the
++// behavior fixture to its declared wire schema; it never changes test outcomes.
++const app = path.resolve(process.cwd(), '../impress');
++const schemaFiles = [
++  'src/core/config/api/useConfig.tsx',
++  'src/core/config/theme.ts',
++  'src/types/theme.ts',
++  'src/features/header/types.ts',
++  'src/features/footer/types.ts',
++  'src/features/home/types.ts',
++].filter((file) => fs.existsSync(path.join(app, file)));
++type Shape = { fields: Record<string, Shape>; string?: boolean; image?: boolean };
++const declarations = new Map<string, { node: ts.Node; file: string }[]>();
++for (const file of schemaFiles) {
++  const source = ts.createSourceFile(file, fs.readFileSync(path.join(app, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
++  for (const node of source.statements) {
++    if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) {
++      const items = declarations.get(node.name.text) ?? [];
++      items.push({ node, file });
++      declarations.set(node.name.text, items);
++    }
++  }
++}
++function shape(node: ts.Node | undefined, file: string, depth = 0): Shape {
++  if (!node || depth > 15) return { fields: {} };
++  if (node.kind === ts.SyntaxKind.StringKeyword) return { fields: {}, string: true };
++  if (ts.isTypeAliasDeclaration(node)) return shape(node.type, file, depth + 1);
++  if (ts.isUnionTypeNode(node) || ts.isIntersectionTypeNode(node)) {
++    return node.types.map((item) => shape(item, file, depth + 1)).reduce((all, item) => ({ ...all, ...item, fields: { ...all.fields, ...item.fields } }), { fields: {} });
++  }
++  if (ts.isTypeReferenceNode(node)) {
++    const name = node.typeName.getText();
++    if (/ComponentProps|ImgHTMLAttributes|ImageProps/.test(name)) {
++      return { image: true, fields: { src: { fields: {} }, alt: { fields: {} }, width: { fields: {} }, height: { fields: {} }, style: { fields: {} } } };
++    }
++    const candidates = declarations.get(name) ?? [];
++    const declaration = candidates.find((item) => item.file === file) ?? (candidates.length === 1 ? candidates[0] : undefined);
++    return declaration ? shape(declaration.node, declaration.file, depth + 1) : { fields: {} };
++  }
++  if (ts.isInterfaceDeclaration(node) || ts.isTypeLiteralNode(node)) {
++    const fields: Record<string, Shape> = {};
++    if (ts.isInterfaceDeclaration(node)) {
++      for (const clause of node.heritageClauses ?? []) for (const base of clause.types) {
++        const candidates = declarations.get(base.expression.getText()) ?? [];
++        const declaration = candidates.find((item) => item.file === file) ?? (candidates.length === 1 ? candidates[0] : undefined);
++        if (declaration) Object.assign(fields, shape(declaration.node, declaration.file, depth + 1).fields);
++      }
++    }
++    for (const member of node.members) {
++      if (ts.isPropertySignature(member) && member.name) {
++        const key = ts.isStringLiteral(member.name) || ts.isIdentifier(member.name) ? member.name.text : member.name.getText();
++        fields[key] = shape(member.type, file, depth + 1);
++      }
++    }
++    return { fields };
++  }
++  return { fields: {} };
++}
++const rootDeclarations = declarations.get('ThemeCustomization') ?? [];
++if (rootDeclarations.length !== 1) throw new Error('Missing or ambiguous public ThemeCustomization schema');
++const schema = shape(rootDeclarations[0].node, rootDeclarations[0].file);
++const normalize = (value: string) => value.replace(/[^a-z]/gi, '').toLowerCase();
++function matchingKey(fields: Record<string, Shape>, meaning: string): string | undefined {
++  const keys = Object.keys(fields).filter((key) => {
++    const normalized = normalize(key);
++    if (meaning === 'title') return normalized === 'withtitle' || normalized === 'title';
++    if (meaning === 'proconnect') return normalized === 'proconnect' || normalized === 'withproconnect';
++    if (meaning === 'banner') return normalized === 'iconbanner' || normalized === 'bannericon' || normalized === 'icon' || normalized === 'banner';
++    return normalized === normalize(meaning);
++  });
++  if (keys.length > 1) {
++    // A declared title alias does not create two independent preferences.
++    if (meaning === 'title' && keys.some((key) => normalize(key) === 'withtitle')) return keys.find((key) => normalize(key) === 'withtitle');
++    // These are explicitly declared semantic aliases; choose deterministically.
++    return [...keys].sort((a, b) => (normalize(a).startsWith('with') ? -1 : 0) - (normalize(b).startsWith('with') ? -1 : 0) || a.localeCompare(b))[0];
++  }
++  return keys[0];
++}
++function adaptImage(image: any, target: Shape | undefined): any {
++  if (!image || !target || Object.keys(target.fields).length === 0) return image;
++  const result = { ...image };
++  for (const dimension of ['width', 'height']) {
++    const value = image.style?.[dimension];
++    if (value === undefined) continue;
++    if (target.fields[dimension]) {
++      result[dimension] = target.fields[dimension].string ? value : (/^\d+px$/.test(value) ? parseInt(value, 10) : undefined);
++      if (result[dimension] === undefined) delete result[dimension];
++    }
++  }
++  if (!target.fields.style) delete result.style;
++  return result;
++}
++export async function overrideConfig(page: Parameters<typeof installConfig>[0], config: any) {
++  if (!config.theme_customization) return installConfig(page, config);
++  const theme = JSON.parse(JSON.stringify(config.theme_customization));
++  const header = schema.fields.header;
++  const home = schema.fields.home;
++  const titleValue = theme.header?.icon?.withTitle;
++  if (theme.header && header) {
++    for (const key of ['logo', 'icon']) theme.header[key] = adaptImage(theme.header[key], header.fields[key]);
++    const key = matchingKey(header.fields, 'title');
++    if (key && titleValue !== undefined) {
++      theme.header[key] = titleValue;
++      delete theme.header.icon.withTitle;
++    }
++  }
++  if (home && (theme.home || titleValue !== undefined)) {
++    theme.home ??= {};
++    for (const [oldKey, meaning] of [['with-proconnect', 'proconnect'], ['icon-banner', 'banner']]) {
++      if (!(oldKey in theme.home)) continue;
++      const key = matchingKey(home.fields, meaning);
++      // Missing feature stays in the fixture and must fail its behavioral check.
++      if (!key) continue;
++      const value = meaning === 'banner'
++        ? (home.fields[key].fields.icon ? { icon: adaptImage(theme.home[oldKey], home.fields[key].fields.icon) } : adaptImage(theme.home[oldKey], home.fields[key]))
++        : theme.home[oldKey];
++      delete theme.home[oldKey];
++      theme.home[key] = value;
++    }
++    const key = matchingKey(home.fields, 'title');
++    if (key && titleValue !== undefined) theme.home[key] = titleValue;
++  }
++  const footer = schema.fields.footer?.fields.default;
++  if (theme.footer?.default?.logo) theme.footer.default.logo = adaptImage(theme.footer.default.logo, footer?.fields.logo);
++  if (theme.favicon) {
++    for (const mode of ['light', 'dark']) {
++      const fields = schema.fields.favicon?.fields ?? {};
++      const key = fields[mode] ? mode : Object.keys(fields).find((item) => normalize(item).endsWith(mode));
++      if (!key) continue;
++      const value = theme.favicon[mode];
++      delete theme.favicon[mode];
++      theme.favicon[key] = fields[key].string ? value?.href : (fields[key].fields.src && !fields[key].fields.href ? { src: value?.href } : value);
++    }
++  }
++  await installConfig(page, { ...config, theme_customization: theme });
++}

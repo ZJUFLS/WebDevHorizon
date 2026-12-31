@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-067",
+  "ordinal": 67,
+  "instance_id": "koel_koel_v9.2.0_t7",
+  "source_task_key": "t-f64952d02cabb0c6e198",
+  "repository": "koel/koel",
+  "upstream_url": "https://github.com/koel/koel",
+  "upstream_license": "MIT",
+  "base_commit": "70935c761e0f0d90ec4d3fa2be69ac9eb2cf3a1f",
+  "release_tag": "v9.2.0",
+  "release_date": "2026-05-01",
+  "release_url": "https://github.com/koel/koel/releases/tag/v9.2.0",
+  "pr_urls": [
+    "https://github.com/koel/koel/pull/2414"
+  ],
+  "domain": "Media services",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 380,
+  "reference_patch_files_nontest": 17,
+  "reference_patch_lines_nontest": 214,
+  "target_check_count": 7,
+  "regression_check_count": 2,
+  "log_parser": "vitest_phpunit",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

@@ -1,0 +1,612 @@
+diff --git a/resources/assets/js/components/ResourcePermissionFlags.spec.ts b/resources/assets/js/components/ResourcePermissionFlags.spec.ts
+new file mode 100644
+index 0000000..7b158f6
+--- /dev/null
++++ b/resources/assets/js/components/ResourcePermissionFlags.spec.ts
+@@ -0,0 +1,237 @@
++import { describe, expect, it } from 'vite-plus/test'
++import { within } from '@testing-library/vue'
++import { createHarness } from '@/__tests__/TestHarness'
++import { playableStore } from '@/stores/playableStore'
++import { usePolicies } from '@/composables/usePolicies'
++import AlbumContextMenu from '@/components/album/AlbumContextMenu.vue'
++import ArtistContextMenu from '@/components/artist/ArtistContextMenu.vue'
++import RadioStationContextMenu from '@/components/radio/RadioStationContextMenu.vue'
++import UserContextMenu from '@/components/user/UserContextMenu.vue'
++import PlayableContextMenu from '@/components/playable/PlayableContextMenu.vue'
++import LyricsPane from '@/components/ui/lyrics/LyricsPane.vue'
++
++describe('resource permission flags', () => {
++  const h = createHarness()
++
++  it('test_C2_drives_resource_actions_from_payload_permissions_PRVerify', async () => {
++    h.mock(playableStore, 'fetchSongsForAlbum').mockResolvedValue([])
++
++    for (const [component, prop, resource, expectedActions] of [
++      [AlbumContextMenu, 'album', h.factory('album', { permissions: { edit: true } }), ['Edit…']],
++      [ArtistContextMenu, 'artist', h.factory('artist', { permissions: { edit: true } }), ['Edit…']],
++      [
++        RadioStationContextMenu,
++        'station',
++        h.factory('radio-station', { permissions: { edit: true, delete: true } }),
++        ['Edit…', 'Delete'],
++      ],
++      [UserContextMenu, 'user', h.factory('user', { permissions: { edit: true, delete: true } }), ['Edit…', 'Delete']],
++    ] as const) {
++      const rendered = h.render(component, { props: { [prop]: resource } })
++      const view = within(rendered.container)
++
++      expectedActions.forEach(action => view.getByText(action))
++      rendered.unmount()
++    }
++
++    for (const [component, prop, resource] of [
++      [AlbumContextMenu, 'album', h.factory('album', { permissions: { edit: false } })],
++      [ArtistContextMenu, 'artist', h.factory('artist', { permissions: { edit: false } })],
++      [
++        RadioStationContextMenu,
++        'station',
++        h.factory('radio-station', { permissions: { edit: false, delete: false } }),
++      ],
++      [UserContextMenu, 'user', h.factory('user', { permissions: { edit: false, delete: false } })],
++    ] as const) {
++      const rendered = h.render(component, { props: { [prop]: resource } })
++      const view = within(rendered.container)
++
++      expect(view.queryByText('Edit…')).toBeNull()
++      expect(view.queryByText('Delete')).toBeNull()
++      rendered.unmount()
++    }
++  })
++
++  it('evaluates song edit and delete policies strictly from payload permissions', () => {
++    // Even when acting as a standard user with no global abilities, payload flags authorize edit/delete
++    h.actingAsUser()
++    const { currentUserCan } = usePolicies()
++
++    const editableOnly = h.factory('song', { permissions: { edit: true, delete: false } } as any)
++    const deletableOnly = h.factory('song', { permissions: { edit: false, delete: true } } as any)
++    const fullAccess = h.factory('song', { permissions: { edit: true, delete: true } } as any)
++    const noPermissionsField = h.factory('song')
++
++    expect(typeof (currentUserCan as any).deleteSong).toBe('function')
++
++    expect(currentUserCan.editSong(editableOnly)).toBe(true)
++    expect((currentUserCan as any).deleteSong(editableOnly)).toBe(false)
++
++    expect(currentUserCan.editSong(deletableOnly)).toBe(false)
++    expect((currentUserCan as any).deleteSong(deletableOnly)).toBe(true)
++
++    expect(currentUserCan.editSong([editableOnly, fullAccess])).toBe(true)
++    expect(currentUserCan.editSong([editableOnly, deletableOnly])).toBe(false)
++
++    expect((currentUserCan as any).deleteSong([deletableOnly, fullAccess])).toBe(true)
++    expect((currentUserCan as any).deleteSong([deletableOnly, editableOnly])).toBe(false)
++
++    // Empty arrays and embed-like songs lacking permissions always evaluate to false
++    expect(currentUserCan.editSong([])).toBe(false)
++    expect((currentUserCan as any).deleteSong([])).toBe(false)
++    expect(currentUserCan.editSong(noPermissionsField)).toBe(false)
++    expect((currentUserCan as any).deleteSong(noPermissionsField)).toBe(false)
++
++    // Even when acting as an admin, explicit false payload flags deny edit/delete
++    h.actingAsAdmin()
++    const adminPolicies = usePolicies().currentUserCan
++    const deniedSong = h.factory('song', { permissions: { edit: false, delete: false } } as any)
++
++    expect(adminPolicies.editSong(deniedSong)).toBe(false)
++    expect((adminPolicies as any).deleteSong(deniedSong)).toBe(false)
++  })
++
++  it('drives song context menu actions independently from payload edit and delete flags', async () => {
++    // Non-admin user receives payload granting edit only
++    h.actingAsUser()
++    const editableOnlySong = h.factory('song', {
++      is_public: true,
++      permissions: { edit: true, delete: false },
++    } as any)
++
++    const editOnlyMenu = h.render(PlayableContextMenu, { props: { playables: [editableOnlySong] } })
++    await h.tick(2)
++    within(editOnlyMenu.container).getByText('Edit…')
++    expect(within(editOnlyMenu.container).queryByText('Delete from Filesystem')).toBeNull()
++    editOnlyMenu.unmount()
++
++    // Non-admin user receives payload granting delete only
++    const deletableOnlySong = h.factory('song', {
++      is_public: true,
++      permissions: { edit: false, delete: true },
++    } as any)
++
++    const deleteOnlyMenu = h.render(PlayableContextMenu, { props: { playables: [deletableOnlySong] } })
++    await h.tick(2)
++    expect(within(deleteOnlyMenu.container).queryByText('Edit…')).toBeNull()
++    within(deleteOnlyMenu.container).getByText('Delete from Filesystem')
++    deleteOnlyMenu.unmount()
++
++    // Admin user receives payload denying both edit and delete
++    h.actingAsAdmin()
++    const deniedSong = h.factory('song', {
++      is_public: true,
++      permissions: { edit: false, delete: false },
++    } as any)
++
++    const deniedMenu = h.render(PlayableContextMenu, { props: { playables: [deniedSong] } })
++    await h.tick(2)
++    expect(within(deniedMenu.container).queryByText('Edit…')).toBeNull()
++    expect(within(deniedMenu.container).queryByText('Delete from Filesystem')).toBeNull()
++    deniedMenu.unmount()
++
++    // Multi-selection requires ALL selected songs to carry the permission
++    const allowedSong = h.factory('song', {
++      is_public: true,
++      permissions: { edit: true, delete: true },
++    } as any)
++
++    const mixedMenu = h.render(PlayableContextMenu, { props: { playables: [allowedSong, editableOnlySong] } })
++    await h.tick(2)
++    within(mixedMenu.container).getByText('Edit…')
++    expect(within(mixedMenu.container).queryByText('Delete from Filesystem')).toBeNull()
++    mixedMenu.unmount()
++
++    // Koel Plus visibility actions also follow payload permissions.edit, not owner_id
++    await h.withPlusEdition(async () => {
++      const currentUser = h.factory.states('current')('user') as CurrentUser
++      h.actingAsUser(currentUser)
++
++      const unownedEditablePublicSong = h.factory('song', {
++        owner_id: h.factory('user').id,
++        is_public: true,
++        permissions: { edit: true, delete: false },
++      } as any)
++
++      const plusAllowed = h.render(PlayableContextMenu, { props: { playables: [unownedEditablePublicSong] } })
++      await h.tick(2)
++      within(plusAllowed.container).getByText('Mark as Private')
++      plusAllowed.unmount()
++
++      const ownedNonEditablePublicSong = h.factory('song', {
++        owner_id: currentUser.id,
++        is_public: true,
++        permissions: { edit: false, delete: false },
++      } as any)
++
++      const plusDenied = h.render(PlayableContextMenu, { props: { playables: [ownedNonEditablePublicSong] } })
++      await h.tick(2)
++      expect(within(plusDenied.container).queryByText('Mark as Private')).toBeNull()
++      expect(within(plusDenied.container).queryByText('Unmark as Private')).toBeNull()
++      plusDenied.unmount()
++    })
++
++    // Podcast episodes never show Edit… or Delete from Filesystem
++    const episode = h.factory('episode')
++    const episodeMenu = h.render(PlayableContextMenu, { props: { playables: [episode] } })
++    await h.tick(2)
++    expect(within(episodeMenu.container).queryByText('Edit…')).toBeNull()
++    expect(within(episodeMenu.container).queryByText('Delete from Filesystem')).toBeNull()
++    episodeMenu.unmount()
++  })
++
++  it('drives lyrics pane add-lyrics button from song payload permissions.edit', async () => {
++    // Non-admin user with permissions.edit === true sees the add-lyrics button
++    h.actingAsUser()
++    const editableSong = h.factory('song', {
++      lyrics: '',
++      permissions: { edit: true, delete: false },
++    } as any)
++
++    const allowedPane = h.render(LyricsPane, {
++      props: { song: editableSong },
++      global: {
++        stubs: {
++          Magnifier: h.stub('magnifier'),
++          LrcLyricsPane: h.stub('lrc-lyrics-pane'),
++        },
++      },
++    })
++    within(allowedPane.container).getByRole('button', { name: 'Click here' })
++    allowedPane.unmount()
++
++    // Admin user with permissions.edit === false does NOT see the add-lyrics button
++    h.actingAsAdmin()
++    const lockedSong = h.factory('song', {
++      lyrics: '',
++      permissions: { edit: false, delete: true },
++    } as any)
++
++    const deniedPane = h.render(LyricsPane, {
++      props: { song: lockedSong },
++      global: {
++        stubs: {
++          Magnifier: h.stub('magnifier'),
++          LrcLyricsPane: h.stub('lrc-lyrics-pane'),
++        },
++      },
++    })
++    expect(within(deniedPane.container).queryByRole('button', { name: 'Click here' })).toBeNull()
++    deniedPane.unmount()
++
++    // Song without permissions (embed-like) does NOT see the add-lyrics button even for admin
++    const embedLikeSong = h.factory('song', { lyrics: '' })
++    const embedPane = h.render(LyricsPane, {
++      props: { song: embedLikeSong },
++      global: {
++        stubs: {
++          Magnifier: h.stub('magnifier'),
++          LrcLyricsPane: h.stub('lrc-lyrics-pane'),
++        },
++      },
++    })
++    expect(within(embedPane.container).queryByRole('button', { name: 'Click here' })).toBeNull()
++    embedPane.unmount()
++  })
++})
+diff --git a/resources/assets/js/components/screens/AlbumScreen.spec.ts b/resources/assets/js/components/screens/AlbumScreen.spec.ts
+index 337d8c8..ad7737f 100644
+--- a/resources/assets/js/components/screens/AlbumScreen.spec.ts
++++ b/resources/assets/js/components/screens/AlbumScreen.spec.ts
+@@ -5,7 +5,6 @@ import { createHarness } from '@/__tests__/TestHarness'
+ import { albumStore } from '@/stores/albumStore'
+ import { commonStore } from '@/stores/commonStore'
+ import { playableStore } from '@/stores/playableStore'
+-import { acl } from '@/services/acl'
+ import { eventBus } from '@/utils/eventBus'
+ import Router from '@/router'
+ import { useContextMenu } from '@/composables/useContextMenu'
+@@ -16,11 +15,7 @@ import Component from './AlbumScreen.vue'
+ vi.mock('@/composables/useContextMenu')
+ 
+ describe('albumScreen.vue', () => {
+-  const h = createHarness({
+-    beforeEach: () => {
+-      h.mock(acl, 'checkResourcePermission').mockResolvedValue(true)
+-    },
+-  })
++  const h = createHarness()
+ 
+   const renderComponent = async (tab: 'songs' | 'other-albums' | 'information' = 'songs', album?: Album) => {
+     commonStore.state.uses_last_fm = true
+diff --git a/resources/assets/js/components/screens/ArtistScreen.spec.ts b/resources/assets/js/components/screens/ArtistScreen.spec.ts
+index 9bc5dfd..b18e08b 100644
+--- a/resources/assets/js/components/screens/ArtistScreen.spec.ts
++++ b/resources/assets/js/components/screens/ArtistScreen.spec.ts
+@@ -6,7 +6,6 @@ import { artistStore } from '@/stores/artistStore'
+ import { commonStore } from '@/stores/commonStore'
+ import { playableStore } from '@/stores/playableStore'
+ import { eventBus } from '@/utils/eventBus'
+-import { acl } from '@/services/acl'
+ import Router from '@/router'
+ import { useContextMenu } from '@/composables/useContextMenu'
+ import { assertOpenContextMenu } from '@/__tests__/assertions'
+@@ -16,11 +15,7 @@ import Component from './ArtistScreen.vue'
+ vi.mock('@/composables/useContextMenu')
+ 
+ describe('artistScreen.vue', () => {
+-  const h = createHarness({
+-    beforeEach: () => {
+-      h.mock(acl, 'checkResourcePermission').mockResolvedValue(true)
+-    },
+-  })
++  const h = createHarness()
+ 
+   const renderComponent = async (tab: 'songs' | 'albums' | 'information' | 'events' = 'songs', artist?: Artist) => {
+     commonStore.state.uses_last_fm = true
+diff --git a/resources/assets/js/services/acl.spec.ts b/resources/assets/js/services/acl.spec.ts
+index 4f8b05f..a4e2c17 100644
+--- a/resources/assets/js/services/acl.spec.ts
++++ b/resources/assets/js/services/acl.spec.ts
+@@ -7,27 +7,6 @@ import { acl as service } from './acl'
+ describe('acl', () => {
+   const h = createHarness()
+ 
+-  it('checks and caches permission', async () => {
+-    const getMock = h.mock(http, 'get').mockResolvedValue({
+-      allowed: true,
+-    })
+-
+-    const allowed = await service.checkResourcePermission('album', 200, 'edit')
+-
+-    expect(getMock).toHaveBeenCalledWith('acl/permissions/album/200/edit')
+-    expect(allowed).toBe(true)
+-    expect(cache.get(['permission', 'album', 200, 'edit'])).toBe(true)
+-  })
+-
+-  it('gets permission from cache', async () => {
+-    const getMock = h.mock(http, 'get')
+-    cache.set(['permission', 'album', 200, 'edit'], true)
+-
+-    const allowed = await service.checkResourcePermission('album', 200, 'edit')
+-    expect(getMock).not.toHaveBeenCalled()
+-    expect(allowed).toBe(true)
+-  })
+-
+   it('fetches assignable roles', async () => {
+     const roles = [
+       { id: 'admin', label: 'Admin', description: 'Full access to all system features' },
+diff --git a/tests/Feature/Acl/ResourcePermissionEndpointTest.php b/tests/Feature/Acl/ResourcePermissionEndpointTest.php
+new file mode 100644
+index 0000000..dc145fd
+--- /dev/null
++++ b/tests/Feature/Acl/ResourcePermissionEndpointTest.php
+@@ -0,0 +1,221 @@
++<?php
++
++namespace Tests\Feature\Acl;
++
++use App\Enums\Acl\Role;
++use App\Enums\EmbeddableType;
++use App\Models\Album;
++use App\Models\Artist;
++use App\Models\Embed;
++use App\Models\Podcast;
++use App\Models\RadioStation;
++use App\Models\Song;
++use App\Services\Acl;
++use App\Values\EmbedOptions;
++use PHPUnit\Framework\Attributes\Test;
++use Tests\PlusTestCase;
++use Tests\TestCase;
++
++use function Tests\create_admin;
++use function Tests\create_manager;
++use function Tests\create_user;
++
++class ResourcePermissionEndpointTest extends TestCase
++{
++    private Acl $acl;
++
++    public function setUp(): void
++    {
++        parent::setUp();
++
++        $this->acl = new Acl();
++    }
++
++    #[Test]
++    public function test_C1_rejects_per_resource_permission_queries_PRVerify(): void
++    {
++        $this->actingAs(create_admin());
++
++        $album = Album::factory()->createOne();
++        $artist = Artist::factory()->createOne();
++        $radioStation = RadioStation::factory()->createOne();
++        $user = create_user();
++
++        foreach ([
++            ['album', $album->id, 'edit'],
++            ['album', $album->id, 'delete'],
++            ['artist', $artist->id, 'edit'],
++            ['artist', $artist->id, 'delete'],
++            ['radio-station', $radioStation->id, 'edit'],
++            ['radio-station', $radioStation->id, 'delete'],
++            ['user', $user->public_id, 'edit'],
++            ['user', $user->public_id, 'delete'],
++        ] as [$type, $id, $action]) {
++            $response = $this->getJson("/api/acl/permissions/{$type}/{$id}/{$action}");
++
++            $response->assertNotFound();
++        }
++    }
++
++    // P2P from tests/Unit/Services/AclTest.php:24
++    #[Test]
++    public function getAssignableRolesForUser_PRVerify(): void
++    {
++        $admin = create_admin();
++
++        $this->acl
++            ->getAssignableRolesForUser($admin)
++            ->each(static fn (Role $role) => self::assertTrue($admin->role->canManage($role)));
++    }
++
++    #[Test]
++    public function test_song_payloads_carry_community_permissions_and_episode_restrictions(): void
++    {
++        $admin = create_admin();
++        $manager = create_manager();
++        $regularUser = create_user();
++
++        $song = Song::factory()->for($regularUser, 'owner')->createOne();
++        $episode = Song::factory()->asEpisode()->createOne();
++        /** @var Podcast $podcast */
++        $podcast = $episode->podcast;
++        $podcast->subscribers()->attach($admin);
++
++        // Single song endpoint reflects Community edition permissions by role
++        $this->actingAs($admin)
++            ->getJson("api/songs/{$song->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => true, 'delete' => true]);
++
++        $this->actingAs($manager)
++            ->getJson("api/songs/{$song->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => true, 'delete' => true]);
++
++        $this->actingAs($regularUser)
++            ->getJson("api/songs/{$song->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => false, 'delete' => false]);
++
++        // Paginated song collection carries permissions per song
++        $this->actingAs($admin)
++            ->getJson('api/songs')
++            ->assertOk()
++            ->assertJsonPath('data.0.id', $song->id)
++            ->assertJsonPath('data.0.permissions', ['edit' => true, 'delete' => true]);
++
++        $this->actingAs($regularUser)
++            ->getJson('api/songs')
++            ->assertOk()
++            ->assertJsonPath('data.0.id', $song->id)
++            ->assertJsonPath('data.0.permissions', ['edit' => false, 'delete' => false]);
++
++        // Podcast episodes always report edit=false and delete=false, even for admins
++        $this->actingAs($admin)
++            ->getJson("api/songs/{$episode->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => false, 'delete' => false]);
++
++        $this->actingAs($admin)
++            ->getJson("api/podcasts/{$podcast->id}/episodes")
++            ->assertOk()
++            ->assertJsonPath('0.id', $episode->id)
++            ->assertJsonPath('0.permissions', ['edit' => false, 'delete' => false]);
++    }
++
++    #[Test]
++    public function test_song_payload_permissions_match_plus_ownership_and_mutations(): void
++    {
++        PlusTestCase::enablePlusLicense();
++
++        $owner = create_user();
++        $otherUser = create_user();
++        $admin = create_admin();
++
++        $publicSong = Song::factory()->for($owner, 'owner')->public()->createOne();
++        $ownSong = Song::factory()->for($otherUser, 'owner')->private()->createOne();
++
++        // Owner sees edit=true, delete=true on their own song
++        $this->actingAs($owner)
++            ->getJson("api/songs/{$publicSong->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => true, 'delete' => true]);
++
++        // Another user (and even an admin who does not own the song) sees edit=false, delete=false on a public song
++        $this->actingAs($otherUser)
++            ->getJson("api/songs/{$publicSong->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => false, 'delete' => false]);
++
++        $this->actingAs($admin)
++            ->getJson("api/songs/{$publicSong->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => false, 'delete' => false]);
++
++        // Paginated listing returns different permission flags per song for the same caller
++        $listResponse = $this->actingAs($otherUser)->getJson('api/songs')->assertOk();
++        $byId = collect($listResponse->json('data'))->keyBy('id');
++
++        self::assertSame(['edit' => true, 'delete' => true], $byId->get($ownSong->id)['permissions'] ?? null);
++        self::assertSame(['edit' => false, 'delete' => false], $byId->get($publicSong->id)['permissions'] ?? null);
++
++        // Server-side PUT /api/songs rejects editing another user's public song (single or mixed batch)
++        $this->actingAs($otherUser)->putJson(
++            'api/songs',
++            [
++                'songs' => [$publicSong->id],
++                'data' => ['title' => 'Unauthorized Edit'],
++            ],
++        )->assertForbidden();
++
++        $this->actingAs($otherUser)->putJson(
++            'api/songs',
++            [
++                'songs' => [$ownSong->id, $publicSong->id],
++                'data' => ['title' => 'Unauthorized Mixed Edit'],
++            ],
++        )->assertForbidden();
++
++        // Server-side DELETE /api/songs also rejects deleting another user's public song
++        $this->actingAs($otherUser)->deleteJson('api/songs', ['songs' => [$publicSong->id]])->assertForbidden();
++
++        // Owner can still update their own song, and the updated song payload includes permissions
++        $this->actingAs($owner)->putJson(
++            'api/songs',
++            [
++                'songs' => [$publicSong->id],
++                'data' => ['title' => 'Owner Updated Title'],
++            ],
++        )
++            ->assertOk()
++            ->assertJsonPath('songs.0.id', $publicSong->id)
++            ->assertJsonPath('songs.0.permissions', ['edit' => true, 'delete' => true]);
++    }
++
++    #[Test]
++    public function test_embed_payload_omits_song_permissions(): void
++    {
++        $owner = create_admin();
++        $song = Song::factory()->for($owner, 'owner')->public()->createOne();
++
++        // Standard song endpoint includes permissions for the authenticated owner
++        $this->actingAs($owner)
++            ->getJson("api/songs/{$song->id}")
++            ->assertOk()
++            ->assertJsonPath('permissions', ['edit' => true, 'delete' => true]);
++
++        $embed = Embed::factory()->createOne([
++            'user_id' => $owner->id,
++            'embeddable_type' => EmbeddableType::PLAYABLE->value,
++            'embeddable_id' => $song->id,
++        ]);
++
++        $options = EmbedOptions::make();
++
++        $response = $this->getJson("api/embeds/{$embed->id}/{$options}")->assertOk();
++
++        self::assertArrayNotHasKey('permissions', $response->json('embed.embeddable'));
++        self::assertNotEmpty($response->json('embed.playables'));
++        self::assertArrayNotHasKey('permissions', $response->json('embed.playables.0'));
++    }
++}
+diff --git a/tests/Unit/Services/AclTest.php b/tests/Unit/Services/AclTest.php
+index f91f41d..ff682e7 100644
+--- a/tests/Unit/Services/AclTest.php
++++ b/tests/Unit/Services/AclTest.php
+@@ -3,18 +3,11 @@
+ namespace Tests\Unit\Services;
+ 
+ use App\Enums\Acl\Role;
+-use App\Enums\PermissionableResourceType;
+-use App\Models\Contracts\Permissionable;
+ use App\Services\Acl;
+-use Illuminate\Database\Eloquent\Model;
+-use Illuminate\Support\Facades\Gate;
+-use Mockery;
+-use PHPUnit\Framework\Attributes\DataProvider;
+ use PHPUnit\Framework\Attributes\Test;
+ use Tests\TestCase;
+ 
+ use function Tests\create_admin;
+-use function Tests\create_user;
+ 
+ class AclTest extends TestCase
+ {
+@@ -27,36 +20,6 @@ class AclTest extends TestCase
+         $this->acl = new Acl();
+     }
+ 
+-    /**
+-     * @return array<array<PermissionableResourceType>>
+-     */
+-    public static function providePermissionAbleResourceTypes(): array
+-    {
+-        return [PermissionableResourceType::cases()];
+-    }
+-
+-    #[Test]
+-    #[DataProvider('providePermissionAbleResourceTypes')]
+-    public function check(PermissionableResourceType $type): void
+-    {
+-        $user = create_user();
+-
+-        /** @var class-string<Model|Permissionable> $modelClass */
+-        $modelClass = $type->modelClass();
+-        $subject = $modelClass::factory()->createOne(); // @phpstan-ignore-line
+-
+-        Gate::expects('forUser')->with($user)->andReturnSelf();
+-
+-        Gate::expects('allows')->with('edit', Mockery::on(static fn (Model $s) => $s->is($subject)))->andReturn(true);
+-
+-        self::assertTrue($this->acl->checkPermission(
+-            $type,
+-            $subject->{$modelClass::getPermissionableIdentifier()}, // @phpstan-ignore-line
+-            'edit',
+-            $user,
+-        ));
+-    }
+-
+     #[Test]
+     public function getAssignableRolesForUser(): void
+     {

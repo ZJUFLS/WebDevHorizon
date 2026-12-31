@@ -1,0 +1,1032 @@
+diff --git a/packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts b/packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts
+index 6283a92..274b45e 100644
+--- a/packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts
++++ b/packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts
+@@ -3,6 +3,7 @@ import path from 'node:path';
+ import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
+ import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
+ import { prisma } from '@documenso/prisma';
++import { seedDraftDocument } from '@documenso/prisma/seed/documents';
+ import { seedTemplate } from '@documenso/prisma/seed/templates';
+ import { seedUser } from '@documenso/prisma/seed/users';
+ import type {
+@@ -302,6 +303,95 @@ test.describe('document editor', () => {
+     expect(envelopes.length).toBeGreaterThanOrEqual(2);
+   });
+ 
++  test('duplicate document without recipients excludes recipients and fields', async ({ page }) => {
++    const { user, team } = await seedUser();
++
++    // Seed a draft document that has a recipient with a field.
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `dup-exclude-recipients-${Date.now()}`,
++      internalVersion: 2,
++    });
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++
++    // Open the duplicate dialog.
++    await page.locator('button[title="Duplicate Envelope"]').click();
++    await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++
++    // Uncheck "Include Recipients" — this also disables and unchecks "Include Fields".
++    await page.getByLabel('Include Recipients').click();
++    await expect(page.getByLabel('Include Fields')).toBeDisabled();
++
++    // Duplicate.
++    await page.getByRole('button', { name: 'Duplicate' }).click();
++    await expectToastTextToBeVisible(page, 'Document Duplicated');
++    await expect(page).toHaveURL(/\/documents\/.*\/edit/);
++
++    // The duplicate should have neither recipients nor fields.
++    const duplicate = await prisma.envelope.findFirstOrThrow({
++      where: {
++        teamId: team.id,
++        type: EnvelopeType.DOCUMENT,
++        id: { not: document.id },
++      },
++      include: { recipients: true, fields: true },
++      orderBy: { createdAt: 'desc' },
++    });
++
++    expect(duplicate.recipients).toHaveLength(0);
++    expect(duplicate.fields).toHaveLength(0);
++  });
++
++  test('duplicate document without fields keeps recipients but excludes fields', async ({ page }) => {
++    const { user, team } = await seedUser();
++
++    // Seed a draft document that has a recipient with a field.
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `dup-exclude-fields-${Date.now()}`,
++      internalVersion: 2,
++    });
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++
++    // Open the duplicate dialog.
++    await page.locator('button[title="Duplicate Envelope"]').click();
++    await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++
++    // Uncheck only "Include Fields" (recipients stay included).
++    await page.getByLabel('Include Fields').click();
++
++    // Duplicate.
++    await page.getByRole('button', { name: 'Duplicate' }).click();
++    await expectToastTextToBeVisible(page, 'Document Duplicated');
++    await expect(page).toHaveURL(/\/documents\/.*\/edit/);
++
++    // The duplicate should keep the recipient but have no fields.
++    const duplicate = await prisma.envelope.findFirstOrThrow({
++      where: {
++        teamId: team.id,
++        type: EnvelopeType.DOCUMENT,
++        id: { not: document.id },
++      },
++      include: { recipients: true, fields: true },
++      orderBy: { createdAt: 'desc' },
++    });
++
++    expect(duplicate.recipients).toHaveLength(1);
++    expect(duplicate.fields).toHaveLength(0);
++  });
++
+   test('download PDF dialog shows envelope items', async ({ page }) => {
+     await openDocumentEnvelopeEditor(page);
+ 
+diff --git a/packages/app-tests/e2e/envelope-editor-v2/envelope-duplicate-options.spec.ts b/packages/app-tests/e2e/envelope-editor-v2/envelope-duplicate-options.spec.ts
+new file mode 100644
+index 0000000..88c9909
+--- /dev/null
++++ b/packages/app-tests/e2e/envelope-editor-v2/envelope-duplicate-options.spec.ts
+@@ -0,0 +1,918 @@
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { mapSecondaryIdToDocumentId, mapSecondaryIdToTemplateId } from '@documenso/lib/utils/envelope';
++import { prisma } from '@documenso/prisma';
++import { DocumentVisibility, EnvelopeType, FieldType, FolderType, Prisma, TeamMemberRole } from '@documenso/prisma/client';
++import { seedDraftDocument } from '@documenso/prisma/seed/documents';
++import { seedTeamMember } from '@documenso/prisma/seed/teams';
++import { seedTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { expect, type Page, test } from '@playwright/test';
++
++import { apiSignin } from '../fixtures/authentication';
++import { openDocumentEnvelopeEditor } from '../fixtures/envelope-editor';
++import { expectToastTextToBeVisible } from '../fixtures/generic';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++const V2_API_BASE_URL = `${WEBAPP_BASE_URL}/api/v2-beta`;
++
++type EnvelopeRepresentation = {
++  id?: string;
++  title?: string;
++  folderId?: string | null;
++  type?: string;
++  recipients?: unknown;
++  fields?: unknown;
++};
++
++type AttachmentRepresentation = {
++  id: string;
++  type: string;
++  label: string;
++  data: string;
++};
++
++const createTokenForTeam = async (userId: number, teamId: number) => {
++  const { token } = await createApiToken({
++    userId,
++    teamId,
++    tokenName: `duplicate-options-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
++    expiresIn: null,
++  });
++
++  return token;
++};
++
++const getEnvelopeThroughPublicApi = async (page: Page, token: string, envelopeId: string) => {
++  const response = await page.context().request.get(`${V2_API_BASE_URL}/envelope/${envelopeId}`, {
++    headers: { Authorization: `Bearer ${token}` },
++  });
++
++  expect(response.status()).toBe(200);
++
++  if (response.status() !== 200) {
++    return null;
++  }
++
++  const body = await response.json().catch(() => null);
++  expect(body).not.toBeNull();
++
++  if (body === null || typeof body !== 'object') {
++    return null;
++  }
++
++  return body as EnvelopeRepresentation;
++};
++
++const getAttachmentsThroughPublicApi = async (
++  page: Page,
++  token: string,
++  envelopeId: string,
++): Promise<AttachmentRepresentation[]> => {
++  const response = await page.context().request.get(
++    `${V2_API_BASE_URL}/envelope/attachment?envelopeId=${encodeURIComponent(envelopeId)}`,
++    {
++      headers: { Authorization: `Bearer ${token}` },
++    },
++  );
++
++  expect(response.status()).toBe(200);
++
++  const body = (await response.json().catch(() => null)) as { data?: AttachmentRepresentation[] } | null;
++  expect(Array.isArray(body?.data)).toBe(true);
++
++  return body?.data ?? [];
++};
++
++const createAttachmentThroughPublicApi = async (
++  page: Page,
++  token: string,
++  envelopeId: string,
++  label: string,
++  data: string,
++) => {
++  const response = await page.context().request.post(`${V2_API_BASE_URL}/envelope/attachment/create`, {
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'content-type': 'application/json',
++    },
++    data: JSON.stringify({
++      envelopeId,
++      data: {
++        label,
++        data,
++      },
++    }),
++  });
++
++  expect(response.status()).toBe(200);
++};
++
++const expectEnvelopeCounts = async (
++  page: Page,
++  token: string,
++  envelopeId: string,
++  expectedRecipients: number,
++  expectedFields: number,
++) => {
++  const envelope = await getEnvelopeThroughPublicApi(page, token, envelopeId);
++  const recipients = envelope?.recipients;
++  const fields = envelope?.fields;
++
++  expect(Array.isArray(recipients)).toBe(true);
++  expect(Array.isArray(fields)).toBe(true);
++
++  if (!Array.isArray(recipients) || !Array.isArray(fields)) {
++    return;
++  }
++
++  expect(recipients).toHaveLength(expectedRecipients);
++  expect(fields).toHaveLength(expectedFields);
++};
++
++const extractDuplicateId = (body: unknown) => {
++  if (body === null || typeof body !== 'object') {
++    return null;
++  }
++
++  const result = (body as { result?: unknown }).result;
++
++  if (result === null || typeof result !== 'object') {
++    return null;
++  }
++
++  const data = (result as { data?: unknown }).data;
++
++  if (data === null || typeof data !== 'object') {
++    return null;
++  }
++
++  const json = (data as { json?: unknown }).json;
++
++  if (json === null || typeof json !== 'object') {
++    return null;
++  }
++
++  const id = (json as { id?: unknown }).id;
++
++  return typeof id === 'string' ? id : null;
++};
++
++const duplicateThroughTrpc = async (
++  page: Page,
++  input: Record<string, unknown>,
++  teamId?: number,
++): Promise<string | null> => {
++  const response = await page.context().request.post(`${WEBAPP_BASE_URL}/api/trpc/envelope.duplicate`, {
++    headers: {
++      'content-type': 'application/json',
++      ...(teamId ? { 'x-team-id': teamId.toString() } : {}),
++    },
++    data: JSON.stringify({ json: input }),
++  });
++
++  expect(response.status()).toBe(200);
++
++  if (response.status() !== 200) {
++    return null;
++  }
++
++  const body = await response.json().catch(() => null);
++  const duplicateId = extractDuplicateId(body);
++
++  expect(typeof duplicateId).toBe('string');
++
++  return duplicateId;
++};
++
++test.describe('envelope duplicate options', () => {
++  test('test_C1_recipient_toggle_clears_fields_and_omits_both_PRVerify', async ({ page }) => {
++    const { user, team } = await seedUser();
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-dialog-no-recipients-${Date.now()}`,
++      internalVersion: 2,
++    });
++    const token = await createTokenForTeam(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++    await page.locator('button[title="Duplicate Envelope"]').click();
++    await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++
++    const includeRecipients = page.getByLabel('Include Recipients');
++    const includeFields = page.getByLabel('Include Fields');
++
++    await expect(includeRecipients).toBeVisible();
++    await expect(includeFields).toBeVisible();
++    await expect(includeRecipients).toBeChecked();
++    await expect(includeFields).toBeChecked();
++
++    await includeRecipients.click();
++
++    await expect(includeRecipients).not.toBeChecked();
++    await expect(includeFields).not.toBeChecked();
++    await expect(includeFields).toBeDisabled();
++
++    await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
++    await expectToastTextToBeVisible(page, 'Document Duplicated');
++    await expect(page).toHaveURL(/\/documents\/.*\/edit/);
++
++    const duplicateId = page.url().match(/\/documents\/([^/]+)\/edit/)?.[1] ?? null;
++    expect(typeof duplicateId).toBe('string');
++
++    if (typeof duplicateId !== 'string') {
++      return;
++    }
++
++    await expectEnvelopeCounts(page, token, duplicateId, 0, 0);
++  });
++
++  test('test_C1_fields_toggle_omits_fields_but_keeps_recipients_PRVerify', async ({ page }) => {
++    const { user, team } = await seedUser();
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-dialog-no-fields-${Date.now()}`,
++      internalVersion: 2,
++    });
++    const token = await createTokenForTeam(user.id, team.id);
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++    await page.locator('button[title="Duplicate Envelope"]').click();
++    await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++
++    const includeRecipients = page.getByLabel('Include Recipients');
++    const includeFields = page.getByLabel('Include Fields');
++
++    await expect(includeRecipients).toBeChecked();
++    await expect(includeFields).toBeChecked();
++    await includeFields.click();
++    await expect(includeRecipients).toBeChecked();
++    await expect(includeFields).not.toBeChecked();
++    await expect(includeFields).toBeEnabled();
++
++    await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
++    await expectToastTextToBeVisible(page, 'Document Duplicated');
++    await expect(page).toHaveURL(/\/documents\/.*\/edit/);
++
++    const duplicateId = page.url().match(/\/documents\/([^/]+)\/edit/)?.[1] ?? null;
++    expect(typeof duplicateId).toBe('string');
++
++    if (typeof duplicateId !== 'string') {
++      return;
++    }
++
++    await expectEnvelopeCounts(page, token, duplicateId, 1, 0);
++  });
++
++  test('test_C2_api_options_control_copy_and_omitted_options_default_true_PRVerify', async ({ page }) => {
++    const { user, team } = await seedUser();
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-api-options-${Date.now()}`,
++      internalVersion: 2,
++    });
++    const token = await createTokenForTeam(user.id, team.id);
++
++    await apiSignin({ page, email: user.email });
++
++    const excludedDuplicateId = await duplicateThroughTrpc(
++      page,
++      {
++        envelopeId: document.id,
++        includeRecipients: false,
++        includeFields: false,
++      },
++      team.id,
++    );
++
++    expect(typeof excludedDuplicateId).toBe('string');
++
++    if (typeof excludedDuplicateId !== 'string') {
++      return;
++    }
++
++    await expectEnvelopeCounts(page, token, excludedDuplicateId, 0, 0);
++
++    const defaultDuplicateId = await duplicateThroughTrpc(
++      page,
++      {
++        envelopeId: document.id,
++      },
++      team.id,
++    );
++
++    expect(typeof defaultDuplicateId).toBe('string');
++
++    if (typeof defaultDuplicateId !== 'string') {
++      return;
++    }
++
++    await expectEnvelopeCounts(page, token, defaultDuplicateId, 1, 1);
++  });
++
++  test('test_H1_dialog_custom_title_attachments_toggle_and_cancel_reset', async ({ page }) => {
++    const { user, team } = await seedUser();
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-dialog-hardened-${Date.now()}`,
++      internalVersion: 2,
++    });
++    const token = await createTokenForTeam(user.id, team.id);
++
++    await createAttachmentThroughPublicApi(
++      page,
++      token,
++      document.id,
++      'Reference Addendum',
++      'https://example.com/addendum.pdf',
++    );
++
++    await apiSignin({
++      page,
++      email: user.email,
++      redirectPath: `/t/${team.url}/documents/${document.id}/edit`,
++    });
++
++    await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible();
++    await page.locator('button[title="Duplicate Envelope"]').click();
++    await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++
++    const titleInput = page.getByLabel('Title');
++    const includeRecipients = page.getByLabel('Include Recipients');
++    const includeFields = page.getByLabel('Include Fields');
++    const includeAttachments = page.getByLabel('Include Attachments');
++
++    await expect(titleInput).toBeVisible();
++    await expect(titleInput).toHaveValue('');
++    await expect(includeAttachments).toBeVisible();
++    await expect(includeAttachments).toBeChecked();
++
++    // Modify all controls, then cancel and verify reset on reopen.
++    await titleInput.fill('Temporary Cancelled Title');
++    await includeRecipients.click();
++    await includeAttachments.click();
++    await expect(includeRecipients).not.toBeChecked();
++    await expect(includeFields).toBeDisabled();
++    await expect(includeAttachments).not.toBeChecked();
++
++    await page.getByRole('button', { name: 'Cancel' }).click();
++    await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeHidden();
++
++    // Reopen dialog: everything must be reset to defaults.
++    await page.locator('button[title="Duplicate Envelope"]').click();
++    await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++    await expect(titleInput).toHaveValue('');
++    await expect(includeRecipients).toBeChecked();
++    await expect(includeFields).toBeChecked();
++    await expect(includeFields).toBeEnabled();
++    await expect(includeAttachments).toBeChecked();
++
++    // Unchecking recipients must leave Include Attachments enabled and independent.
++    await includeRecipients.click();
++    await expect(includeFields).toBeDisabled();
++    await expect(includeAttachments).toBeEnabled();
++    await expect(includeAttachments).toBeChecked();
++
++    // Exclude attachments and enter a padded custom title.
++    await includeAttachments.click();
++    await expect(includeAttachments).not.toBeChecked();
++    await titleInput.fill('   Q4 Partner Agreement   ');
++
++    await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
++    await expectToastTextToBeVisible(page, 'Document Duplicated');
++    await expect(page).toHaveURL(/\/documents\/.*\/edit/);
++
++    const duplicateId = page.url().match(/\/documents\/([^/]+)\/edit/)?.[1] ?? null;
++    expect(typeof duplicateId).toBe('string');
++
++    if (typeof duplicateId !== 'string') {
++      return;
++    }
++
++    const duplicated = await getEnvelopeThroughPublicApi(page, token, duplicateId);
++    expect(duplicated?.title).toBe('Q4 Partner Agreement');
++    expect(duplicated?.recipients).toHaveLength(0);
++    expect(duplicated?.fields).toHaveLength(0);
++
++    const duplicatedAttachments = await getAttachmentsThroughPublicApi(page, token, duplicateId);
++    expect(duplicatedAttachments).toHaveLength(0);
++  });
++
++  test('test_H2_api_attachments_copied_by_default_and_controlled_independently', async ({ page }) => {
++    const { user, team } = await seedUser();
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-attachments-api-${Date.now()}`,
++      internalVersion: 2,
++    });
++    const token = await createTokenForTeam(user.id, team.id);
++
++    await createAttachmentThroughPublicApi(
++      page,
++      token,
++      document.id,
++      'Exhibit A',
++      'https://example.com/exhibit-a.pdf',
++    );
++    await createAttachmentThroughPublicApi(
++      page,
++      token,
++      document.id,
++      'Exhibit B',
++      'https://example.com/exhibit-b.pdf',
++    );
++
++    // Default call copies all attachments with their type, label, and data.
++    const defaultRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({ envelopeId: document.id }),
++    });
++    expect(defaultRes.status()).toBe(200);
++    const defaultBody = (await defaultRes.json()) as { id: string };
++
++    const copiedAttachments = await getAttachmentsThroughPublicApi(page, token, defaultBody.id);
++    expect(copiedAttachments).toHaveLength(2);
++    expect(
++      copiedAttachments
++        .map((item) => ({ type: item.type, label: item.label, data: item.data }))
++        .sort((a, b) => a.label.localeCompare(b.label)),
++    ).toEqual([
++      { type: 'link', label: 'Exhibit A', data: 'https://example.com/exhibit-a.pdf' },
++      { type: 'link', label: 'Exhibit B', data: 'https://example.com/exhibit-b.pdf' },
++    ]);
++
++    // includeRecipients: false (with includeFields omitted) still keeps attachments by default and omits recipients/fields.
++    const noRecipientsRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        envelopeId: document.id,
++        includeRecipients: false,
++      }),
++    });
++    expect(noRecipientsRes.status()).toBe(200);
++    const noRecipientsBody = (await noRecipientsRes.json()) as { id: string };
++
++    await expectEnvelopeCounts(page, token, noRecipientsBody.id, 0, 0);
++    const attachmentsWithoutRecipients = await getAttachmentsThroughPublicApi(page, token, noRecipientsBody.id);
++    expect(attachmentsWithoutRecipients).toHaveLength(2);
++
++    // includeAttachments: false omits attachments while preserving recipients and fields.
++    const noAttachmentsRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        envelopeId: document.id,
++        includeAttachments: false,
++      }),
++    });
++    expect(noAttachmentsRes.status()).toBe(200);
++    const noAttachmentsBody = (await noAttachmentsRes.json()) as { id: string };
++
++    await expectEnvelopeCounts(page, token, noAttachmentsBody.id, 1, 1);
++    const excludedAttachments = await getAttachmentsThroughPublicApi(page, token, noAttachmentsBody.id);
++    expect(excludedAttachments).toHaveLength(0);
++  });
++
++  test('test_H3_api_custom_title_and_validation_reject_invalid_inputs_without_side_effects', async ({ page }) => {
++    const { user, team } = await seedUser();
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-validation-${Date.now()}`,
++      internalVersion: 2,
++    });
++    const token = await createTokenForTeam(user.id, team.id);
++
++    // Trimmed custom title succeeds.
++    const validRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        envelopeId: document.id,
++        title: '  Master Services Agreement v2  ',
++      }),
++    });
++    expect(validRes.status()).toBe(200);
++    const validBody = (await validRes.json()) as { id: string };
++    const validEnvelope = await getEnvelopeThroughPublicApi(page, token, validBody.id);
++    expect(validEnvelope?.title).toBe('Master Services Agreement v2');
++
++    const countBeforeInvalid = await prisma.envelope.count({ where: { teamId: team.id } });
++
++    // Whitespace-only title -> 400.
++    const blankTitleRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        envelopeId: document.id,
++        title: '    ',
++      }),
++    });
++    expect(blankTitleRes.status()).toBe(400);
++
++    // Over-length title (>255 chars) -> 400.
++    const longTitleRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        envelopeId: document.id,
++        title: 'x'.repeat(256),
++      }),
++    });
++    expect(longTitleRes.status()).toBe(400);
++
++    // Incompatible includeRecipients: false with includeFields: true -> 400.
++    const incompatibleRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        envelopeId: document.id,
++        includeRecipients: false,
++        includeFields: true,
++      }),
++    });
++    expect(incompatibleRes.status()).toBe(400);
++
++    // Empty string folderId -> 400.
++    const emptyFolderRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        envelopeId: document.id,
++        folderId: '',
++      }),
++    });
++    expect(emptyFolderRes.status()).toBe(400);
++
++    // None of the invalid requests should have created an envelope.
++    const countAfterInvalid = await prisma.envelope.count({ where: { teamId: team.id } });
++    expect(countAfterInvalid).toBe(countBeforeInvalid);
++  });
++
++  test('test_H4_folder_preservation_override_and_security_validation', async ({ page }) => {
++    const { user: owner, team } = await seedUser();
++    const { user: otherUser, team: otherTeam } = await seedUser();
++    const member = await seedTeamMember({ teamId: team.id, role: TeamMemberRole.MEMBER });
++
++    const sourceFolder = await prisma.folder.create({
++      data: {
++        name: 'Source Docs Folder',
++        userId: owner.id,
++        teamId: team.id,
++        type: FolderType.DOCUMENT,
++        visibility: DocumentVisibility.EVERYONE,
++      },
++    });
++
++    const targetFolder = await prisma.folder.create({
++      data: {
++        name: 'Target Docs Folder',
++        userId: owner.id,
++        teamId: team.id,
++        type: FolderType.DOCUMENT,
++        visibility: DocumentVisibility.EVERYONE,
++      },
++    });
++
++    const adminOnlyFolder = await prisma.folder.create({
++      data: {
++        name: 'Admin Only Docs Folder',
++        userId: owner.id,
++        teamId: team.id,
++        type: FolderType.DOCUMENT,
++        visibility: DocumentVisibility.ADMIN,
++      },
++    });
++
++    const templateFolder = await prisma.folder.create({
++      data: {
++        name: 'Templates Folder',
++        userId: owner.id,
++        teamId: team.id,
++        type: FolderType.TEMPLATE,
++        visibility: DocumentVisibility.EVERYONE,
++      },
++    });
++
++    const foreignFolder = await prisma.folder.create({
++      data: {
++        name: 'Other Team Folder',
++        userId: otherUser.id,
++        teamId: otherTeam.id,
++        type: FolderType.DOCUMENT,
++        visibility: DocumentVisibility.EVERYONE,
++      },
++    });
++
++    const document = await seedDraftDocument(owner, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-folder-${Date.now()}`,
++      internalVersion: 2,
++      createDocumentOptions: {
++        folderId: sourceFolder.id,
++        visibility: DocumentVisibility.EVERYONE,
++      },
++    });
++
++    const ownerToken = await createTokenForTeam(owner.id, team.id);
++
++    // 1. Omitting folderId preserves source folderId.
++    const preservedRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${ownerToken}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({ envelopeId: document.id }),
++    });
++    expect(preservedRes.status()).toBe(200);
++    const preservedBody = (await preservedRes.json()) as { id: string };
++    const preservedEnvelope = await getEnvelopeThroughPublicApi(page, ownerToken, preservedBody.id);
++    expect(preservedEnvelope?.folderId).toBe(sourceFolder.id);
++
++    // 2. Passing folderId: null places duplicate at root.
++    const rootRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${ownerToken}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({ envelopeId: document.id, folderId: null }),
++    });
++    expect(rootRes.status()).toBe(200);
++    const rootBody = (await rootRes.json()) as { id: string };
++    const rootEnvelope = await getEnvelopeThroughPublicApi(page, ownerToken, rootBody.id);
++    expect(rootEnvelope?.folderId).toBeNull();
++
++    // 3. Passing an accessible same-type folderId places duplicate in target folder.
++    const movedRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${ownerToken}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({ envelopeId: document.id, folderId: targetFolder.id }),
++    });
++    expect(movedRes.status()).toBe(200);
++    const movedBody = (await movedRes.json()) as { id: string };
++    const movedEnvelope = await getEnvelopeThroughPublicApi(page, ownerToken, movedBody.id);
++    expect(movedEnvelope?.folderId).toBe(targetFolder.id);
++
++    const countBeforeRejected = await prisma.envelope.count({ where: { teamId: team.id } });
++
++    // 4. Non-existent folder -> 404.
++    const missingFolderRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${ownerToken}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({ envelopeId: document.id, folderId: 'folder_nonexistent_id' }),
++    });
++    expect(missingFolderRes.status()).toBe(404);
++
++    // 5. Cross-team folder -> 404.
++    const crossTeamRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${ownerToken}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({ envelopeId: document.id, folderId: foreignFolder.id }),
++    });
++    expect(crossTeamRes.status()).toBe(404);
++
++    // 6. Wrong folder type (TEMPLATE folder for DOCUMENT envelope) -> 404.
++    const wrongTypeRes = await page.context().request.post(`${V2_API_BASE_URL}/envelope/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${ownerToken}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({ envelopeId: document.id, folderId: templateFolder.id }),
++    });
++    expect(wrongTypeRes.status()).toBe(404);
++
++    // 7. Role-restricted folder (ADMIN folder requested by MEMBER) -> 404.
++    await apiSignin({ page, email: member.email });
++    const forbiddenVisRes = await page.context().request.post(`${WEBAPP_BASE_URL}/api/trpc/envelope.duplicate`, {
++      headers: {
++        'content-type': 'application/json',
++        'x-team-id': team.id.toString(),
++      },
++      data: JSON.stringify({
++        json: {
++          envelopeId: document.id,
++          folderId: adminOnlyFolder.id,
++        },
++      }),
++    });
++    expect(forbiddenVisRes.status()).toBe(404);
++
++    const countAfterRejected = await prisma.envelope.count({ where: { teamId: team.id } });
++    expect(countAfterRejected).toBe(countBeforeRejected);
++  });
++
++  test('test_H5_document_and_template_duplicate_endpoints_parity', async ({ page }) => {
++    const { user, team } = await seedUser();
++    const token = await createTokenForTeam(user.id, team.id);
++
++    const docFolder = await prisma.folder.create({
++      data: {
++        name: 'Doc Parity Folder',
++        userId: user.id,
++        teamId: team.id,
++        type: FolderType.DOCUMENT,
++        visibility: DocumentVisibility.EVERYONE,
++      },
++    });
++
++    const tplFolder = await prisma.folder.create({
++      data: {
++        name: 'Template Parity Folder',
++        userId: user.id,
++        teamId: team.id,
++        type: FolderType.TEMPLATE,
++        visibility: DocumentVisibility.EVERYONE,
++      },
++    });
++
++    const document = await seedDraftDocument(user, team.id, ['signer@test.documenso.com'], {
++      key: `duplicate-doc-parity-${Date.now()}`,
++      internalVersion: 2,
++    });
++    await createAttachmentThroughPublicApi(
++      page,
++      token,
++      document.id,
++      'Doc Attachment',
++      'https://example.com/doc-attachment.pdf',
++    );
++
++    const legacyDocumentId = mapSecondaryIdToDocumentId(document.secondaryId);
++
++    // POST /api/v2-beta/document/duplicate supports title, folderId, includeRecipients, includeFields, includeAttachments.
++    const docDupRes = await page.context().request.post(`${V2_API_BASE_URL}/document/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        documentId: legacyDocumentId,
++        title: 'Duplicated via Document API',
++        folderId: docFolder.id,
++        includeRecipients: true,
++        includeFields: false,
++        includeAttachments: false,
++      }),
++    });
++    expect(docDupRes.status()).toBe(200);
++    const docDupBody = (await docDupRes.json()) as { id: string; documentId: number };
++
++    const duplicatedDoc = await getEnvelopeThroughPublicApi(page, token, docDupBody.id);
++    expect(duplicatedDoc?.title).toBe('Duplicated via Document API');
++    expect(duplicatedDoc?.folderId).toBe(docFolder.id);
++    expect(duplicatedDoc?.recipients).toHaveLength(1);
++    expect(duplicatedDoc?.fields).toHaveLength(0);
++    expect(await getAttachmentsThroughPublicApi(page, token, docDupBody.id)).toHaveLength(0);
++
++    // Incompatible options on document/duplicate -> 400.
++    const invalidDocDupRes = await page.context().request.post(`${V2_API_BASE_URL}/document/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        documentId: legacyDocumentId,
++        includeRecipients: false,
++        includeFields: true,
++      }),
++    });
++    expect(invalidDocDupRes.status()).toBe(400);
++
++    // Seed a template with a recipient, a field, and an attachment.
++    const template = await seedTemplate({
++      title: `Parity Template ${Date.now()}`,
++      userId: user.id,
++      teamId: team.id,
++      internalVersion: 2,
++    });
++
++    await prisma.field.create({
++      data: {
++        envelopeId: template.id,
++        envelopeItemId: template.envelopeItems[0].id,
++        recipientId: template.recipients[0].id,
++        type: FieldType.SIGNATURE,
++        page: 1,
++        positionX: new Prisma.Decimal(10),
++        positionY: new Prisma.Decimal(10),
++        width: new Prisma.Decimal(20),
++        height: new Prisma.Decimal(10),
++        customText: '',
++        inserted: false,
++      },
++    });
++
++    await createAttachmentThroughPublicApi(
++      page,
++      token,
++      template.id,
++      'Template Attachment',
++      'https://example.com/template-attachment.pdf',
++    );
++
++    const legacyTemplateId = mapSecondaryIdToTemplateId(template.secondaryId);
++
++    // POST /api/v2-beta/template/duplicate supports title, folderId, includeRecipients, includeFields, includeAttachments.
++    const tplDupRes = await page.context().request.post(`${V2_API_BASE_URL}/template/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        templateId: legacyTemplateId,
++        title: 'Duplicated via Template API',
++        folderId: tplFolder.id,
++        includeRecipients: false,
++        includeAttachments: true,
++      }),
++    });
++    expect(tplDupRes.status()).toBe(200);
++    const tplDupBody = (await tplDupRes.json()) as { envelopeId: string; title: string; folderId: string | null };
++
++    expect(tplDupBody.title).toBe('Duplicated via Template API');
++    expect(tplDupBody.folderId).toBe(tplFolder.id);
++
++    const duplicatedTpl = await getEnvelopeThroughPublicApi(page, token, tplDupBody.envelopeId);
++    expect(duplicatedTpl?.title).toBe('Duplicated via Template API');
++    expect(duplicatedTpl?.folderId).toBe(tplFolder.id);
++    expect(duplicatedTpl?.recipients).toHaveLength(0);
++    expect(duplicatedTpl?.fields).toHaveLength(0);
++
++    const duplicatedTplAttachments = await getAttachmentsThroughPublicApi(page, token, tplDupBody.envelopeId);
++    expect(duplicatedTplAttachments).toHaveLength(1);
++    expect(duplicatedTplAttachments[0]?.label).toBe('Template Attachment');
++
++    // Wrong folder type (DOCUMENT folder for TEMPLATE) on template/duplicate -> 404.
++    const wrongFolderTplRes = await page.context().request.post(`${V2_API_BASE_URL}/template/duplicate`, {
++      headers: {
++        Authorization: `Bearer ${token}`,
++        'content-type': 'application/json',
++      },
++      data: JSON.stringify({
++        templateId: legacyTemplateId,
++        folderId: docFolder.id,
++      }),
++    });
++    expect(wrongFolderTplRes.status()).toBe(404);
++  });
++});
++
++// P2P from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:272
++test('duplicate document_PRVerify', async ({ page }) => {
++  const surface = await openDocumentEnvelopeEditor(page);
++
++  // Click the "Duplicate Document" sidebar action.
++  await page.locator('button[title="Duplicate Envelope"]').click();
++
++  // The duplicate dialog should appear.
++  await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++
++  // Click "Duplicate".
++  await page.getByRole('button', { name: 'Duplicate' }).click();
++
++  // Assert toast appears.
++  await expectToastTextToBeVisible(page, 'Document Duplicated');
++
++  // The page should have navigated to the new document's edit page.
++  await expect(page).toHaveURL(/\/documents\/.*\/edit/);
++
++  // Verify a new envelope was created in the database.
++  const envelopes = await prisma.envelope.findMany({
++    where: {
++      userId: surface.userId,
++      teamId: surface.teamId,
++      type: 'DOCUMENT',
++    },
++  });
++
++  // Should have original + duplicate.
++  expect(envelopes.length).toBeGreaterThanOrEqual(2);
++});

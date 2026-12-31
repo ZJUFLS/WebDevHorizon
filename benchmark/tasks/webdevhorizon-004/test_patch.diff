@@ -1,0 +1,1671 @@
+diff --git a/internal/services/dirscan/dirscan_alignment_followup_prverify_test.go b/internal/services/dirscan/dirscan_alignment_followup_prverify_test.go
+new file mode 100644
+index 0000000..bd72d43
+--- /dev/null
++++ b/internal/services/dirscan/dirscan_alignment_followup_prverify_test.go
+@@ -0,0 +1,262 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package dirscan
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/anacrolix/torrent/metainfo"
++	"github.com/rs/zerolog"
++	"github.com/rs/zerolog/log"
++	"github.com/stretchr/testify/require"
++
++	"github.com/autobrr/qui/internal/models"
++	"github.com/autobrr/qui/internal/services/jackett"
++)
++
++func TestDirScanAlignmentFollowup_PRVerify(t *testing.T) {
++	t.Run("test_C4_search_result_json_exposes_release_and_request_ids_PRVerify", func(t *testing.T) {
++		testSearchResultIDPropagation(t)
++	})
++
++	t.Run("test_C5_partial_match_diagnostics_report_both_sides_PRVerify", func(t *testing.T) {
++		testPartialMatchDiagnostics(t)
++	})
++}
++
++func testSearchResultIDPropagation(t *testing.T) {
++	t.Helper()
++
++	requestQueries := make(chan url.Values, 3)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		requestQueries <- r.URL.Query()
++		w.Header().Set("Content-Type", "application/xml")
++		_, err := fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
++<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
++  <channel>
++    <title>TestIndexer</title>
++    <item>
++      <title>Identity.Movie.2025.1080p.WEB-DL.x264-GROUP</title>
++      <guid>identity-guid</guid>
++      <comments>%s/details/identity</comments>
++      <pubDate>Mon, 01 Jan 2025 00:00:00 +0000</pubDate>
++      <size>1000</size>
++      <category>Movies</category>
++      <enclosure url="%s/download/identity" length="1000" type="application/x-bittorrent"/>
++      <torznab:attr name="seeders" value="10"/>
++      <torznab:attr name="tmdbid" value="83533"/>
++    </item>
++  </channel>
++</rss>`, serverURL(r), serverURL(r))
++		require.NoError(t, err)
++	}))
++	t.Cleanup(server.Close)
++
++	idx := &models.TorznabIndexer{
++		ID:             1,
++		Name:           "TestIndexer",
++		BaseURL:        server.URL,
++		Backend:        models.TorznabBackendNative,
++		Enabled:        true,
++		TimeoutSeconds: 30,
++		LimitMax:       100,
++		Capabilities: []string{
++			"movie-search", "movie-search-imdbid", "movie-search-tmdbid",
++			"tv-search", "tv-search-tvdbid",
++		},
++		Categories: []models.TorznabIndexerCategory{
++			{CategoryID: 2000, CategoryName: "Movies"},
++			{CategoryID: 5000, CategoryName: "TV"},
++		},
++	}
++	svc := jackett.NewService(&dirscanServiceTestIndexerStore{indexers: []*models.TorznabIndexer{idx}})
++
++	tests := []struct {
++		name          string
++		request       *jackett.TorznabSearchRequest
++		queryKey      string
++		queryValue    string
++		responseValue any
++	}{
++		{
++			name: "imdb",
++			request: &jackett.TorznabSearchRequest{
++				Query: "Identity Movie 2025", Categories: []int{2000}, IMDbID: "tt10366206",
++			},
++			queryKey: "imdbid", queryValue: "10366206",
++			responseValue: "tt10366206",
++		},
++		{
++			name: "tvdb",
++			request: &jackett.TorznabSearchRequest{
++				Query: "Identity Show S01E01", Categories: []int{5000}, TVDbID: "295770",
++			},
++			queryKey: "tvdbid", queryValue: "295770",
++			responseValue: "295770",
++		},
++		{
++			name: "tmdb",
++			request: &jackett.TorznabSearchRequest{
++				Query: "Identity Movie 2025", Categories: []int{2000}, TMDbID: 83533,
++			},
++			queryKey: "tmdbid", queryValue: "83533",
++			responseValue: float64(83533),
++		},
++	}
++
++	for _, tt := range tests {
++		t.Logf("exercise real %s identifier request", tt.name)
++		responseCh := make(chan *jackett.SearchResponse, 1)
++		errorCh := make(chan error, 1)
++		tt.request.IndexerIDs = []int{1}
++		tt.request.CacheMode = jackett.CacheModeBypass
++		tt.request.SkipHistory = true
++		tt.request.OnAllComplete = func(response *jackett.SearchResponse, err error) {
++			if err != nil {
++				errorCh <- err
++				return
++			}
++			responseCh <- response
++		}
++
++		require.NoError(t, svc.Search(context.Background(), tt.request))
++
++		var response *jackett.SearchResponse
++		select {
++		case err := <-errorCh:
++			require.NoError(t, err)
++		case response = <-responseCh:
++		case <-time.After(10 * time.Second):
++			t.Fatal("timed out waiting for public search response")
++		}
++
++		select {
++		case query := <-requestQueries:
++			require.Equal(t, tt.queryValue, query.Get(tt.queryKey), "actual per-indexer request")
++		case <-time.After(2 * time.Second):
++			t.Fatal("timed out waiting for actual indexer request")
++		}
++
++		require.NotNil(t, response)
++		require.Len(t, response.Results, 1)
++		encoded, err := json.Marshal(response.Results[0])
++		require.NoError(t, err)
++		var exposed map[string]any
++		require.NoError(t, json.Unmarshal(encoded, &exposed))
++		require.True(t, prverifyIdentifier(exposed, tt.name, true, fmt.Sprint(tt.responseValue)), "%s actual request identifier missing or wrong: %s", tt.name, encoded)
++		require.True(t, prverifyIdentifier(exposed, "tmdb", false, "83533"), "release TMDb identifier missing or wrong: %s", encoded)
++	}
++}
++
++func serverURL(r *http.Request) string {
++	return "http://" + r.Host
++}
++
++func testPartialMatchDiagnostics(t *testing.T) {
++	t.Helper()
++
++	db := setupDirScanServiceTestDB(t)
++	instanceStore, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
++	require.NoError(t, err)
++	localFS := true
++	instance, err := instanceStore.Create(context.Background(), "Test", "http://localhost:8080", "user", "pass", nil, nil, false, &localFS)
++	require.NoError(t, err)
++
++	scanRoot := t.TempDir()
++	searcheeRoot := filepath.Join(scanRoot, "Example.Show.S01")
++	require.NoError(t, os.Mkdir(searcheeRoot, 0o700))
++	require.NoError(t, os.WriteFile(filepath.Join(searcheeRoot, "shared-episode.mkv"), make([]byte, 1000), 0o600))
++	require.NoError(t, os.WriteFile(filepath.Join(searcheeRoot, "disk-only-sample.mkv"), make([]byte, 200), 0o600))
++
++	store := models.NewDirScanStore(db)
++	dir, err := store.CreateDirectory(context.Background(), &models.DirScanDirectory{
++		Path: scanRoot, Enabled: true, TargetInstanceID: instance.ID, ScanIntervalMinutes: 60,
++	})
++	require.NoError(t, err)
++	_, err = store.UpdateSettings(context.Background(), &models.DirScanSettings{
++		Enabled: true, MatchMode: models.MatchModeFlexible, SizeTolerancePercent: 10,
++		AllowPartial: true, MinPieceRatio: 50, SkipPieceBoundarySafetyCheck: true,
++	})
++	require.NoError(t, err)
++	runID, err := store.CreateRunIfNoActive(context.Background(), dir.ID, "scheduled", "")
++	require.NoError(t, err)
++
++	torrentBytes := buildTorrentBytes(t, &metainfo.Info{
++		Name: "Different.Show.Release.S01", PieceLength: 1,
++		Files: []metainfo.FileInfo{
++			{Path: []string{"renamed-shared-episode.mkv"}, Length: 1000},
++			{Path: []string{"torrent-only-extra.mkv"}, Length: 300},
++		},
++	})
++
++	var server *httptest.Server
++	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if strings.HasPrefix(r.URL.Path, "/download/") {
++			w.Header().Set("Content-Type", "application/x-bittorrent")
++			_, writeErr := w.Write(torrentBytes)
++			require.NoError(t, writeErr)
++			return
++		}
++		w.Header().Set("Content-Type", "application/xml")
++		_, writeErr := fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
++<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
++  <channel><title>TestIndexer</title><item>
++    <title>Different.Show.Release.S01</title><guid>partial-guid</guid>
++    <comments>%s/details/partial</comments><pubDate>Mon, 01 Jan 2025 00:00:00 +0000</pubDate>
++    <size>1300</size><category>TV</category>
++    <enclosure url="%s/download/partial" length="1300" type="application/x-bittorrent"/>
++    <torznab:attr name="seeders" value="10"/>
++  </item></channel>
++</rss>`, server.URL, server.URL)
++		require.NoError(t, writeErr)
++	}))
++	t.Cleanup(server.Close)
++
++	idx := &models.TorznabIndexer{
++		ID: 1, Name: "TestIndexer", BaseURL: server.URL, Backend: models.TorznabBackendNative,
++		Enabled: true, TimeoutSeconds: 30, LimitMax: 100,
++		Capabilities: []string{"search", "tv-search"},
++		Categories:   []models.TorznabIndexerCategory{{CategoryID: 5000, CategoryName: "TV"}},
++	}
++	jackettSvc := jackett.NewService(&dirscanServiceTestIndexerStore{indexers: []*models.TorznabIndexer{idx}})
++	adder := &recordingTorrentAdder{}
++	parser := NewParser(nil)
++	svc := &Service{
++		store: store, instanceStore: instanceStore, jackettService: jackettSvc,
++		parser: parser, searcher: NewSearcher(jackettSvc, parser),
++		injector:    NewInjector(jackettSvc, adder, nil, instanceStore, nil),
++		directoryMu: make(map[int]*sync.Mutex), cancelFuncs: make(map[int64]context.CancelFunc),
++		runProgress: make(map[int64]*runProgress), runSem: make(chan struct{}, 1),
++	}
++
++	var logBuf bytes.Buffer
++	oldLogger := log.Logger
++	log.Logger = zerolog.New(&logBuf)
++	t.Cleanup(func() { log.Logger = oldLogger })
++
++	svc.executeScan(context.Background(), dir.ID, runID)
++	run, err := store.GetRun(context.Background(), runID)
++	require.NoError(t, err)
++	require.NotNil(t, run)
++	require.Equal(t, 1, run.TorrentsAdded, "accepted partial match should reach the injector")
++	require.Equal(t, 1, adder.addCount())
++
++	diagnostics := logBuf.String()
++	require.True(t, prverifyUnmatchedCount(diagnostics, "disk", 1), "missing disk unmatched count: %s", diagnostics)
++	require.True(t, prverifyUnmatchedCount(diagnostics, "torrent", 1), "missing torrent unmatched count: %s", diagnostics)
++	require.Contains(t, diagnostics, "disk-only-sample.mkv")
++	require.Contains(t, diagnostics, "torrent-only-extra.mkv")
++}
+diff --git a/internal/services/dirscan/dirscan_public_semantics_prverify_test.go b/internal/services/dirscan/dirscan_public_semantics_prverify_test.go
+new file mode 100644
+index 0000000..9a1ce40
+--- /dev/null
++++ b/internal/services/dirscan/dirscan_public_semantics_prverify_test.go
+@@ -0,0 +1,182 @@
++package dirscan
++
++import (
++ "encoding/json"
++ "fmt"
++ "html"
++ "regexp"
++ "strings"
++ "strconv"
++)
++
++// Inspect semantic labels, allowing nested objects and alternate casing/names.
++// An unrelated number, an examples array, or an unlabelled count is insufficient.
++func prverifyUnmatchedCount(raw, side string, wanted float64) bool {
++ aliases := "disk|searchee|local"
++ if side == "torrent" { aliases = "torrent|candidate|remote" }
++ sideRE := regexp.MustCompile(`(?i)(` + aliases + `)`)
++ unmatchedRE := regexp.MustCompile(`(?i)(unmatched|unpaired|missing)`)
++ found := false
++ var visit func(interface{}, string)
++ visit = func(v interface{}, key string) {
++  switch x := v.(type) {
++  case map[string]interface{}:
++   for k, value := range x { visit(value, key+" "+k) }
++  case string:
++   // Plain-text structured logger messages may carry the same labelled counts.
++   count := fmt.Sprintf("%.0f", wanted)
++   labels := `(?:unmatched|unpaired|missing)[ _-]*(?:`+aliases+`)(?:[ _-]*files)?|(?:`+aliases+`)[ _-]*(?:unmatched|unpaired|missing)(?:[ _-]*files)?`
++   if regexp.MustCompile(`(?i)(?:`+labels+`)[ :=]+`+count+`\b`).MatchString(x) || regexp.MustCompile(`(?i)\b`+count+`[ ]+(?:`+labels+`)\b`).MatchString(x) { found = true }
++  case float64:
++   if x == wanted && sideRE.MatchString(key) && unmatchedRE.MatchString(key) { found = true }
++  }
++ }
++ for _, line := range strings.Split(raw, "\n") {
++  var event interface{}
++  if json.Unmarshal([]byte(line), &event) == nil { visit(event, "") }
++ }
++ return found
++}
++
++func prverifyDocConcepts(rendered string) map[string]bool {
++ // Strip non-visible script/style content, then markup, preserving word boundaries.
++ hidden := regexp.MustCompile(`(?is)<(script|style)\b[^>]*>.*?</(script|style)>`)
++ tags := regexp.MustCompile(`<[^>]*>`)
++ text := strings.ToLower(html.UnescapeString(tags.ReplaceAllString(hidden.ReplaceAllString(rendered, " "), " ")))
++ text = strings.Join(strings.Fields(text), " ")
++ has := func(pattern string) bool { return regexp.MustCompile(pattern).MatchString(text) }
++ // Require concepts within the same mode's sentence, independent of word order.
++ exact := `(exact|identical|same)[^.]{0,35}(file[- ]?size|size)|(file[- ]?size|size)[^.]{0,35}(exact|identical|same)`
++ mode := func(label, meaning string) bool {
++  for _, sentence := range strings.Split(text, ".") {
++   // A sentence may describe both modes; isolate each labelled clause.
++   starts := regexp.MustCompile(`\b(strict|flexible)\b`).FindAllStringIndex(sentence,-1)
++   // One labelled mode can be introduced at either end of the sentence.
++   if len(starts)==1&&sentence[starts[0][0]:starts[0][1]]==label {starts[0][0]=0}
++   for i, at := range starts {
++    end:=len(sentence); if i+1<len(starts){end=starts[i+1][0]}
++    clause:=sentence[at[0]:end]
++    contrary:=regexp.MustCompile(`(?i)(not|never|no need to be)[ ]+((the|require|requires|required|requiring|need|needs|have to be|have to match|be|match|matching)[ ]+){0,4}(exact|identical|same|size)`).MatchString(clause)
++    if label=="strict"&&regexp.MustCompile(`(?i)(ignor|independent|regardless|without)`).MatchString(clause){contrary=true}
++    if !contrary&&regexp.MustCompile(`\b`+label+`\b`).MatchString(clause)&&regexp.MustCompile(meaning).MatchString(clause)&&regexp.MustCompile(exact).MatchString(clause){return true}
++   }
++  }
++  return false
++ }
++ // Exclusivity may be expressed by an explicit "only", or by saying that
++ // tolerance widens total candidates while individual file sizes remain exact.
++ // Preserve negative statements: "not exact" or "tolerance permits file size
++ // differences" must never become evidence of the required boundary.
++ fileExact := false
++ fileMismatchAllowed := false
++ toleranceTotal := false
++ toleranceOnlyTotal := false
++ for _, sentence := range strings.Split(text, ".") {
++  fileScope := regexp.MustCompile(`(file[- ]?sizes?|sizes? of (each|individual|every) file|per[- ]file|individual files?|each file|file[- ]level|file comparison)`).MatchString(sentence)
++  negativeExact := regexp.MustCompile(`\b(not|never|no need|doesn't|does not|n't)[ ]+((need|needs|have|has|to|be|require|requires|required|requiring|match|matching|the)[ ]+){0,5}(exact|identical|same)\b|(?:exact|identical|same)[^.]{0,25}(not required|unnecessary)`).MatchString(sentence)
++  if fileScope && !negativeExact && regexp.MustCompile(`(always|must|required|requires|remain|still)[^.]{0,45}(exact|identical|same)|(exact|identical|same)[^.]{0,45}(always|required|must)`).MatchString(sentence) { fileExact = true }
++  mismatch := regexp.MustCompile(`(allow|permit|accept|tolerate|relax)[^.]{0,55}(per[- ]file|individual file|file[- ]size)[^.]{0,35}(mismatch|differ)|(?:per[- ]file|individual file|file[- ]size)[^.]{0,35}(mismatch|differ)[^.]{0,35}(allowed|permitted|accepted)|(loosen|relax)\w*[^.]{0,30}(per[- ]file|individual file|file[- ]level|each file|file[- ]size|file comparison)`).MatchString(sentence)
++  negatedMismatch := regexp.MustCompile(`(does not|doesn't|cannot|can't|never|must not|not allowed|not permitted|prohibit)`).MatchString(sentence)
++  if (mismatch && !negatedMismatch) || (fileScope && negativeExact) || regexp.MustCompile(`file[- ]?sizes?[^.]{0,30}(may|can|could)[^.]{0,20}differ`).MatchString(sentence) { fileMismatchAllowed = true }
++  total := regexp.MustCompile(`(total|overall|aggregate)[^.]{0,40}(torrent|candidate)[^.]{0,20}size`).MatchString(sentence)
++  tolerance := regexp.MustCompile(`(size tolerance|tolerance)`).MatchString(sentence)
++  deniedTotal := regexp.MustCompile(`(does not|doesn't|cannot|can't|never|not)[^.]{0,45}(apply|widen|affect|consider|total|overall|aggregate)`).MatchString(sentence)
++  if total && tolerance && !deniedTotal {
++   toleranceTotal = true
++   if regexp.MustCompile(`(only|solely|exclusively)`).MatchString(sentence) { toleranceOnlyTotal = true }
++  }
++ }
++ oldNoMismatch := has(`(does not|doesn't|cannot|can't|never|must not|not allowed to)[^.]{0,70}(allow|permit|accept|relax)[^.]{0,65}(per[- ]file|individual file)[^.]{0,55}(mismatch|differ)`) || has(`(per[- ]file|individual file)[^.]{0,55}(mismatch|differ)[^.]{0,70}(not allowed|not permitted|never allowed|prohibited)`) || has(`(does not|doesn't|cannot|can't|never|must not)[^.]{0,40}(loosen|relax|alter)\w*[^.]{0,40}(per[- ]file|individual file|file[- ]level|each file|file[- ]size|file comparison)`)
++ modeStrict := mode("strict", `(filename|file name|matching names|names)`)
++ modeFlexible := mode("flexible", `(filename[- ]independent|file[- ]name[- ]independent|independent (of|from) (the |any )?(file[- ]?)?names?|(ignor|disregard)\w*( the)?( file[- ]?)?names?|(regardless|irrespective) of( the)?( file[- ]?)?names?|without( requiring| needing| regard (to|for))?( matching| the same| identical)?( file[- ]?)?names?|(does not|doesn't|do not|don't) (require|need)( matching| the same| identical)?( file[- ]?)?names?)`)
++ return map[string]bool{
++  "strict filename and exact file size": modeStrict,
++  "flexible filename independent and exact file size": modeFlexible,
++  "tolerance applies only to total candidate size": toleranceTotal && (toleranceOnlyTotal || fileExact || oldNoMismatch) && !fileMismatchAllowed,
++  "no per-file size mismatch tolerance": (fileExact || oldNoMismatch || (modeStrict && modeFlexible)) && !fileMismatchAllowed,
++ }
++}
++
++func prverifyIdentifier(value interface{}, provider string, request bool, wanted string) bool {
++ found := false
++ var visit func(interface{}, string)
++ visit = func(v interface{}, key string) {
++  if arr,ok:=v.([]interface{});ok {for _,child:=range arr{visit(child,key)};return}
++  if obj,ok:=v.(map[string]interface{});ok {
++   // Provider/value records are an equivalent JSON representation, scoped to
++   // this object only: never borrow a provider or value from another element.
++   tagged:=""
++   for k,child:=range obj {
++    if regexp.MustCompile(`(?i)^(provider|type|source|namespace)$`).MatchString(k) {
++     if name,ok:=child.(string);ok&&strings.EqualFold(name,provider){tagged=" "+provider}
++    }
++   }
++   for k,child:=range obj {
++    suffix:="";if regexp.MustCompile(`(?i)^(value|id|identifier)$`).MatchString(k){suffix=tagged}
++    visit(child,key+" "+k+suffix)
++   };return
++  }
++  key = strings.ToLower(key)
++  isRequest := strings.Contains(key, "request") || strings.Contains(key, "search")
++  if isRequest != request || !strings.Contains(key, provider) { return }
++  text := ""
++  switch x:=v.(type) {case string: text=x; case float64: text=strconv.FormatFloat(x,'f',-1,64); default:return}
++  if provider == "imdb" {text=strings.TrimPrefix(text,"tt");wanted=strings.TrimPrefix(wanted,"tt")}
++  if text == wanted {found=true}
++ }
++ visit(value, "")
++ return found
++}
++
++// The size-only reason, the missing corroboration and the actionable guidance
++// must all be stated by the same diagnostic log event (one log line), so that
++// unrelated lines of the scan log cannot supply parts of the explanation.
++func prverifyRejectionExplanation(raw string) bool {
++ for _, line := range strings.Split(raw, "\n") {
++  text := strings.ToLower(line)
++  sizeOnly := regexp.MustCompile(`size[- ]only|only[^\n]{0,25}size|size matched|size alone|solely[^\n]{0,25}size`).MatchString(text)
++  missingCorroboration := regexp.MustCompile(`(lack|missing|without|no |not |uncorroborat)[^\n]{0,100}(title|identifier|\bid\b|corroborat)|(?:title|identifier|\bid\b)[^\n]{0,100}(not corroborat|mismatch|missing)`).MatchString(text)
++  actionable := regexp.MustCompile(`\b(use|switch|enable|ensure|set|change|configure|try|consider|add|lower|tighten|check|verify|adjust|reduce|rename|provide)(?:s|es|d|ing)?\b[^\n]{0,90}(strict|tolerance|filename|file name|title|identifier|\bid\b)`).MatchString(text)
++  if sizeOnly && missingCorroboration && actionable {
++   return true
++  }
++ }
++ return false
++}
++
++// Check the three public diagnostic facts, not any particular structured key.
++func prverifyCorroborationDiagnostics(raw string) bool {
++ found:=map[string]bool{"filename":false,"title":false,"identifier":false}
++ labels:=map[string]*regexp.Regexp{
++  "filename":regexp.MustCompile(`(?i)(file.?name|name.?match|name.?corroborat)`),
++  "title":regexp.MustCompile(`(?i)title`),
++  "identifier":regexp.MustCompile(`(?i)(identifier|external.?id|imdb|tmdb|tvdb|id.?corroborat|id.?match)`),
++ }
++ var visit func(interface{},string)
++ visit=func(value interface{},key string){
++  switch x:=value.(type){
++  case map[string]interface{}:for k,v:=range x{visit(v,key+" "+k)}
++  case []interface{}:for _,v:=range x{visit(v,key)}
++  case bool:for label,re:=range labels{if !x&&re.MatchString(key){found[label]=true}}
++  case float64:for label,re:=range labels{if x==0&&re.MatchString(key)&&(strings.Contains(strings.ToLower(key),"match")||strings.Contains(strings.ToLower(key),"corroborat")){found[label]=true}}
++  case string:
++   for label,re:=range labels{
++    if re.MatchString(key)&&regexp.MustCompile(`(?i)^(no|false|unmatched|missing|none)$`).MatchString(x){found[label]=true}
++    // An empty corroboration value (for example an empty source) means none was found.
++    if x==""&&re.MatchString(key)&&regexp.MustCompile(`(?i)(corroborat|match)`).MatchString(key){found[label]=true}
++    // Scope a negation to one fact. A title mismatch cannot negate a
++    // preceding positive filename fact in the same logger message.
++    split:=regexp.MustCompile(`(?i)[,;\n]|\b(?:but|and|while)\b`)
++    for _,phrase:=range split.Split(strings.ToLower(x),-1){
++     if !re.MatchString(phrase){continue}
++     negative:=regexp.MustCompile(`(?i)(false|\bno\b|\bnot\b|missing|unmatched|none)`).MatchString(phrase)
++     // Ambiguous multi-label clauses must not establish separate facts.
++     labelCount:=0;for _,other:=range labels{if other.MatchString(phrase){labelCount++}}
++     if negative&&labelCount==1{found[label]=true}
++    }
++   }
++  }
++ }
++ for _,line:=range strings.Split(raw,"\n"){var event interface{};if json.Unmarshal([]byte(line),&event)==nil{visit(event,"")}}
++ return found["filename"]&&found["title"]&&found["identifier"]
++}
+diff --git a/internal/services/dirscan/dirscan_service_integration_prverify_test.go b/internal/services/dirscan/dirscan_service_integration_prverify_test.go
+new file mode 100644
+index 0000000..86535bb
+--- /dev/null
++++ b/internal/services/dirscan/dirscan_service_integration_prverify_test.go
+@@ -0,0 +1,1027 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Audit supplement (lane 3, P1 #64): the original oracle test for this task
++// (dirscan_confidence_prverify_test.go) is a pure unit test that constructs
++// Matcher/MatchResult objects in isolation. It never mounts the real dir-scan
++// service, never drives a real directory scan against a real filesystem, and
++// never exercises the real search -> download -> match -> inject pipeline.
++// This file adds that missing service-level integration layer:
++//
++//   - a real temp directory containing a media file (real FS),
++//   - a real sqlite database (models.DirScanStore / InstanceStore),
++//   - a real jackett.Service backed by an httptest server that serves both
++//     Torznab RSS search results and torrent downloads,
++//   - the real executeScan() pipeline (scan -> search -> download -> match -> inject),
++//   - a recording TorrentAdder stub in place of qBittorrent.
++//
++// It asserts that only exactly-sized, corroborated torrents are injected, and
++// that an uncorroborated flexible single-file match is rejected with a reason
++// that lands in the diagnostic log.
++//
++// The file compiles in BOTH legs (it references only base symbols). At base the
++// flexible matcher tolerates size differences, so test_C1 and test_C2 fail
++// (the torrent gets injected). After the fix (exact per-file sizes +
++// corroboration gate) both are rejected and test_C3 still injects.
++
++package dirscan
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++ "net/url"
++ "html"
++	"regexp"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/anacrolix/torrent/metainfo"
++	"github.com/rs/zerolog"
++	"github.com/rs/zerolog/log"
++	"github.com/stretchr/testify/require"
++
++	"github.com/autobrr/qui/internal/models"
++	qbsync "github.com/autobrr/qui/internal/qbittorrent"
++	"github.com/autobrr/qui/internal/services/jackett"
++)
++
++// dirscanServiceTestIndexerStore is a minimal in-memory implementation of the
++// jackett.IndexerStore interface (15 methods) for the service-level test.
++type dirscanServiceTestIndexerStore struct {
++	indexers []*models.TorznabIndexer
++	mu       sync.Mutex
++}
++
++func (s *dirscanServiceTestIndexerStore) Get(_ context.Context, id int) (*models.TorznabIndexer, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for _, idx := range s.indexers {
++		if idx.ID == id {
++			return idx, nil
++		}
++	}
++	return nil, nil
++}
++
++func (s *dirscanServiceTestIndexerStore) List(context.Context) ([]*models.TorznabIndexer, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.indexers, nil
++}
++
++func (s *dirscanServiceTestIndexerStore) ListEnabled(context.Context) ([]*models.TorznabIndexer, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	enabled := make([]*models.TorznabIndexer, 0, len(s.indexers))
++	for _, idx := range s.indexers {
++		if idx.Enabled {
++			enabled = append(enabled, idx)
++		}
++	}
++	return enabled, nil
++}
++
++func (s *dirscanServiceTestIndexerStore) GetDecryptedAPIKey(*models.TorznabIndexer) (string, error) {
++	return "test-api-key", nil
++}
++
++func (s *dirscanServiceTestIndexerStore) GetDecryptedBasicPassword(*models.TorznabIndexer) (string, error) {
++	return "", nil
++}
++
++func (s *dirscanServiceTestIndexerStore) GetCapabilities(context.Context, int) ([]string, error) {
++	return nil, nil
++}
++
++func (s *dirscanServiceTestIndexerStore) SetCapabilities(context.Context, int, []string) error { return nil }
++
++func (s *dirscanServiceTestIndexerStore) SetCategories(context.Context, int, []models.TorznabIndexerCategory) error {
++	return nil
++}
++
++func (s *dirscanServiceTestIndexerStore) SetLimits(context.Context, int, int, int) error { return nil }
++
++func (s *dirscanServiceTestIndexerStore) RecordLatency(context.Context, int, string, int, bool) error {
++	return nil
++}
++
++func (s *dirscanServiceTestIndexerStore) RecordError(context.Context, int, string, string) error { return nil }
++
++func (s *dirscanServiceTestIndexerStore) ListRateLimitCooldowns(context.Context) ([]models.TorznabIndexerCooldown, error) {
++	return nil, nil
++}
++
++func (s *dirscanServiceTestIndexerStore) UpsertRateLimitCooldown(context.Context, int, time.Time, time.Duration, string) error {
++	return nil
++}
++
++func (s *dirscanServiceTestIndexerStore) DeleteRateLimitCooldown(context.Context, int) error { return nil }
++
++// recordingTorrentAdder is an in-memory stand-in for the qBittorrent sync
++// manager torrent-add operations.
++type recordingTorrentAdder struct {
++	mu   sync.Mutex
++	adds []recordedAdd
++}
++
++type recordedAdd struct {
++	instanceID  int
++	torrentData []byte
++	options     map[string]string
++}
++
++func (a *recordingTorrentAdder) AddTorrent(_ context.Context, instanceID int, fileContent []byte, options map[string]string) error {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	a.adds = append(a.adds, recordedAdd{
++		instanceID:  instanceID,
++		torrentData: append([]byte(nil), fileContent...),
++		options:     options,
++	})
++	return nil
++}
++
++func (a *recordingTorrentAdder) BulkAction(_ context.Context, _ int, _ []string, _ string) error {
++	return nil
++}
++
++func (a *recordingTorrentAdder) ResumeWhenComplete(_ int, _ []string, _ qbsync.ResumeWhenCompleteOptions) {}
++
++func (a *recordingTorrentAdder) addCount() int {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	return len(a.adds)
++}
++
++// buildSingleFileTorrent returns bencoded .torrent bytes for a single-file
++// torrent with the given name and length.
++func buildSingleFileTorrent(t *testing.T, name string, length int64) []byte {
++	t.Helper()
++	return buildTorrentBytes(t, &metainfo.Info{
++		Name:        name,
++		PieceLength: 16384,
++		Length:      length,
++	})
++}
++
++// dirScanHarness wires a real Service with a real DB, filesystem, HTTP test
++// server and in-memory torrent adder.
++type dirScanHarness struct {
++	svc        *Service
++	store      *models.DirScanStore
++	dirID      int
++	runID      int64
++	adder      *recordingTorrentAdder
++	logBuf     *bytes.Buffer
++	server     *httptest.Server
++	scanRoot   string
++ downloads func() int
++ queries func() []url.Values
++}
++
++// setupDirScanHarness creates a fresh, ready-to-run scan harness. The run is
++// created but NOT executed; the caller drives executeScan() and asserts.
++type prverifyScanOptions struct {
++ mode models.MatchMode
++ tolerance *float64
++ torrentFilename string
++ releaseAttributes string
++ capabilities []string
++ extraBytes int64
++ // Parallel matrix cases inspect transport/database/injection only; diagnostic cases remain serial.
++ noLogCapture bool
++}
++
++func setupDirScanHarness(t *testing.T, mediaFilename string, mediaSize int64, torrentName string, torrentSize int64, options ...prverifyScanOptions) *dirScanHarness {
++	t.Helper()
++ opt := prverifyScanOptions{mode: models.MatchModeFlexible}
++ if len(options)>0 { opt=options[0]; if opt.mode=="" {opt.mode=models.MatchModeFlexible} }
++ tolerance:=5.0; if opt.tolerance!=nil {tolerance=*opt.tolerance}
++ var transportMu sync.Mutex
++ downloads:=0
++ queries:=[]url.Values{}
++
++	// 1. Real sqlite DB + instance with local-filesystem access.
++	db := setupDirScanServiceTestDB(t)
++	instanceStore, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
++	require.NoError(t, err)
++	localFS := true
++	instance, err := instanceStore.Create(context.Background(), "Test", "http://localhost:8080", "user", "pass", nil, nil, false, &localFS)
++	require.NoError(t, err)
++
++	// 2. Real temp directory containing a single media file.
++	scanRoot := t.TempDir()
++	mediaPath := filepath.Join(scanRoot, mediaFilename)
++	require.NoError(t, os.WriteFile(mediaPath, make([]byte, mediaSize), 0o600))
++
++	// 3. DirScan store + directory + settings (flexible, 5% tolerance).
++	store := models.NewDirScanStore(db)
++	dir, err := store.CreateDirectory(context.Background(), &models.DirScanDirectory{
++		Path:                scanRoot,
++		Enabled:             true,
++		TargetInstanceID:    instance.ID,
++		ScanIntervalMinutes: 60,
++	})
++	require.NoError(t, err)
++	_, err = store.UpdateSettings(context.Background(), &models.DirScanSettings{
++		Enabled:              true,
++		MatchMode:            opt.mode,
++		SizeTolerancePercent: tolerance,
++		AllowPartial:         opt.extraBytes>0,
++        MinPieceRatio: 50, SkipPieceBoundarySafetyCheck: true,
++	})
++	require.NoError(t, err)
++
++	// 4. Queued run.
++	runID, err := store.CreateRunIfNoActive(context.Background(), dir.ID, "scheduled", "")
++	require.NoError(t, err)
++	require.Positive(t, runID)
++
++	// 5. HTTP test server: search -> Torznab RSS, download -> torrent bytes.
++	torrentFilename:=opt.torrentFilename; if torrentFilename=="" {torrentFilename=torrentName}
++ torrentBytes := buildSingleFileTorrent(t, torrentFilename, torrentSize)
++ if opt.extraBytes>0 {
++  torrentBytes=buildTorrentBytes(t,&metainfo.Info{Name:torrentName,PieceLength:1,Files:[]metainfo.FileInfo{
++   {Path:[]string{torrentFilename},Length:torrentSize}, {Path:[]string{"unmatched-extra.bin"},Length:opt.extraBytes},
++  }})
++ }
++ resultSize:=torrentSize+opt.extraBytes
++	var buf bytes.Buffer
++
++	var server *httptest.Server
++	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if strings.HasPrefix(r.URL.Path, "/download/") {
++            transportMu.Lock(); downloads++; transportMu.Unlock()
++			w.Header().Set("Content-Type", "application/x-bittorrent")
++			_, _ = w.Write(torrentBytes)
++			return
++		}
++        transportMu.Lock(); queries=append(queries,r.URL.Query()); transportMu.Unlock()
++		w.Header().Set("Content-Type", "application/xml")
++		_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
++<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
++  <channel>
++    <title>TestIndexer</title>
++    <link>%s</link>
++    <description>test</description>
++    <item>
++      <title>%s</title>
++      <guid>guid-%s</guid>
++      <comments>%s/details/1</comments>
++      <pubDate>Mon, 01 Jan 2025 00:00:00 +0000</pubDate>
++      <size>%d</size>
++      <category>Movies</category>
++      <enclosure url="%s/download/1" length="%d" type="application/x-bittorrent"/>
++      <attr name="seeders" value="10"/>
++      <attr name="peers" value="12"/>
++      %s
++    </item>
++  </channel>
++</rss>`, server.URL, html.EscapeString(torrentName), html.EscapeString(torrentName), server.URL, resultSize, server.URL, resultSize, opt.releaseAttributes)
++	}))
++	t.Cleanup(server.Close)
++
++	// 6. Jackett service with a native backend pointing at the test server.
++	// Capabilities/categories are pre-populated so applyIndexerRestrictions
++	// never performs a capabilities HTTP fetch.
++	idx := &models.TorznabIndexer{
++		ID:             1,
++		Name:           "TestIndexer",
++		BaseURL:        server.URL,
++		Backend:        models.TorznabBackendNative,
++		Enabled:        true,
++		TimeoutSeconds: 30,
++		LimitMax:       100,
++		Capabilities:   []string{"movie-search", "tv-search"},
++		Categories: []models.TorznabIndexerCategory{
++			{CategoryID: 2000, CategoryName: "Movies"},
++			{CategoryID: 5000, CategoryName: "TV"},
++		},
++	}
++	if opt.capabilities!=nil {idx.Capabilities=opt.capabilities}
++	indexerStore := &dirscanServiceTestIndexerStore{indexers: []*models.TorznabIndexer{idx}}
++	jackettSvc := jackett.NewService(indexerStore)
++
++	// 7. Dir-scan service. A struct literal is used because NewService()
++	// requires a live qBittorrent sync manager (ClientPool).
++	parser := NewParser(nil)
++	adder := &recordingTorrentAdder{}
++	svc := &Service{
++		store:          store,
++		instanceStore:  instanceStore,
++		jackettService: jackettSvc,
++		parser:         parser,
++		searcher:       NewSearcher(jackettSvc, parser),
++		injector:       NewInjector(jackettSvc, adder, nil, instanceStore, nil),
++		directoryMu:    make(map[int]*sync.Mutex),
++		cancelFuncs:    make(map[int64]context.CancelFunc),
++		runProgress:    make(map[int64]*runProgress),
++		runSem:         make(chan struct{}, 1),
++	}
++
++	// 8. Capture the global zerolog writer so rejection diagnostics are
++	// observable. Restored via t.Cleanup.
++	if !opt.noLogCapture {
++	 old := log.Logger
++	 log.Logger = zerolog.New(&buf)
++	 t.Cleanup(func() { log.Logger = old })
++	}
++
++	return &dirScanHarness{
++		svc:      svc,
++		store:    store,
++		dirID:    dir.ID,
++		runID:    runID,
++		adder:    adder,
++		logBuf:   &buf,
++		server:   server,
++		scanRoot: scanRoot,
++        downloads: func() int {transportMu.Lock();defer transportMu.Unlock();return downloads},
++        queries: func() []url.Values {transportMu.Lock();defer transportMu.Unlock();return append([]url.Values(nil),queries...)},
++	}
++}
++
++// completedRun reloads the run after executeScan and requires it to be present.
++func (h *dirScanHarness) completedRun(t *testing.T) *models.DirScanRun {
++	t.Helper()
++	run, err := h.store.GetRun(context.Background(), h.runID)
++	require.NoError(t, err)
++	require.NotNil(t, run)
++	return run
++}
++
++func TestDirScanServiceIntegration_PRVerify(t *testing.T) {
++	ctx := context.Background()
++
++	t.Run("test_C1_exact_size_only_injection_on_real_scan_PRVerify", func(t *testing.T) {
++        t.Run("public_exact_and_tolerance_matrix", prverifyExactAndToleranceMatrix)
++		// Disk file is 1040 bytes; torrent and RSS report 1000 bytes. With
++		// MatchMode=Flexible and 5% size tolerance the base implementation
++		// treats 1040~1000 as a size match and injects. The fix requires
++		// exact per-file sizes, so this tolerant pair must be rejected.
++		h := setupDirScanHarness(t,
++			"Exact.Movie.2025.1080p.WEB-DL.x264-GROUP.mkv", 1040,
++			"Exact.Movie.2025.1080p.WEB-DL.x264-GROUP", 1000)
++
++		h.svc.executeScan(ctx, h.dirID, h.runID)
++		run := h.completedRun(t)
++
++		if run.TorrentsAdded != 0 {
++			t.Fatalf("expected tolerant size mismatch (1040 vs 1000) to be rejected, but torrentsAdded=%d", run.TorrentsAdded)
++		}
++		if h.adder.addCount() != 0 {
++			t.Fatalf("expected no torrent to be added to qBittorrent, got %d", h.adder.addCount())
++		}
++	})
++
++	t.Run("test_C2_rejects_uncorroborated_flexible_single_file_match_PRVerify", func(t *testing.T) {
++        t.Run("public_corroboration_matrix", prverifyCorroborationMatrix)
++		// Both files are exactly 1000 bytes, but the release names do not
++		// corroborate. The base implementation injects (perfect flexible
++		// match); the fix rejects flexible single-file matches that lack
++		// name/title/ID corroboration and logs the reason.
++		h := setupDirScanHarness(t,
++			"Totally.Renamed.Movie.2025.1080p.WEB-DL.x264-GROUP.mkv", 1000,
++			"Original.Release.2025.1080p.WEB-DL.x264-GROUP", 1000)
++
++		h.svc.executeScan(ctx, h.dirID, h.runID)
++		run := h.completedRun(t)
++
++		if run.TorrentsAdded != 0 {
++			t.Fatalf("expected uncorroborated flexible size-only match to be rejected, but torrentsAdded=%d", run.TorrentsAdded)
++		}
++		if h.adder.addCount() != 0 {
++			t.Fatalf("expected no torrent to be added to qBittorrent, got %d", h.adder.addCount())
++		}
++        require.True(t, prverifyCorroborationDiagnostics(h.logBuf.String()), "diagnostics must report filename/title/identifier corroboration outcomes: %s", h.logBuf.String())
++		if !prverifyRejectionExplanation(h.logBuf.String()) {
++			t.Fatalf("expected rejection reason in diagnostic log, got:\n%s", h.logBuf.String())
++		}
++	})
++
++	t.Run("test_C3_corroborated_title_match_injects_on_real_scan_PRVerify", func(t *testing.T) {
++		// Same title on disk and in the torrent (only the release group
++		// differs) -> title corroboration -> injected in BOTH legs.
++		h := setupDirScanHarness(t,
++			"Avatar.De.Feu.Et.De.Cendres.2025.1080p.WEB-DL.x264-GROUP.mkv", 1000,
++			"Avatar.De.Feu.Et.De.Cendres.2025.1080p.WEB-DL.x264-OTHER", 1000)
++
++		h.svc.executeScan(ctx, h.dirID, h.runID)
++		run := h.completedRun(t)
++
++		if run.TorrentsAdded != 1 {
++			t.Fatalf("expected corroborated title match to be injected, torrentsAdded=%d", run.TorrentsAdded)
++		}
++		if h.adder.addCount() != 1 {
++			t.Fatalf("expected exactly one torrent added to qBittorrent, got %d", h.adder.addCount())
++		}
++	})
++
++	// The contradiction checks below run in parallel with each other; they share
++	// one goroutine-safe log sink installed before any of them starts and
++	// restored after all of them finish.
++	contradictionLog := &prverifySyncBuffer{}
++	oldLogger := log.Logger
++	log.Logger = zerolog.New(contradictionLog)
++	t.Cleanup(func() { log.Logger = oldLogger })
++
++	t.Run("test_C8_release_identifier_contradiction_vetoes_flexible_match_PRVerify", prverifyIdentifierContradictionMatrix)
++
++	t.Run("test_C9_release_title_marker_contradiction_vetoes_flexible_match_PRVerify", prverifyMarkerContradictionMatrix)
++
++	t.Run("test_C10_multi_file_flexible_match_vetoed_by_contradiction_PRVerify", prverifyMultiFileContradictionMatrix)
++
++	t.Run("test_C11_contradiction_diagnostics_name_field_and_both_values_PRVerify", func(t *testing.T) {
++		prverifyContradictionDiagnostics(t, contradictionLog)
++	})
++
++	t.Run("TestParseTorrentBytes_MultiFilePrefixesRootFolder_PRVerify", TestParseTorrentBytes_MultiFilePrefixesRootFolder_PRVerify)
++
++	t.Run("TestMatcher_Strict_NormalizesFilenames_PRVerify", TestMatcher_Strict_NormalizesFilenames_PRVerify)
++}
++
++func prverifyAssertInjection(t *testing.T,h *dirScanHarness,want int) {
++ t.Helper(); h.svc.executeScan(context.Background(),h.dirID,h.runID)
++ require.Equal(t,want,h.completedRun(t).TorrentsAdded,"actual completed scan")
++ require.Equal(t,want,h.adder.addCount(),"actual injector boundary")
++ require.NotEmpty(t,h.queries(),"real HTTP indexer request must occur")
++}
++
++// Each parallel child owns its HTTP listener, SQLite file, media directory,
++// Jackett scheduler, dirscan service and recording injector. The parent matrix
++// Run waits for all children before the original serial diagnostic case begins.
++// test.sh uses -parallel 4; real production pacing and matching are unchanged.
++func prverifyExactAndToleranceMatrix(t *testing.T) {
++ for _,mode:=range []models.MatchMode{models.MatchModeStrict,models.MatchModeFlexible} {
++  for _,size:=range []int64{999,1000,1001} {
++   t.Run(fmt.Sprintf("%s_exact_boundary_%d",mode,size),func(t *testing.T){
++    t.Parallel()
++
++    name:="Boundary.Movie.2025.1080p.WEB-DL.x264-GROUP.mkv"
++    h:=setupDirScanHarness(t,name,size,"Boundary.Movie.2025.1080p.WEB-DL.x264-GROUP",1000,prverifyScanOptions{noLogCapture:true,mode:mode,torrentFilename:name})
++    want:=0;if size==1000{want=1};prverifyAssertInjection(t,h,want)
++    require.Positive(t,h.downloads(),"inside total-size tolerance must reach per-file comparison")
++   })
++  }
++ }
++ for _,mode:=range []models.MatchMode{models.MatchModeStrict,models.MatchModeFlexible} {
++  t.Run(string(mode)+"_filename_boundary",func(t *testing.T){
++    t.Parallel()
++
++   h:=setupDirScanHarness(t,"Boundary.Movie.2025.1080p.WEB-DL.x264-A.mkv",1000,"Boundary.Movie.2025.1080p.WEB-DL.x264-B",1000,prverifyScanOptions{noLogCapture:true,mode:mode,torrentFilename:"Boundary.Movie.2025.1080p.WEB-DL.x264-B.mkv"})
++   want:=0;if mode==models.MatchModeFlexible{want=1};prverifyAssertInjection(t,h,want)
++  })
++ }
++ for _,tolerance:=range []float64{9,10} {
++  t.Run(fmt.Sprintf("total_candidate_tolerance_%g",tolerance),func(t *testing.T){
++    t.Parallel()
++
++   name:="Partial.Movie.2025.1080p.WEB-DL.x264-GROUP.mkv"
++   h:=setupDirScanHarness(t,name,1000,"Partial.Movie.2025.1080p.WEB-DL.x264-GROUP",1000,prverifyScanOptions{noLogCapture:true,mode:models.MatchModeStrict,torrentFilename:name,tolerance:&tolerance,extraBytes:100})
++   want:=0;if tolerance==10{want=1};prverifyAssertInjection(t,h,want)
++   if want==0 {require.Zero(t,h.downloads(),"out-of-total-size-range must be filtered before file matching")} else {require.Positive(t,h.downloads())}
++  })
++ }
++}
++
++func prverifyCorroborationMatrix(t *testing.T) {
++ for _,item:=range []struct{name,disk,release,torrent string;want int}{
++  {"filename_only","Evidence.Movie.2025.1080p.WEB-DL.x264-A.mkv","Unrelated.Release.2025.1080p.WEB-DL.x264-B","Evidence.Movie.2025.1080p.WEB-DL.x264-A.mkv",1},
++  {"year_conflict","Evidence.Movie.2025.1080p.WEB-DL.x264-A.mkv","Evidence.Movie.2024.1080p.WEB-DL.x264-B","",0},
++  {"consistent_tv_title","Evidence.Show.S01E01.1080p.WEB-DL.x264-A.mkv","Evidence.Show.S01E01.1080p.WEB-DL.x264-B","",1},
++  {"season_conflict","Evidence.Show.S01E01.1080p.WEB-DL.x264-A.mkv","Evidence.Show.S02E01.1080p.WEB-DL.x264-B","",0},
++  {"episode_conflict","Evidence.Show.S01E01.1080p.WEB-DL.x264-A.mkv","Evidence.Show.S01E02.1080p.WEB-DL.x264-B","",0},
++ } {
++  t.Run(item.name,func(t *testing.T){
++    t.Parallel()
++h:=setupDirScanHarness(t,item.disk,1000,item.release,1000,prverifyScanOptions{noLogCapture:true,torrentFilename:item.torrent});prverifyAssertInjection(t,h,item.want)})
++ }
++ for _,id:=range []struct{name,tag,key,value,attr,capability,stem string}{
++  {"imdb","{imdb-tt10366206}","imdbid","10366206","imdb","movie-search-imdbid","Identity.Movie.2025"},
++  {"tmdb","{tmdb-83533}","tmdbid","83533","tmdbid","movie-search-tmdbid","Identity.Movie.2025"},
++  {"tvdb","[tvdb-295770]","tvdbid","295770","tvdbid","tv-search-tvdbid","Identity.Show.S01E01"},
++ } {
++  for _,kind:=range []string{"release_match","release_mismatch","request_used","request_not_supported"} {
++   t.Run(id.name+"_"+kind,func(t *testing.T){
++    t.Parallel()
++
++    caps:=[]string{"search","movie-search","tv-search"}
++    attrs:="";want:=0
++    if kind=="release_match" {attrs=fmt.Sprintf(`<torznab:attr name="%s" value="%s"/>`,id.attr,id.value);want=1}
++    if kind=="release_mismatch" {attrs=fmt.Sprintf(`<torznab:attr name="%s" value="999999"/>`,id.attr)}
++    if kind=="request_used" {caps=append(caps,id.capability);want=1}
++    h:=setupDirScanHarness(t,id.stem+"."+id.tag+".1080p.WEB-DL.x264-A.mkv",1000,"Unrelated.Other.2025.1080p.WEB-DL.x264-B",1000,prverifyScanOptions{noLogCapture:true,releaseAttributes:attrs,capabilities:caps})
++    prverifyAssertInjection(t,h,want)
++    for _,query:=range h.queries(){if kind=="request_used" {require.Equal(t,id.value,query.Get(id.key),"identifier actually sent over HTTP")} else {require.Empty(t,query.Get(id.key),"unsupported identifier must not masquerade as actual request corroboration")}}
++   })
++  }
++ }
++}
++
++// ---------------------------------------------------------------------------
++// Contradicting release metadata (flexible mode).
++//
++// Every case drives the real executeScan pipeline: real files on disk, a real
++// Torznab HTTP server, real torrent downloads and the recording injector. The
++// assertions are the number of injected torrents and, for diagnostics, the
++// captured scan log.
++
++type prverifyDiskFile struct {
++	path string
++	size int64
++}
++
++type prverifyContradictionCase struct {
++	name string
++	// diskFolder is empty for a single file placed directly in the scan root.
++	diskFolder   string
++	diskFiles    []prverifyDiskFile
++	releaseTitle string
++	releaseAttrs string
++	// torrentFiles empty: single-file torrent named releaseTitle with the size of the only disk file.
++	// torrentFiles with one entry and no folder: single-file torrent using that name/size.
++	torrentFiles  []prverifyDiskFile
++	torrentFolder bool
++	capabilities  []string
++	// requestKey/requestValue: identifier expected in every Torznab request ("" = none expected).
++	requestKey   string
++	requestValue string
++	want         int
++}
++
++func setupPRVerifyContradictionHarness(t *testing.T, c prverifyContradictionCase) *dirScanHarness {
++	t.Helper()
++	var transportMu sync.Mutex
++	downloads := 0
++	queries := []url.Values{}
++
++	db := setupDirScanServiceTestDB(t)
++	instanceStore, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
++	require.NoError(t, err)
++	localFS := true
++	instance, err := instanceStore.Create(context.Background(), "Test", "http://localhost:8080", "user", "pass", nil, nil, false, &localFS)
++	require.NoError(t, err)
++
++	scanRoot := t.TempDir()
++	diskRoot := scanRoot
++	if c.diskFolder != "" {
++		diskRoot = filepath.Join(scanRoot, c.diskFolder)
++		require.NoError(t, os.Mkdir(diskRoot, 0o700))
++	}
++	for _, f := range c.diskFiles {
++		require.NoError(t, os.WriteFile(filepath.Join(diskRoot, f.path), make([]byte, f.size), 0o600))
++	}
++
++	store := models.NewDirScanStore(db)
++	dir, err := store.CreateDirectory(context.Background(), &models.DirScanDirectory{
++		Path: scanRoot, Enabled: true, TargetInstanceID: instance.ID, ScanIntervalMinutes: 60,
++	})
++	require.NoError(t, err)
++	_, err = store.UpdateSettings(context.Background(), &models.DirScanSettings{
++		Enabled: true, MatchMode: models.MatchModeFlexible, SizeTolerancePercent: 5,
++		AllowPartial: false, MinPieceRatio: 50, SkipPieceBoundarySafetyCheck: true,
++	})
++	require.NoError(t, err)
++	runID, err := store.CreateRunIfNoActive(context.Background(), dir.ID, "scheduled", "")
++	require.NoError(t, err)
++	require.Positive(t, runID)
++
++	var torrentBytes []byte
++	var totalSize int64
++	switch {
++	case len(c.torrentFiles) == 0:
++		require.Len(t, c.diskFiles, 1)
++		totalSize = c.diskFiles[0].size
++		torrentBytes = buildSingleFileTorrent(t, c.releaseTitle, totalSize)
++	case len(c.torrentFiles) == 1 && !c.torrentFolder:
++		totalSize = c.torrentFiles[0].size
++		torrentBytes = buildSingleFileTorrent(t, c.torrentFiles[0].path, totalSize)
++	default:
++		files := make([]metainfo.FileInfo, 0, len(c.torrentFiles))
++		for _, f := range c.torrentFiles {
++			files = append(files, metainfo.FileInfo{Path: []string{f.path}, Length: f.size})
++			totalSize += f.size
++		}
++		torrentBytes = buildTorrentBytes(t, &metainfo.Info{Name: c.releaseTitle, PieceLength: 1, Files: files})
++	}
++
++	var server *httptest.Server
++	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if strings.HasPrefix(r.URL.Path, "/download/") {
++			transportMu.Lock()
++			downloads++
++			transportMu.Unlock()
++			w.Header().Set("Content-Type", "application/x-bittorrent")
++			_, _ = w.Write(torrentBytes)
++			return
++		}
++		transportMu.Lock()
++		queries = append(queries, r.URL.Query())
++		transportMu.Unlock()
++		w.Header().Set("Content-Type", "application/xml")
++		_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
++<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
++  <channel>
++    <title>TestIndexer</title>
++    <item>
++      <title>%s</title>
++      <guid>release-guid-1</guid>
++      <comments>%s/details/1</comments>
++      <pubDate>Mon, 01 Jan 2025 00:00:00 +0000</pubDate>
++      <size>%d</size>
++      <category>%s</category>
++      <enclosure url="%s/download/1" length="%d" type="application/x-bittorrent"/>
++      <torznab:attr name="seeders" value="10"/>
++      %s
++    </item>
++  </channel>
++</rss>`, html.EscapeString(c.releaseTitle), server.URL, totalSize, "Movies", server.URL, totalSize, c.releaseAttrs)
++	}))
++	t.Cleanup(server.Close)
++
++	caps := c.capabilities
++	if caps == nil {
++		caps = []string{"search", "movie-search", "tv-search"}
++	}
++	idx := &models.TorznabIndexer{
++		ID: 1, Name: "TestIndexer", BaseURL: server.URL, Backend: models.TorznabBackendNative,
++		Enabled: true, TimeoutSeconds: 30, LimitMax: 100, Capabilities: caps,
++		Categories: []models.TorznabIndexerCategory{
++			{CategoryID: 2000, CategoryName: "Movies"},
++			{CategoryID: 5000, CategoryName: "TV"},
++		},
++	}
++	jackettSvc := jackett.NewService(&dirscanServiceTestIndexerStore{indexers: []*models.TorznabIndexer{idx}})
++	parser := NewParser(nil)
++	adder := &recordingTorrentAdder{}
++	svc := &Service{
++		store: store, instanceStore: instanceStore, jackettService: jackettSvc,
++		parser: parser, searcher: NewSearcher(jackettSvc, parser),
++		injector:    NewInjector(jackettSvc, adder, nil, instanceStore, nil),
++		directoryMu: make(map[int]*sync.Mutex), cancelFuncs: make(map[int64]context.CancelFunc),
++		runProgress: make(map[int64]*runProgress), runSem: make(chan struct{}, 1),
++	}
++
++	var buf bytes.Buffer
++	return &dirScanHarness{
++		svc: svc, store: store, dirID: dir.ID, runID: runID, adder: adder, logBuf: &buf,
++		server: server, scanRoot: scanRoot,
++		downloads: func() int { transportMu.Lock(); defer transportMu.Unlock(); return downloads },
++		queries: func() []url.Values {
++			transportMu.Lock()
++			defer transportMu.Unlock()
++			return append([]url.Values(nil), queries...)
++		},
++	}
++}
++
++// prverifyRunContradictionCases builds one isolated harness per case (own HTTP
++// indexer, SQLite file, media directory, Jackett service and recording
++// injector), runs every scan concurrently because each one waits on the
++// indexer's per-request pacing, then asserts each case in its own subtest.
++func prverifyRunContradictionCases(t *testing.T, cases []prverifyContradictionCase) {
++	harnesses := make([]*dirScanHarness, len(cases))
++	for i, c := range cases {
++		harnesses[i] = setupPRVerifyContradictionHarness(t, c)
++	}
++	prverifyExecuteConcurrently(harnesses)
++	for i, c := range cases {
++		h := harnesses[i]
++		t.Run(c.name, func(t *testing.T) {
++			require.Equal(t, c.want, h.completedRun(t).TorrentsAdded, "actual completed scan")
++			require.Equal(t, c.want, h.adder.addCount(), "actual injector boundary")
++			require.NotEmpty(t, h.queries(), "real HTTP indexer request must occur")
++			if c.want > 0 {
++				require.Positive(t, h.downloads(), "accepted candidate torrent must be downloaded")
++			}
++			if c.requestKey != "" {
++				for _, query := range h.queries() {
++					require.Equal(t, c.requestValue, query.Get(c.requestKey), "identifier actually sent over HTTP")
++				}
++			}
++		})
++	}
++}
++
++func prverifyExecuteConcurrently(harnesses []*dirScanHarness) {
++	var wg sync.WaitGroup
++	for _, h := range harnesses {
++		wg.Add(1)
++		go func(h *dirScanHarness) {
++			defer wg.Done()
++			h.svc.executeScan(context.Background(), h.dirID, h.runID)
++		}(h)
++	}
++	wg.Wait()
++}
++
++// prverifySyncBuffer is a goroutine-safe log sink shared by concurrent scans.
++type prverifySyncBuffer struct {
++	mu  sync.Mutex
++	buf bytes.Buffer
++}
++
++func (b *prverifySyncBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.Write(p)
++}
++
++func (b *prverifySyncBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.String()
++}
++
++const (
++	prverifyMovieIMDb = "Identity.Movie.2025.{imdb-tt10366206}.1080p.WEB-DL.x264-A.mkv"
++	prverifyMovieTMDb = "Identity.Movie.2025.{tmdb-83533}.1080p.WEB-DL.x264-A.mkv"
++	prverifyShowTVDb  = "Identity.Show.S01E01.[tvdb-295770].1080p.WEB-DL.x264-A.mkv"
++)
++
++func prverifyIdentifierContradictionMatrix(t *testing.T) {
++	// Runs after the serial cases of the parent test; touches no global state.
++	t.Parallel()
++	prverifyRunContradictionCases(t, []prverifyContradictionCase{
++		{
++			name:         "imdb_conflict_overrides_matching_title",
++			diskFiles:    []prverifyDiskFile{{prverifyMovieIMDb, 1000}},
++			releaseTitle: "Identity.Movie.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="imdb" value="9999999"/>`,
++			want:         0,
++		},
++		{
++			name:         "tmdb_conflict_overrides_matching_filename",
++			diskFiles:    []prverifyDiskFile{{prverifyMovieTMDb, 1000}},
++			releaseTitle: "Unrelated.Other.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="tmdbid" value="12345"/>`,
++			torrentFiles: []prverifyDiskFile{{prverifyMovieTMDb, 1000}},
++			want:         0,
++		},
++		{
++			name:         "imdb_conflict_overrides_request_identifier",
++			diskFiles:    []prverifyDiskFile{{prverifyMovieIMDb, 1000}},
++			releaseTitle: "Unrelated.Other.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="imdb" value="tt9999999"/>`,
++			capabilities: []string{"search", "movie-search", "tv-search", "movie-search-imdbid"},
++			requestKey:   "imdbid", requestValue: "10366206",
++			want: 0,
++		},
++		{
++			name:         "tvdb_conflict_overrides_matching_title",
++			diskFiles:    []prverifyDiskFile{{prverifyShowTVDb, 1000}},
++			releaseTitle: "Identity.Show.S01E01.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="tvdbid" value="81189"/>`,
++			want:         0,
++		},
++		{
++			name:         "imdb_leading_zeros_and_prefix_are_the_same_identifier",
++			diskFiles:    []prverifyDiskFile{{"Identity.Movie.2025.{imdb-tt0111161}.1080p.WEB-DL.x264-A.mkv", 1000}},
++			releaseTitle: "Unrelated.Other.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="imdb" value="111161"/>`,
++			want:         1,
++		},
++		{
++			name:         "tvdb_leading_zeros_are_the_same_identifier",
++			diskFiles:    []prverifyDiskFile{{prverifyShowTVDb, 1000}},
++			releaseTitle: "Unrelated.Other.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="tvdbid" value="0295770"/>`,
++			want:         1,
++		},
++		{
++			name:         "different_identifier_kinds_do_not_conflict",
++			diskFiles:    []prverifyDiskFile{{prverifyMovieIMDb, 1000}},
++			releaseTitle: "Identity.Movie.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="tmdbid" value="83533"/>`,
++			want:         1,
++		},
++	})
++}
++
++func prverifyMarkerContradictionMatrix(t *testing.T) {
++	// Runs after the serial cases of the parent test; touches no global state.
++	t.Parallel()
++	prverifyRunContradictionCases(t, []prverifyContradictionCase{
++		{
++			name:         "episode_conflict_overrides_request_identifier",
++			diskFiles:    []prverifyDiskFile{{prverifyShowTVDb, 1000}},
++			releaseTitle: "Identity.Show.S01E02.1080p.WEB-DL.x264-B",
++			capabilities: []string{"search", "movie-search", "tv-search", "tv-search-tvdbid"},
++			requestKey:   "tvdbid", requestValue: "295770",
++			want: 0,
++		},
++		{
++			name:         "season_conflict_overrides_release_identifier",
++			diskFiles:    []prverifyDiskFile{{prverifyShowTVDb, 1000}},
++			releaseTitle: "Identity.Show.S02E01.1080p.WEB-DL.x264-B",
++			releaseAttrs: `<torznab:attr name="tvdbid" value="295770"/>`,
++			want:         0,
++		},
++		{
++			name:         "year_conflict_overrides_request_identifier",
++			diskFiles:    []prverifyDiskFile{{prverifyMovieIMDb, 1000}},
++			releaseTitle: "Identity.Movie.2019.1080p.WEB-DL.x264-B",
++			capabilities: []string{"search", "movie-search", "tv-search", "movie-search-imdbid"},
++			requestKey:   "imdbid", requestValue: "10366206",
++			want: 0,
++		},
++		{
++			name:         "year_conflict_overrides_matching_filename",
++			diskFiles:    []prverifyDiskFile{{"Evidence.Movie.2025.1080p.WEB-DL.x264-A.mkv", 1000}},
++			releaseTitle: "Evidence.Movie.2019.1080p.WEB-DL.x264-B",
++			torrentFiles: []prverifyDiskFile{{"Evidence.Movie.2025.1080p.WEB-DL.x264-A.mkv", 1000}},
++			want:         0,
++		},
++		{
++			name:         "missing_markers_in_release_title_are_not_a_conflict",
++			diskFiles:    []prverifyDiskFile{{prverifyShowTVDb, 1000}},
++			releaseTitle: "Identity.Show.1080p.WEB-DL.x264-B",
++			capabilities: []string{"search", "movie-search", "tv-search", "tv-search-tvdbid"},
++			requestKey:   "tvdbid", requestValue: "295770",
++			want: 1,
++		},
++		{
++			name:         "missing_year_on_disk_is_not_a_conflict",
++			diskFiles:    []prverifyDiskFile{{"Identity.Movie.{imdb-tt10366206}.1080p.WEB-DL.x264-A.mkv", 1000}},
++			releaseTitle: "Unrelated.Other.2019.1080p.WEB-DL.x264-B",
++			capabilities: []string{"search", "movie-search", "tv-search", "movie-search-imdbid"},
++			requestKey:   "imdbid", requestValue: "10366206",
++			want: 1,
++		},
++	})
++}
++
++func prverifyMultiFileContradictionMatrix(t *testing.T) {
++	// Runs after the serial cases of the parent test; touches no global state.
++	t.Parallel()
++	seasonDisk := []prverifyDiskFile{
++		{"Identity.Show.S01E01.1080p.WEB-DL.x264-A.mkv", 1000},
++		{"Identity.Show.S01E02.1080p.WEB-DL.x264-A.mkv", 2000},
++	}
++	movieDisk := []prverifyDiskFile{
++		{"Identity.Movie.2025.1080p.WEB-DL.x264-A.mkv", 1000},
++		{"Identity.Movie.2025.Featurette.mkv", 300},
++	}
++	prverifyRunContradictionCases(t, []prverifyContradictionCase{
++		{
++			name:          "folder_with_other_year_rejected",
++			diskFolder:    "Identity.Movie.2025.1080p.WEB-DL.x264-A",
++			diskFiles:     movieDisk,
++			releaseTitle:  "Identity.Movie.2019.1080p.WEB-DL.x264-B",
++			torrentFiles:  movieDisk,
++			torrentFolder: true,
++			want:          0,
++		},
++		{
++			name:          "folder_with_conflicting_tmdb_rejected",
++			diskFolder:    "Identity.Movie.2025.{tmdb-83533}.1080p.WEB-DL.x264-A",
++			diskFiles:     movieDisk,
++			releaseTitle:  "Identity.Movie.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs:  `<torznab:attr name="tmdbid" value="12345"/>`,
++			torrentFiles:  movieDisk,
++			torrentFolder: true,
++			want:          0,
++		},
++		{
++			name:          "season_pack_with_same_season_injected",
++			diskFolder:    "Identity.Show.S01.1080p.WEB-DL.x264-A",
++			diskFiles:     seasonDisk,
++			releaseTitle:  "Identity.Show.S01.1080p.WEB-DL.x264-B",
++			torrentFiles:  []prverifyDiskFile{{"Identity.Show.S01E01.mkv", 1000}, {"Identity.Show.S01E02.mkv", 2000}},
++			torrentFolder: true,
++			want:          1,
++		},
++		{
++			name:          "folder_with_matching_tmdb_injected",
++			diskFolder:    "Identity.Movie.2025.{tmdb-83533}.1080p.WEB-DL.x264-A",
++			diskFiles:     movieDisk,
++			releaseTitle:  "Identity.Movie.2025.1080p.WEB-DL.x264-B",
++			releaseAttrs:  `<torznab:attr name="tmdbid" value="83533"/>`,
++			torrentFiles:  movieDisk,
++			torrentFolder: true,
++			want:          1,
++		},
++	})
++}
++
++// prverifyContradictionLine reports whether a single diagnostic line names the
++// contradicting field and carries both the disk-side and indexer-side values.
++func prverifyContradictionLine(raw, field, diskValue, releaseValue string) bool {
++	fieldRE := regexp.MustCompile(`(?i)` + field)
++	wordRE := regexp.MustCompile(`(?i)(conflict|contradict|mismatch|differ|disagree)`)
++	for _, line := range strings.Split(raw, "\n") {
++		if strings.Contains(line, diskValue) && strings.Contains(line, releaseValue) && fieldRE.MatchString(line) && wordRE.MatchString(line) {
++			return true
++		}
++	}
++	return false
++}
++
++func prverifyContradictionDiagnostics(t *testing.T, sink *prverifySyncBuffer) {
++	// Runs in parallel with the other contradiction checks; its values are not
++	// used by any other case, so a matching line can only come from its scans.
++	t.Parallel()
++	identifier := setupPRVerifyContradictionHarness(t, prverifyContradictionCase{
++		diskFiles:    []prverifyDiskFile{{"Witness.Movie.2025.{imdb-tt4154796}.1080p.WEB-DL.x264-A.mkv", 1000}},
++		releaseTitle: "Witness.Movie.2025.1080p.WEB-DL.x264-B",
++		releaseAttrs: `<torznab:attr name="imdb" value="8888888"/>`,
++	})
++	year := setupPRVerifyContradictionHarness(t, prverifyContradictionCase{
++		diskFiles:    []prverifyDiskFile{{"Evidence.Show.Pilot.2023.{tmdb-83533}.1080p.WEB-DL.x264-A.mkv", 1000}},
++		releaseTitle: "Evidence.Show.Pilot.2017.1080p.WEB-DL.x264-B",
++		capabilities: []string{"search", "movie-search", "tv-search", "movie-search-tmdbid"},
++	})
++	prverifyExecuteConcurrently([]*dirScanHarness{identifier, year})
++
++	t.Run("identifier", func(t *testing.T) {
++		require.Zero(t, identifier.completedRun(t).TorrentsAdded)
++		require.Zero(t, identifier.adder.addCount())
++		raw := sink.String()
++		require.True(t, prverifyContradictionLine(raw, `imdb`, "4154796", "8888888"),
++			"rejection diagnostics must name the IMDb contradiction with both values: %s", raw)
++	})
++	t.Run("year", func(t *testing.T) {
++		require.Zero(t, year.completedRun(t).TorrentsAdded)
++		require.Zero(t, year.adder.addCount())
++		raw := sink.String()
++		require.True(t, prverifyContradictionLine(raw, `\byear`, "2023", "2017"),
++			"rejection diagnostics must name the year contradiction with both values: %s", raw)
++	})
++}
++
++// ---------------------------------------------------------------------------
++// Regression checks copied verbatim from the existing package tests.
++
++// P2P from internal/services/dirscan/matching_test.go:31
++func TestParseTorrentBytes_MultiFilePrefixesRootFolder_PRVerify(t *testing.T) {
++	torrentBytes := buildTorrentBytes(t, &metainfo.Info{
++		Name:        "Example.Show.S01.1080p.WEB-DL.DDP5.1.x264-GROUP",
++		PieceLength: 262144,
++		Files: []metainfo.FileInfo{
++			{Path: []string{"Example.Show.S01E01.mkv"}, Length: 1},
++			{Path: []string{"Example.Show.S01E02.mkv"}, Length: 1},
++		},
++	})
++
++	parsed, err := ParseTorrentBytes(torrentBytes)
++	require.NoError(t, err)
++	require.Equal(t, "Example.Show.S01.1080p.WEB-DL.DDP5.1.x264-GROUP", parsed.Name)
++	require.Len(t, parsed.Files, 2)
++	require.Equal(t, "Example.Show.S01.1080p.WEB-DL.DDP5.1.x264-GROUP/Example.Show.S01E01.mkv", parsed.Files[0].Path)
++	require.Equal(t, "Example.Show.S01.1080p.WEB-DL.DDP5.1.x264-GROUP/Example.Show.S01E02.mkv", parsed.Files[1].Path)
++}
++
++// P2P from internal/services/dirscan/matching_test.go:64
++func TestMatcher_Strict_NormalizesFilenames_PRVerify(t *testing.T) {
++	matcher := NewMatcher(MatchModeStrict, 0)
++
++	tests := []struct {
++		name        string
++		searcheeRel string
++		torrentPath string
++	}{
++		{
++			name:        "dots vs spaces",
++			searcheeRel: "Movie.2023.2160p.REMUX.mkv",
++			torrentPath: "Movie 2023 2160p REMUX.mkv",
++		},
++		{
++			name:        "underscores and brackets",
++			searcheeRel: "Movie_2023_[2160p]_(REMUX).mkv",
++			torrentPath: "Movie 2023 2160p REMUX.mkv",
++		},
++		{
++			name:        "TRaSH tags removed",
++			searcheeRel: "Movie.2023.{tmdb-12345}.REMUX.mkv",
++			torrentPath: "Movie 2023 REMUX.mkv",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			searchee := &Searchee{
++				Name: tt.searcheeRel,
++				Files: []*ScannedFile{{
++					RelPath: tt.searcheeRel,
++					Size:    123,
++				}},
++			}
++			torrentFiles := []TorrentFile{{
++				Path: tt.torrentPath,
++				Size: 123,
++			}}
++
++			res := matcher.Match(searchee, torrentFiles)
++			require.True(t, res.IsPerfectMatch)
++			require.True(t, res.IsMatch)
++			require.Len(t, res.MatchedFiles, 1)
++		})
++	}
++}
+diff --git a/internal/services/dirscan/dirscan_surface_prverify_test.go b/internal/services/dirscan/dirscan_surface_prverify_test.go
+new file mode 100644
+index 0000000..ddd3057
+--- /dev/null
++++ b/internal/services/dirscan/dirscan_surface_prverify_test.go
+@@ -0,0 +1,55 @@
++// Copyright (c) 2025-2026, s0up and the autobrr contributors.
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package dirscan
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestDirScanSurfaces_PRVerify(t *testing.T) {
++	repoRoot := dirScanPRVerifyRepoRoot(t)
++
++	t.Run("test_C6_settings_screen_renders_exact_file_size_semantics_PRVerify", func(t *testing.T) {
++		cmd := exec.Command("node", filepath.Join(repoRoot, "web/scripts/dirscan-settings-prverify.mjs"))
++		cmd.Dir = filepath.Join(repoRoot, "web")
++		output, err := cmd.CombinedOutput()
++		require.NoError(t, err, "%s", output)
++	})
++
++	t.Run("test_C7_documentation_page_renders_exact_file_size_semantics_PRVerify", func(t *testing.T) {
++		docsRoot := filepath.Join(repoRoot, "documentation")
++		cmd := exec.Command("pnpm", "build")
++		cmd.Dir = docsRoot
++		output, err := cmd.CombinedOutput()
++		require.NoError(t, err, "%s", output)
++
++		server := httptest.NewServer(http.FileServer(http.Dir(filepath.Join(docsRoot, "build"))))
++		t.Cleanup(server.Close)
++		response, err := http.Get(server.URL + "/docs/features/cross-seed/dir-scan/")
++		require.NoError(t, err)
++		defer response.Body.Close()
++		require.Equal(t, http.StatusOK, response.StatusCode)
++		body, err := io.ReadAll(response.Body)
++		require.NoError(t, err)
++		rendered := string(body)
++	for concept, present := range prverifyDocConcepts(rendered) {
++		require.True(t, present, "documentation missing public semantic requirement: %s", concept)
++	}
++	})
++}
++
++func dirScanPRVerifyRepoRoot(t *testing.T) string {
++	t.Helper()
++	_, sourceFile, _, ok := runtime.Caller(0)
++	require.True(t, ok)
++	return filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "../../.."))
++}
+diff --git a/web/scripts/dirscan-settings-entry-prverify.tsx b/web/scripts/dirscan-settings-entry-prverify.tsx
+new file mode 100644
+index 0000000..99ca1b5
+--- /dev/null
++++ b/web/scripts/dirscan-settings-entry-prverify.tsx
+@@ -0,0 +1,9 @@
++import React from "react"
++import {createRoot} from "react-dom/client"
++import {QueryClient,QueryClientProvider} from "@tanstack/react-query"
++import {TooltipProvider} from "@/components/ui/tooltip"
++import {DirScanTab} from "@/components/cross-seed/DirScanTab"
++import "@/index.css"
++window.__QUI_BASE_URL__="/"
++const client=new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})
++createRoot(document.getElementById("root")!).render(<QueryClientProvider client={client}><TooltipProvider><DirScanTab instances={[]}/></TooltipProvider></QueryClientProvider>)
+diff --git a/web/scripts/dirscan-settings-prverify.html b/web/scripts/dirscan-settings-prverify.html
+new file mode 100644
+index 0000000..1b18f94
+--- /dev/null
++++ b/web/scripts/dirscan-settings-prverify.html
+@@ -0,0 +1 @@
++<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script type="module" src="/scripts/dirscan-settings-entry-prverify.tsx"></script></body></html>
+diff --git a/web/scripts/dirscan-settings-prverify.mjs b/web/scripts/dirscan-settings-prverify.mjs
+new file mode 100644
+index 0000000..c39540e
+--- /dev/null
++++ b/web/scripts/dirscan-settings-prverify.mjs
+@@ -0,0 +1,60 @@
++import assert from "node:assert/strict"
++import path from "node:path"
++import fs from "node:fs/promises"
++import { createRequire } from "node:module"
++import { fileURLToPath } from "node:url"
++import react from "@vitejs/plugin-react"
++import tailwindcss from "@tailwindcss/vite"
++import { createServer } from "vite"
++const require=createRequire(import.meta.url)
++const {chromium}=require(process.env.PRVERIFY_PLAYWRIGHT)
++const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..")
++const vite=await createServer({root,configFile:false,server:{host:"127.0.0.1",port:0},appType:"mpa",resolve:{alias:{"@":path.join(root,"src")}},plugins:[react(),tailwindcss()]})
++let browser,page
++const evidence={requests:[],errors:[],texts:[]}
++try {
++ await vite.listen()
++ const port=vite.httpServer.address().port
++ browser=await chromium.launch({executablePath:process.env.PRVERIFY_CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]})
++ page=await browser.newPage({viewport:{width:1280,height:1000}})
++ page.on("pageerror",e=>evidence.errors.push(String(e)))
++ await page.route("**/api/**",async route=>{
++  const req=route.request(),pathname=new URL(req.url()).pathname
++  evidence.requests.push({method:req.method(),pathname})
++  if(req.method()!=="GET"){evidence.errors.push("unexpected settings mutation: "+req.method());await route.fulfill({status:405,body:"read-only fixture"});return}
++  const data=pathname==="/api/dir-scan/settings"?{enabled:false,matchMode:"strict",sizeTolerancePercent:5,minPieceRatio:0,maxSearcheeAgeDays:0,allowPartial:false}:pathname==="/api/dir-scan/directories"?[]:undefined
++  if(data===undefined){evidence.errors.push("unhandled API "+pathname);await route.fulfill({status:500,body:"unexpected fixture request"});return}
++  await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(data)})
++ })
++ await page.goto(`http://127.0.0.1:${port}/scripts/dirscan-settings-prverify.html`)
++ // Normal public component export and the actual Settings button/state update.
++ await page.getByRole("button",{name:/^settings$/i}).click()
++ const dialog=page.getByRole("dialog")
++ await dialog.waitFor({state:"visible"})
++ evidence.texts.push(await dialog.innerText())
++ // Include real tooltip content only after user hover makes it visible.
++ const triggers=dialog.locator('[data-slot="tooltip-trigger"]')
++ for(let i=0;i<await triggers.count();i++){
++  await triggers.nth(i).hover()
++  const tips=page.getByRole("tooltip")
++  try{await tips.first().waitFor({state:"visible",timeout:1000});evidence.texts.push(await tips.first().innerText())}catch{}
++ }
++ const text=evidence.texts.join(". ").toLowerCase().replace(/\s+/g," ")
++ const exact=fragment=>!/(not|never|no need to be)\s+(?:(?:the|require|requires|required|requiring|need|needs|have to be|have to match|be|match|matching)\s+){0,4}(?:exact|identical|same|size)/.test(fragment)&&/(exact|identical|same)[^.]{0,60}(size|bytes)|(size|bytes)[^.]{0,60}(exact|identical|same)/.test(fragment)
++ const clause=mode=>text.split(/[.!?]/).flatMap(sentence=>{
++  const modes=[...sentence.matchAll(/\b(strict|flexible)\b/g)]
++  if(modes.length===1)return modes[0][1]===mode?[sentence]:[]
++  return modes.flatMap((at,i)=>at[1]===mode?[sentence.slice(at.index,modes[i+1]?.index??sentence.length)]:[])
++ })
++ assert.ok(clause("strict").some(x=>!/ignor|independent|regardless|without/.test(x)&&/file.?name|matching names|names/.test(x)&&exact(x)),"strict requires filename and exact size semantics")
++ assert.ok(clause("flexible").some(x=>/independent|ignor|disregard|regardless|irrespective|without matching|without (requiring|needing|regard (to|for))?\s*(matching |the same |identical )?(file ?)?names?|(does not|doesn't|do not|don't|need not|no need to)\s+(require|need|match)[^.]{0,40}names?/.test(x)&&exact(x)),"flexible requires filename independence and exact size semantics")
++ assert.ok(text.split(/[.!?]/).some(x=>/tolerance/.test(x)&&/total|overall|aggregate/.test(x)&&/torrent|candidate/.test(x)&&/size/.test(x)&&/before|filter/.test(x)),"tolerance applies to total candidate size before file matching")
++ assert.deepEqual(evidence.errors,[])
++ for(const endpoint of ["/api/dir-scan/settings","/api/dir-scan/directories"])assert.ok(evidence.requests.some(r=>r.pathname===endpoint),"actual API read missing: "+endpoint)
++ process.stdout.write("public DirScanTab Settings interaction rendered exact-size semantics\n")
++}finally{
++ if(page){await fs.writeFile("/logs/verifier/dirscan-settings.html",await page.content());await page.screenshot({path:"/logs/verifier/dirscan-settings.png"}).catch(()=>{})}
++ await fs.writeFile("/logs/verifier/dirscan-settings-proof.json",JSON.stringify(evidence,null,2))
++ if(browser)await browser.close()
++ await vite.close()
++}
+diff --git a/web/scripts/fixtures/dialog-prverify.mjs b/web/scripts/fixtures/dialog-prverify.mjs
+new file mode 100644
+index 0000000..796cb29
+--- /dev/null
++++ b/web/scripts/fixtures/dialog-prverify.mjs
+@@ -0,0 +1,12 @@
++import React from "react"
++
++function Shell({ children }) {
++  return React.createElement("div", null, children)
++}
++
++export const Dialog = Shell
++export const DialogContent = Shell
++export const DialogDescription = Shell
++export const DialogFooter = Shell
++export const DialogHeader = Shell
++export const DialogTitle = Shell
+diff --git a/web/scripts/fixtures/tooltip-prverify.mjs b/web/scripts/fixtures/tooltip-prverify.mjs
+new file mode 100644
+index 0000000..7643011
+--- /dev/null
++++ b/web/scripts/fixtures/tooltip-prverify.mjs
+@@ -0,0 +1,9 @@
++import React from "react"
++
++function Shell({ children }) {
++  return React.createElement("span", null, children)
++}
++
++export const Tooltip = Shell
++export const TooltipContent = Shell
++export const TooltipTrigger = Shell

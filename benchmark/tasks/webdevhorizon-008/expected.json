@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_add_inline_edit_and_delete_rules_PRVerify",
+    "test_C2_applies_all_rules_case_insensitively_PRVerify",
+    "test_C3_skips_unknown_fields_and_keeps_round_robin_working_PRVerify",
+    "test_C4_filters_accounts_uses_next_candidate_and_returns_no_owner_PRVerify",
+    "test_C5_rejects_blank_field_or_value_when_adding_or_editing_PRVerify",
+    "test_C6_matches_field_names_case_insensitively_PRVerify",
+    "test_C7_blank_field_values_match_no_rule_value_PRVerify",
+    "test_C8_applies_rules_to_contact_or_lead_owner_fallback_PRVerify",
+    "test_C9_account_lookup_falls_through_tiers_by_contact_count_PRVerify"
+  ],
+  "instance_id": "t-dfc9a59c2f0b6a509aea",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should return the account owner if a contact exists_PRVerify",
+    "should return the account owner if email domain matches account website_PRVerify",
+    "should return the account owner based on related contacts_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-store/salesforce/components/EventTypeAppCardInterface.spec.tsx"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "fail_to_pass": [
+    "test_C1_admin_access_requires_recent_fido_authentication_PRVerify",
+    "test_C2_hardware_mode_rejects_non_physical_authenticators_PRVerify",
+    "test_C3_admin_without_security_key_is_redirected_to_registration_PRVerify"
+  ],
+  "instance_id": "t-ba683a08b4fc2452a569",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_auth_wrong_mfa_key_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/dashboard/test_admin_fido.py"
+  ]
+}

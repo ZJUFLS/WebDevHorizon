@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_blocks_guest_pivot_without_valid_public_key_PRVerify",
+    "test_C2_blocks_authenticated_user_without_insights_role_PRVerify",
+    "test_C3_denies_existing_key_when_dashboard_is_private_PRVerify",
+    "test_C4_public_dashboard_forwards_key_and_renders_real_pivot_PRVerify",
+    "test_C5_public_pivot_chart_key_scoping_and_revocation_PRVerify",
+    "test_C6_public_chart_view_forwards_key_and_renders_real_pivot_PRVerify",
+    "test_C7_authenticated_non_insights_user_can_view_public_pivot_surfaces_PRVerify",
+    "test_C8_enforces_auth_before_empty_data_and_rejects_explicit_invalid_key_PRVerify"
+  ],
+  "instance_id": "t-e01c990d68a8549ae59d",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "test_P1_allows_insights_user_without_public_key_PRVerify",
+    "test_P2_allows_guest_with_valid_public_key_PRVerify",
+    "dashboard_page_PRVerify"
+  ],
+  "scoped_test_files": [
+    "frontend/tests/pivot_table_access.spec.js"
+  ]
+}

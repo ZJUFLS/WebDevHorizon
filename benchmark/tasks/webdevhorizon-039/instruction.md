@@ -1,0 +1,1 @@
+When a token refresh response comes back with a new refresh token, replace the stored refresh token with the one from that response. This needs to hold consistently wherever refresh responses are handled, including background refreshes, proxied requests, and sign-up, so that a rotated refresh token is the one used for the next renewal and the user's session stays renewable.

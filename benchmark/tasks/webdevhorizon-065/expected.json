@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "Tests\\Feature\\KoelPlus\\PlaylistPermissionsTest::test_C1_playlistResponsesExposePermissionsAndEmbedsOmitThem_PRVerify",
+    "Tests\\Feature\\KoelPlus\\PlaylistPermissionsTest::test_C1_collaboratorDeniedEditAndDelete_PRVerify",
+    "Tests\\Feature\\KoelPlus\\PlaylistPermissionsTest::test_C1_smartPlaylistAndCommunityEditionPermissions_PRVerify",
+    "Tests\\Feature\\KoelPlus\\PlaylistPermissionsTest::test_C1_controllerAuthorizesEditAndDeletePolicies_PRVerify",
+    "test_C2_shows_edit_without_delete_when_only_edit_is_allowed_PRVerify",
+    "test_C2_shows_delete_without_edit_when_only_delete_is_allowed_PRVerify",
+    "test_C3_context_menu_gates_collaborate_and_omits_dangling_separator_PRVerify",
+    "test_C4_playlist_screen_respects_edit_permission_over_owner_id_PRVerify",
+    "test_C5_collaboration_modal_respects_invite_collaborators_permission_PRVerify"
+  ],
+  "pass_to_pass": [
+    "Tests\\Feature\\KoelPlus\\PlaylistPermissionsTest::collaboratorCannotUpdatePlaylist_PRVerify",
+    "plays_PRVerify",
+    "Tests\\Feature\\KoelPlus\\PlaylistPermissionsTest::test_C1_embedPayloadOmitsPermissions_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/Feature/KoelPlus/PlaylistPermissionsTest.php",
+    "resources/assets/js/components/playlist/PlaylistContextMenu.permissions.spec.ts"
+  ],
+  "log_parser": "vitest_phpunit"
+}

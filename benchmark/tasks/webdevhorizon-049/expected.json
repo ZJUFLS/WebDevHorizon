@@ -1,0 +1,29 @@
+{
+  "fail_to_pass": [
+    "server:unit  src/services/system-config.service.spec.ts > SystemConfigService > getConfig > should merge the overrides",
+    "server:unit  src/services/system-config.service.spec.ts > SystemConfigService > getConfig > should load the config from a json file",
+    "server:unit  src/services/system-config.service.spec.ts > SystemConfigService > getConfig > should load the config from a yaml file",
+    "server:unit  src/services/system-config.service.spec.ts > SystemConfigService > updateConfig > should update the config and emit an event",
+    "e2e:server  src/specs/server/api/oauth-insecure-requests.e2e-spec.ts > OAuth insecure request settings > test_C1_defaults_to_secure_and_allows_admin_toggle_PRVerify",
+    "server:unit  src/services/system-config.service.spec.ts > OAuth insecure request migration > test_C2_upgrade_enables_insecure_requests_for_existing_http_issuer_PRVerify",
+    "test_C3_admin_http_saves_oauth_setting_and_authorize_enforces_it_PRVerify",
+    "test_C4_admin_oauth_ui_defaults_off_and_saves_both_toggle_values_PRVerify",
+    "e2e:server  src/specs/server/api/oauth-insecure-requests.e2e-spec.ts > OAuth insecure request settings > test_C5_rejects_insecure_discovery_before_any_request_PRVerify",
+    "e2e:server  src/specs/server/api/oauth-insecure-requests.e2e-spec.ts > OAuth insecure request settings > test_C6_uppercase_http_issuer_is_still_insecure_PRVerify",
+    "e2e:server  src/specs/server/api/oauth-insecure-requests.e2e-spec.ts > OAuth insecure request settings > test_C7_https_issuer_discovers_while_the_option_is_off_PRVerify",
+    "server:unit  src/services/system-config.service.spec.ts > OAuth insecure request config rules > test_C8_https_and_empty_issuers_keep_insecure_requests_off_PRVerify",
+    "server:unit  src/services/system-config.service.spec.ts > OAuth insecure request migration > test_C9_upgrade_enables_insecure_requests_for_uppercase_http_issuer_PRVerify"
+  ],
+  "instance_id": "t-d0753fcb4892c23f4cc9",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "server:unit  src/services/system-config.service.spec.ts > SystemConfigService > getConfig > should accept an empty configuration file",
+    "e2e:server  src/specs/server/api/oauth-insecure-requests.e2e-spec.ts > OAuth insecure request settings > should preserve explicitly enabled insecure discovery_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/src/services/system-config.service.spec.ts",
+    "e2e/src/specs/server/api/oauth-insecure-requests.e2e-spec.ts",
+    "server/src/controllers/oauth-settings-http.prverify.spec.ts",
+    "web/src/lib/components/admin-settings/AuthSettings.prverify.spec.ts"
+  ]
+}

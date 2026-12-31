@@ -1,0 +1,1557 @@
+diff --git a/apps/web/core/components/pages/task/details-section/blocks/member-list-item.spec.tsx b/apps/web/core/components/pages/task/details-section/blocks/member-list-item.spec.tsx
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/apps/web/core/components/pages/task/details-section/blocks/member-list-item.spec.tsx
+@@ -0,0 +1,1128 @@
++import '@testing-library/jest-dom';
++import React from 'react';
++import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
++import { MemberListItem } from './member-list-item';
++
++const mockUpdateTask = jest.fn();
++const mockToastSuccess = jest.fn();
++const mockToastError = jest.fn();
++
++jest.mock('next/server', () => {
++	class MockHeaders {
++		private map = new Map<string, string>();
++		constructor(init?: Record<string, string>) {
++			if (init) {
++				for (const [k, v] of Object.entries(init)) {
++					this.map.set(k.toLowerCase(), String(v));
++				}
++			}
++		}
++		get(key: string) {
++			return this.map.get(key.toLowerCase()) ?? null;
++		}
++		set(key: string, value: string) {
++			this.map.set(key.toLowerCase(), String(value));
++		}
++		has(key: string) {
++			return this.map.has(key.toLowerCase());
++		}
++		entries() {
++			return this.map.entries();
++		}
++	}
++
++	class MockNextResponse {
++		status: number;
++		ok: boolean;
++		headers: MockHeaders;
++		private _body: unknown;
++		constructor(body?: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			this._body = body;
++			this.status = init?.status ?? 200;
++			this.ok = this.status >= 200 && this.status < 300;
++			this.headers = new MockHeaders(init?.headers);
++		}
++		async json() {
++			return typeof this._body === 'string' ? JSON.parse(this._body) : this._body;
++		}
++		async text() {
++			return typeof this._body === 'string' ? this._body : JSON.stringify(this._body);
++		}
++		static json(data: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			return new MockNextResponse(data, init);
++		}
++	}
++
++	return {
++		NextResponse: MockNextResponse,
++		NextRequest: class MockNextRequest {}
++	};
++});
++
++jest.mock('cookies-next', () => ({
++	getCookie: jest.fn((name: string) => {
++		if (name.includes('totalChunks')) return undefined;
++		return `test-${name}`;
++	}),
++	setCookie: jest.fn(),
++	deleteCookie: jest.fn()
++}));
++
++jest.mock('sonner', () => ({
++	toast: {
++		success: (...args: unknown[]) => mockToastSuccess(...args),
++		error: (...args: unknown[]) => mockToastError(...args)
++	}
++}));
++
++jest.mock('@/core/hooks/organizations/teams/use-team-tasks', () => ({
++	useTeamTasks: () => ({ updateTask: mockUpdateTask })
++}));
++
++const fs = require('fs');
++const path = require('path');
++const updateTaskHookPath = path.resolve(__dirname, '../../../../../hooks/organizations/teams/use-update-task.ts');
++if (fs.existsSync(updateTaskHookPath)) {
++	jest.doMock('@/core/hooks/organizations/teams/use-update-task', () => ({
++		useUpdateTask: () => ({ updateTask: mockUpdateTask })
++	}));
++}
++
++jest.mock('assets/svg', () => ({
++	TrashIcon: (props: React.SVGProps<SVGSVGElement>) => <svg data-testid="trash-icon" {...props} />
++}));
++jest.mock('@/core/components/common/loader', () => ({
++	SpinnerLoader: ({ size }: { size?: number }) => <span data-testid="spinner-loader" data-size={size} />
++}));
++
++import { GET as getTaskByIdRoute, PUT as putTaskByIdRoute } from '@/app/api/tasks/[id]/route';
++import { GET as getTeamTasksRoute, POST as postTeamTasksRoute } from '@/app/api/tasks/team/route';
++import { taskService } from '@/core/services/client/api/tasks/task.service';
++const { useTaskMemberManagement } = require('@/core/hooks/tasks/use-task-member-management');
++
++const MemberListItemForTest = MemberListItem as React.ComponentType<any>;
++
++const renderMember = (
++	member: Record<string, unknown>,
++	overrides: Record<string, unknown> = {}
++) =>
++	render(
++		<MemberListItemForTest
++			member={member}
++			onAction={() => undefined}
++			actionType="assign"
++			loadingType={null}
++			onRemove={() => undefined}
++			onRemoveMember={() => undefined}
++			removeMember={() => undefined}
++			isLoading={false}
++			loading={false}
++			{...overrides}
++		/>
++	);
++
++function makeRequest(url: string, method: string, body?: unknown, rawInvalidJson = false): Request {
++	const headerMap = new Map<string, string>([['content-type', 'application/json']]);
++	return {
++		url,
++		method,
++		headers: {
++			get: (key: string) => headerMap.get(key.toLowerCase()) ?? null,
++			has: (key: string) => headerMap.has(key.toLowerCase())
++		},
++		json: async () => {
++			if (rawInvalidJson) {
++				throw new SyntaxError('Unexpected end of JSON input');
++			}
++			return body;
++		},
++		text: async () => {
++			if (rawInvalidJson) {
++				return '{invalid-json';
++			}
++			return JSON.stringify(body ?? {});
++		}
++	} as unknown as Request;
++}
++
++function makeFetchResponse(data: unknown, status = 200) {
++	return {
++		ok: status >= 200 && status < 300,
++		status,
++		statusText: status >= 400 ? 'Error' : 'OK',
++		json: async () => data,
++		text: async () => JSON.stringify(data)
++	};
++}
++
++function createDeferred<T = void>() {
++	let resolve!: (value: T | PromiseLike<T>) => void;
++	let reject!: (reason?: unknown) => void;
++	const promise = new Promise<T>((res, rej) => {
++		resolve = res;
++		reject = rej;
++	});
++	return { promise, resolve, reject };
++}
++
++function extractResolvedAvatar(entity: Record<string, any> | null | undefined): string | null {
++	if (!entity) return null;
++	for (const candidate of [
++		entity.imageUrl,
++		entity.user?.imageUrl,
++		entity.employee?.user?.imageUrl,
++		entity.employee?.imageUrl
++	]) {
++		if (typeof candidate === 'string' && candidate.trim()) {
++			return candidate.trim();
++		}
++	}
++	return null;
++}
++
++const originalFetch = global.fetch;
++
++beforeEach(() => {
++	jest.clearAllMocks();
++	global.fetch = originalFetch;
++});
++
++afterAll(() => {
++	global.fetch = originalFetch;
++});
++
++test('test_C1_displays_nested_employee_name_PRVerify', () => {
++	renderMember({
++		id: 'team-member-1',
++		userId: 'user-1',
++		employeeId: 'employee-1',
++		employee: {
++			fullName: null,
++			userId: 'user-1',
++			user: {
++				firstName: 'Jane',
++				lastName: 'Doe',
++				imageUrl: null
++			}
++		},
++		fullName: null
++	});
++
++	expect(screen.queryByText('Jane Doe')).toBeInTheDocument();
++});
++
++test('test_preserves_existing_employee_full_name_PRVerify', () => {
++	renderMember({
++		id: 'team-member-2',
++		userId: 'user-2',
++		employeeId: 'employee-2',
++		employee: {
++			fullName: 'Existing Member',
++			userId: 'user-2',
++			user: {
++				firstName: 'Different',
++				lastName: 'Nested Name',
++				imageUrl: null
++			}
++		},
++		fullName: 'Existing Member'
++	});
++
++	expect(screen.queryByText('Existing Member')).toBeInTheDocument();
++});
++
++test('test_H1_normalizes_whitespace_and_falls_back_to_email_and_unknown', () => {
++	const { rerender } = renderMember({
++		id: 'team-member-ws',
++		employeeId: 'emp-ws',
++		fullName: '   ',
++		employee: {
++			fullName: '  \t  ',
++			user: {
++				firstName: '  Ada  ',
++				lastName: '  Lovelace   Byron ',
++				username: 'ada_l',
++				email: 'ada@example.com'
++			}
++		}
++	});
++
++	expect(screen.getByText('Ada Lovelace Byron')).toBeInTheDocument();
++
++	rerender(
++		<MemberListItemForTest
++			member={{
++				id: 'team-member-email',
++				employeeId: 'emp-email',
++				fullName: '',
++				employee: {
++					fullName: '   ',
++					user: {
++						firstName: ' ',
++						lastName: null,
++						username: '   ',
++						email: '  fallback.user@example.com  '
++					}
++				}
++			}}
++			onAction={() => undefined}
++			actionType="assign"
++			loadingType={null}
++			isLoading={false}
++		/>
++	);
++
++	expect(screen.getByText('fallback.user@example.com')).toBeInTheDocument();
++
++	rerender(
++		<MemberListItemForTest
++			member={{
++				id: 'team-member-empty',
++				employeeId: 'emp-empty',
++				fullName: '   ',
++				employee: {
++					fullName: '',
++					user: {
++						firstName: '',
++						lastName: '  ',
++						username: '',
++						email: '   '
++					}
++				}
++			}}
++			onAction={() => undefined}
++			actionType="assign"
++			loadingType={null}
++			isLoading={false}
++		/>
++	);
++
++	expect(screen.getByText('Unknown')).toBeInTheDocument();
++});
++
++test('test_H2_member_list_item_tooltip_and_fallback_avatar', () => {
++	const { container } = renderMember({
++		id: 'team-member-avatar',
++		employeeId: 'emp-avatar',
++		fullName: null,
++		employee: {
++			fullName: null,
++			imageUrl: 'https://cdn.example.com/avatars/grace.png',
++			user: {
++				firstName: 'Grace',
++				lastName: 'Hopper',
++				imageUrl: null
++			}
++		}
++	});
++
++	expect(screen.getByText('Grace Hopper')).toBeInTheDocument();
++	const tooltipContainer = container.querySelector('[title="Grace Hopper"]');
++	expect(tooltipContainer).not.toBeNull();
++	const img = container.querySelector('img');
++	expect(img).not.toBeNull();
++	expect(img?.getAttribute('src')).toContain('grace.png');
++});
++
++test('test_H3_member_list_item_keyboard_accessibility_and_loading_guard', () => {
++	const onAction = jest.fn();
++	const onClose = jest.fn();
++	const member = {
++		id: 'team-member-a11y',
++		employeeId: 'emp-a11y',
++		employee: {
++			fullName: null,
++			user: {
++				firstName: 'Alan',
++				lastName: 'Turing'
++			}
++		}
++	};
++
++	const { rerender } = renderMember(member, {
++		actionType: 'unassign',
++		onAction,
++		onClose,
++		isLoading: false,
++		loadingType: null
++	});
++
++	const button = screen.getByRole('button', { name: 'Unassign Alan Turing' });
++	expect(button).toHaveAttribute('tabindex', '0');
++	expect(button).toHaveAttribute('aria-disabled', 'false');
++	expect(button).toHaveAttribute('aria-busy', 'false');
++
++	fireEvent.keyDown(button, { key: 'Enter' });
++	expect(onAction).toHaveBeenCalledTimes(1);
++	expect(onAction).toHaveBeenCalledWith(member);
++	expect(onClose).toHaveBeenCalledTimes(1);
++
++	fireEvent.keyDown(button, { key: ' ' });
++	expect(onAction).toHaveBeenCalledTimes(2);
++	expect(onClose).toHaveBeenCalledTimes(2);
++
++	rerender(
++		<MemberListItemForTest
++			member={member}
++			actionType="unassign"
++			onAction={onAction}
++			onClose={onClose}
++			isLoading={true}
++			loadingType="unassign"
++		/>
++	);
++
++	const loadingButton = screen.getByRole('button', { name: 'Unassign Alan Turing' });
++	expect(loadingButton).toHaveAttribute('tabindex', '-1');
++	expect(loadingButton).toHaveAttribute('aria-disabled', 'true');
++	expect(loadingButton).toHaveAttribute('aria-busy', 'true');
++
++	fireEvent.click(loadingButton);
++	fireEvent.keyDown(loadingButton, { key: 'Enter' });
++	fireEvent.keyDown(loadingButton, { key: ' ' });
++	expect(onAction).toHaveBeenCalledTimes(2);
++});
++
++test('test_R5_api_task_get_and_team_routes_canonicalize_and_merge_duplicates', async () => {
++	const upstreamTask = {
++		id: 'task-canon-1',
++		title: 'Canonical Task',
++		createdByUserId: null,
++		createdByUser: {
++			id: 'creator-u1',
++			firstName: '  ',
++			lastName: '',
++			email: '  lead@ever.team  ',
++			imageUrl: ' https://cdn.example.com/avatars/lead.png '
++		},
++		members: [
++			{
++				id: 'emp-1',
++				userId: 'u-1',
++				fullName: '   ',
++				imageUrl: null,
++				user: null
++			},
++			{
++				id: 'emp-1-dup',
++				employeeId: 'emp-1',
++				employee: {
++					id: 'emp-1',
++					userId: 'u-1',
++					imageUrl: 'https://cdn.example.com/avatars/ada.png',
++					user: {
++						id: 'u-1',
++						firstName: '  Ada ',
++						lastName: '  Lovelace  '
++					}
++				}
++			},
++			{
++				id: 'emp-2',
++				userId: null,
++				user: {
++					id: 'u-2',
++					username: '  grace_h  '
++				}
++			}
++		]
++	};
++
++	let capturedPostBody: Record<string, any> | null = null;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/tasks/task-canon-1') && init?.method === 'GET') {
++			return makeFetchResponse(upstreamTask);
++		}
++		if (urlStr.includes('/tasks/team') && init?.method === 'GET') {
++			return makeFetchResponse({ items: [upstreamTask], total: 1 });
++		}
++		if (urlStr.endsWith('/tasks') && init?.method === 'POST') {
++			capturedPostBody = JSON.parse(String(init.body || '{}'));
++			return makeFetchResponse({ id: 'created-task-1' });
++		}
++		throw new Error(`Unexpected fetch: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	// 1) GET /api/tasks/[id]
++	const getRes = await getTaskByIdRoute(makeRequest('http://localhost/api/tasks/task-canon-1', 'GET'), {
++		params: Promise.resolve({ id: 'task-canon-1' })
++	});
++	expect(getRes.status).toBe(200);
++	const taskData = await getRes.json();
++	expect(taskData.createdByUserId).toBe('creator-u1');
++	expect(taskData.createdByUser.fullName).toBe('lead@ever.team');
++	expect(extractResolvedAvatar(taskData.createdByUser)).toBe('https://cdn.example.com/avatars/lead.png');
++	expect(taskData.members).toHaveLength(2);
++	expect(taskData.members[0].userId).toBe('u-1');
++	expect(taskData.members[0].fullName).toBe('Ada Lovelace');
++	expect(extractResolvedAvatar(taskData.members[0])).toBe('https://cdn.example.com/avatars/ada.png');
++	expect(taskData.members[1].userId).toBe('u-2');
++	expect(taskData.members[1].fullName).toBe('grace_h');
++
++	// 2) GET /api/tasks/team
++	const teamGetRes = await getTeamTasksRoute(makeRequest('http://localhost/api/tasks/team?where[team]=t1', 'GET'));
++	expect(teamGetRes.status).toBe(200);
++	const teamTasks = await teamGetRes.json();
++	expect(teamTasks.items).toHaveLength(1);
++	expect(teamTasks.items[0].members).toHaveLength(2);
++	expect(teamTasks.items[0].members[0].fullName).toBe('Ada Lovelace');
++	expect(teamTasks.items[0].createdByUser.fullName).toBe('lead@ever.team');
++
++	// 3) POST /api/tasks/team accepts OrganizationTeamEmployee + merges duplicate entries before write
++	const postRes = await postTeamTasksRoute(
++		makeRequest('http://localhost/api/tasks/team', 'POST', {
++			title: 'Sprint Task',
++			members: [
++				{
++					id: 'emp-1',
++					userId: 'u-1',
++					fullName: '   '
++				},
++				{
++					id: 'tm-1',
++					employeeId: 'emp-1',
++					employee: {
++						id: 'emp-1',
++						userId: 'u-1',
++						imageUrl: 'https://cdn.example.com/avatars/ada.png',
++						user: {
++							id: 'u-1',
++							firstName: '  Ada ',
++							lastName: 'Lovelace'
++						}
++					}
++				}
++			]
++		})
++	);
++	expect(postRes.status).toBe(200);
++	expect(capturedPostBody).not.toBeNull();
++	expect(capturedPostBody!.members).toHaveLength(1);
++	expect(capturedPostBody!.members[0].userId).toBe('u-1');
++	expect(capturedPostBody!.members[0].fullName).toBe('Ada Lovelace');
++	expect(extractResolvedAvatar(capturedPostBody!.members[0])).toBe('https://cdn.example.com/avatars/ada.png');
++	const postData = await postRes.json();
++	expect(postData.items[0].members).toHaveLength(2);
++	expect(postData.items[0].members[0].fullName).toBe('Ada Lovelace');
++});
++
++test('test_R5_client_task_service_normalizes_team_employee_and_deduplicates_members', async () => {
++	const taskId = '11111111-1111-4111-8111-111111111111';
++	const emp1Id = '22222222-2222-4222-8222-222222222221';
++	const emp2Id = '22222222-2222-4222-8222-222222222222';
++	const user1Id = '33333333-3333-4333-8333-333333333331';
++	const user2Id = '33333333-3333-4333-8333-333333333332';
++
++	let sentPayload: Record<string, any> | null = null;
++
++	const putSpy = jest.spyOn(taskService, 'put').mockImplementation(async (_url: string, body?: any) => {
++		sentPayload = body;
++		return {
++			data: {
++				id: taskId,
++				title: 'Service Canonical Task',
++				public: true,
++				createdByUser: {
++					id: user1Id,
++					firstName: ' ',
++					email: '  owner@ever.team  '
++				},
++				members: body.members
++			}
++		} as any;
++	});
++
++	const getSpy = jest.spyOn(taskService, 'get').mockResolvedValue({
++		data: {
++			id: taskId,
++			title: 'Service Canonical Task',
++			public: true,
++			createdByUser: {
++				id: user1Id,
++				firstName: '  ',
++				email: '  owner@ever.team '
++			},
++			members: [
++				{
++					id: emp1Id,
++					userId: user1Id,
++					fullName: '   ',
++					user: null
++				},
++				{
++					id: emp1Id,
++					userId: user1Id,
++					user: {
++						id: user1Id,
++						firstName: '  Grace ',
++						lastName: ' Hopper ',
++						imageUrl: 'https://cdn.example.com/avatars/grace.png'
++					}
++				}
++			]
++		}
++	} as any);
++
++	try {
++		// OrganizationTeamEmployee with userId ONLY on employee.userId (NOT employee.user.id)
++		// plus a sparse duplicate DirectEmployee for the same userId, plus a second distinct member
++		await taskService.updateTask({
++			taskId,
++			data: {
++				members: [
++					{
++						id: '44444444-4444-4444-8444-444444444441',
++						employeeId: emp1Id,
++						employee: {
++							id: emp1Id,
++							userId: user1Id,
++							fullName: '  ',
++							email: 'grace@ever.team',
++							imageUrl: 'https://cdn.example.com/avatars/grace.png'
++						}
++					} as any,
++					{
++						id: emp1Id,
++						userId: null,
++						fullName: '  Grace   Hopper  ',
++						user: {
++							id: user1Id,
++							firstName: 'Grace',
++							lastName: 'Hopper'
++						}
++					} as any,
++					{
++						id: emp2Id,
++						userId: null,
++						user: {
++							id: user2Id,
++							firstName: '  Alan ',
++							lastName: ' Turing  ',
++							imageUrl: 'https://cdn.example.com/avatars/alan.png'
++						}
++					} as any
++				]
++			}
++		});
++
++		expect(sentPayload).not.toBeNull();
++		expect(sentPayload!.members).toHaveLength(2);
++		expect(sentPayload!.members[0].userId).toBe(user1Id);
++		expect(sentPayload!.members[0].fullName).toBe('grace@ever.team');
++		expect(extractResolvedAvatar(sentPayload!.members[0])).toBe('https://cdn.example.com/avatars/grace.png');
++		expect(sentPayload!.members[1].userId).toBe(user2Id);
++		expect(sentPayload!.members[1].fullName).toBe('Alan Turing');
++		expect(extractResolvedAvatar(sentPayload!.members[1])).toBe('https://cdn.example.com/avatars/alan.png');
++
++		const fetched = await taskService.getTaskById(taskId);
++		expect(fetched.members).toHaveLength(1);
++		expect(fetched.members![0].fullName).toBe('Grace Hopper');
++		expect(extractResolvedAvatar(fetched.members![0] as any)).toBe('https://cdn.example.com/avatars/grace.png');
++		expect((fetched.createdByUser as any)?.fullName).toBe('owner@ever.team');
++	} finally {
++		putSpy.mockRestore();
++		getSpy.mockRestore();
++	}
++});
++
++test('test_R5_api_rejects_malformed_ids_json_and_invalid_members_with_400', async () => {
++	const upstreamTaskCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		upstreamTaskCalls.push(`${init?.method} ${urlStr}`);
++		return makeFetchResponse({ items: [], total: 0 });
++	}) as unknown as typeof fetch;
++
++	// 1) Whitespace task ID on GET /api/tasks/[id]
++	const blankGet = await getTaskByIdRoute(makeRequest('http://localhost/api/tasks/%20%20', 'GET'), {
++		params: Promise.resolve({ id: '   ' })
++	});
++	expect(blankGet.status).toBe(400);
++	expect(typeof (await blankGet.json()).error).toBe('string');
++
++	// 2) Whitespace task ID on PUT /api/tasks/[id]
++	const blankPut = await putTaskByIdRoute(makeRequest('http://localhost/api/tasks/%20%20', 'PUT', { title: 'X' }), {
++		params: Promise.resolve({ id: ' \t ' })
++	});
++	expect(blankPut.status).toBe(400);
++	expect(typeof (await blankPut.json()).error).toBe('string');
++
++	// 3) Malformed JSON body on PUT /api/tasks/[id]
++	const badJsonPut = await putTaskByIdRoute(makeRequest('http://localhost/api/tasks/task-1', 'PUT', undefined, true), {
++		params: Promise.resolve({ id: 'task-1' })
++	});
++	expect(badJsonPut.status).toBe(400);
++	expect(typeof (await badJsonPut.json()).error).toBe('string');
++
++	// 4) Non-array members on PUT /api/tasks/[id]
++	const nonArrayPut = await putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-1', 'PUT', { members: 'not-an-array' }),
++		{ params: Promise.resolve({ id: 'task-1' }) }
++	);
++	expect(nonArrayPut.status).toBe(400);
++	expect(typeof (await nonArrayPut.json()).error).toBe('string');
++
++	// 5) Member missing both userId and employeeId on PUT /api/tasks/[id]
++	const noIdPut = await putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-1', 'PUT', {
++			members: [{ id: '   ', userId: ' ', fullName: 'Ghost Member' }]
++		}),
++		{ params: Promise.resolve({ id: 'task-1' }) }
++	);
++	expect(noIdPut.status).toBe(400);
++	expect(typeof (await noIdPut.json()).error).toBe('string');
++
++	// 6) Member missing both userId and employeeId on POST /api/tasks/team
++	const noIdPost = await postTeamTasksRoute(
++		makeRequest('http://localhost/api/tasks/team', 'POST', {
++			title: 'Valid Sprint Task',
++			members: [{ fullName: 'Ghost Member' }]
++		})
++	);
++	expect(noIdPost.status).toBe(400);
++	expect(typeof (await noIdPost.json()).error).toBe('string');
++
++	// None of the rejected requests should have triggered any upstream task read/write
++	expect(upstreamTaskCalls).toHaveLength(0);
++});
++
++test('test_R5_api_propagates_upstream_write_errors_without_refetch', async () => {
++	const teamRefetchCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/tasks/task-conflict') && init?.method === 'PUT') {
++			return makeFetchResponse({ statusCode: 409, message: 'Task version conflict' }, 409);
++		}
++		if (urlStr.endsWith('/tasks') && init?.method === 'POST') {
++			return makeFetchResponse({ error: 'Upstream unavailable' }, 503);
++		}
++		if (urlStr.includes('/tasks/team')) {
++			teamRefetchCalls.push(urlStr);
++			return makeFetchResponse({ items: [], total: 0 });
++		}
++		throw new Error(`Unexpected fetch: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const putRes = await putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-conflict', 'PUT', {
++			title: 'Conflicting update',
++			members: [{ id: 'emp-1', userId: 'u-1', fullName: 'Ada' }]
++		}),
++		{ params: Promise.resolve({ id: 'task-conflict' }) }
++	);
++	expect(putRes.status).toBe(409);
++	const putBody = await putRes.json();
++	expect(typeof putBody.error).toBe('string');
++	expect(putBody.error.length).toBeGreaterThan(0);
++
++	const postRes = await postTeamTasksRoute(
++		makeRequest('http://localhost/api/tasks/team', 'POST', {
++			title: 'Will Fail Upstream',
++			members: [{ id: 'emp-1', userId: 'u-1', fullName: 'Ada' }]
++		})
++	);
++	expect(postRes.status).toBe(503);
++	const postBody = await postRes.json();
++	expect(typeof postBody.error).toBe('string');
++	expect(postBody.error.length).toBeGreaterThan(0);
++
++	// Must NOT issue follow-up /tasks/team refetch when upstream writes fail
++	expect(teamRefetchCalls).toHaveLength(0);
++});
++
++test('test_R5_api_put_serializes_same_task_writes_and_recovers_after_failure', async () => {
++	const events: string[] = [];
++	const firstPutGate = createDeferred<ReturnType<typeof makeFetchResponse>>();
++	let task1PutCount = 0;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/tasks/task-serial-1') && init?.method === 'PUT') {
++			task1PutCount += 1;
++			const seq = task1PutCount;
++			events.push(`task1-put-start-${seq}`);
++			if (seq === 1) {
++				const res = await firstPutGate.promise;
++				events.push(`task1-put-end-${seq}`);
++				return res;
++			}
++			events.push(`task1-put-end-${seq}`);
++			return makeFetchResponse({ id: 'task-serial-1' });
++		}
++		if (urlStr.includes('/tasks/task-serial-2') && init?.method === 'PUT') {
++			events.push('task2-put-start');
++			return makeFetchResponse({ id: 'task-serial-2' });
++		}
++		if (urlStr.includes('/tasks/team') && init?.method === 'GET') {
++			return makeFetchResponse({
++				items: [
++					{
++						id: 'task-serial-1',
++						title: 'Recovered Task',
++						members: [{ id: 'emp-1', userId: 'u-1', fullName: '  Ada   Lovelace ' }]
++					}
++				],
++				total: 1
++			});
++		}
++		throw new Error(`Unexpected fetch: ${init?.method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const req1Promise = putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-serial-1', 'PUT', {
++			members: [{ id: 'emp-1', userId: 'u-1', fullName: 'Ada' }]
++		}),
++		{ params: Promise.resolve({ id: 'task-serial-1' }) }
++	);
++	const req2Promise = putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-serial-1', 'PUT', {
++			members: [{ id: 'emp-1', userId: 'u-1', fullName: 'Ada Lovelace' }]
++		}),
++		{ params: Promise.resolve({ id: 'task-serial-1' }) }
++	);
++	const req3Promise = putTaskByIdRoute(
++		makeRequest('http://localhost/api/tasks/task-serial-2', 'PUT', {
++			members: [{ id: 'emp-2', userId: 'u-2', fullName: 'Bob' }]
++		}),
++		{ params: Promise.resolve({ id: 'task-serial-2' }) }
++	);
++
++	// Wait until req3 (different task ID) finishes while req1 is still blocked
++	const req3Res = await req3Promise;
++	expect(req3Res.status).toBe(200);
++	expect(events).toContain('task1-put-start-1');
++	expect(events).toContain('task2-put-start');
++	// req2 for the same task MUST NOT have started before req1 settled
++	expect(events).not.toContain('task1-put-start-2');
++
++	// Fail req1 with upstream 500 -> lock must release so req2 executes and succeeds
++	firstPutGate.resolve(makeFetchResponse({ message: 'Transient failure' }, 500));
++
++	const [req1Res, req2Res] = await Promise.all([req1Promise, req2Promise]);
++	expect(req1Res.status).toBe(500);
++	expect(typeof (await req1Res.json()).error).toBe('string');
++
++	expect(req2Res.status).toBe(200);
++	const req2Body = await req2Res.json();
++	expect(req2Body.items[0].members[0].fullName).toBe('Ada Lovelace');
++
++	expect(events.indexOf('task1-put-end-1')).toBeGreaterThan(-1);
++	expect(events.indexOf('task1-put-start-2')).toBeGreaterThan(events.indexOf('task1-put-end-1'));
++});
++
++test('test_R5_hook_matches_nested_identities_and_uses_resolved_toast_names', async () => {
++	mockUpdateTask.mockResolvedValue({});
++
++	const adaTeamMember: any = {
++		id: 'tm-ada',
++		employeeId: 'emp-ada',
++		employee: {
++			id: 'emp-ada',
++			isActive: true,
++			fullName: '   ',
++			user: {
++				id: 'u-ada',
++				firstName: '  Ada ',
++				lastName: ' Lovelace '
++			}
++		}
++	};
++	const graceTeamMember: any = {
++		id: 'tm-grace',
++		employeeId: 'emp-grace',
++		employee: {
++			id: 'emp-grace',
++			isActive: true,
++			fullName: null,
++			// Intentionally no employee.userId — only employee.user.id is set
++			user: {
++				id: 'u-grace',
++				firstName: '  Grace ',
++				lastName: '  Hopper  '
++			}
++		}
++	};
++
++	const task: any = {
++		id: 'task-hook-1',
++		title: 'Hook Identity Task',
++		members: [
++			{
++				// Deliberately mismatched row id != emp-ada; must match via userId
++				id: 'legacy-member-row-99',
++				userId: 'u-ada',
++				fullName: 'Ada Lovelace'
++			}
++		]
++	};
++
++	const { result } = renderHook(() => useTaskMemberManagement(task, [adaTeamMember, graceTeamMember]));
++
++	expect(result.current.assignedMembers.map((m) => m.employeeId)).toEqual(['emp-ada']);
++	expect(result.current.unassignedMembers.map((m) => m.employeeId)).toEqual(['emp-grace']);
++
++	// Assign Grace (matched via nested employee.user.id)
++	await act(async () => {
++		await result.current.assignMember(graceTeamMember);
++	});
++
++	expect(mockUpdateTask).toHaveBeenCalledTimes(1);
++	const assignPayloadMembers = mockUpdateTask.mock.calls[0][0].members;
++	expect(assignPayloadMembers.map((m: any) => m.userId)).toEqual(['u-ada', 'u-grace']);
++	expect(mockToastSuccess).toHaveBeenCalledWith(
++		expect.anything(),
++		expect.objectContaining({
++			description: expect.stringContaining('Grace Hopper')
++		})
++	);
++
++	// Unassign Ada (task member id is 'legacy-member-row-99', NOT 'emp-ada')
++	await act(async () => {
++		await result.current.unassignMember(adaTeamMember);
++	});
++
++	expect(mockUpdateTask).toHaveBeenCalledTimes(2);
++	const unassignPayloadMembers = mockUpdateTask.mock.calls[1][0].members;
++	expect(unassignPayloadMembers.map((m: any) => m.userId)).toEqual(['u-grace']);
++	expect(mockToastSuccess).toHaveBeenCalledWith(
++		expect.anything(),
++		expect.objectContaining({
++			description: expect.stringContaining('Ada Lovelace')
++		})
++	);
++	expect(result.current.assignedMembers.map((m) => m.employeeId)).toEqual(['emp-grace']);
++	expect(result.current.unassignedMembers.map((m) => m.employeeId)).toEqual(['emp-ada']);
++});
++
++test('test_R5_hook_deduplicates_concurrent_same_member_mutations', async () => {
++	const gate = createDeferred<void>();
++	mockUpdateTask.mockImplementation(() => gate.promise);
++
++	const graceTeamMember: any = {
++		id: 'tm-grace',
++		employeeId: 'emp-grace',
++		employee: {
++			id: 'emp-grace',
++			isActive: true,
++			userId: 'u-grace',
++			fullName: 'Grace Hopper'
++		}
++	};
++
++	const task: any = {
++		id: 'task-dedupe-1',
++		title: 'Dedupe Task',
++		members: []
++	};
++
++	const { result } = renderHook(() => useTaskMemberManagement(task, [graceTeamMember]));
++
++	let pendingPromise!: Promise<unknown>;
++	await act(async () => {
++		pendingPromise = Promise.all([
++			result.current.assignMember(graceTeamMember),
++			result.current.assignMember(graceTeamMember),
++			result.current.unassignMember(graceTeamMember)
++		]);
++		await Promise.resolve();
++	});
++
++	expect(result.current.isLoading('emp-grace', 'assign')).toBe(true);
++	expect(mockUpdateTask).toHaveBeenCalledTimes(1);
++
++	await act(async () => {
++		gate.resolve();
++		await pendingPromise;
++	});
++
++	expect(mockUpdateTask).toHaveBeenCalledTimes(1);
++	expect(mockToastSuccess).toHaveBeenCalledTimes(1);
++	expect(result.current.isLoading('emp-grace')).toBe(false);
++	expect(result.current.getLoadingState('emp-grace')).toBeNull();
++	expect(result.current.assignedMembers.map((m) => m.employeeId)).toEqual(['emp-grace']);
++});
++
++test('test_R5_hook_composes_concurrent_different_members_and_isolates_rollback', async () => {
++	const existingMember: any = {
++		id: 'tm-existing',
++		employeeId: 'emp-existing',
++		employee: { id: 'emp-existing', isActive: true, userId: 'u-existing', fullName: 'Existing Owner' }
++	};
++	const aliceMember: any = {
++		id: 'tm-alice',
++		employeeId: 'emp-alice',
++		employee: {
++			id: 'emp-alice',
++			isActive: true,
++			userId: 'u-alice',
++			fullName: null,
++			user: { id: 'u-alice', firstName: 'Alice', lastName: 'Smith' }
++		}
++	};
++	const bobMember: any = {
++		id: 'tm-bob',
++		employeeId: 'emp-bob',
++		employee: {
++			id: 'emp-bob',
++			isActive: true,
++			userId: 'u-bob',
++			fullName: '   ',
++			user: { id: 'u-bob', email: '  bob@ever.team  ' }
++		}
++	};
++	const allMembers = [existingMember, aliceMember, bobMember];
++
++	// Part A: concurrent different-member assignments compose without lost updates
++	const gateA = createDeferred<void>();
++	let callCount = 0;
++	mockUpdateTask.mockImplementation(async () => {
++		callCount += 1;
++		if (callCount === 1) {
++			await gateA.promise;
++		}
++		return {};
++	});
++
++	const taskA: any = {
++		id: 'task-compose-A',
++		title: 'Compose A',
++		members: [{ id: 'emp-existing', userId: 'u-existing', fullName: 'Existing Owner' }]
++	};
++
++	const hookA = renderHook(() => useTaskMemberManagement(taskA, allMembers));
++	let allA!: Promise<unknown>;
++	act(() => {
++		allA = Promise.all([
++			hookA.result.current.assignMember(aliceMember),
++			hookA.result.current.assignMember(bobMember)
++		]);
++	});
++	await act(async () => {
++		gateA.resolve();
++		await allA;
++	});
++
++	expect(mockUpdateTask).toHaveBeenCalledTimes(2);
++	expect(mockUpdateTask.mock.calls[0][0].members.map((m: any) => m.userId)).toEqual(['u-existing', 'u-alice']);
++	expect(mockUpdateTask.mock.calls[1][0].members.map((m: any) => m.userId)).toEqual(['u-existing', 'u-alice', 'u-bob']);
++	expect(hookA.result.current.assignedMembers.map((m) => m.employeeId)).toEqual([
++		'emp-existing',
++		'emp-alice',
++		'emp-bob'
++	]);
++	hookA.unmount();
++
++	// Part B: Alice succeeds, concurrent Bob fails -> Alice preserved, only Bob rolled back with email toast
++	jest.clearAllMocks();
++	const gateB = createDeferred<void>();
++	let callB = 0;
++	mockUpdateTask.mockImplementation(async () => {
++		callB += 1;
++		if (callB === 1) {
++			await gateB.promise;
++			return {};
++		}
++		throw new Error('Bob failed');
++	});
++
++	const taskB: any = {
++		id: 'task-compose-B',
++		title: 'Compose B',
++		members: [{ id: 'emp-existing', userId: 'u-existing', fullName: 'Existing Owner' }]
++	};
++
++	const hookB = renderHook(() => useTaskMemberManagement(taskB, allMembers));
++	let settledB!: Promise<PromiseSettledResult<unknown>[]>;
++	act(() => {
++		settledB = Promise.allSettled([
++			hookB.result.current.assignMember(aliceMember),
++			hookB.result.current.assignMember(bobMember)
++		]);
++	});
++	let resultsB: PromiseSettledResult<unknown>[] = [];
++	await act(async () => {
++		gateB.resolve();
++		resultsB = await settledB;
++	});
++
++	expect(resultsB[0].status).toBe('fulfilled');
++	expect(resultsB[1].status).toBe('rejected');
++	expect(hookB.result.current.getLoadingState('emp-bob')).toBeNull();
++	expect(hookB.result.current.assignedMembers.map((m) => m.employeeId)).toEqual(['emp-existing', 'emp-alice']);
++	expect(hookB.result.current.unassignedMembers.map((m) => m.employeeId)).toEqual(['emp-bob']);
++	expect(mockToastError).toHaveBeenCalledWith(
++		expect.anything(),
++		expect.objectContaining({
++			description: expect.stringContaining('bob@ever.team')
++		})
++	);
++	hookB.unmount();
++
++	// Part C: Alice fails, concurrent Bob succeeds -> Bob payload excludes failed Alice, only Bob assigned
++	jest.clearAllMocks();
++	const gateC = createDeferred<void>();
++	let callC = 0;
++	mockUpdateTask.mockImplementation(async () => {
++		callC += 1;
++		if (callC === 1) {
++			await gateC.promise;
++			throw new Error('Alice failed');
++		}
++		return {};
++	});
++
++	const taskC: any = {
++		id: 'task-compose-C',
++		title: 'Compose C',
++		members: [{ id: 'emp-existing', userId: 'u-existing', fullName: 'Existing Owner' }]
++	};
++
++	const hookC = renderHook(() => useTaskMemberManagement(taskC, allMembers));
++	let settledC!: Promise<PromiseSettledResult<unknown>[]>;
++	act(() => {
++		settledC = Promise.allSettled([
++			hookC.result.current.assignMember(aliceMember),
++			hookC.result.current.assignMember(bobMember)
++		]);
++	});
++	let resultsC: PromiseSettledResult<unknown>[] = [];
++	await act(async () => {
++		gateC.resolve();
++		resultsC = await settledC;
++	});
++
++	expect(resultsC[0].status).toBe('rejected');
++	expect(resultsC[1].status).toBe('fulfilled');
++	expect(mockUpdateTask).toHaveBeenCalledTimes(2);
++	expect(mockUpdateTask.mock.calls[1][0].members.map((m: any) => m.userId)).toEqual(['u-existing', 'u-bob']);
++	expect(hookC.result.current.assignedMembers.map((m) => m.employeeId)).toEqual(['emp-existing', 'emp-bob']);
++	expect(hookC.result.current.unassignedMembers.map((m) => m.employeeId)).toEqual(['emp-alice']);
++	expect(mockToastError).toHaveBeenCalledWith(
++		expect.anything(),
++		expect.objectContaining({
++			description: expect.stringContaining('Alice Smith')
++		})
++	);
++	expect(mockToastSuccess).toHaveBeenCalledWith(
++		expect.anything(),
++		expect.objectContaining({
++			description: expect.stringContaining('bob@ever.team')
++		})
++	);
++});
+diff --git a/apps/web/core/components/pages/task/details-section/blocks/task-main-info.prverify.spec.tsx b/apps/web/core/components/pages/task/details-section/blocks/task-main-info.prverify.spec.tsx
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/apps/web/core/components/pages/task/details-section/blocks/task-main-info.prverify.spec.tsx
+@@ -0,0 +1,417 @@
++import '@testing-library/jest-dom';
++import React from 'react';
++import { fireEvent, render, screen, within } from '@testing-library/react';
++import { Provider, createStore } from 'jotai';
++import { activeTeamState, detailedTaskState } from '@/core/stores';
++import TaskMainInfo from './task-main-info';
++import { TaskAvatars } from '@/core/components/tasks/task-items';
++
++// Isolate unrelated task mutations/date widgets; keep the real consumer,
++// ProfileInfo, TaskAvatars, display-name helper, Jotai state and Next Link.
++jest.mock('@/core/stores', () => {
++	const { atom } = require('jotai');
++	return { activeTeamState: atom(null), detailedTaskState: atom(null), avatarState: atom({}) };
++});
++jest.mock('@/core/hooks', () => ({
++	useSyncRef: (value: unknown) => require('react').useRef(value),
++	useTeamTasks: () => ({ updateTask: jest.fn(), handleStatusUpdate: jest.fn(), updateLoading: false }),
++	useUpdateTask: () => ({ updateTask: jest.fn(), handleStatusUpdate: jest.fn(), updateLoading: false })
++}));
++jest.mock('@/core/hooks/tasks/use-task-member-management', () => ({
++	useTaskMemberManagement: () => ({
++		assignedMembers: [],
++		unassignedMembers: [],
++		loadingStates: {},
++		assignMember: jest.fn(),
++		unassignMember: jest.fn(),
++		isLoading: false,
++		getLoadingState: () => false
++	})
++}));
++jest.mock('@/core/components', () => ({
++	ConfirmDropdown: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
++	SpinnerLoader: () => null
++}));
++jest.mock('@/core/components/common/image-overlapper', () => ({
++	__esModule: true,
++	default: () => <div data-testid="image-overlapper" />
++}));
++jest.mock('@/core/components/common/date-picker', () => ({ DatePicker: () => null }));
++jest.mock('@/core/components/tasks/task-issue', () => ({
++	ActiveTaskIssuesDropdown: () => null,
++	TaskIssueStatus: () => null
++}));
++jest.mock('@/core/components/tasks/task-status', () => ({ TaskPriorityStatus: () => null }));
++jest.mock('@/core/components/tasks/task-status-modal', () => ({ TaskStatusModal: () => null }));
++jest.mock('assets/svg', () => ({
++	TrashIcon: () => <svg data-testid="trash-icon" />,
++	CrossIcon: () => <svg data-testid="cross-icon" />,
++	RefreshIcon: () => <svg data-testid="refresh-icon" />
++}));
++jest.mock('./member-section', () => ({ MemberSection: () => null }));
++
++test('test_C2_task_details_shows_fallback_name_in_real_member_link_PRVerify', () => {
++	const store = createStore();
++	store.set(activeTeamState, { members: [] } as any);
++	store.set(detailedTaskState, {
++		id: 'name-fallback-task',
++		createdByUserId: 'creator',
++		createdByUser: null,
++		startDate: null,
++		dueDate: null,
++		members: [
++			{
++				id: 'member-id',
++				userId: 'assignee-user',
++				fullName: null,
++				employee: {
++					fullName: 'Nested Employee Name',
++					user: { firstName: 'Other', lastName: 'Fallback' }
++				}
++			}
++		]
++	} as any);
++	render(
++		<Provider store={store}>
++			<TaskMainInfo />
++		</Provider>
++	);
++	const name = screen.getByText('Nested Employee Name');
++	const link = name.closest('a');
++	expect(link).not.toBeNull();
++	expect(within(link!).getByText('Nested Employee Name')).toBeVisible();
++	expect(link).toHaveAttribute('href', '/profile/assignee-user');
++	let clickedDestination: string | null = null;
++	link!.addEventListener('click', (event) => {
++		event.preventDefault();
++		clickedDestination = link!.getAttribute('href');
++	});
++	fireEvent.click(name);
++	expect(clickedDestination).toBe('/profile/assignee-user');
++});
++
++test('test_H4_creator_resolves_fallback_name_and_team_member_enrichment', () => {
++	const store = createStore();
++	store.set(activeTeamState, {
++		members: [
++			{
++				id: 'tm-creator',
++				employeeId: 'emp-creator',
++				employee: {
++					userId: 'creator-u1',
++					fullName: 'Linus Torvalds',
++					user: {
++						id: 'creator-u1',
++						imageUrl: 'https://cdn.example.com/avatars/linus.png'
++					}
++				}
++			}
++		]
++	} as any);
++	store.set(detailedTaskState, {
++		id: 'task-creator-fallback',
++		createdByUserId: 'creator-u1',
++		createdByUser: {
++			id: 'creator-u1',
++			firstName: '  ',
++			lastName: null,
++			fullName: null,
++			imageUrl: null
++		},
++		startDate: null,
++		dueDate: null,
++		members: []
++	} as any);
++
++	render(
++		<Provider store={store}>
++			<TaskMainInfo />
++		</Provider>
++	);
++	const creatorName = screen.getByText('Linus Torvalds');
++	const creatorLink = creatorName.closest('a');
++	expect(creatorLink).not.toBeNull();
++	expect(creatorLink).toHaveAttribute('href', '/profile/creator-u1');
++	expect(creatorLink).toHaveAttribute('title', 'Linus Torvalds');
++	const img = creatorLink!.querySelector('img');
++	expect(img).not.toBeNull();
++	expect(img?.getAttribute('src')).toContain('linus.png');
++});
++
++test('test_H5_creator_falls_back_to_email_and_unknown_when_no_names', () => {
++	const store = createStore();
++	store.set(activeTeamState, { members: [] } as any);
++	store.set(detailedTaskState, {
++		id: 'task-creator-email',
++		createdByUserId: 'creator-email-id',
++		createdByUser: {
++			firstName: '',
++			lastName: ' ',
++			username: '   ',
++			email: '  creator@ever.team  '
++		},
++		startDate: null,
++		dueDate: null,
++		members: []
++	} as any);
++
++	const { unmount } = render(
++		<Provider store={store}>
++			<TaskMainInfo />
++		</Provider>
++	);
++	const emailEl = screen.getByText('creator@ever.team');
++	expect(emailEl.closest('a')).toHaveAttribute('href', '/profile/creator-email-id');
++	expect(emailEl.closest('a')).toHaveAttribute('title', 'creator@ever.team');
++	unmount();
++
++	const storeUnknown = createStore();
++	storeUnknown.set(activeTeamState, { members: [] } as any);
++	storeUnknown.set(detailedTaskState, {
++		id: 'task-creator-unknown',
++		createdByUserId: 'creator-unknown-id',
++		createdByUser: {
++			firstName: null,
++			lastName: null,
++			email: '   '
++		},
++		startDate: null,
++		dueDate: null,
++		members: []
++	} as any);
++
++	render(
++		<Provider store={storeUnknown}>
++			<TaskMainInfo />
++		</Provider>
++	);
++	const unknownEl = screen.getByText('Unknown');
++	expect(unknownEl.closest('a')).toHaveAttribute('href', '/profile/creator-unknown-id');
++});
++
++test('test_H6_assignees_enrich_from_active_team_and_deduplicate_entries', () => {
++	const store = createStore();
++	store.set(activeTeamState, {
++		members: [
++			{
++				id: 'tm-1',
++				employeeId: 'emp-101',
++				employee: {
++					id: 'emp-101',
++					userId: 'user-101',
++					fullName: 'Margaret Hamilton',
++					user: {
++						id: 'user-101',
++						imageUrl: 'https://cdn.example.com/avatars/margaret.png'
++					}
++				}
++			}
++		]
++	} as any);
++	store.set(detailedTaskState, {
++		id: 'task-enrich-dedupe',
++		createdByUserId: 'creator-x',
++		createdByUser: null,
++		startDate: null,
++		dueDate: null,
++		members: [
++			{
++				id: 'emp-101',
++				userId: 'user-101',
++				fullName: null,
++				user: null
++			},
++			{
++				id: 'emp-101-dup',
++				userId: 'user-101',
++				fullName: 'Margaret Hamilton',
++				user: null
++			},
++			{
++				id: 'emp-creator',
++				userId: 'creator-x',
++				fullName: 'Should Be Filtered Out'
++			}
++		]
++	} as any);
++
++	render(
++		<Provider store={store}>
++			<TaskMainInfo />
++		</Provider>
++	);
++	const matches = screen.getAllByText('Margaret Hamilton');
++	expect(matches).toHaveLength(1);
++	expect(screen.queryByText('Should Be Filtered Out')).not.toBeInTheDocument();
++
++	const link = matches[0].closest('a');
++	expect(link).not.toBeNull();
++	expect(link).toHaveAttribute('href', '/profile/user-101');
++	expect(link).toHaveAttribute('title', 'Margaret Hamilton');
++
++	const img = link!.querySelector('img');
++	expect(img).not.toBeNull();
++	expect(img?.getAttribute('src')).toContain('margaret.png');
++});
++
++test('test_H7_assignee_without_user_id_renders_without_broken_profile_link', () => {
++	const store = createStore();
++	store.set(activeTeamState, { members: [] } as any);
++	store.set(detailedTaskState, {
++		id: 'task-no-userid',
++		createdByUserId: 'creator-y',
++		createdByUser: null,
++		startDate: null,
++		dueDate: null,
++		members: [
++			{
++				id: 'orphan-member',
++				userId: null,
++				fullName: '  Katherine   Johnson  '
++			},
++			{
++				id: 'nested-userid-member',
++				userId: null,
++				employee: {
++					userId: 'user-nested-202',
++					fullName: 'Dorothy Vaughan'
++				}
++			}
++		]
++	} as any);
++
++	render(
++		<Provider store={store}>
++			<TaskMainInfo />
++		</Provider>
++	);
++	const orphanName = screen.getByText('Katherine Johnson');
++	expect(orphanName.closest('a')).toBeNull();
++
++	const nestedName = screen.getByText('Dorothy Vaughan');
++	expect(nestedName.closest('a')).toHaveAttribute('href', '/profile/user-nested-202');
++});
++
++test('test_R5_task_main_info_merges_richer_duplicate_assignee_fields', () => {
++	const store = createStore();
++	store.set(activeTeamState, { members: [] } as any);
++	store.set(detailedTaskState, {
++		id: 'task-merge-dupes',
++		createdByUserId: 'creator-z',
++		createdByUser: null,
++		startDate: null,
++		dueDate: null,
++		members: [
++			{
++				id: 'emp-hedy',
++				userId: 'u-hedy',
++				fullName: '   ',
++				imageUrl: null,
++				user: null
++			},
++			{
++				id: 'emp-hedy-rich',
++				userId: 'u-hedy',
++				employee: {
++					imageUrl: 'https://cdn.example.com/avatars/hedy.png',
++					user: {
++						firstName: '  Hedy ',
++						lastName: ' Lamarr  '
++					}
++				}
++			},
++			{
++				id: 'emp-radia',
++				employeeId: 'emp-radia',
++				userId: null,
++				fullName: ''
++			},
++			{
++				id: 'emp-radia',
++				employeeId: 'emp-radia',
++				userId: 'u-radia',
++				email: '  radia@ever.team  '
++			}
++		]
++	} as any);
++
++	render(
++		<Provider store={store}>
++			<TaskMainInfo />
++		</Provider>
++	);
++
++	expect(screen.queryByText('Unknown')).not.toBeInTheDocument();
++
++	const hedyMatches = screen.getAllByText('Hedy Lamarr');
++	expect(hedyMatches).toHaveLength(1);
++	const hedyLink = hedyMatches[0].closest('a');
++	expect(hedyLink).toHaveAttribute('href', '/profile/u-hedy');
++	expect(hedyLink).toHaveAttribute('title', 'Hedy Lamarr');
++	expect(hedyLink!.querySelector('img')?.getAttribute('src')).toContain('hedy.png');
++
++	const radiaMatches = screen.getAllByText('radia@ever.team');
++	expect(radiaMatches).toHaveLength(1);
++	expect(radiaMatches[0].closest('a')).toHaveAttribute('href', '/profile/u-radia');
++});
++
++test('test_R5_task_avatars_canonicalizes_deduplicates_and_omits_broken_links', () => {
++	const store = createStore();
++	const { container } = render(
++		<Provider store={store}>
++			<TaskAvatars
++				limit={2}
++				task={
++					{
++						id: 'task-avatars-1',
++						members: [
++							{
++								id: 'emp-ada',
++								userId: 'u-ada',
++								fullName: '   ',
++								user: null
++							},
++							{
++								id: 'emp-ada-dup',
++								employeeId: 'emp-ada',
++								employee: {
++									id: 'emp-ada',
++									userId: 'u-ada',
++									imageUrl: 'https://cdn.example.com/avatars/ada.png',
++									user: {
++										id: 'u-ada',
++										firstName: '  Ada ',
++										lastName: '  Lovelace  '
++									}
++								}
++							},
++							{
++								id: 'emp-orphan',
++								userId: null,
++								fullName: '  Katherine   Johnson  '
++							}
++						]
++					} as any
++				}
++			/>
++		</Provider>
++	);
++
++	// 3 raw entries collapse to 2 unique assignees -> no +1 overflow badge for limit=2
++	expect(screen.queryByText('+1')).not.toBeInTheDocument();
++
++	// Ada renders once with merged name, profile link, and fallback avatar image
++	const adaLinks = Array.from(container.querySelectorAll('a[href^="/profile/u-ada"]'));
++	expect(adaLinks).toHaveLength(1);
++	expect(adaLinks[0]).toHaveAttribute('title', 'Ada Lovelace');
++	const adaImg = adaLinks[0].querySelector('img');
++	expect(adaImg).not.toBeNull();
++	expect(adaImg?.getAttribute('src')).toContain('ada.png');
++	expect(adaImg?.getAttribute('alt')).toBe('Ada Lovelace');
++
++	// Orphan assignee renders with normalized tooltip and NO broken /profile/undefined anchor
++	expect(container.querySelector('a[href*="undefined"]')).toBeNull();
++	const orphanEl = container.querySelector('[title="Katherine Johnson"]');
++	expect(orphanEl).not.toBeNull();
++	expect(orphanEl!.closest('a')).toBeNull();
++});

@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_organisation_and_team_defaults_apply_to_new_documents_PRVerify",
+    "test_C2_author_can_disable_and_persist_signing_reminders_in_envelope_settings_PRVerify",
+    "test_C3_pending_unsigned_recipient_is_scheduled_for_configured_reminder_email_PRVerify",
+    "test_C4_reminder_period_amount_and_unit_are_saved_and_honoured_PRVerify",
+    "test_C5_reminders_repeat_each_period_without_duplicates_until_signed_PRVerify",
+    "test_C6_recipients_never_emailed_a_signing_request_get_no_reminders_PRVerify",
+    "test_C7_no_reminder_after_the_recipient_signing_deadline_has_passed_PRVerify",
+    "test_C8_reminder_subject_names_the_document_and_goes_only_to_its_recipient_PRVerify",
+    "test_C9_reminder_body_is_a_reminder_with_the_recipients_own_signing_link_PRVerify"
+  ],
+  "instance_id": "t-2b02022fb339b22218f2",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "[ENVELOPE_EXPIRATION]: team inherits expiration from organisation_PRVerify",
+    "[ENVELOPE_EXPIRATION]: team overrides organisation expiration_PRVerify",
+    "[ENVELOPE_EXPIRATION]: sending document with custom org expiration period_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/envelopes/signing-reminders.spec.ts"
+  ]
+}

@@ -1,0 +1,992 @@
+diff --git a/packages/core/admin/admin/src/tests/auth-cookie-configuration.test.tsx b/packages/core/admin/admin/src/tests/auth-cookie-configuration.test.tsx
+new file mode 100644
+index 0000000..9cd678c
+--- /dev/null
++++ b/packages/core/admin/admin/src/tests/auth-cookie-configuration.test.tsx
+@@ -0,0 +1,986 @@
++/** @jest-environment jsdom */
++
++import { setCookie, getCookieValue } from '../utils/cookies';
++import { createBuildContext } from '../../../../strapi/src/node/create-build-context';
++import { redirectWithAuth } from '../../../ee/server/src/controllers/authentication-utils/middlewares';
++import authController from '../../../server/src/controllers/authentication';
++
++jest.mock('@strapi/types', () => ({}), { virtual: true });
++
++jest.mock('../../../../strapi/src/node/core/env', () => ({
++  ...jest.requireActual('../../../../strapi/src/node/core/env'),
++  loadEnv: jest.fn().mockResolvedValue(undefined),
++}));
++
++jest.mock('../../../../strapi/src/node/core/plugins', () => ({
++  getEnabledPlugins: jest.fn().mockResolvedValue({}),
++  getMapOfPluginsWithAdmin: jest.fn().mockReturnValue([]),
++}));
++
++jest.mock('../../../../strapi/src/node/core/admin-customisations', () => ({
++  loadUserAppFile: jest.fn().mockResolvedValue(undefined),
++}));
++
++jest.mock('node:fs/promises', () => ({
++  rm: jest.fn().mockResolvedValue(undefined),
++}));
++
++const mockNavigate = jest.fn();
++const mockDispatch = jest.fn();
++let mockAuthResponse = 'success';
++
++jest.mock('react-router-dom', () => ({
++  ...jest.requireActual('react-router-dom'),
++  useMatch: jest.fn(() => ({ params: { authResponse: mockAuthResponse } })),
++  useNavigate: jest.fn(() => mockNavigate),
++}));
++
++jest.mock('react-intl', () => ({
++  useIntl: () => ({
++    formatMessage: ({ defaultMessage }: { defaultMessage: string }) => defaultMessage,
++  }),
++}));
++
++jest.mock('../services/auth', () => ({
++  useGetProvidersQuery: jest.fn(),
++  useGetMeQuery: jest.fn(() => ({ data: null, isLoading: false })),
++}));
++
++jest.mock('../features/Auth', () => ({
++  AuthProvider: ({ children }: { children: React.ReactNode }) => children,
++}));
++
++jest.mock('../core/store/hooks', () => ({
++  useTypedDispatch: () => mockDispatch,
++}));
++
++const ORIGINAL_ENV = process.env;
++const ORIGINAL_STRAPI = global.strapi;
++
++type CookieConfigMap = Record<string, unknown>;
++
++const buildStrapiMock = (cookieNameOrConfig?: string | CookieConfigMap) => {
++  const overrides: CookieConfigMap =
++    typeof cookieNameOrConfig === 'string' || cookieNameOrConfig === undefined
++      ? { 'admin.auth.cookie.name': cookieNameOrConfig }
++      : cookieNameOrConfig;
++
++  return {
++    config: {
++      get: jest.fn((key: string, defaultValue?: unknown) => {
++        if (key in overrides) {
++          const val = overrides[key];
++          return val === undefined ? defaultValue : val;
++        }
++        if (key === 'server.absoluteUrl') {
++          return 'http://localhost:1337';
++        }
++        if (key === 'admin.absoluteUrl') {
++          return 'http://localhost:1337/admin';
++        }
++        if (key === 'admin.path') {
++          return '/admin';
++        }
++        if (key === 'features') {
++          return undefined;
++        }
++
++        return defaultValue;
++      }),
++    },
++    dirs: {
++      app: { root: '/app' },
++      dist: { root: '/app/dist' },
++    },
++    telemetry: { isDisabled: true },
++    log: createLogger(),
++  } as any;
++};
++
++// A warning may reach the user through any logger the code has access to: the browser console,
++// the CLI logger handed to the build, or the Strapi server logger (`strapi.log`).
++let warningSinks: jest.Mock[] = [];
++
++const createLogger = () => ({
++  fatal: jest.fn(),
++  error: jest.fn(),
++  warn: trackWarnings(jest.fn()),
++  info: jest.fn(),
++  http: jest.fn(),
++  verbose: jest.fn(),
++  debug: jest.fn(),
++  silly: jest.fn(),
++});
++
++function trackWarnings<T extends jest.Mock>(sink: T): T {
++  warningSinks.push(sink);
++  return sink;
++}
++
++const watchWarnings = () => {
++  warningSinks = [];
++  trackWarnings(jest.spyOn(console, 'warn').mockImplementation(() => {}));
++};
++
++const warningCount = () => warningSinks.reduce((total, sink) => total + sink.mock.calls.length, 0);
++
++const buildArgs = (strapi: any) => ({
++  cwd: '/app',
++  logger: createLogger(),
++  strapi,
++});
++
++const clearCookies = () => {
++  document.cookie.split(';').forEach((cookie) => {
++    const [name] = cookie.split('=');
++    document.cookie = `${name.trim()}=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;`;
++  });
++};
++
++const activateBuiltAdminConfig = async (
++  cookieNameOrConfig?: string | CookieConfigMap,
++  ambientEnv: Record<string, string> = {}
++) => {
++  // A rebuilt admin starts from a fresh environment, not the last build output.
++  process.env = { ...ORIGINAL_ENV, ...ambientEnv };
++  jest.resetModules();
++  const context = await createBuildContext(buildArgs(buildStrapiMock(cookieNameOrConfig)));
++  process.env = { ...ORIGINAL_ENV, ...context.env };
++  jest.resetModules();
++  return context;
++};
++
++const runSessionLogin = async (
++  cookieNameOrConfig: string | CookieConfigMap | undefined,
++  token: string,
++  initialCookie?: string
++) => {
++  await activateBuiltAdminConfig(cookieNameOrConfig);
++  clearCookies();
++  window.localStorage.clear();
++
++  if (initialCookie) {
++    document.cookie = `${initialCookie}; Path=/;`;
++  }
++
++  let reducerModule: typeof import('../reducer') | undefined;
++  jest.isolateModules(() => {
++    reducerModule = require('../reducer');
++  });
++
++  expect(reducerModule).toBeDefined();
++  if (reducerModule) {
++    reducerModule.reducer(
++      undefined,
++      reducerModule.login({
++        token,
++        persist: false,
++      })
++    );
++  }
++
++  return {
++    cookies: document.cookie,
++    storedToken: reducerModule?.getStoredToken() ?? null,
++    reducerModule,
++  };
++};
++
++const assertSessionRequestToken = async (token: string) => {
++  const previousFetch = global.fetch;
++  const previousStrapi = (window as any).strapi;
++  const transport = jest.fn(async (_url: unknown, _options?: RequestInit) => ({
++    ok: true,
++    status: 200,
++    json: async () => ({ data: 'session-request-ok' }),
++  } as Response));
++  try {
++    (window as any).strapi = { ...previousStrapi, backendURL: 'http://localhost:1337' };
++    global.fetch = transport as typeof fetch;
++    let client: { get: (url: string) => Promise<unknown> } | undefined;
++    jest.isolateModules(() => {
++      client = require('../utils/getFetchClient').getFetchClient();
++    });
++    expect(client).toBeDefined();
++    await client!.get('/admin/prverify-session');
++    expect(transport).toHaveBeenCalledTimes(1);
++    expect(transport.mock.calls[0][0]).toBe('http://localhost:1337/admin/prverify-session');
++    const options = transport.mock.calls[0][1];
++    expect(options?.method).toBe('GET');
++    expect(new Headers(options?.headers).get('Authorization')).toBe(`Bearer ${token}`);
++  } finally {
++    global.fetch = previousFetch;
++    (window as any).strapi = previousStrapi;
++  }
++};
++
++const setupServerStrapi = (configOverrides: CookieConfigMap = {}) => {
++  const defaultUser = { id: 42, email: 'admin@strapi.io', firstname: 'Admin', lastname: 'User' };
++  const sessionApi = {
++    generateRefreshToken: jest.fn().mockResolvedValue({
++      token: 'issued-refresh-token',
++      absoluteExpiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
++    }),
++    generateAccessToken: jest.fn().mockResolvedValue({
++      token: 'issued-access-token',
++    }),
++    rotateRefreshToken: jest.fn().mockResolvedValue({
++      token: 'rotated-refresh-token',
++      type: 'refresh',
++      absoluteExpiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
++    }),
++    invalidateRefreshToken: jest.fn().mockResolvedValue(undefined),
++  };
++
++  const userService = {
++    sanitizeUser: jest.fn((u: any) => u),
++    register: jest.fn().mockResolvedValue(defaultUser),
++    createFirstAdmin: jest.fn().mockResolvedValue(defaultUser),
++  };
++
++  const authService = {
++    resetPassword: jest.fn().mockResolvedValue(defaultUser),
++  };
++
++  global.strapi = {
++    config: {
++      get: jest.fn((key: string, defaultValue?: unknown) => {
++        if (key in configOverrides) {
++          const value = configOverrides[key];
++          return value === undefined ? defaultValue : value;
++        }
++        if (key === 'admin.auth.cookie.secure') {
++          return false;
++        }
++        if (key === 'environment') {
++          return 'development';
++        }
++        if (key === 'admin') return { url: '/admin' };
++        if (key === 'admin.url' || key === 'admin.absoluteUrl') {
++          return 'http://localhost:1337/admin';
++        }
++
++        return defaultValue;
++      }),
++    },
++    sessionManager: jest.fn(() => sessionApi),
++    log: createLogger(),
++    eventHub: { emit: jest.fn() },
++    telemetry: { send: jest.fn() },
++    service: jest.fn((uid: string) => {
++      if (uid === 'admin::user') return userService;
++      if (uid === 'admin::auth') return authService;
++      return sessionApi;
++    }),
++  } as any;
++
++  return { sessionApi, userService, authService, defaultUser };
++};
++
++const createServerCtx = (overrides: Record<string, unknown> = {}) => {
++  const cookieStore = new Map<string, string>();
++  const cookieCalls: Array<{ name: string; value: string | null; options: any }> = [];
++  const cookieGet = jest.fn((name: string) => cookieStore.get(name));
++  const cookieSet = jest.fn((name: string, value: string | null, options?: any) => {
++    cookieCalls.push({ name, value, options });
++    if (value === '' || value === null || (options?.expires && options.expires.getTime() === 0)) {
++      cookieStore.delete(name);
++    } else if (typeof value === 'string') {
++      cookieStore.set(name, value);
++    }
++  });
++
++  const ctx = {
++    state: { user: { id: 42, email: 'admin@strapi.io' } },
++    cookies: {
++      get: cookieGet,
++      set: cookieSet,
++    },
++    request: { ip: '127.0.0.1', headers: {}, body: {}, secure: false },
++    headers: {},
++    ip: '127.0.0.1',
++    params: {},
++    query: {},
++    get: jest.fn(() => ''),
++    redirect: jest.fn(),
++    unauthorized: jest.fn((msg?: string) => {
++      ctx.status = 401;
++      ctx.body = { error: msg };
++    }),
++    internalServerError: jest.fn(() => {
++      ctx.status = 500;
++    }),
++    status: 200,
++    body: undefined as any,
++    ...overrides,
++  } as any;
++
++  return { ctx, cookieStore, cookieCalls, cookieGet, cookieSet };
++};
++
++const runSsoHandoff = async (
++  cookieNameOrConfig: string | CookieConfigMap,
++  token: string,
++  initialCookie = 'jwtToken=other-application-token'
++) => {
++  const configMap: CookieConfigMap =
++    typeof cookieNameOrConfig === 'string'
++      ? { 'admin.auth.cookie.name': cookieNameOrConfig }
++      : cookieNameOrConfig;
++
++  await activateBuiltAdminConfig(configMap);
++  clearCookies();
++  document.cookie = `${initialCookie}; Path=/;`;
++  mockAuthResponse = 'success';
++  mockDispatch.mockClear();
++
++  const sessionManager = new Proxy(
++    {},
++    {
++      get: (_target, property) => {
++        if (property === 'then') {
++          return undefined;
++        }
++
++        return jest.fn().mockResolvedValue({
++          accessToken: token,
++          refreshToken: 'sso-refresh-token',
++          token,
++          jwt: token,
++        });
++      },
++    }
++  );
++
++  global.strapi = {
++    config: {
++      get: jest.fn((key: string, defaultValue?: unknown) => {
++        if (key in configMap) {
++          const val = configMap[key];
++          return val === undefined ? defaultValue : val;
++        }
++        if (key === 'admin.auth.cookie.secure') {
++          return false;
++        }
++        if (key === 'environment') {
++          return 'development';
++        }
++        if (key === 'admin') return { url: '/admin' };
++        if (key === 'admin.url' || key === 'admin.absoluteUrl') {
++          return 'http://localhost:1337/admin';
++        }
++
++        return defaultValue;
++      }),
++    },
++    sessionManager: jest.fn(() => sessionManager),
++    log: createLogger(),
++    eventHub: { emit: jest.fn() },
++    service: jest.fn(() => sessionManager),
++  } as any;
++
++  const cookieCalls: Array<{ name: string; value: string | null; options: any }> = [];
++  const simulatedHttpsCookies: string[] = [];
++  const cookieSet = jest.fn((name: string, value: string | null, options?: any) => {
++    cookieCalls.push({ name, value, options });
++    if (typeof value === 'string') {
++      document.cookie = `${name}=${value}; Path=/;`;
++      if (!document.cookie.includes(`${name}=${value}`)) {
++        // jsdom defaults to http://localhost, so tough-cookie rejects __Host-/__Secure-
++        // cookies on non-HTTPS origins. Record them so we can simulate an HTTPS browser
++        // when rendering AuthResponse.
++        simulatedHttpsCookies.push(`${name}=${value}`);
++      }
++    }
++  });
++
++  const ctx = {
++    state: { user: { id: 1 } },
++    cookies: {
++      get: jest.fn(() => undefined),
++      set: cookieSet,
++    },
++    request: { ip: '127.0.0.1', headers: {}, secure: Boolean(configMap['admin.auth.cookie.secure']) },
++    headers: {},
++    ip: '127.0.0.1',
++    params: {},
++    query: {},
++    get: jest.fn(() => ''),
++    redirect: jest.fn(),
++  } as any;
++
++  await redirectWithAuth(ctx);
++  const writtenCookies = [document.cookie, ...simulatedHttpsCookies].filter(Boolean).join('; ');
++
++  const originalCookieDescriptor =
++    simulatedHttpsCookies.length > 0
++      ? Object.getOwnPropertyDescriptor(Document.prototype, 'cookie') ||
++        Object.getOwnPropertyDescriptor(HTMLDocument.prototype, 'cookie')
++      : undefined;
++
++  if (simulatedHttpsCookies.length > 0 && originalCookieDescriptor?.get) {
++    Object.defineProperty(document, 'cookie', {
++      configurable: true,
++      get: () => writtenCookies,
++      set: (val: string) => originalCookieDescriptor.set?.call(document, val),
++    });
++  }
++
++  try {
++    jest.isolateModules(() => {
++      const React = require('react');
++      const { render, cleanup } = require('@testing-library/react/pure');
++      const authResponseModule = require('../../../ee/admin/src/pages/AuthResponse');
++
++      expect(typeof authResponseModule.AuthResponse).toBe('function');
++      if (typeof authResponseModule.AuthResponse === 'function') {
++        render(React.createElement(authResponseModule.AuthResponse));
++        cleanup();
++      }
++    });
++  } finally {
++    if (simulatedHttpsCookies.length > 0) {
++      delete (document as any).cookie;
++    }
++  }
++
++  const dispatchedAction = mockDispatch.mock.calls[0]?.[0] as
++    | { payload?: { token?: string } }
++    | undefined;
++
++  return {
++    writtenCookies,
++    cookieCalls,
++    dispatchedToken: dispatchedAction?.payload?.token,
++  };
++};
++
++const spyDocumentCookieWrites = () => {
++  const descriptor =
++    Object.getOwnPropertyDescriptor(Document.prototype, 'cookie') ||
++    Object.getOwnPropertyDescriptor(HTMLDocument.prototype, 'cookie');
++  const writes: string[] = [];
++
++  Object.defineProperty(document, 'cookie', {
++    configurable: true,
++    get() {
++      return descriptor?.get?.call(document) ?? '';
++    },
++    set(value: string) {
++      writes.push(value);
++      descriptor?.set?.call(document, value);
++    },
++  });
++
++  return {
++    writes,
++    restore: () => {
++      if (descriptor) {
++        Object.defineProperty(document, 'cookie', descriptor);
++      } else {
++        delete (document as any).cookie;
++      }
++    },
++  };
++};
++
++describe('admin auth cookie configuration', () => {
++  afterEach(() => {
++    process.env = ORIGINAL_ENV;
++    global.strapi = ORIGINAL_STRAPI;
++    window.localStorage.clear();
++    clearCookies();
++    mockNavigate.mockClear();
++    mockDispatch.mockClear();
++    jest.restoreAllMocks();
++  });
++
++  test('test_C1_configures_session_cookie_and_preserves_default_PRVerify', async () => {
++    const configuredSession = await runSessionLogin(
++      'strapi_admin_access',
++      'admin-token',
++      'jwtToken=other-application-token'
++    );
++    const defaultSession = await runSessionLogin(undefined, 'default-admin-token');
++    const sso = await runSsoHandoff('strapi_admin_access', 'sso-admin-token');
++
++    expect(configuredSession.cookies).toContain('strapi_admin_access=admin-token');
++    expect(configuredSession.cookies).toContain('jwtToken=other-application-token');
++    expect(defaultSession.cookies).toContain('jwtToken=default-admin-token');
++    expect(sso.writtenCookies).toContain('strapi_admin_access=sso-admin-token');
++    expect(sso.writtenCookies).toContain('jwtToken=other-application-token');
++    expect(sso.dispatchedToken).toBe('sso-admin-token');
++  });
++
++  test('test_C2_trims_valid_name_and_warns_before_invalid_fallback_PRVerify', async () => {
++    watchWarnings();
++    const trimmedSession = await runSessionLogin('  trimmed_admin_cookie  ', 'trimmed-token');
++    const warningsBeforeInvalid = warningCount();
++    const invalidSession = await runSessionLogin('invalid cookie;name', 'fallback-token');
++    await runSsoHandoff('invalid cookie;name', 'fallback-sso-token');
++
++    expect(trimmedSession.cookies).toContain('trimmed_admin_cookie=trimmed-token');
++    expect(invalidSession.cookies).toContain('jwtToken=fallback-token');
++    expect(warningCount()).toBeGreaterThan(warningsBeforeInvalid);
++  });
++
++  test('test_C3_renames_non_http_only_session_cookie_without_overwriting_collision_PRVerify', async () => {
++    const configuredSession = await runSessionLogin(
++      'isolated_admin_session',
++      'strapi-session-token',
++      'jwtToken=parent-domain-token'
++    );
++    await assertSessionRequestToken('strapi-session-token');
++    const defaultSession = await runSessionLogin(undefined, 'default-session-token');
++
++    expect(configuredSession.cookies).toContain('isolated_admin_session=strapi-session-token');
++    expect(configuredSession.cookies).toContain('jwtToken=parent-domain-token');
++    expect(configuredSession.storedToken).toBe('strapi-session-token');
++    expect(defaultSession.cookies).toContain('jwtToken=default-session-token');
++    expect(defaultSession.storedToken).toBe('default-session-token');
++    expect(window.localStorage.getItem('jwtToken')).toBeNull();
++  });
++
++  test('test_C4_normalizes_whitespace_and_rejects_invalid_cookie_name_PRVerify', async () => {
++    watchWarnings();
++    const normalizedSession = await runSessionLogin('  normalized-cookie  ', 'normalized-token');
++    const warningsBeforeInvalid = warningCount();
++    const fallbackSession = await runSessionLogin('not=valid', 'safe-token');
++    await runSsoHandoff('not=valid', 'safe-sso-token');
++
++    expect(normalizedSession.cookies).toContain('normalized-cookie=normalized-token');
++    expect(fallbackSession.cookies).toContain('jwtToken=safe-token');
++    expect(warningCount()).toBeGreaterThan(warningsBeforeInvalid);
++  });
++
++  test('test_C5_sso_handoff_reads_renamed_cookie_PRVerify', async () => {
++    const sso = await runSsoHandoff('sso_admin_access', 'sso-token');
++
++    expect(sso.writtenCookies).toContain('sso_admin_access=sso-token');
++    expect(sso.dispatchedToken).toBe('sso-token');
++  });
++
++  test('test_H1_refresh_cookie_name_configured_across_auth_flows_PRVerify', async () => {
++    const customRefreshName = 'cms_admin_refresh';
++    setupServerStrapi({
++      'admin.auth.cookie.refreshName': customRefreshName,
++      'admin.auth.cookie.name': 'cms_admin_access',
++    });
++
++    // 1. register
++    const reg = createServerCtx({
++      request: {
++        headers: {},
++        secure: false,
++        body: {
++          registrationToken: 'reg-token-1',
++          userInfo: { firstname: 'Ada', lastname: 'Lovelace', password: 'Password123' },
++        },
++      },
++    });
++    await authController.register(reg.ctx);
++    expect(reg.cookieCalls[0]?.name).toBe(customRefreshName);
++    expect(reg.cookieCalls[0]?.value).toBe('issued-refresh-token');
++
++    // 2. registerAdmin
++    const regAdmin = createServerCtx({
++      request: {
++        headers: {},
++        secure: false,
++        body: {
++          email: 'first@strapi.io',
++          firstname: 'First',
++          lastname: 'Admin',
++          password: 'Password123',
++        },
++      },
++    });
++    await authController.registerAdmin(regAdmin.ctx);
++    expect(regAdmin.cookieCalls[0]?.name).toBe(customRefreshName);
++
++    // 3. resetPassword
++    const reset = createServerCtx({
++      request: {
++        headers: {},
++        secure: false,
++        body: {
++          resetPasswordToken: 'reset-tok-1',
++          password: 'Password123',
++        },
++      },
++    });
++    await authController.resetPassword(reset.ctx);
++    expect(reset.cookieCalls[0]?.name).toBe(customRefreshName);
++
++    // 4. accessToken (reads custom refresh cookie, ignores legacy default, rotates under custom name)
++    const refreshFlow = createServerCtx();
++    refreshFlow.cookieStore.set('strapi_admin_refresh', 'sibling-app-refresh');
++    refreshFlow.cookieStore.set(customRefreshName, 'current-refresh-token');
++    await authController.accessToken(refreshFlow.ctx);
++    expect(refreshFlow.cookieGet).toHaveBeenCalledWith(customRefreshName);
++    expect(refreshFlow.cookieCalls[0]?.name).toBe(customRefreshName);
++    expect(refreshFlow.cookieCalls[0]?.value).toBe('rotated-refresh-token');
++    expect(refreshFlow.ctx.body).toEqual({ data: { token: 'issued-access-token' } });
++
++    // 5. logout clears the configured refresh cookie
++    const logoutFlow = createServerCtx();
++    logoutFlow.cookieStore.set(customRefreshName, 'rotated-refresh-token');
++    await authController.logout(logoutFlow.ctx);
++    expect(logoutFlow.cookieCalls[0]?.name).toBe(customRefreshName);
++    expect(logoutFlow.cookieCalls[0]?.value).toBe('');
++    expect(logoutFlow.cookieCalls[0]?.options?.expires?.getTime()).toBe(0);
++
++    // 6. Enterprise SSO redirectWithAuth uses custom refresh cookie name
++    const sso = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': 'cms_admin_access',
++        'admin.auth.cookie.refreshName': customRefreshName,
++      },
++      'sso-access-token'
++    );
++    const refreshCall = sso.cookieCalls.find((c) => c.options?.httpOnly === true);
++    const accessCall = sso.cookieCalls.find((c) => c.options?.httpOnly === false);
++    expect(refreshCall?.name).toBe(customRefreshName);
++    expect(accessCall?.name).toBe('cms_admin_access');
++  });
++
++  test('test_H2_refresh_cookie_name_trims_and_warns_on_invalid_PRVerify', async () => {
++    watchWarnings();
++
++    // Valid name with surrounding whitespace is trimmed without warning
++    setupServerStrapi({ 'admin.auth.cookie.refreshName': '  trimmed_refresh_cookie  ' });
++    const trimmedCtx = createServerCtx();
++    await authController.logout(trimmedCtx.ctx);
++    expect(trimmedCtx.cookieCalls[0]?.name).toBe('trimmed_refresh_cookie');
++    const warningsAfterValid = warningCount();
++
++    // Invalid RFC 6265 characters -> warns and falls back to strapi_admin_refresh
++    setupServerStrapi({ 'admin.auth.cookie.refreshName': 'bad;refresh name' });
++    const invalidCtx = createServerCtx();
++    await authController.logout(invalidCtx.ctx);
++    expect(invalidCtx.cookieCalls[0]?.name).toBe('strapi_admin_refresh');
++    const warningsAfterInvalidChars = warningCount();
++    expect(warningsAfterInvalidChars).toBeGreaterThan(warningsAfterValid);
++
++    // Non-string value -> warns and falls back to strapi_admin_refresh
++    setupServerStrapi({ 'admin.auth.cookie.refreshName': 12345 as any });
++    const nonStringCtx = createServerCtx();
++    await authController.logout(nonStringCtx.ctx);
++    expect(nonStringCtx.cookieCalls[0]?.name).toBe('strapi_admin_refresh');
++    expect(warningCount()).toBeGreaterThan(warningsAfterInvalidChars);
++  });
++
++  test('test_H3_access_and_refresh_cookie_collision_resolution_PRVerify', async () => {
++    watchWarnings();
++
++    // Case A: Both explicitly configured to the same custom name -> keep access, fall back refresh
++    const ssoBothCustom = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': 'shared_cookie',
++        'admin.auth.cookie.refreshName': 'shared_cookie',
++      },
++      'tok-both-custom'
++    );
++    const customAccessCall = ssoBothCustom.cookieCalls.find((c) => c.options?.httpOnly === false);
++    const customRefreshCall = ssoBothCustom.cookieCalls.find((c) => c.options?.httpOnly === true);
++    expect(customAccessCall?.name).toBe('shared_cookie');
++    expect(customRefreshCall?.name).toBe('strapi_admin_refresh');
++    expect(ssoBothCustom.dispatchedToken).toBe('tok-both-custom');
++    const warningsAfterA = warningCount();
++    expect(warningsAfterA).toBeGreaterThan(0);
++
++    // Case B: refreshName set to default access name ('jwtToken') while access name unset
++    const ssoRefreshJwt = await runSsoHandoff(
++      {
++        'admin.auth.cookie.refreshName': 'jwtToken',
++      },
++      'tok-refresh-jwt'
++    );
++    const jwtAccessCall = ssoRefreshJwt.cookieCalls.find((c) => c.options?.httpOnly === false);
++    const jwtRefreshCall = ssoRefreshJwt.cookieCalls.find((c) => c.options?.httpOnly === true);
++    expect(jwtAccessCall?.name).toBe('jwtToken');
++    expect(jwtRefreshCall?.name).toBe('strapi_admin_refresh');
++    const warningsAfterB = warningCount();
++    expect(warningsAfterB).toBeGreaterThan(warningsAfterA);
++
++    // Case C: access name set to 'strapi_admin_refresh' while refreshName unset ->
++    // access falls back to 'jwtToken' on BOTH server and admin build, refresh stays 'strapi_admin_refresh'
++    const ssoAccessDefaultRefresh = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': 'strapi_admin_refresh',
++      },
++      'tok-access-default-refresh'
++    );
++    const fallbackAccessCall = ssoAccessDefaultRefresh.cookieCalls.find(
++      (c) => c.options?.httpOnly === false
++    );
++    const keptRefreshCall = ssoAccessDefaultRefresh.cookieCalls.find(
++      (c) => c.options?.httpOnly === true
++    );
++    expect(fallbackAccessCall?.name).toBe('jwtToken');
++    expect(keptRefreshCall?.name).toBe('strapi_admin_refresh');
++    expect(ssoAccessDefaultRefresh.dispatchedToken).toBe('tok-access-default-refresh');
++    expect(warningCount()).toBeGreaterThan(warningsAfterB);
++
++    // Build pipeline also resolves the collision in session login
++    const sessionCollision = await runSessionLogin(
++      { 'admin.auth.cookie.name': 'strapi_admin_refresh' },
++      'session-tok-after-collision'
++    );
++    expect(sessionCollision.cookies).toContain('jwtToken=session-tok-after-collision');
++    expect(sessionCollision.cookies).not.toContain('strapi_admin_refresh=session-tok-after-collision');
++  });
++
++  test('test_H4_cookie_prefix_validation_enforces_host_and_secure_rules_PRVerify', async () => {
++    watchWarnings();
++
++    // 1. __Secure- rejected when secure: false (both access and refresh)
++    const insecurePrefix = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': '__Secure-access',
++        'admin.auth.cookie.refreshName': '__secure-refresh',
++        'admin.auth.cookie.secure': false,
++      },
++      'tok-insecure-prefix'
++    );
++    expect(insecurePrefix.cookieCalls.find((c) => c.options?.httpOnly === false)?.name).toBe(
++      'jwtToken'
++    );
++    expect(insecurePrefix.cookieCalls.find((c) => c.options?.httpOnly === true)?.name).toBe(
++      'strapi_admin_refresh'
++    );
++    expect(insecurePrefix.dispatchedToken).toBe('tok-insecure-prefix');
++    const warningsAfterInsecure = warningCount();
++    expect(warningsAfterInsecure).toBeGreaterThan(0);
++
++    // 2. __Host- rejected when domain is set or path !== '/'
++    const hostWithDomain = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': '__Host-access',
++        'admin.auth.cookie.refreshName': '__Host-refresh',
++        'admin.auth.cookie.secure': true,
++        'admin.auth.cookie.domain': '.example.com',
++        'admin.auth.cookie.path': '/',
++        'admin.auth.cookie.accessPath': '/',
++      },
++      'tok-host-domain'
++    );
++    expect(hostWithDomain.cookieCalls.find((c) => c.options?.httpOnly === false)?.name).toBe(
++      'jwtToken'
++    );
++    expect(hostWithDomain.cookieCalls.find((c) => c.options?.httpOnly === true)?.name).toBe(
++      'strapi_admin_refresh'
++    );
++
++    const hostWithNonRootPath = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': '__host-access',
++        'admin.auth.cookie.refreshName': '__Host-refresh',
++        'admin.auth.cookie.secure': true,
++        'admin.auth.cookie.path': '/admin',
++        'admin.auth.cookie.accessPath': '/admin',
++      },
++      'tok-host-path'
++    );
++    expect(hostWithNonRootPath.cookieCalls.find((c) => c.options?.httpOnly === false)?.name).toBe(
++      'jwtToken'
++    );
++    expect(hostWithNonRootPath.cookieCalls.find((c) => c.options?.httpOnly === true)?.name).toBe(
++      'strapi_admin_refresh'
++    );
++    const warningsAfterHostFailures = warningCount();
++    expect(warningsAfterHostFailures).toBeGreaterThan(warningsAfterInsecure);
++
++    // 3. Valid __Host- and __Secure- accepted when all constraints are satisfied
++    const validPrefixes = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': '__Host-strapi_access',
++        'admin.auth.cookie.refreshName': '__Host-strapi_refresh',
++        'admin.auth.cookie.secure': true,
++        'admin.auth.cookie.path': '/',
++        'admin.auth.cookie.accessPath': '/',
++      },
++      'tok-valid-host'
++    );
++    expect(validPrefixes.cookieCalls.find((c) => c.options?.httpOnly === false)?.name).toBe(
++      '__Host-strapi_access'
++    );
++    expect(validPrefixes.cookieCalls.find((c) => c.options?.httpOnly === true)?.name).toBe(
++      '__Host-strapi_refresh'
++    );
++    expect(validPrefixes.dispatchedToken).toBe('tok-valid-host');
++  });
++
++  test('test_H5_sso_handoff_applies_domain_samesite_and_access_path_PRVerify', async () => {
++    // 1. admin.auth.cookie.domain takes precedence over legacy admin.auth.domain,
++    //    and sameSite + accessPath are applied to the SSO access cookie.
++    const ssoWithCookieDomain = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': 'scoped_sso_access',
++        'admin.auth.cookie.domain': '.cms.example.com',
++        'admin.auth.domain': '.legacy.example.com',
++        'admin.auth.cookie.sameSite': 'strict',
++        'admin.auth.cookie.accessPath': '  /cms-admin  ',
++        'admin.auth.cookie.secure': true,
++      },
++      'scoped-sso-token'
++    );
++    const accessCall = ssoWithCookieDomain.cookieCalls.find((c) => c.options?.httpOnly === false);
++    expect(accessCall?.name).toBe('scoped_sso_access');
++    expect(accessCall?.options).toMatchObject({
++      httpOnly: false,
++      secure: true,
++      overwrite: true,
++      domain: '.cms.example.com',
++      sameSite: 'strict',
++      path: '/cms-admin',
++    });
++
++    // 2. Falls back to legacy admin.auth.domain, default sameSite 'lax', and default path '/'
++    //    when accessPath is invalid (not starting with '/').
++    const ssoLegacyFallback = await runSsoHandoff(
++      {
++        'admin.auth.cookie.name': 'legacy_sso_access',
++        'admin.auth.domain': '.legacy.example.com',
++        'admin.auth.cookie.accessPath': 'relative/path',
++        'admin.auth.cookie.secure': false,
++      },
++      'legacy-sso-token'
++    );
++    const legacyAccessCall = ssoLegacyFallback.cookieCalls.find(
++      (c) => c.options?.httpOnly === false
++    );
++    expect(legacyAccessCall?.options).toMatchObject({
++      httpOnly: false,
++      secure: false,
++      overwrite: true,
++      domain: '.legacy.example.com',
++      sameSite: 'lax',
++      path: '/',
++    });
++  });
++
++  test('test_H6_browser_session_cookie_scoping_refresh_and_logout_PRVerify', async () => {
++    const cookieSpy = spyDocumentCookieWrites();
++    const previousFetch = global.fetch;
++    const previousStrapi = (window as any).strapi;
++
++    try {
++      // Ambient env variables must be overridden by the build config
++      await activateBuiltAdminConfig(
++        {
++          'admin.auth.cookie.name': 'scoped_session_access',
++          'admin.auth.cookie.domain': '.app.example.com',
++          'admin.auth.cookie.accessPath': '/admin',
++          'admin.auth.cookie.sameSite': 'strict',
++          'admin.auth.cookie.secure': true,
++        },
++        {
++          STRAPI_ADMIN_AUTH_COOKIE_NAME: 'stale_env_cookie',
++          STRAPI_ADMIN_AUTH_COOKIE_DOMAIN: '.stale.example.com',
++        }
++      );
++
++      cookieSpy.writes.length = 0;
++      window.localStorage.clear();
++
++      let reducerModule: typeof import('../reducer') | undefined;
++      jest.isolateModules(() => {
++        reducerModule = require('../reducer');
++      });
++
++      // 1. Session login writes cookie with configured name and scoping attributes
++      reducerModule!.reducer(
++        undefined,
++        reducerModule!.login({ token: 'initial-session-token', persist: false })
++      );
++      const loginWrite = cookieSpy.writes.find((w) =>
++        w.startsWith('scoped_session_access=initial-session-token')
++      );
++      expect(loginWrite).toBeDefined();
++      expect(loginWrite).toContain('Path=/admin');
++      expect(loginWrite).toContain('Domain=.app.example.com');
++      expect(loginWrite).toContain('SameSite=Strict');
++      expect(loginWrite).toContain('Secure');
++
++      // 2. Automatic token refresh in getFetchClient persists refreshed token with same scoping
++      cookieSpy.writes.length = 0;
++      let apiCallCount = 0;
++      const mockFetch = jest.fn(async (url: unknown) => {
++        if (String(url).includes('/admin/access-token')) {
++          return {
++            ok: true,
++            status: 200,
++            json: async () => ({ data: { token: 'refreshed-session-token' } }),
++          } as Response;
++        }
++        apiCallCount += 1;
++        if (apiCallCount === 1) {
++          return {
++            ok: false,
++            status: 401,
++            json: async () => ({ error: { status: 401, message: 'Unauthorized' } }),
++          } as Response;
++        }
++        return {
++          ok: true,
++          status: 200,
++          json: async () => ({ data: 'retried-ok' }),
++        } as Response;
++      });
++
++      (window as any).strapi = { ...previousStrapi, backendURL: 'http://localhost:1337' };
++      global.fetch = mockFetch as typeof fetch;
++
++      let client: { get: (url: string) => Promise<unknown> } | undefined;
++      jest.isolateModules(() => {
++        client = require('../utils/getFetchClient').getFetchClient();
++      });
++
++      await client!.get('/admin/protected-resource');
++      const refreshWrite = cookieSpy.writes.find((w) =>
++        w.startsWith('scoped_session_access=refreshed-session-token')
++      );
++      expect(refreshWrite).toBeDefined();
++      expect(refreshWrite).toContain('Path=/admin');
++      expect(refreshWrite).toContain('Domain=.app.example.com');
++      expect(refreshWrite).toContain('SameSite=Strict');
++      expect(refreshWrite).toContain('Secure');
++
++      // 3. Logout deletes cookie using the same name, path, domain, sameSite, and secure attributes
++      cookieSpy.writes.length = 0;
++      reducerModule!.reducer(undefined, reducerModule!.logout());
++      const logoutWrite = cookieSpy.writes.find((w) =>
++        w.startsWith('scoped_session_access=;')
++      );
++      expect(logoutWrite).toBeDefined();
++      expect(logoutWrite).toContain('Path=/admin');
++      expect(logoutWrite).toContain('Domain=.app.example.com');
++      expect(logoutWrite).toContain('SameSite=Strict');
++      expect(logoutWrite).toContain('Secure');
++      expect(logoutWrite).toMatch(/Expires=Thu, 01 Jan 1970/i);
++    } finally {
++      global.fetch = previousFetch;
++      (window as any).strapi = previousStrapi;
++      cookieSpy.restore();
++    }
++  });
++
++  // P2P from packages/core/admin/admin/src/utils/tests/cookies.test.ts:14
++  it('should set a cookie with the correct value_PRVerify', () => {
++    setCookie('testCookie', 'testValue', 1);
++    expect(document.cookie).toContain('testCookie=testValue');
++  });
++
++  // P2P from packages/core/admin/admin/src/utils/tests/cookies.test.ts:19
++  it('should set a session cookie when no expiration is given_PRVerify', () => {
++    setCookie('sessionCookie', 'sessionValue');
++    expect(document.cookie).toContain('sessionCookie=sessionValue');
++  });
++
++  // P2P from packages/core/admin/admin/src/utils/tests/cookies.test.ts:26
++  it('should return the correct cookie value_PRVerify', () => {
++    document.cookie = 'user=JohnDoe; Path=/;';
++    expect(getCookieValue('user')).toBe('JohnDoe');
++  });
++});

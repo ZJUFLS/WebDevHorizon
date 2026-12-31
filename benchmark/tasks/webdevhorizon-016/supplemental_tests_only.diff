@@ -1,0 +1,1036 @@
+diff --git a/api/src/controllers/utils.pr-verify.test.ts b/api/src/controllers/utils.pr-verify.test.ts
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/api/src/controllers/utils.pr-verify.test.ts
+@@ -0,0 +1,199 @@
++import { useEnv } from '@directus/env';
++import express from 'express';
++import request from 'supertest';
++import { beforeEach, describe, expect, test, vi } from 'vitest';
++import { generateCallbackUrl } from '../auth/utils/generate-callback-url.js';
++import router from './utils.js';
++
++vi.mock('@directus/env', () => ({
++	useEnv: vi.fn(() => ({ REDIS_ENABLED: false, PUBLIC_URL: 'https://directus.app' })),
++}));
++vi.mock('../database/index.js');
++vi.mock('../services/import-export.js', () => ({
++	ExportService: vi.fn(),
++	ImportService: vi.fn(),
++}));
++
++const PUBLIC_URL = 'https://directus.app';
++
++function createApp() {
++	const app = express();
++	app.use(express.json());
++	app.use('/utils', router);
++	app.use((_req, res) => res.status(404).json({ errors: [{ extensions: { code: 'NOT_FOUND' } }] }));
++	app.use((error: any, _req: any, res: any, _next: any) => {
++		res.status(error?.status ?? 400).json({
++			errors: [
++				{
++					message: error?.message,
++					extensions: { code: error?.code },
++				},
++			],
++		});
++	});
++	return app;
++}
++
++describe('safe redirect HTTP contract', () => {
++	beforeEach(() => {
++		vi.clearAllMocks();
++		vi.mocked(useEnv).mockReturnValue({
++			PUBLIC_URL,
++			AUTH_GITHUB_REDIRECT_ALLOW_LIST: 'https://frontend.com/auth/callback',
++		});
++	});
++
++	test('test_C1_normalizes_and_rejects_redirect_targets_PRVerify', async () => {
++		const app = createApp();
++
++		const relativeCases = [
++			{ input: './admin/users', expected: '/admin/users' },
++			{ input: '../admin/users', expected: '/admin/users' },
++			{ input: '/admin?tab=users#top', expected: '/admin?tab=users#top' },
++			{ input: '#fragment', expected: '/#fragment' },
++			{ input: '?foo=bar', expected: '/?foo=bar' },
++		];
++
++		for (const { input, expected } of relativeCases) {
++			const res = await request(app).post('/utils/resolve-redirect').send({ redirect: input });
++			expect(res.status, `relative input ${input}`).toBe(200);
++			expect(res.body?.data, `relative input ${input}`).toBe(expected);
++		}
++
++		const publicCases = [
++			`${PUBLIC_URL}/admin/content`,
++			`${PUBLIC_URL}/admin?tab=users#top`,
++		];
++
++		for (const input of publicCases) {
++			const res = await request(app).post('/utils/resolve-redirect').send({ redirect: input });
++			expect(res.status, `public input ${input}`).toBe(200);
++			expect(res.body?.data, `public input ${input}`).toBe(input);
++		}
++
++		const allowListedCases = [
++			'https://frontend.com/auth/callback',
++			'https://frontend.com/auth/callback?tab=1#ok',
++		];
++
++		for (const input of allowListedCases) {
++			const res = await request(app)
++				.post('/utils/resolve-redirect')
++				.send({ redirect: input, provider: 'github' });
++			expect(res.status, `allowlisted input ${input}`).toBe(200);
++			expect(res.body?.data, `allowlisted input ${input}`).toBe(input);
++		}
++
++		const rejectedCases: Array<{ redirect: unknown; provider?: string }> = [
++			{ redirect: '//malicious.com/test' },
++			{ redirect: '/\\google.com' },
++			{ redirect: '\\\\google.com' },
++			{ redirect: '\\/\\/google.com' },
++			{ redirect: '//\\evil.com' },
++			{ redirect: 'javascript:alert(1)', provider: 'github' },
++			{ redirect: 'data:text/html,<script>alert(1)</script>' },
++			{ redirect: 'ftp://files.example.com/data' },
++			{ redirect: 'http://directus.app/admin' },
++			{ redirect: 'https://directus.app@evil.com' },
++			{ redirect: 'https://user:pass@evil.com/admin' },
++			{ redirect: 'https://directus.app.evil.com/admin' },
++			{ redirect: 'https://frontend.com/other', provider: 'github' },
++			{ redirect: 'https://frontend.com@evil.com/auth/callback', provider: 'github' },
++			{ redirect: 123 },
++			{ redirect: ['/admin'] },
++			{ redirect: { url: '/admin' } },
++		];
++
++		for (const payload of rejectedCases) {
++			const res = await request(app).post('/utils/resolve-redirect').send(payload);
++			expect(res.status, `rejected payload ${JSON.stringify(payload)}`).toBe(400);
++			expect(res.body?.errors?.[0]?.extensions?.code, `rejected payload ${JSON.stringify(payload)}`).toBe(
++				'INVALID_PAYLOAD',
++			);
++		}
++
++		vi.mocked(useEnv).mockReturnValue({
++			PUBLIC_URL,
++			AUTH_GITHUB_REDIRECT_ALLOW_LIST: 'myapp://auth/callback',
++		});
++
++		const nonHttpAllowListed = await request(app)
++			.post('/utils/resolve-redirect')
++			.send({ redirect: 'myapp://auth/callback', provider: 'github' });
++		expect(nonHttpAllowListed.status).toBe(400);
++		expect(nonHttpAllowListed.body?.errors?.[0]?.extensions?.code).toBe('INVALID_PAYLOAD');
++
++		vi.mocked(useEnv).mockReturnValue({
++			PUBLIC_URL: 'http://localhost:8055',
++		});
++
++		const matchingPort = await request(app)
++			.post('/utils/resolve-redirect')
++			.send({ redirect: 'http://localhost:8055/admin' });
++		expect(matchingPort.status).toBe(200);
++		expect(matchingPort.body?.data).toBe('http://localhost:8055/admin');
++
++		const differentPort = await request(app)
++			.post('/utils/resolve-redirect')
++			.send({ redirect: 'http://localhost:3000/admin' });
++		expect(differentPort.status).toBe(400);
++		expect(differentPort.body?.errors?.[0]?.extensions?.code).toBe('INVALID_PAYLOAD');
++	});
++
++	test('test_C2_exposes_redirect_resolution_endpoint_PRVerify', async () => {
++		const app = createApp();
++
++		const valid = await request(app)
++			.post('/utils/resolve-redirect')
++			.send({ redirect: 'https://frontend.com/auth/callback', provider: 'github' });
++		expect(valid.status).toBe(200);
++		expect(valid.body).toEqual({ data: 'https://frontend.com/auth/callback' });
++
++		const missing = await request(app).post('/utils/resolve-redirect').send({});
++		expect(missing.status).toBe(400);
++		expect(missing.body?.errors?.[0]?.extensions?.code).toBe('INVALID_PAYLOAD');
++
++		const empty = await request(app).post('/utils/resolve-redirect').send({ redirect: '' });
++		expect(empty.status).toBe(400);
++		expect(empty.body?.errors?.[0]?.extensions?.code).toBe('INVALID_PAYLOAD');
++
++		const invalidProvider = await request(app)
++			.post('/utils/resolve-redirect')
++			.send({ redirect: '/admin/content', provider: ['github'] });
++		expect(invalidProvider.status).toBe(400);
++		expect(invalidProvider.body?.errors?.[0]?.extensions?.code).toBe('INVALID_PAYLOAD');
++
++		for (const provider of [false, 0, null]) {
++			const invalidFalsyProvider = await request(app)
++				.post('/utils/resolve-redirect')
++				.send({ redirect: '/admin/content', provider });
++			expect(invalidFalsyProvider.status).toBe(400);
++			expect(invalidFalsyProvider.body?.errors?.[0]?.extensions?.code).toBe('INVALID_PAYLOAD');
++		}
++
++		const disallowed = await request(app)
++			.post('/utils/resolve-redirect')
++			.send({ redirect: 'https://evil.example/steal', provider: 'github' });
++		expect(disallowed.status).toBe(400);
++		expect(disallowed.body?.errors?.[0]?.extensions?.code).toBe('INVALID_PAYLOAD');
++	});
++});
++
++describe('generateCallbackUrl', () => {
++	beforeEach(() => {
++		vi.clearAllMocks();
++
++		vi.mocked(useEnv).mockReturnValue({
++			PUBLIC_URL,
++		});
++	});
++
++	describe('without AUTH_ALLOWED_PUBLIC_URLS (legacy/fallback)', () => {
++		// P2P from api/src/auth/utils/generate-callback-url.test.ts:18
++		test('falls back to PUBLIC_URL when AUTH_ALLOWED_PUBLIC_URLS is not set_PRVerify', () => {
++			const result = generateCallbackUrl('github', 'https://other-domain.com');
++
++			expect(result).toBe(`${PUBLIC_URL}/auth/login/github/callback`);
++		});
++	});
++});
+diff --git a/app/src/composables/use-safe-redirect.pr-verify.test.ts b/app/src/composables/use-safe-redirect.pr-verify.test.ts
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/app/src/composables/use-safe-redirect.pr-verify.test.ts
+@@ -0,0 +1,181 @@
++import { flushPromises, mount } from '@vue/test-utils';
++import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
++import api from '@/api';
++import TFASetup from '@/routes/tfa-setup.vue';
++
++const state = vi.hoisted(() => ({
++	push: vi.fn(),
++	cancelTFASetup: vi.fn(),
++	currentRoute: { value: { query: {} as Record<string, string | undefined> } },
++}));
++
++vi.mock('@/api', () => ({
++	default: {
++		post: vi.fn(),
++	},
++}));
++
++vi.mock('@/router', () => ({
++	router: { currentRoute: state.currentRoute, push: state.push },
++}));
++
++vi.mock('@/composables/use-tfa-setup', () => ({
++	useTFASetup: () => ({
++		generateTFA: vi.fn(),
++		enableTFA: vi.fn(),
++		cancelTFASetup: state.cancelTFASetup,
++		loading: false,
++		password: '',
++		tfaEnabled: false,
++		tfaGenerated: false,
++		secret: '',
++		otp: '',
++		error: null,
++		canvasID: 'otp',
++	}),
++}));
++
++vi.mock('@directus/stores', async (importOriginal) => ({
++	...(await importOriginal<typeof import('@directus/stores')>()),
++	useAppStore: () => ({ authenticated: true }),
++}));
++vi.mock('@/stores/user', () => ({ useUserStore: () => ({ currentUser: { provider: 'github', last_page: '/last' } }) }));
++vi.mock('@unhead/vue', async (importOriginal) => ({
++	...(await importOriginal<typeof import('@unhead/vue')>()),
++	useHead: vi.fn(),
++}));
++vi.mock('vue-i18n', async (importOriginal) => ({
++	...(await importOriginal<typeof import('vue-i18n')>()),
++	useI18n: () => ({ t: (key: string) => key }),
++}));
++
++type HappyWindow = typeof window & {
++	happyDOM: {
++		settings: { navigation: { disableMainFrameNavigation: boolean; disableFallbackToSetURL: boolean } };
++		setURL: (url: string) => void;
++	};
++};
++
++function mountPage() {
++	return mount(TFASetup, {
++		global: {
++			mocks: { $t: (key: string) => key },
++			stubs: {
++				PublicView: { template: '<div><slot /></div>' },
++				VButton: true,
++				VError: true,
++				VIcon: true,
++				VInput: true,
++				VProgressCircular: true,
++			},
++		},
++	});
++}
++
++let previousURL = '';
++let previousDisabled = false;
++let previousFallback = false;
++
++function setRouteURL(baseAdminURL: string, redirect: string, provider?: string) {
++	const url = new URL(baseAdminURL);
++	url.searchParams.set('redirect', redirect);
++	if (provider !== undefined) url.searchParams.set('provider', provider);
++	(window as HappyWindow).happyDOM.setURL(url.toString());
++	state.currentRoute.value = { query: { redirect, provider } };
++}
++
++beforeEach(() => {
++	const happyWindow = window as HappyWindow;
++	const navigation = happyWindow.happyDOM.settings.navigation;
++	previousURL = window.location.href;
++	previousDisabled = navigation.disableMainFrameNavigation;
++	previousFallback = navigation.disableFallbackToSetURL;
++	navigation.disableMainFrameNavigation = true;
++	navigation.disableFallbackToSetURL = false;
++	state.push.mockReset();
++	state.cancelTFASetup.mockReset().mockResolvedValue(undefined);
++	vi.mocked(api.post).mockReset();
++});
++
++afterEach(() => {
++	const happyWindow = window as HappyWindow;
++	const navigation = happyWindow.happyDOM.settings.navigation;
++	happyWindow.happyDOM.setURL(previousURL);
++	navigation.disableMainFrameNavigation = previousDisabled;
++	navigation.disableFallbackToSetURL = previousFallback;
++});
++
++describe('two-factor setup redirect targets', () => {
++	test('test_C3_prepares_safe_tfa_navigation_targets_PRVerify', async () => {
++		// 1. Same-instance absolute target with query & hash -> in-app path without duplicating /admin
++		const sameInstance = 'http://localhost:8055/admin/content?foo=bar#section';
++		setRouteURL('http://localhost:8055/admin/tfa-setup', sameInstance, 'github');
++		vi.mocked(api.post).mockResolvedValueOnce({ data: { data: sameInstance } } as any);
++
++		let wrapper = mountPage();
++		await wrapper.get('button.cancel-link').trigger('click');
++		await flushPromises();
++
++		expect(api.post).toHaveBeenLastCalledWith('/utils/resolve-redirect', {
++			redirect: sameInstance,
++			provider: 'github',
++		});
++		expect(state.push).toHaveBeenCalledWith('/content?foo=bar#section');
++		expect(window.location.href).toContain('/admin/tfa-setup');
++		wrapper.unmount();
++
++		// 2. Same-instance target under a subpath deployment -> in-app path without duplicating /subpath/admin
++		state.push.mockReset();
++		const subpathTarget = 'http://localhost:8055/subpath/admin/settings/project?tab=1#top';
++		setRouteURL('http://localhost:8055/subpath/admin/tfa-setup', subpathTarget, 'github');
++		vi.mocked(api.post).mockResolvedValueOnce({ data: { data: subpathTarget } } as any);
++
++		wrapper = mountPage();
++		await wrapper.get('button.cancel-link').trigger('click');
++		await flushPromises();
++
++		expect(api.post).toHaveBeenLastCalledWith('/utils/resolve-redirect', {
++			redirect: subpathTarget,
++			provider: 'github',
++		});
++		expect(state.push).toHaveBeenCalledWith('/settings/project?tab=1#top');
++		expect(window.location.href).toContain('/subpath/admin/tfa-setup');
++		wrapper.unmount();
++
++		// 3. Validated external target -> full page navigation via window.location
++		state.push.mockReset();
++		const externalTarget = 'https://frontend.com/auth/callback';
++		setRouteURL('http://localhost:8055/admin/tfa-setup', externalTarget, 'github');
++		vi.mocked(api.post).mockResolvedValueOnce({ data: { data: externalTarget } } as any);
++
++		wrapper = mountPage();
++		await wrapper.get('button.cancel-link').trigger('click');
++		await flushPromises();
++
++		expect(api.post).toHaveBeenLastCalledWith('/utils/resolve-redirect', {
++			redirect: externalTarget,
++			provider: 'github',
++		});
++		expect(window.location.href).toBe(externalTarget);
++		expect(state.push).not.toHaveBeenCalled();
++		wrapper.unmount();
++
++		// 4. Rejected target -> fallback to user's last_page without external redirect
++		state.push.mockReset();
++		const invalidTarget = 'https://evil.example/steal';
++		setRouteURL('http://localhost:8055/admin/tfa-setup', invalidTarget, 'github');
++		vi.mocked(api.post).mockRejectedValueOnce(new Error('Invalid redirect'));
++
++		wrapper = mountPage();
++		await wrapper.get('button.cancel-link').trigger('click');
++		await flushPromises();
++
++		expect(api.post).toHaveBeenLastCalledWith('/utils/resolve-redirect', {
++			redirect: invalidTarget,
++			provider: 'github',
++		});
++		expect(state.push).toHaveBeenCalledWith('/last');
++		expect(window.location.href).not.toBe(invalidTarget);
++		wrapper.unmount();
++	});
++});
+diff --git a/app/src/routes/tfa-setup.pr-verify.test.ts b/app/src/routes/tfa-setup.pr-verify.test.ts
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/app/src/routes/tfa-setup.pr-verify.test.ts
+@@ -0,0 +1,154 @@
++import { flushPromises, mount } from '@vue/test-utils';
++import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
++import api from '@/api';
++import TFASetup from './tfa-setup.vue';
++
++const state = vi.hoisted(() => ({
++	push: vi.fn(),
++	cancelTFASetup: vi.fn(),
++	currentRoute: { value: { query: { redirect: 'http://localhost:8055/admin/content', provider: 'github' } } },
++}));
++
++vi.mock('@/api', () => ({
++	default: {
++		post: vi.fn(),
++	},
++}));
++
++vi.mock('@/router', () => ({
++	router: { currentRoute: state.currentRoute, push: state.push },
++}));
++
++vi.mock('@/composables/use-tfa-setup', () => ({
++	useTFASetup: () => ({
++		generateTFA: vi.fn(),
++		enableTFA: vi.fn(),
++		cancelTFASetup: state.cancelTFASetup,
++		loading: false,
++		password: '',
++		tfaEnabled: false,
++		tfaGenerated: false,
++		secret: '',
++		otp: '',
++		error: null,
++		canvasID: 'otp',
++	}),
++}));
++
++vi.mock('@directus/stores', async (importOriginal) => ({
++	...(await importOriginal<typeof import('@directus/stores')>()),
++	useAppStore: () => ({ authenticated: true }),
++}));
++vi.mock('@/stores/user', () => ({ useUserStore: () => ({ currentUser: { provider: 'github', last_page: '/last' } }) }));
++vi.mock('@unhead/vue', async (importOriginal) => ({
++	...(await importOriginal<typeof import('@unhead/vue')>()),
++	useHead: vi.fn(),
++}));
++vi.mock('vue-i18n', async (importOriginal) => ({
++	...(await importOriginal<typeof import('vue-i18n')>()),
++	useI18n: () => ({ t: (key: string) => key }),
++}));
++
++type HappyWindow = typeof window & {
++	happyDOM: {
++		settings: { navigation: { disableMainFrameNavigation: boolean; disableFallbackToSetURL: boolean } };
++		setURL: (url: string) => void;
++	};
++};
++
++function mountPage() {
++	return mount(TFASetup, {
++		global: {
++			mocks: { $t: (key: string) => key },
++			stubs: {
++				PublicView: { template: '<div><slot /></div>' },
++				VButton: true,
++				VError: true,
++				VIcon: true,
++				VInput: true,
++				VProgressCircular: true,
++			},
++		},
++	});
++}
++
++let previousURL = '';
++let previousDisabled = false;
++let previousFallback = false;
++
++function setRouteURL(redirect: string, provider: string) {
++	const url = new URL('http://localhost:8055/admin/tfa-setup');
++	url.searchParams.set('redirect', redirect);
++	url.searchParams.set('provider', provider);
++	(window as HappyWindow).happyDOM.setURL(url.toString());
++	state.currentRoute.value = { query: { redirect, provider } };
++	return url.toString();
++}
++
++beforeEach(() => {
++	const happyWindow = window as HappyWindow;
++	const navigation = happyWindow.happyDOM.settings.navigation;
++	previousURL = window.location.href;
++	previousDisabled = navigation.disableMainFrameNavigation;
++	previousFallback = navigation.disableFallbackToSetURL;
++	navigation.disableMainFrameNavigation = true;
++	navigation.disableFallbackToSetURL = false;
++	state.push.mockReset();
++	state.cancelTFASetup.mockReset().mockResolvedValue(undefined);
++	vi.mocked(api.post).mockReset();
++});
++
++afterEach(() => {
++	const happyWindow = window as HappyWindow;
++	const navigation = happyWindow.happyDOM.settings.navigation;
++	happyWindow.happyDOM.setURL(previousURL);
++	navigation.disableMainFrameNavigation = previousDisabled;
++	navigation.disableFallbackToSetURL = previousFallback;
++});
++
++describe('TFA page redirect consumer', () => {
++	test('test_C4_waits_for_validated_redirect_before_cancel_navigation_PRVerify', async () => {
++		const target = 'http://localhost:8055/admin/content';
++		const initialURL = setRouteURL(target, 'github');
++
++		let release!: () => void;
++		const pending = new Promise<{ data: { data: string } }>((resolve) => {
++			release = () => resolve({ data: { data: target } });
++		});
++		vi.mocked(api.post).mockReturnValueOnce(pending as any);
++
++		const wrapper = mountPage();
++		await wrapper.get('button.cancel-link').trigger('click');
++		await new Promise((resolve) => setTimeout(resolve, 0));
++
++		expect(api.post).toHaveBeenCalledWith('/utils/resolve-redirect', {
++			redirect: target,
++			provider: 'github',
++		});
++		expect(state.push).not.toHaveBeenCalled();
++		expect(window.location.href).toBe(initialURL);
++
++		release();
++		await flushPromises();
++		expect(state.push).toHaveBeenCalledWith('/content');
++		wrapper.unmount();
++	});
++
++	test('test_C4_falls_back_after_invalid_redirect_PRVerify', async () => {
++		const invalidTarget = 'https://evil.example/steal';
++		setRouteURL(invalidTarget, 'github');
++		vi.mocked(api.post).mockRejectedValueOnce(new Error('Invalid redirect'));
++
++		const wrapper = mountPage();
++		await wrapper.get('button.cancel-link').trigger('click');
++		await flushPromises();
++
++		expect(api.post).toHaveBeenCalledWith('/utils/resolve-redirect', {
++			redirect: invalidTarget,
++			provider: 'github',
++		});
++		expect(state.push).toHaveBeenCalledWith('/last');
++		expect(window.location.href).not.toBe(invalidTarget);
++		wrapper.unmount();
++	});
++});
+diff --git a/api/src/auth/drivers/oauth2-redirect.pr-verify.test.ts b/api/src/auth/drivers/oauth2-redirect.pr-verify.test.ts
+new file mode 100644
+--- /dev/null
++++ b/api/src/auth/drivers/oauth2-redirect.pr-verify.test.ts
+@@ -0,0 +1,103 @@
++import express from 'express';
++import cookieParser from 'cookie-parser';
++import jwt from 'jsonwebtoken';
++import type { Server } from 'node:http';
++import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
++import { createOAuth2AuthRouter } from './oauth2.js';
++
++const state = vi.hoisted(() => ({
++	login: vi.fn(),
++	logger: { error: vi.fn(), warn: vi.fn() },
++}));
++
++vi.mock('@directus/env', () => ({
++	useEnv: () => ({
++		EMAIL_TEMPLATES_PATH: './templates',
++		PUBLIC_URL: 'http://localhost:8055/',
++		AUTH_GITHUB_REDIRECT_ALLOW_LIST: 'https://client.example/after',
++		SESSION_COOKIE_NAME: 'directus_session_token',
++		SESSION_COOKIE_TTL: '1d',
++		REFRESH_TOKEN_TTL: '1d',
++	}),
++}));
++
++vi.mock('../../auth.js', () => ({
++	getAuthProvider: () => ({
++		generateCodeVerifier: () => 'test-verifier',
++		generateAuthUrl: () => 'https://provider.example/authorize',
++	}),
++}));
++
++// Isolate credential/provider initialization, matching the OpenID fixture.
++vi.mock('../../database/index.js', () => ({ default: vi.fn() }));
++vi.mock('../../emitter.js', () => ({ default: {} }));
++vi.mock('./local.js', () => ({ LocalAuthDriver: class {} }));
++
++vi.mock('../../logger/index.js', () => ({ useLogger: () => state.logger }));
++vi.mock('../../utils/get-secret.js', () => ({ getSecret: () => 'test-secret' }));
++vi.mock('../utils/generate-callback-url.js', () => ({ generateCallbackUrl: () => 'http://localhost:8055/auth/login/github/callback' }));
++vi.mock('../../permissions/utils/create-default-accountability.js', () => ({ createDefaultAccountability: () => ({}) }));
++vi.mock('../../services/authentication.js', () => ({
++	AuthenticationService: class {
++		login = state.login;
++	},
++}));
++vi.mock('../../middleware/respond.js', () => ({ respond: (_req: unknown, _res: unknown, next: () => void) => next() }));
++
++let server: Server;
++let baseURL: string;
++
++beforeEach(async () => {
++	state.login.mockReset().mockResolvedValue({
++		accessToken: jwt.sign({ enforce_tfa: true }, 'test-secret', { issuer: 'directus' }),
++		refreshToken: 'refresh-token',
++		expires: 900,
++	});
++	state.logger.error.mockReset();
++	state.logger.warn.mockReset();
++	const app = express();
++	app.use(cookieParser());
++	app.use('/auth/login/github', createOAuth2AuthRouter('github'));
++	app.use((_error: unknown, _req: unknown, res: express.Response, _next: () => void) => res.sendStatus(400));
++	server = await new Promise<Server>((resolve) => {
++		const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
++	});
++	const address = server.address();
++	if (!address || typeof address === 'string') throw new Error('Expected ephemeral TCP port');
++	baseURL = `http://127.0.0.1:${address.port}/auth/login/github`;
++});
++
++afterEach(async () => {
++	await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
++});
++
++describe('OAuth2 redirect consumer', () => {
++	test('test_C4_carries_allowlisted_redirect_and_provider_through_tfa_callback_PRVerify', async () => {
++		const target = 'https://client.example/after';
++		const start = await fetch(`${baseURL}/?redirect=${encodeURIComponent(target)}`, { redirect: 'manual' });
++		expect(start.status).toBe(302);
++		expect(start.headers.get('location')).toBe('https://provider.example/authorize');
++		const cookie = start.headers.get('set-cookie')?.split(';', 1)[0];
++		expect(cookie).toBeTruthy();
++
++		const callback = await fetch(`${baseURL}/callback?code=code&state=state`, {
++			headers: { cookie: cookie! },
++			redirect: 'manual',
++		});
++		expect(callback.status).toBe(302);
++		const destination = new URL(callback.headers.get('location')!);
++		expect(destination.pathname).toBe('/admin/tfa-setup');
++		expect(destination.searchParams.get('redirect')).toBe(target);
++		expect(destination.searchParams.get('provider')).toBe('github');
++		expect(state.login).toHaveBeenCalledOnce();
++	});
++
++	test('test_C4_rejects_unlisted_target_at_sso_entry_PRVerify', async () => {
++		const start = await fetch(`${baseURL}/?redirect=${encodeURIComponent('https://evil.example/steal')}`, {
++			redirect: 'manual',
++		});
++		expect(start.status).toBe(400);
++		expect(start.headers.get('set-cookie')).toBeNull();
++		expect(state.login).not.toHaveBeenCalled();
++	});
++});
+diff --git a/api/src/auth/drivers/openid-redirect.pr-verify.test.ts b/api/src/auth/drivers/openid-redirect.pr-verify.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..643e24cfe7c949481c993aad023622d667b541c7
+--- /dev/null
++++ b/api/src/auth/drivers/openid-redirect.pr-verify.test.ts
+@@ -0,0 +1,113 @@
++// Candidate only: not yet part of the formal test patch or expected IDs.
++import express from 'express';
++import cookieParser from 'cookie-parser';
++import jwt from 'jsonwebtoken';
++import type { Server } from 'node:http';
++import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
++import { createOpenIDAuthRouter } from './openid.js';
++
++const state = vi.hoisted(() => ({
++	login: vi.fn(),
++	generateAuthUrl: vi.fn(),
++	logger: { error: vi.fn(), warn: vi.fn() },
++}));
++
++vi.mock('@directus/env', () => ({
++	useEnv: () => ({
++		PUBLIC_URL: 'http://localhost:8055/',
++		AUTH_OKTA_REDIRECT_ALLOW_LIST: 'https://client.example/after',
++		SESSION_COOKIE_NAME: 'directus_session_token',
++	}),
++}));
++vi.mock('../../auth.js', () => ({
++	getAuthProvider: () => ({
++		generateCodeVerifier: () => 'test-verifier',
++		generateAuthUrl: state.generateAuthUrl,
++	}),
++}));
++vi.mock('../../database/index.js', () => ({ default: vi.fn() }));
++vi.mock('../../emitter.js', () => ({ default: {} }));
++vi.mock('../../logger/index.js', () => ({ useLogger: () => state.logger }));
++vi.mock('../../middleware/respond.js', () => ({ respond: (_req: unknown, _res: unknown, next: () => void) => next() }));
++vi.mock('../../permissions/utils/create-default-accountability.js', () => ({ createDefaultAccountability: () => ({}) }));
++vi.mock('../../services/authentication.js', () => ({
++	AuthenticationService: class { login = state.login; },
++}));
++vi.mock('../../utils/get-secret.js', () => ({ getSecret: () => 'test-secret' }));
++vi.mock('../utils/generate-callback-url.js', () => ({
++	generateCallbackUrl: () => 'http://localhost:8055/auth/login/okta/callback',
++}));
++vi.mock('./local.js', () => ({ LocalAuthDriver: class {} }));
++
++let server: Server;
++let baseURL: string;
++
++beforeEach(async () => {
++	state.login.mockReset().mockResolvedValue({
++		accessToken: jwt.sign({ enforce_tfa: true }, 'test-secret', { issuer: 'directus' }),
++		refreshToken: 'refresh-token',
++		expires: 900,
++	});
++	state.generateAuthUrl.mockReset().mockResolvedValue('https://idp.example/authorize');
++	state.logger.error.mockReset();
++	state.logger.warn.mockReset();
++	const app = express();
++	app.use(cookieParser());
++	app.use('/auth/login/okta', createOpenIDAuthRouter('okta'));
++	app.use((_error: unknown, _req: unknown, res: express.Response, _next: () => void) => res.sendStatus(400));
++	server = await new Promise<Server>((resolve) => {
++		const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
++	});
++	const address = server.address();
++	if (!address || typeof address === 'string') throw new Error('Expected ephemeral TCP port');
++	baseURL = `http://127.0.0.1:${address.port}/auth/login/okta`;
++});
++
++afterEach(async () => {
++	await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
++});
++
++describe('OpenID redirect consumer', () => {
++	test('test_C4_normalizes_openid_redirect_through_tfa_callback_PRVerify', async () => {
++		const start = await fetch(`${baseURL}/?redirect=dashboard`, { redirect: 'manual' });
++		expect(start.status).toBe(302);
++		expect(start.headers.get('location')).toBe('https://idp.example/authorize');
++		const cookie = start.headers.get('set-cookie')?.split(';', 1)[0];
++		expect(cookie).toBeTruthy();
++		const stateToken = jwt.verify(decodeURIComponent(cookie!.split('=', 2)[1]), 'test-secret', {
++			issuer: 'directus',
++		}) as { redirect?: string };
++		expect(stateToken.redirect).toBe('/dashboard');
++
++		const callback = await fetch(`${baseURL}/callback?code=code&state=state`, {
++			headers: { cookie: cookie! },
++			redirect: 'manual',
++		});
++		expect(callback.status).toBe(302);
++		const destination = new URL(callback.headers.get('location')!);
++		expect(destination.pathname).toBe('/admin/tfa-setup');
++		expect(destination.searchParams.get('redirect')).toBe('/dashboard');
++		expect(destination.searchParams.get('provider')).toBe('okta');
++		expect(state.login).toHaveBeenCalledOnce();
++	});
++
++	test('test_C4_normalizes_empty_openid_redirect_to_root_PRVerify', async () => {
++		const start = await fetch(`${baseURL}/?redirect=`, { redirect: 'manual' });
++		expect(start.status).toBe(302);
++		const cookie = start.headers.get('set-cookie')?.split(';', 1)[0];
++		expect(cookie).toBeTruthy();
++		const stateToken = jwt.verify(decodeURIComponent(cookie!.split('=', 2)[1]), 'test-secret', {
++			issuer: 'directus',
++		}) as { redirect?: string };
++		expect(stateToken.redirect).toBe('/');
++
++		const callback = await fetch(`${baseURL}/callback?code=code&state=state`, {
++			headers: { cookie: cookie! },
++			redirect: 'manual',
++		});
++		expect(callback.status).toBe(302);
++		const destination = new URL(callback.headers.get('location')!);
++		expect(destination.pathname).toBe('/admin/tfa-setup');
++		expect(destination.searchParams.get('redirect')).toBe('/');
++	});
++});
+diff --git a/api/src/auth/drivers/saml-redirect.pr-verify.test.ts b/api/src/auth/drivers/saml-redirect.pr-verify.test.ts
+new file mode 100644
+index 000000000..20a13b764
+--- /dev/null
++++ b/api/src/auth/drivers/saml-redirect.pr-verify.test.ts
+@@ -0,0 +1,83 @@
++// Candidate only: not yet part of the formal test patch or expected IDs.
++import express from 'express';
++import type { Server } from 'node:http';
++import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
++import { createSAMLAuthRouter } from './saml.js';
++
++const state = vi.hoisted(() => ({
++	login: vi.fn(),
++	createLoginRequest: vi.fn(),
++	parseLoginResponse: vi.fn(),
++	logger: { error: vi.fn(), warn: vi.fn() },
++}));
++
++vi.mock('@directus/env', () => ({
++	useEnv: () => ({
++		PUBLIC_URL: 'http://localhost:8055/',
++		AUTH_ACME_REDIRECT_ALLOW_LIST: 'https://client.example/after',
++		SESSION_COOKIE_NAME: 'directus_session_token',
++	}),
++}));
++vi.mock('@authenio/samlify-node-xmllint', () => ({ default: {} }));
++vi.mock('samlify', () => ({ setSchemaValidator: vi.fn() }));
++vi.mock('../../auth.js', () => ({
++	getAuthProvider: () => ({
++		sp: { createLoginRequest: state.createLoginRequest, parseLoginResponse: state.parseLoginResponse },
++		idp: {},
++	}),
++}));
++vi.mock('../../database/index.js', () => ({ default: vi.fn() }));
++vi.mock('../../emitter.js', () => ({ default: {} }));
++vi.mock('../../logger/index.js', () => ({ useLogger: () => state.logger }));
++vi.mock('../../middleware/respond.js', () => ({ respond: (_req: unknown, _res: unknown, next: () => void) => next() }));
++vi.mock('../../services/authentication.js', () => ({
++	AuthenticationService: class { login = state.login; },
++}));
++vi.mock('./local.js', () => ({ LocalAuthDriver: class {} }));
++
++let server: Server;
++let baseURL: string;
++
++beforeEach(async () => {
++	state.login.mockReset().mockResolvedValue({
++		accessToken: 'access-token', refreshToken: 'refresh-token', expires: 900,
++	});
++	state.createLoginRequest.mockReset().mockReturnValue({ context: 'https://idp.example/login' });
++	state.parseLoginResponse.mockReset().mockResolvedValue({ extract: { attributes: {} } });
++	state.logger.error.mockReset();
++	state.logger.warn.mockReset();
++	const app = express();
++	app.use('/auth/login/acme', createSAMLAuthRouter('acme'));
++	app.use((_error: unknown, _req: unknown, res: express.Response, _next: () => void) => res.sendStatus(400));
++	server = await new Promise<Server>((resolve) => {
++		const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
++	});
++	const address = server.address();
++	if (!address || typeof address === 'string') throw new Error('Expected ephemeral TCP port');
++	baseURL = `http://127.0.0.1:${address.port}/auth/login/acme`;
++});
++
++afterEach(async () => {
++	await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
++});
++
++describe('SAML redirect consumer', () => {
++	test('test_C4_normalizes_saml_relay_state_through_acs_PRVerify', async () => {
++		const start = await fetch(`${baseURL}/?redirect=dashboard`, { redirect: 'manual' });
++		expect(start.status).toBe(302);
++		const idpURL = new URL(start.headers.get('location')!);
++		expect(idpURL.origin).toBe('https://idp.example');
++		expect(idpURL.searchParams.get('RelayState')).toBe('/dashboard');
++
++		const callback = await fetch(`${baseURL}/acs`, {
++			method: 'POST',
++			headers: { 'content-type': 'application/x-www-form-urlencoded' },
++			body: new URLSearchParams({ RelayState: 'dashboard', SAMLResponse: 'stubbed' }),
++			redirect: 'manual',
++		});
++		expect(callback.status).toBe(302);
++		expect(callback.headers.get('location')).toBe('/dashboard');
++		expect(state.parseLoginResponse).toHaveBeenCalledOnce();
++		expect(state.login).toHaveBeenCalledOnce();
++	});
++});
+diff --git a/app/src/routes/tfa-setup-completion.pr-verify.test.ts b/app/src/routes/tfa-setup-completion.pr-verify.test.ts
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/app/src/routes/tfa-setup-completion.pr-verify.test.ts
+@@ -0,0 +1,162 @@
++import { flushPromises, mount } from '@vue/test-utils';
++import { ref } from 'vue';
++import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
++import api from '@/api';
++import TFASetup from './tfa-setup.vue';
++
++const state = vi.hoisted(() => ({
++	push: vi.fn(),
++	enableTFA: vi.fn(),
++	tfaGenerated: { value: false },
++	otp: { value: '' },
++	currentRoute: { value: { query: { redirect: 'http://localhost:8055/admin/content', provider: 'github' } } },
++}));
++
++vi.mock('@/api', () => ({
++	default: {
++		post: vi.fn(),
++	},
++}));
++
++vi.mock('@/router', () => ({
++	router: { currentRoute: state.currentRoute, push: state.push },
++}));
++
++vi.mock('@/composables/use-tfa-setup', () => ({
++	useTFASetup: () => ({
++		generateTFA: vi.fn(),
++		enableTFA: state.enableTFA,
++		cancelTFASetup: vi.fn(),
++		loading: false,
++		password: '',
++		tfaEnabled: false,
++		tfaGenerated: state.tfaGenerated,
++		secret: '',
++		otp: state.otp,
++		error: null,
++		canvasID: 'otp',
++	}),
++}));
++
++vi.mock('@directus/stores', async (importOriginal) => ({
++	...(await importOriginal<typeof import('@directus/stores')>()),
++	useAppStore: () => ({ authenticated: true }),
++}));
++vi.mock('@/stores/user', () => ({ useUserStore: () => ({ currentUser: { provider: 'github', last_page: '/last' } }) }));
++vi.mock('@unhead/vue', async (importOriginal) => ({
++	...(await importOriginal<typeof import('@unhead/vue')>()),
++	useHead: vi.fn(),
++}));
++vi.mock('vue-i18n', async (importOriginal) => ({
++	...(await importOriginal<typeof import('vue-i18n')>()),
++	useI18n: () => ({ t: (key: string) => key }),
++}));
++
++type HappyWindow = typeof window & {
++	happyDOM: {
++		settings: { navigation: { disableMainFrameNavigation: boolean; disableFallbackToSetURL: boolean } };
++		setURL: (url: string) => void;
++	};
++};
++
++function mountPage() {
++	return mount(TFASetup, {
++		global: {
++			mocks: { $t: (key: string) => key },
++			stubs: {
++				PublicView: { template: '<div><slot /></div>' },
++				VButton: true,
++				VError: true,
++				VIcon: true,
++				VInput: true,
++				VProgressCircular: true,
++			},
++		},
++	});
++}
++
++let previousURL = '';
++let previousDisabled = false;
++let previousFallback = false;
++
++function setRouteURL(redirect: string, provider: string) {
++	const url = new URL('http://localhost:8055/admin/tfa-setup');
++	url.searchParams.set('redirect', redirect);
++	url.searchParams.set('provider', provider);
++	(window as HappyWindow).happyDOM.setURL(url.toString());
++	state.currentRoute.value = { query: { redirect, provider } };
++	return url.toString();
++}
++
++beforeEach(() => {
++	const happyWindow = window as HappyWindow;
++	const navigation = happyWindow.happyDOM.settings.navigation;
++	previousURL = window.location.href;
++	previousDisabled = navigation.disableMainFrameNavigation;
++	previousFallback = navigation.disableFallbackToSetURL;
++	navigation.disableMainFrameNavigation = true;
++	navigation.disableFallbackToSetURL = false;
++	state.push.mockReset();
++	state.enableTFA.mockReset().mockResolvedValue(true);
++	vi.mocked(api.post).mockReset();
++	state.tfaGenerated = ref(true);
++	state.otp = ref('123456');
++});
++
++afterEach(() => {
++	const happyWindow = window as HappyWindow;
++	const navigation = happyWindow.happyDOM.settings.navigation;
++	happyWindow.happyDOM.setURL(previousURL);
++	navigation.disableMainFrameNavigation = previousDisabled;
++	navigation.disableFallbackToSetURL = previousFallback;
++});
++
++describe('TFA completion redirect consumer', () => {
++	test('test_C4_waits_for_validated_redirect_after_enable_PRVerify', async () => {
++		const target = 'http://localhost:8055/admin/content';
++		const initialURL = setRouteURL(target, 'github');
++
++		let release!: () => void;
++		const pending = new Promise<{ data: { data: string } }>((resolve) => {
++			release = () => resolve({ data: { data: target } });
++		});
++		vi.mocked(api.post).mockReturnValueOnce(pending as any);
++
++		const wrapper = mountPage();
++		await wrapper.get('form').trigger('submit');
++		await new Promise((resolve) => setTimeout(resolve, 0));
++
++		expect(state.enableTFA).toHaveBeenCalledOnce();
++		expect(api.post).toHaveBeenCalledWith('/utils/resolve-redirect', {
++			redirect: target,
++			provider: 'github',
++		});
++		expect(state.push).not.toHaveBeenCalled();
++		expect(window.location.href).toBe(initialURL);
++
++		release();
++		await flushPromises();
++		expect(state.push).toHaveBeenCalledWith('/content');
++		wrapper.unmount();
++	});
++
++	test('test_C4_uses_full_page_navigation_for_valid_external_target_PRVerify', async () => {
++		const target = 'https://client.example/after';
++		setRouteURL(target, 'github');
++		state.tfaGenerated = ref(false);
++		state.otp = ref('');
++		vi.mocked(api.post).mockResolvedValueOnce({ data: { data: target } } as any);
++
++		const wrapper = mountPage();
++		await wrapper.get('button.cancel-link').trigger('click');
++		await flushPromises();
++
++		expect(api.post).toHaveBeenCalledWith('/utils/resolve-redirect', {
++			redirect: target,
++			provider: 'github',
++		});
++		expect(window.location.href).toBe(target);
++		expect(state.push).not.toHaveBeenCalled();
++		wrapper.unmount();
++	});
++});

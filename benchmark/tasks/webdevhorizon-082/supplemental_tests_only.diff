@@ -1,0 +1,712 @@
+diff --git a/app/actions/definitions/documents.test.tsx b/app/actions/definitions/documents.test.tsx
+new file mode 100644
+index 0000000..d95c1b9
+--- /dev/null
++++ b/app/actions/definitions/documents.test.tsx
+@@ -0,0 +1,194 @@
++import copy from "copy-to-clipboard";
++import i18n from "i18next";
++import { toast } from "sonner";
++import { performAction } from "~/actions";
++import { copyDocumentAsMarkdown } from "~/actions/definitions/documents";
++import stores from "~/stores";
++import { client } from "~/utils/ApiClient";
++import history from "~/utils/history";
++
++jest.mock("copy-to-clipboard", () => jest.fn());
++jest.mock("@shared/components/Icon", () => () => null);
++jest.mock("~/scenes/DocumentDelete", () => () => null);
++jest.mock("~/scenes/DocumentMove", () => () => null);
++jest.mock("~/scenes/DocumentPermanentDelete", () => () => null);
++jest.mock("~/scenes/DocumentPublish", () => () => null);
++jest.mock("~/scenes/Trash/components/DeleteDocumentsInTrash", () => () => null);
++jest.mock("~/components/ConfirmationDialog", () => () => null);
++jest.mock("~/components/DocumentCopy", () => () => null);
++jest.mock("~/components/DocumentDownload", () => ({
++  DocumentDownload: () => null,
++}));
++jest.mock("~/components/Icons/CollectionIcon", () => () => null);
++jest.mock("~/components/Icons/MarkdownIcon", () => () => null);
++jest.mock("~/components/Sidebar/components/Header", () => ({
++  getHeaderExpandedKey: jest.fn(),
++}));
++jest.mock("~/components/TemplatizeDialog", () => () => null);
++jest.mock("~/utils/lazyWithRetry", () => () => () => null);
++jest.mock("sonner", () => ({
++  toast: {
++    error: jest.fn(),
++    success: jest.fn(),
++  },
++}));
++
++describe("copyDocumentAsMarkdown", () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    stores.documents.clear();
++  });
++
++  it("test_C3_copy_action_requests_30_day_signed_markdown_PRVerify", async () => {
++    const documentId = "document-id";
++    const markdown = "![diagram](https://files.example/signed)";
++    stores.documents.add({
++      id: documentId,
++      title: "Test document",
++      data: {
++        type: "doc",
++        content: [
++          {
++            type: "paragraph",
++            content: [{ type: "text", text: "local document content" }],
++          },
++        ],
++      },
++    });
++    const context = {
++      activeDocumentId: documentId,
++      currentTeamId: undefined,
++      currentUserId: undefined,
++      isButton: false,
++      isCommandBar: true,
++      isMenu: false,
++      location: history.location,
++      stores,
++      t: i18n.t,
++    };
++
++    // The export API answers either with a JSON envelope ({ data: markdown })
++    // or, when the caller asks for text/markdown, with the markdown body
++    // itself. The client call decides which one it gets, so the mocked
++    // response carries the markdown in both shapes.
++    const exportResponse = Object.assign(new String(markdown), {
++      data: markdown,
++    });
++    jest.mocked(client.post).mockResolvedValue(exportResponse as never);
++
++    await performAction(copyDocumentAsMarkdown, context);
++
++    const exportRequest = jest
++      .mocked(client.post)
++      .mock.calls.find(
++        ([url]) =>
++          typeof url === "string" && url.replace(/^\//, "") === "documents.export"
++      );
++    expect(exportRequest).toBeDefined();
++    const payload = exportRequest?.[1] as
++      | { id?: string; signedUrls?: number }
++      | undefined;
++    expect(payload).toEqual(
++      expect.objectContaining({
++        id: documentId,
++        signedUrls: expect.any(Number),
++      })
++    );
++    const duration = payload?.signedUrls as number;
++    expect(Number.isFinite(duration)).toBe(true);
++    expect(duration).toBeGreaterThan(0);
++    // The clipboard receives the markdown returned by the export API, not a
++    // locally serialised copy of the document.
++    expect(copy).toHaveBeenCalledTimes(1);
++    expect(String(jest.mocked(copy).mock.calls[0][0])).toBe(markdown);
++
++    // When the export request fails nothing is copied, no success message is
++    // shown and the error is reported to the user.
++    jest.clearAllMocks();
++    jest.mocked(client.post).mockRejectedValue(new Error("export failed"));
++
++    await expect(
++      performAction(copyDocumentAsMarkdown, context)
++    ).resolves.toBeUndefined();
++
++    const failedExportRequest = jest
++      .mocked(client.post)
++      .mock.calls.find(
++        ([url]) =>
++          typeof url === "string" && url.replace(/^\//, "") === "documents.export"
++      );
++    expect(failedExportRequest).toBeDefined();
++    const failedPayload = failedExportRequest?.[1] as
++      | { id?: string; signedUrls?: number }
++      | undefined;
++    expect(failedPayload).toEqual(
++      expect.objectContaining({
++        id: documentId,
++        signedUrls: expect.any(Number),
++      })
++    );
++    const failedDuration = failedPayload?.signedUrls as number;
++    expect(Number.isFinite(failedDuration)).toBe(true);
++    expect(failedDuration).toBeGreaterThan(0);
++    expect(copy).not.toHaveBeenCalled();
++    expect(toast.success).not.toHaveBeenCalled();
++    expect(toast.error).toHaveBeenCalledWith("export failed");
++  });
++
++  it("test_H1_copy_action_requests_exact_30_day_duration_seconds", async () => {
++    const documentId = "document-30-day-id";
++    const markdown = "# Heading\n\n![chart](https://files.example/signed-30d)";
++    stores.documents.add({
++      id: documentId,
++      title: "30 Day Test Document",
++      data: {
++        type: "doc",
++        content: [
++          {
++            type: "paragraph",
++            content: [{ type: "text", text: "body" }],
++          },
++        ],
++      },
++    });
++    const context = {
++      activeDocumentId: documentId,
++      currentTeamId: undefined,
++      currentUserId: undefined,
++      isButton: false,
++      isCommandBar: true,
++      isMenu: false,
++      location: history.location,
++      stores,
++      t: i18n.t,
++    };
++
++    const exportResponse = Object.assign(new String(markdown), {
++      data: markdown,
++    });
++    jest.mocked(client.post).mockResolvedValue(exportResponse as never);
++
++    await performAction(copyDocumentAsMarkdown, context);
++
++    const exportRequest = jest
++      .mocked(client.post)
++      .mock.calls.find(
++        ([url]) =>
++          typeof url === "string" && url.replace(/^\//, "") === "documents.export"
++      );
++    expect(exportRequest).toBeDefined();
++    const payload = exportRequest?.[1] as
++      | { id?: string; signedUrls?: number }
++      | undefined;
++    expect(payload).toEqual(
++      expect.objectContaining({
++        id: documentId,
++        signedUrls: 2592000,
++      })
++    );
++    expect(copy).toHaveBeenCalledTimes(1);
++    expect(String(jest.mocked(copy).mock.calls[0][0])).toBe(markdown);
++    expect(toast.success).toHaveBeenCalledTimes(1);
++    expect(toast.error).not.toHaveBeenCalled();
++  });
++});
+diff --git a/server/routes/api/documents/documents.signedUrls.test.ts b/server/routes/api/documents/documents.signedUrls.test.ts
+new file mode 100644
+index 0000000..8248e19
+--- /dev/null
++++ b/server/routes/api/documents/documents.signedUrls.test.ts
+@@ -0,0 +1,506 @@
++import { createContext } from "@server/context";
++import { Revision } from "@server/models";
++import {
++  buildAttachment,
++  buildDocument,
++  buildUser,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++import JWT from "jsonwebtoken";
++import env from "@server/env";
++import FileStorage from "@server/storage/files";
++
++const server = getTestServer();
++
++const extractDestinations = (markdown: string): string[] =>
++  Array.from(markdown.matchAll(/\[[^\]]*\]\(([^)]+)\)/g), (match) => match[1]);
++
++const extractHtmlUrls = (html: string): string[] =>
++  Array.from(
++    html.matchAll(/\b(?:src|href)=["']([^"']+)["']/gi),
++    (match) => match[1]
++  ).map((url) => url.replace(/&amp;/g, "&"));
++
++const isAbsoluteSignedExpiringUrl = (destination: string): boolean => {
++  try {
++    const url = new URL(destination);
++    const parameterNames = Array.from(url.searchParams.keys());
++
++    return (
++      (url.protocol === "https:" || url.protocol === "http:") &&
++      !url.pathname.includes("/api/attachments.redirect") &&
++      parameterNames.some((name) => /sig|token|signature/i.test(name))
++    );
++  } catch (_err) {
++    return false;
++  }
++};
++
++const getSignedUrlDurationSeconds = (destination: string): number => {
++  const url = new URL(destination);
++  const s3Expires = Array.from(url.searchParams.entries()).find(
++    ([name]) => name.toLowerCase() === "x-amz-expires"
++  )?.[1];
++
++  if (s3Expires !== undefined) {
++    const duration = Number(s3Expires);
++    if (!Number.isFinite(duration)) {
++      throw new Error("Signed S3 URL has an invalid X-Amz-Expires value");
++    }
++    return duration;
++  }
++
++  const signature = Array.from(url.searchParams.entries()).find(
++    ([name]) => name.toLowerCase() === "sig"
++  )?.[1];
++  if (signature !== undefined) {
++    const payload = JWT.decode(signature);
++    if (
++      !payload ||
++      typeof payload === "string" ||
++      typeof payload.iat !== "number" ||
++      typeof payload.exp !== "number"
++    ) {
++      throw new Error("Signed local URL has no decodable expiry interval");
++    }
++    return payload.exp - payload.iat;
++  }
++
++  throw new Error("Signed URL has no recognizable expiry expression");
++};
++
++describe("#documents.export signed attachment URLs", () => {
++  it("test_C1_copy_markdown_contains_external_signed_links_PRVerify", async () => {
++    const user = await buildUser();
++    const image = await buildAttachment({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const attachment = await buildAttachment({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const imageUrl = `/api/attachments.redirect?id=${image.id}`;
++    const attachmentUrl = `/api/attachments.redirect?id=${attachment.id}`;
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++      text: `![diagram](${imageUrl})\n\n[download attachment](${attachmentUrl})`,
++    });
++
++    const bytes = Buffer.from("PRVerify signed image resource\n", "utf8");
++    await FileStorage.store({ key: image.key, body: bytes });
++    try {
++      const res = await server.post("/api/documents.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: document.id,
++          signedUrls: 60 * 60 * 24 * 30,
++        },
++      });
++      const body = await res.json();
++      const markdown = typeof body?.data === "string" ? body.data : "";
++      const destinations = extractDestinations(markdown);
++  
++      expect(res.status).toEqual(200);
++      expect(destinations).toHaveLength(2);
++      expect(destinations.every(isAbsoluteSignedExpiringUrl)).toBe(true);
++      // One actual resource crosses the public signed-file consumer boundary.
++      // TestServer substitutes only the listening authority; no cookie or token
++      // is supplied, and production files.get verifies the signature and reads it.
++      const destination = new URL(destinations[0]);
++      expect(destination.origin).toBe(new URL(env.URL).origin);
++      const externalRead = await server.get(destination.pathname + destination.search);
++      expect(externalRead.status).toBe(200);
++      expect(await externalRead.buffer()).toEqual(bytes);
++    } finally {
++      await FileStorage.deleteFile(image.key);
++    }
++  });
++
++  it("test_C2_export_honors_signed_url_duration_seconds_PRVerify", async () => {
++    const user = await buildUser();
++    const image = await buildAttachment({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const imageUrl = `/api/attachments.redirect?id=${image.id}`;
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++      text: `![diagram](${imageUrl})`,
++    });
++
++    const shortRes = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++        signedUrls: 30,
++      },
++    });
++    const longRes = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++        signedUrls: 90,
++      },
++    });
++    const shortBody = await shortRes.json();
++    const longBody = await longRes.json();
++    const shortMarkdown =
++      typeof shortBody?.data === "string" ? shortBody.data : "";
++    const longMarkdown =
++      typeof longBody?.data === "string" ? longBody.data : "";
++    const shortDestination = extractDestinations(shortMarkdown)[0] ?? "";
++    const longDestination = extractDestinations(longMarkdown)[0] ?? "";
++
++    expect(shortRes.status).toEqual(200);
++    expect(longRes.status).toEqual(200);
++    expect(getSignedUrlDurationSeconds(shortDestination)).toEqual(30);
++    expect(getSignedUrlDurationSeconds(longDestination)).toEqual(90);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:603
++  it("should require authorization without token_PRVerify", async () => {
++    const document = await buildDocument();
++    const res = await server.post("/api/documents.export", {
++      body: {
++        id: document.id,
++      },
++    });
++    expect(res.status).toEqual(401);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:613
++  it("should require authorization with incorrect token_PRVerify", async () => {
++    const document = await buildDocument();
++    const user = await buildUser();
++    const res = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++      },
++    });
++    expect(res.status).toEqual(403);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:627
++  it("should fail for invalid userId_PRVerify", async () => {
++    const user = await buildUser();
++    const res = await server.post("/api/documents.list", {
++      body: {
++        token: user.getJwtToken(),
++        userId: "invalid",
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(400);
++    expect(body.message).toEqual("userId: Invalid uuid");
++  });
++
++  it("test_H2_documents_export_validates_signed_urls_bounds_and_conflicts", async () => {
++    const user = await buildUser();
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    for (const invalidDuration of [0, -10, 12.5, 2592001]) {
++      const res = await server.post("/api/documents.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: document.id,
++          signedUrls: invalidDuration,
++        },
++      });
++      expect(res.status).toEqual(400);
++    }
++
++    const conflictRes = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++        signedUrls: 300,
++        includeChildDocuments: true,
++      },
++      headers: {
++        accept: "text/markdown",
++      },
++    });
++    expect(conflictRes.status).toEqual(400);
++  });
++
++  it("test_H3_documents_export_signed_markdown_and_html_return_standalone_files", async () => {
++    const user = await buildUser();
++    const image = await buildAttachment({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const file = await buildAttachment({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++      title: "Standalone Export Test",
++      text: `![diagram](/api/attachments.redirect?id=${image.id})\n\n[spec](${env.URL}/api/attachments.redirect?id=${file.id})`,
++    });
++
++    const imageBytes = Buffer.from("standalone signed image bytes\n", "utf8");
++    const fileBytes = Buffer.from("standalone signed file bytes\n", "utf8");
++    await FileStorage.store({ key: image.key, body: imageBytes });
++    await FileStorage.store({ key: file.key, body: fileBytes });
++
++    try {
++      // Signed text/markdown returns standalone .md with signed URLs (not a zip)
++      const mdRes = await server.post("/api/documents.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: document.id,
++          signedUrls: 120,
++        },
++        headers: {
++          accept: "text/markdown",
++        },
++      });
++      expect(mdRes.status).toEqual(200);
++      expect(mdRes.headers.get("content-type")).toContain("text/markdown");
++      expect(mdRes.headers.get("content-disposition")).toContain(".md");
++      const mdBody = await mdRes.text();
++      const mdDestinations = extractDestinations(mdBody);
++      expect(mdDestinations).toHaveLength(2);
++      expect(mdDestinations.every(isAbsoluteSignedExpiringUrl)).toBe(true);
++      expect(mdDestinations.map(getSignedUrlDurationSeconds)).toEqual([
++        120, 120,
++      ]);
++
++      // Signed text/html returns standalone .html with both relative & absolute attachment URLs signed
++      const htmlRes = await server.post("/api/documents.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: document.id,
++          signedUrls: 180,
++        },
++        headers: {
++          accept: "text/html",
++        },
++      });
++      expect(htmlRes.status).toEqual(200);
++      expect(htmlRes.headers.get("content-type")).toContain("text/html");
++      expect(htmlRes.headers.get("content-disposition")).toContain(".html");
++      const htmlBody = await htmlRes.text();
++      expect(htmlBody).not.toContain("/api/attachments.redirect");
++      const htmlSignedUrls = extractHtmlUrls(htmlBody).filter(
++        isAbsoluteSignedExpiringUrl
++      );
++      expect(htmlSignedUrls).toHaveLength(2);
++      expect(htmlSignedUrls.map(getSignedUrlDurationSeconds)).toEqual([
++        180, 180,
++      ]);
++
++      // Verify both signed URLs from HTML export resolve without auth cookies/tokens
++      const firstUrl = new URL(htmlSignedUrls[0]);
++      const secondUrl = new URL(htmlSignedUrls[1]);
++      const firstFetch = await server.get(firstUrl.pathname + firstUrl.search);
++      const secondFetch = await server.get(
++        secondUrl.pathname + secondUrl.search
++      );
++      expect(firstFetch.status).toEqual(200);
++      expect(secondFetch.status).toEqual(200);
++      const fetchedContents = [
++        (await firstFetch.buffer()).toString("utf8"),
++        (await secondFetch.buffer()).toString("utf8"),
++      ].sort();
++      expect(fetchedContents).toEqual(
++        [imageBytes.toString("utf8"), fileBytes.toString("utf8")].sort()
++      );
++
++      // Without signedUrls, Accept: text/markdown still bundles attachments as application/zip
++      const zipRes = await server.post("/api/documents.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: document.id,
++        },
++        headers: {
++          accept: "text/markdown",
++        },
++      });
++      expect(zipRes.status).toEqual(200);
++      expect(zipRes.headers.get("content-type")).toContain("application/zip");
++    } finally {
++      await FileStorage.deleteFile(image.key);
++      await FileStorage.deleteFile(file.key);
++    }
++  });
++
++  it("test_H4_documents_export_enforces_team_isolation_for_signed_urls", async () => {
++    const user = await buildUser();
++    const otherUser = await buildUser();
++    const ownAttachment = await buildAttachment({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const foreignAttachment = await buildAttachment({
++      userId: otherUser.id,
++      teamId: otherUser.teamId,
++    });
++    const ownUrl = `/api/attachments.redirect?id=${ownAttachment.id}`;
++    const foreignUrl = `/api/attachments.redirect?id=${foreignAttachment.id}`;
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++      text: `![own](${ownUrl})\n\n[foreign](${foreignUrl})`,
++    });
++
++    // Markdown JSON export
++    const mdRes = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++        signedUrls: 600,
++      },
++    });
++    expect(mdRes.status).toEqual(200);
++    const mdBody = await mdRes.json();
++    const mdDestinations = extractDestinations(mdBody.data);
++    expect(mdDestinations).toHaveLength(2);
++    expect(isAbsoluteSignedExpiringUrl(mdDestinations[0])).toBe(true);
++    expect(getSignedUrlDurationSeconds(mdDestinations[0])).toEqual(600);
++    expect(mdDestinations[1]).toEqual(foreignUrl);
++    expect(isAbsoluteSignedExpiringUrl(mdDestinations[1])).toBe(false);
++
++    // HTML export
++    const htmlRes = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++        signedUrls: 600,
++      },
++      headers: {
++        accept: "text/html",
++      },
++    });
++    expect(htmlRes.status).toEqual(200);
++    const htmlBody = await htmlRes.text();
++    const htmlSignedUrls = extractHtmlUrls(htmlBody).filter(
++      isAbsoluteSignedExpiringUrl
++    );
++    expect(htmlSignedUrls).toHaveLength(1);
++    expect(getSignedUrlDurationSeconds(htmlSignedUrls[0])).toEqual(600);
++    expect(htmlBody).toContain(foreignUrl);
++  });
++
++  it("test_H5_revisions_export_supports_and_validates_signed_urls_across_formats", async () => {
++    const user = await buildUser();
++    const image = await buildAttachment({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++      title: "Revision Export Test",
++      text: `![snapshot](/api/attachments.redirect?id=${image.id})`,
++    });
++    const revision = await Revision.createFromDocument(
++      createContext({ user }),
++      document
++    );
++
++    const imageBytes = Buffer.from("revision signed image bytes\n", "utf8");
++    await FileStorage.store({ key: image.key, body: imageBytes });
++
++    try {
++      // Validation errors return 400
++      for (const invalidDuration of [0, -5, 3.5, 2592001]) {
++        const badRes = await server.post("/api/revisions.export", {
++          body: {
++            token: user.getJwtToken(),
++            id: revision.id,
++            signedUrls: invalidDuration,
++          },
++        });
++        expect(badRes.status).toEqual(400);
++      }
++
++      // Default JSON markdown export with signedUrls
++      const jsonRes = await server.post("/api/revisions.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: revision.id,
++          signedUrls: 240,
++        },
++      });
++      expect(jsonRes.status).toEqual(200);
++      const jsonBody = await jsonRes.json();
++      const jsonDestinations = extractDestinations(jsonBody.data);
++      expect(jsonDestinations).toHaveLength(1);
++      expect(isAbsoluteSignedExpiringUrl(jsonDestinations[0])).toBe(true);
++      expect(getSignedUrlDurationSeconds(jsonDestinations[0])).toEqual(240);
++
++      // Accept: text/markdown returns standalone .md with signed URL
++      const mdRes = await server.post("/api/revisions.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: revision.id,
++          signedUrls: 360,
++        },
++        headers: {
++          accept: "text/markdown",
++        },
++      });
++      expect(mdRes.status).toEqual(200);
++      expect(mdRes.headers.get("content-type")).toContain("text/markdown");
++      expect(mdRes.headers.get("content-disposition")).toContain(".md");
++      const mdDestinations = extractDestinations(await mdRes.text());
++      expect(mdDestinations).toHaveLength(1);
++      expect(isAbsoluteSignedExpiringUrl(mdDestinations[0])).toBe(true);
++      expect(getSignedUrlDurationSeconds(mdDestinations[0])).toEqual(360);
++
++      // Accept: text/html returns standalone .html with signed URL that resolves publicly
++      const htmlRes = await server.post("/api/revisions.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: revision.id,
++          signedUrls: 420,
++        },
++        headers: {
++          accept: "text/html",
++        },
++      });
++      expect(htmlRes.status).toEqual(200);
++      expect(htmlRes.headers.get("content-type")).toContain("text/html");
++      expect(htmlRes.headers.get("content-disposition")).toContain(".html");
++      const htmlBody = await htmlRes.text();
++      expect(htmlBody).not.toContain("/api/attachments.redirect");
++      const htmlSignedUrls = extractHtmlUrls(htmlBody).filter(
++        isAbsoluteSignedExpiringUrl
++      );
++      expect(htmlSignedUrls).toHaveLength(1);
++      expect(getSignedUrlDurationSeconds(htmlSignedUrls[0])).toEqual(420);
++
++      const signedUrl = new URL(htmlSignedUrls[0]);
++      const publicFetch = await server.get(
++        signedUrl.pathname + signedUrl.search
++      );
++      expect(publicFetch.status).toEqual(200);
++      expect(await publicFetch.buffer()).toEqual(imageBytes);
++
++      // Omitting signedUrls preserves zip packaging
++      const zipRes = await server.post("/api/revisions.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: revision.id,
++        },
++        headers: {
++          accept: "text/markdown",
++        },
++      });
++      expect(zipRes.status).toEqual(200);
++      expect(zipRes.headers.get("content-type")).toContain("application/zip");
++    } finally {
++      await FileStorage.deleteFile(image.key);
++    }
++  });
++});

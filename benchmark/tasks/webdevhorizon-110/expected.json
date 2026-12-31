@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_shows_current_community_growth_or_enterprise_plan_PRVerify",
+    "test_C2_reports_plan_row_for_all_license_categories_PRVerify",
+    "test_C3_project_type_returns_plan_and_nullable_price_id_PRVerify",
+    "test_C4_project_type_ignores_price_id_of_inactive_license_PRVerify",
+    "test_C5_project_type_fallback_and_community_build_report_community_PRVerify",
+    "test_C6_settings_page_marks_trial_plans_PRVerify",
+    "test_C7_settings_page_shows_community_without_active_license_PRVerify",
+    "test_C8_startup_plan_row_marks_trial_licenses_PRVerify",
+    "test_C9_startup_plan_row_ignores_inactive_license_PRVerify"
+  ],
+  "instance_id": "t-984fa6bb358934184fb8",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should render disabled actions if no update permissions_PRVerify",
+    "Returns application information_PRVerify",
+    "should call onResetMenuLogo callback_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/core/admin/admin/src/pages/Settings/pages/ApplicationInfo/tests/ApplicationInfoPage.plan.spec.tsx",
+    "packages/core/core/src/utils/startup-logger.plan.spec.ts",
+    "packages/core/admin/server/src/controllers/tests/plan-bootstrap.PRVerify.test.ts"
+  ]
+}

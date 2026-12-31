@@ -1,0 +1,949 @@
+diff --git a/pkg/database/workouts_slope_prverify_test.go b/pkg/database/workouts_slope_prverify_test.go
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/pkg/database/workouts_slope_prverify_test.go
+@@ -0,0 +1,61 @@
++package database
++
++import (
++	"log/slog"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// P2P from pkg/database/gorm_test.go:10
++func TestGorm_Connect_PRVerify(t *testing.T) {
++	db, err := Connect("memory", "", false, slog.Default())
++	require.NoError(t, err)
++	assert.NotNil(t, db)
++
++	db, err = Connect("invalid-driver", "some-dsn", false, slog.Default())
++	require.Error(t, err)
++	assert.Nil(t, db)
++}
++
++func TestWorkoutType_String_PRVerify(t *testing.T) {
++	assert.Equal(t, "running", WorkoutTypeRunning.String())
++	assert.Equal(t, "cycling", WorkoutTypeCycling.String())
++	assert.Equal(t, "walking", WorkoutTypeWalking.String())
++}
++
++func TestWorkoutType_IsDistance_PRVerify(t *testing.T) {
++	assert.True(t, WorkoutTypeRunning.IsDistance())
++	assert.True(t, WorkoutTypeCycling.IsDistance())
++	assert.True(t, WorkoutTypeWalking.IsDistance())
++
++	assert.False(t, WorkoutTypeAutoDetect.IsDistance())
++}
++
++// P2P from pkg/database/workouts_statistics_test.go:10
++func TestStatisticsItem_CalcultateSpeed_PRVerify(t *testing.T) {
++	si := &BreakdownItem{
++		Distance: 1000,
++		Duration: 60 * time.Second,
++	}
++
++	assert.Zero(t, si.Speed)
++	si.CalcultateSpeed()
++
++	assert.InDelta(t, 16.67, si.Speed, 0.01)
++}
++
++// P2P from pkg/database/workouts_statistics_test.go:22
++func TestStatisticsItem_CanHave_PRVerify(t *testing.T) {
++	si := &BreakdownItem{
++		TotalDistance: 1800,
++		Counter:       2,
++	}
++
++	assert.True(t, si.canHaveDistance(100, 2000))
++	assert.True(t, si.canHaveDistance(199, 2000))
++	assert.False(t, si.canHaveDistance(200, 2000))
++	assert.False(t, si.canHaveDistance(203, 2000))
++}
+diff --git a/views/workouts/workouts_slope_prverify_test.go b/views/workouts/workouts_slope_prverify_test.go
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/views/workouts/workouts_slope_prverify_test.go
+@@ -0,0 +1,876 @@
++package workouts
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"html"
++	"math"
++	"reflect"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++	"unicode"
++
++	"github.com/invopop/ctxi18n"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	apptranslations "github.com/jovandeginste/workout-tracker/v2/translations"
++)
++
++func TestWorkoutClimbTablePRVerify(t *testing.T) {
++	t.Run("test_C1_lists_segment_metrics_with_short_icon_headers_PRVerify", func(t *testing.T) {
++		workout := &database.Workout{}
++		climbs := field(reflect.ValueOf(workout), "Data", "Climbs")
++		if !climbs.IsValid() || climbs.Kind() != reflect.Slice {
++			t.Errorf("expected workout detail data to expose a climb and descent listing")
++			return
++		}
++		rows := reflect.MakeSlice(climbs.Type(), 2, 2)
++		setSegment(rows.Index(0), 1, "climb", 321, 654, 123*time.Second, 27, 0.07, "Category 6")
++		setSegment(rows.Index(1), 2, "descent", 432, 765, 98*time.Second, 48, 0.05, "Uncategorized")
++		climbs.Set(rows)
++
++		if err := ctxi18n.LoadWithDefault(apptranslations.FS(), "en"); err != nil {
++			t.Fatal(err)
++		}
++
++		// Verify localized short icon headers in both English ("en") and Dutch ("nl").
++		for _, locale := range []string{"en", "nl"} {
++			ctx, err := ctxi18n.WithLocale(context.Background(), locale)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var out bytes.Buffer
++			if err := renderClimbs(workout).Render(ctx, &out); err != nil {
++				t.Errorf("[%s] expected the workout climb table to render: %v", locale, err)
++				return
++			}
++			rendered := out.String()
++			headers := elements(rendered, "th")
++			if len(headers) < 7 {
++				t.Errorf("[%s] expected all metric headers, found %d; html=%s", locale, len(headers), rendered)
++				return
++			}
++
++			// The contract requires icons, not a particular icon library or glyph class.
++			iconHeaders := 0
++			for _, header := range headers {
++				if hasHeaderIcon(header) {
++					iconHeaders++
++				}
++				if strings.Contains(strings.ToLower(text(header)), "missing locale") {
++					t.Errorf("[%s] header locale fixture failed: %s", locale, header)
++				}
++			}
++			if iconHeaders < 6 {
++				t.Errorf("[%s] expected six icon-bearing metric headers, found %d", locale, iconHeaders)
++			}
++
++			// No plain legacy verbose multi-word header should survive in en or nl.
++			for _, header := range headers {
++				label := normalize(text(header))
++				if label == "" || strings.Contains(label, "missing locale") {
++					continue
++				}
++				for _, old := range []string{
++					"start distance", "climb distance", "elevation gain/loss", "average slope",
++					"startafstand", "klimafstand", "stijging/afdaling", "gemiddelde hellingsgraad",
++				} {
++					if label == normalize(old) {
++						t.Errorf("[%s] expected shortened metric header rather than legacy verbose label %q", locale, text(header))
++					}
++				}
++			}
++
++			if strings.Contains(strings.ToLower(rendered), "missing locale") {
++				t.Errorf("[%s] unexpected missing locale key in rendered climb table: %s", locale, rendered)
++			}
++
++			body := elements(stringsBetween(rendered, "<tbody", "</tbody>"), "tr")
++			climb, ok := containing(body, "Category 6")
++			if !ok {
++				t.Errorf("[%s] expected the climb row to be listed; html=%s", locale, rendered)
++			} else {
++				assertRowCells(t, climb, headers, []string{"0.32 km", "0.65 km", "2m 3s", "27 m", "7 %", "Category 6"})
++			}
++			descent, ok := containing(body, "Uncategorized")
++			if !ok {
++				t.Errorf("[%s] expected the descent row to be listed; html=%s", locale, rendered)
++			} else {
++				assertRowCells(t, descent, headers, []string{"0.43 km", "0.77 km", "1m 38s", "48 m", "5 %", "Uncategorized"})
++			}
++		}
++	})
++}
++
++func assertRowCells(t *testing.T, markup string, headers []string, values []string) {
++	t.Helper()
++	cells := elements(markup, "td")
++	if len(cells) != len(headers) {
++		t.Errorf("expected row cells to correspond to headers, got %d and %d", len(cells), len(headers))
++		return
++	}
++	// Match each expected public metric to a distinct rendered cell. This
++	// retains all six values without using a particular icon as the schema.
++	used := map[int]bool{}
++	for metric, value := range values {
++		found := false
++		for i, cell := range cells {
++			actual := text(cell)
++			// Exact metric text prevents a negative or larger value containing
++			// the expected positive substring from passing (e.g. -48 m / 148 m).
++			// A descent's slope may legitimately carry a minus sign; the public
++			// non-negative requirement applies to length/duration/elevation.
++			if metric == 4 {
++				actual = strings.TrimSpace(strings.TrimLeft(actual, "-−"))
++			}
++			if !used[i] && actual == value {
++				if !hasHeaderIcon(headers[i]) {
++					t.Errorf("metric %q requires a header icon", value)
++				}
++				if strings.TrimSpace(text(headers[i])) == "" {
++					t.Errorf("metric %q requires a short header label", value)
++				}
++				used[i], found = true, true
++				break
++			}
++		}
++		if !found {
++			t.Errorf("expected a distinct segment metric cell containing %q; row=%s", value, markup)
++		}
++	}
++}
++
++// Recognize public visual icon forms rather than a particular row glyph or
++// icon library. Text labels alone (including the percent sign) are not icons.
++func hasHeaderIcon(markup string) bool {
++	lower := strings.ToLower(markup)
++	if regexp.MustCompile(`(?is)<(?:svg|img)\b|role\s*=\s*["']img["']|(?:background-image|mask-image)\s*:`).MatchString(lower) {
++		return true
++	}
++	if regexp.MustCompile(`(?is)class\s*=\s*["'][^"']*\b(?:icon(?:-|_|\[)|fa(?:-|\s)|mdi(?:-|\s))`).MatchString(lower) {
++		return true
++	}
++	for _, r := range text(markup) {
++		if unicode.IsSymbol(r) {
++			return true
++		}
++	}
++	return false
++}
++
++func normalize(s string) string {
++	return strings.ToLower(strings.Join(strings.Fields(strings.Map(func(r rune) rune {
++		if r == '/' || r == '.' || r == '-' || r == ',' {
++			return ' '
++		}
++		return r
++	}, s)), " "))
++}
++
++func text(s string) string {
++	return strings.Join(strings.Fields(html.UnescapeString(regexp.MustCompile(`(?is)<[^>]+>`).ReplaceAllString(s, " "))), " ")
++}
++
++func elements(markup, tag string) []string {
++	re := regexp.MustCompile(`(?is)<` + tag + `(?:\s[^>]*)?>(.*?)</` + tag + `>`)
++	matches := re.FindAllStringSubmatch(markup, -1)
++	result := make([]string, 0, len(matches))
++	for _, match := range matches {
++		result = append(result, match[1])
++	}
++	return result
++}
++
++func stringsBetween(s, start, end string) string {
++	lower := strings.ToLower(s)
++	i := strings.Index(lower, strings.ToLower(start))
++	if i < 0 {
++		return ""
++	}
++	j := strings.Index(lower[i:], strings.ToLower(end))
++	if j < 0 {
++		return s[i:]
++	}
++	return s[i : i+j]
++}
++
++func containing(rows []string, want string) (string, bool) {
++	for _, row := range rows {
++		if strings.Contains(text(row), want) {
++			return row, true
++		}
++	}
++	return "", false
++}
++
++func field(v reflect.Value, path ...string) reflect.Value {
++	for _, name := range path {
++		for v.IsValid() && v.Kind() == reflect.Pointer {
++			if v.IsNil() {
++				if !v.CanSet() {
++					return reflect.Value{}
++				}
++				v.Set(reflect.New(v.Type().Elem()))
++			}
++			v = v.Elem()
++		}
++		if !v.IsValid() || v.Kind() != reflect.Struct {
++			return reflect.Value{}
++		}
++		v = v.FieldByName(name)
++	}
++	for v.IsValid() && v.Kind() == reflect.Pointer {
++		if v.IsNil() {
++			if !v.CanSet() {
++				return reflect.Value{}
++			}
++			v.Set(reflect.New(v.Type().Elem()))
++		}
++		v = v.Elem()
++	}
++	return v
++}
++
++func set(root reflect.Value, value any, path ...string) {
++	v := field(root, path...)
++	if !v.IsValid() || !v.CanSet() {
++		return
++	}
++	x := reflect.ValueOf(value)
++	if x.Type().AssignableTo(v.Type()) {
++		v.Set(x)
++	} else if x.Type().ConvertibleTo(v.Type()) {
++		v.Set(x.Convert(v.Type()))
++	}
++}
++
++func setSegment(segment reflect.Value, index int, kind string, start, length float64, duration time.Duration, elevation, slope float64, category string) {
++	set(segment, index, "Index")
++	set(segment, kind, "Type")
++	set(segment, start, "StartDistance")
++	set(segment, start, "Start", "TotalDistance")
++	set(segment, length, "Length")
++	set(segment, duration, "Duration")
++	set(segment, elevation, "Elevation")
++	set(segment, elevation, "Gain")
++	set(segment, slope, "AvgSlope")
++	set(segment, category, "Category")
++}
++
++// detectSegments calls database.DetectSignificantSegments with a literal kind, so the
++// call compiles whether kind is a string, a string-based type or a generic ~string parameter.
++func detectSegments(points []database.MapPoint, kind string) reflect.Value {
++	if kind == "descent" {
++		return reflect.ValueOf(database.DetectSignificantSegments(points, "descent"))
++	}
++	return reflect.ValueOf(database.DetectSignificantSegments(points, "climb"))
++}
++
++func TestDetectedSegmentMagnitudesPRVerify(t *testing.T) {
++	t.Run("test_C2_accumulates_own_points_as_absolute_magnitudes_PRVerify", func(t *testing.T) {
++		if err := ctxi18n.LoadWithDefault(apptranslations.FS(), "en"); err != nil {
++			t.Fatal(err)
++		}
++		ctx, err := ctxi18n.WithLocale(context.Background(), "en")
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, tc := range []struct {
++			kind      string
++			direction float64
++		}{{"climb", 1}, {"descent", -1}} {
++			points := syntheticNonMonotonicSlopePoints(tc.direction)
++			// The detected segment spans the first twenty point-to-point edges,
++			// containing two brief counter-direction dips (-8m and -7m) so that
++			// directional gain (270 m) differs clearly from endpoint net change (255 m).
++			expectedLength, expectedLength2D := 0.0, 0.0
++			for i := 1; i <= 20; i++ {
++				expectedLength += points[i].Distance
++				expectedLength2D += points[i].Distance2D
++			}
++			segments := detectSegments(points, tc.kind)
++			if segments.Kind() != reflect.Slice || segments.Len() == 0 {
++				t.Errorf("expected a detected %s segment", tc.kind)
++				continue
++			}
++
++			// The user-visible result is the segment row on the workout page.
++			workout := &database.Workout{}
++			climbs := field(reflect.ValueOf(workout), "Data", "Climbs")
++			if !climbs.IsValid() || climbs.Kind() != reflect.Slice || !segments.Type().AssignableTo(climbs.Type()) {
++				t.Errorf("expected workout detail data to list detected segments")
++				continue
++			}
++			climbs.Set(segments.Slice(0, 1))
++			var out bytes.Buffer
++			if err := renderClimbs(workout).Render(ctx, &out); err != nil {
++				t.Errorf("expected the workout climb table to render: %v", err)
++				continue
++			}
++			rows := elements(stringsBetween(out.String(), "<tbody", "</tbody>"), "tr")
++			if len(rows) != 1 {
++				t.Errorf("expected one listed %s segment, got %d rows; html=%s", tc.kind, len(rows), out.String())
++				continue
++			}
++			cells := []string{}
++			for _, cell := range elements(rows[0], "td") {
++				cells = append(cells, text(cell))
++			}
++
++			// Length covers only the detected segment, shown as a non-negative km value.
++			// Directional elevation change must be 270 m (not net 255 m).
++			lengthOK, durationOK, gainOK, uncategorized, categorized := false, false, false, false, false
++			for _, cell := range cells {
++				if v, ok := unitValue(cell, " km"); ok && v >= 0 && (math.Abs(v-expectedLength/1000) < .006 || math.Abs(v-expectedLength2D/1000) < .006) {
++					lengthOK = true
++				}
++				if cell == "2m 20s" {
++					durationOK = true
++				}
++				if cell == "270 m" {
++					gainOK = true
++				}
++				if strings.EqualFold(cell, "uncategorized") {
++					uncategorized = true
++				}
++				if strings.HasPrefix(cell, "Category") || strings.HasPrefix(cell, "Hors") {
++					categorized = true
++				}
++			}
++			if !lengthOK {
++				t.Errorf("expected %s segment length %.0f m (3D) or %.0f m (2D) as a non-negative km value; cells=%q", tc.kind, expectedLength, expectedLength2D, cells)
++			}
++			if !durationOK {
++				t.Errorf("expected %s duration 2m 20s (140s); cells=%q", tc.kind, cells)
++			}
++			if !gainOK {
++				t.Errorf("expected %s directional elevation magnitude 270 m (not endpoint diff 255 m); cells=%q", tc.kind, cells)
++			}
++			if tc.kind == "descent" && (!uncategorized || categorized) {
++				t.Errorf("expected descent to be reported as uncategorized; cells=%q", cells)
++			}
++			if tc.kind == "climb" && (uncategorized || !categorized) {
++				t.Errorf("expected climb to have a category; cells=%q", cells)
++			}
++		}
++	})
++}
++
++func TestMixedSegmentOrderAndIndicesPRVerify(t *testing.T) {
++	t.Run("test_C3_orders_mixed_segments_chronologically_with_independent_indices_PRVerify", func(t *testing.T) {
++		if err := ctxi18n.LoadWithDefault(apptranslations.FS(), "en"); err != nil {
++			t.Fatal(err)
++		}
++		ctx, err := ctxi18n.WithLocale(context.Background(), "en")
++		if err != nil {
++			t.Fatal(err)
++		}
++
++		// Build a track with: flat -> climb 1 -> flat -> descent 1 -> flat -> climb 2 -> flat.
++		deltas := make([]float64, 0, 55)
++		for range 5 {
++			deltas = append(deltas, 0)
++		}
++		for range 10 {
++			deltas = append(deltas, 10)
++		}
++		for range 6 {
++			deltas = append(deltas, 0)
++		}
++		for range 10 {
++			deltas = append(deltas, -12)
++		}
++		for range 6 {
++			deltas = append(deltas, 0)
++		}
++		for range 12 {
++			deltas = append(deltas, 10)
++		}
++		for range 6 {
++			deltas = append(deltas, 0)
++		}
++
++		points := buildSyntheticPoints(200.0, deltas)
++		workout := &database.Workout{
++			Data: &database.MapData{
++				Details: &database.MapDataDetails{
++					Points: points,
++				},
++			},
++		}
++		workout.Data.CalculateSlopes()
++
++		var out bytes.Buffer
++		if err := renderClimbs(workout).Render(ctx, &out); err != nil {
++			t.Fatalf("expected workout climb table to render: %v", err)
++		}
++		rendered := out.String()
++		rows := elements(stringsBetween(rendered, "<tbody", "</tbody>"), "tr")
++		if len(rows) != 3 {
++			t.Fatalf("expected 3 detected segments (Climb #1, Descent #1, Climb #2), got %d rows; html=%s", len(rows), rendered)
++		}
++
++		expectedLabels := []string{"Climb #1", "Descent #1", "Climb #2"}
++		prevStart := -1.0
++		for i, row := range rows {
++			rowText := text(row)
++			if !strings.Contains(rowText, expectedLabels[i]) {
++				t.Errorf("row %d: expected label %q, got row text %q", i, expectedLabels[i], rowText)
++			}
++			cells := elements(row, "td")
++			if len(cells) < 7 {
++				t.Errorf("row %d: expected 7 cells, got %d", i, len(cells))
++				continue
++			}
++			// Starting distance is in the second column (index 1); verify strictly ascending order.
++			startDist, ok := unitValue(text(cells[1]), " km")
++			if !ok {
++				t.Errorf("row %d: expected starting distance in km in column 1, got %q", i, text(cells[1]))
++				continue
++			}
++			if prevStart >= 0 && startDist <= prevStart {
++				t.Errorf("row %d: expected starting distances in ascending order, got %.2f km after %.2f km", i, startDist, prevStart)
++			}
++			prevStart = startDist
++
++			// Elevation change must be non-negative for every segment, and descents must be Uncategorized.
++			elevVal, ok := unitValue(text(cells[4]), " m")
++			if !ok || elevVal <= 0 {
++				t.Errorf("row %d: expected positive elevation magnitude in m, got %q", i, text(cells[4]))
++			}
++			if i == 1 {
++				if !strings.EqualFold(text(cells[6]), "uncategorized") {
++					t.Errorf("row %d (descent): expected Uncategorized, got %q", i, text(cells[6]))
++				}
++			} else {
++				if strings.EqualFold(text(cells[6]), "uncategorized") {
++					t.Errorf("row %d (climb): expected climb category, got %q", i, text(cells[6]))
++				}
++			}
++		}
++	})
++}
++
++func TestImperialUnitsAndTotalsFooterPRVerify(t *testing.T) {
++	t.Run("test_C4_renders_imperial_units_and_totals_footer_PRVerify", func(t *testing.T) {
++		if err := ctxi18n.LoadWithDefault(apptranslations.FS(), "en"); err != nil {
++			t.Fatal(err)
++		}
++
++		// Populate 2 climbs and 1 descent:
++		// Climb #1:   start=1000m (0.62 mi), len=1609.344m (1 mi),   gain=150m (492.13 ft)
++		// Descent #1: start=3000m (1.86 mi), len=2000m     (1.24 mi), loss=120m (393.7 ft)
++		// Climb #2:   start=6000m (3.73 mi), len=804.672m  (0.5 mi), gain=80m  (262.47 ft)
++		// Totals:
++		//   Climbs:   len=2414.016m (1.5 mi), gain=230m (754.59 ft)
++		//   Descents: len=2000m     (1.24 mi), loss=120m (393.7 ft)
++		workout := &database.Workout{}
++		climbs := field(reflect.ValueOf(workout), "Data", "Climbs")
++		if !climbs.IsValid() || climbs.Kind() != reflect.Slice {
++			t.Fatalf("expected workout detail data to expose Climbs slice")
++		}
++		rows := reflect.MakeSlice(climbs.Type(), 3, 3)
++		setSegment(rows.Index(0), 1, "climb", 1000, 1609.344, 300*time.Second, 150, 0.09, "Category 5")
++		setSegment(rows.Index(1), 1, "descent", 3000, 2000, 200*time.Second, 120, 0.06, "Uncategorized")
++		setSegment(rows.Index(2), 2, "climb", 6000, 804.672, 180*time.Second, 80, 0.10, "Category 6")
++		climbs.Set(rows)
++
++		imperialUser := &database.User{
++			Profile: database.Profile{
++				PreferredUnits: database.UserPreferredUnits{
++					DistanceRaw:  "mi",
++					ElevationRaw: "ft",
++				},
++			},
++		}
++
++		for _, locale := range []string{"en", "nl"} {
++			ctx, err := ctxi18n.WithLocale(context.Background(), locale)
++			if err != nil {
++				t.Fatal(err)
++			}
++			ctx = context.WithValue(ctx, "user_info", imperialUser)
++
++			var out bytes.Buffer
++			if err := renderClimbs(workout).Render(ctx, &out); err != nil {
++				t.Fatalf("[%s] expected imperial climb table to render: %v", locale, err)
++			}
++			rendered := out.String()
++			if strings.Contains(strings.ToLower(rendered), "missing locale") {
++				t.Errorf("[%s] unexpected missing locale in imperial table: %s", locale, rendered)
++			}
++
++			headers := elements(rendered, "th")
++			bodyRows := elements(stringsBetween(rendered, "<tbody", "</tbody>"), "tr")
++			if len(bodyRows) != 3 {
++				t.Fatalf("[%s] expected 3 body rows, got %d; html=%s", locale, len(bodyRows), rendered)
++			}
++
++			// Verify imperial unit rendering in body rows.
++			assertRowCells(t, bodyRows[0], headers, []string{"0.62 mi", "1 mi", "5m", "492.13 ft", "9 %", "Category 5"})
++			assertRowCells(t, bodyRows[1], headers, []string{"1.86 mi", "1.24 mi", "3m 20s", "393.7 ft", "6 %", "Uncategorized"})
++			assertRowCells(t, bodyRows[2], headers, []string{"3.73 mi", "0.5 mi", "3m", "262.47 ft", "10 %", "Category 6"})
++
++			// Verify <tfoot> totals summary contains climb and descent total distance & elevation in imperial units.
++			tfoot := stringsBetween(rendered, "<tfoot", "</tfoot>")
++			if tfoot == "" {
++				t.Errorf("[%s] expected <tfoot> totals summary footer when segments are present; html=%s", locale, rendered)
++				continue
++			}
++			tfootText := text(tfoot)
++			for _, want := range []string{"1.5 mi", "754.59 ft", "1.24 mi", "393.7 ft"} {
++				if !strings.Contains(tfootText, want) {
++					t.Errorf("[%s] expected totals footer to contain %q, got %q", locale, want, tfootText)
++				}
++			}
++		}
++
++		// Verify metric totals footer as well.
++		ctxMetric, err := ctxi18n.WithLocale(context.Background(), "en")
++		if err != nil {
++			t.Fatal(err)
++		}
++		var metricOut bytes.Buffer
++		if err := renderClimbs(workout).Render(ctxMetric, &metricOut); err != nil {
++			t.Fatalf("expected metric climb table to render: %v", err)
++		}
++		metricFoot := stringsBetween(metricOut.String(), "<tfoot", "</tfoot>")
++		if metricFoot == "" {
++			t.Errorf("expected <tfoot> totals summary footer in metric mode; html=%s", metricOut.String())
++		} else {
++			metricFootText := text(metricFoot)
++			for _, want := range []string{"2.41 km", "230 m", "2 km", "120 m"} {
++				if !strings.Contains(metricFootText, want) {
++					t.Errorf("expected metric totals footer to contain %q, got %q", want, metricFootText)
++				}
++			}
++		}
++
++		// Edge case: empty Climbs slice must not render a <tfoot> summary footer.
++		emptyWorkout := &database.Workout{Data: &database.MapData{}}
++		var emptyOut bytes.Buffer
++		if err := renderClimbs(emptyWorkout).Render(ctxMetric, &emptyOut); err != nil {
++			t.Fatalf("expected empty climb table to render: %v", err)
++		}
++		if strings.Contains(strings.ToLower(emptyOut.String()), "<tfoot") {
++			t.Errorf("expected no <tfoot> footer when workout has no segments; html=%s", emptyOut.String())
++		}
++	})
++}
++
++// unitValue parses cells such as "2.01 km" and returns the number.
++func unitValue(cell, unit string) (float64, bool) {
++	m := regexp.MustCompile(`^(-?[0-9]+(?:\.[0-9]+)?)` + unit + `$`).FindStringSubmatch(cell)
++	if m == nil {
++		return 0, false
++	}
++	var v float64
++	if _, err := fmt.Sscanf(m[1], "%g", &v); err != nil {
++		return 0, false
++	}
++	return v, true
++}
++
++func syntheticNonMonotonicSlopePoints(direction float64) []database.MapPoint {
++	deltas := make([]float64, 0, 29)
++	for range 6 {
++		deltas = append(deltas, direction*15)
++	}
++	deltas = append(deltas, -direction*8)
++	for range 6 {
++		deltas = append(deltas, direction*15)
++	}
++	deltas = append(deltas, -direction*7)
++	for range 6 {
++		deltas = append(deltas, direction*15)
++	}
++	for range 9 {
++		deltas = append(deltas, 0)
++	}
++	return buildSyntheticPoints(100.0, deltas)
++}
++
++func buildSyntheticPoints(startElev float64, elevDeltas []float64) []database.MapPoint {
++	points := make([]database.MapPoint, len(elevDeltas)+1)
++	elevation := startElev
++	totalDistance := 0.0
++	for i := range points {
++		distance, duration := 0.0, time.Duration(0)
++		if i > 0 {
++			elevation += elevDeltas[i-1]
++			distance = math.Hypot(100, elevDeltas[i-1])
++			duration = 7 * time.Second
++		}
++		totalDistance += distance
++		setPoint(&points[i], "Distance", distance)
++		if i > 0 {
++			setPoint(&points[i], "Distance2D", 100.0)
++		}
++		setPoint(&points[i], "Duration", duration)
++		setPoint(&points[i], "TotalDistance", totalDistance)
++		setPoint(&points[i], "TotalDistance2D", float64(i)*100)
++		setPoint(&points[i], "TotalDuration", time.Duration(i)*7*time.Second)
++		setPoint(&points[i], "Elevation", elevation)
++	}
++	return points
++}
++
++func setPoint(point *database.MapPoint, name string, value any) {
++	v := reflect.ValueOf(point).Elem().FieldByName(name)
++	if !v.IsValid() || !v.CanSet() {
++		return
++	}
++	x := reflect.ValueOf(value)
++	if x.Type().AssignableTo(v.Type()) {
++		v.Set(x)
++	} else if x.Type().ConvertibleTo(v.Type()) {
++		v.Set(x.Convert(v.Type()))
++	}
++}
++
++// Footer fixture: two climbs and two descents listed chronologically.
++//
++//	Climb #1:   start 500 m,  1000 m, 6m 40s, +100 m, 10 %
++//	Descent #1: start 2000 m, 2000 m, 4m 20s, -120 m,  6 %
++//	Climb #2:   start 5000 m, 3000 m, 15m,    +60 m,   2 %
++//	Descent #2: start 9000 m,  500 m, 1m,     -45 m,   9 %
++//
++// Climb totals:   4000 m, 160 m, 21m 40s, 160/4000 = 4 % (plain mean would be 6 %).
++// Descent totals: 2500 m, 165 m, 5m 20s,  165/2500 = 6.6 % -> 7 % (plain mean would be 7.5 % -> 8 %).
++func pvFooterWorkout(t *testing.T, kinds ...string) *database.Workout {
++	t.Helper()
++	type seg struct {
++		kind      string
++		index     int
++		start     float64
++		length    float64
++		duration  time.Duration
++		elevation float64
++		slope     float64
++		category  string
++	}
++	all := []seg{
++		{"climb", 1, 500, 1000, 400 * time.Second, 100, 0.10, "Category 5"},
++		{"descent", 1, 2000, 2000, 260 * time.Second, 120, 0.06, "Uncategorized"},
++		{"climb", 2, 5000, 3000, 900 * time.Second, 60, 0.02, "Category 5"},
++		{"descent", 2, 9000, 500, 60 * time.Second, 45, 0.09, "Uncategorized"},
++	}
++	wanted := map[string]bool{}
++	for _, k := range kinds {
++		wanted[k] = true
++	}
++	selected := []seg{}
++	for _, s := range all {
++		if wanted[s.kind] {
++			selected = append(selected, s)
++		}
++	}
++	workout := &database.Workout{}
++	climbs := field(reflect.ValueOf(workout), "Data", "Climbs")
++	if !climbs.IsValid() || climbs.Kind() != reflect.Slice {
++		t.Fatalf("expected workout detail data to expose Climbs slice")
++	}
++	rows := reflect.MakeSlice(climbs.Type(), len(selected), len(selected))
++	for i, s := range selected {
++		setSegment(rows.Index(i), s.index, s.kind, s.start, s.length, s.duration, s.elevation, s.slope, s.category)
++	}
++	climbs.Set(rows)
++	return workout
++}
++
++func pvRender(t *testing.T, workout *database.Workout, locale string, user *database.User) string {
++	t.Helper()
++	if err := ctxi18n.LoadWithDefault(apptranslations.FS(), "en"); err != nil {
++		t.Fatal(err)
++	}
++	ctx, err := ctxi18n.WithLocale(context.Background(), locale)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if user != nil {
++		ctx = context.WithValue(ctx, "user_info", user)
++	}
++	var out bytes.Buffer
++	if err := renderClimbs(workout).Render(ctx, &out); err != nil {
++		t.Fatalf("[%s] expected the workout climb table to render: %v", locale, err)
++	}
++	return out.String()
++}
++
++func pvImperialUser() *database.User {
++	return &database.User{
++		Profile: database.Profile{
++			PreferredUnits: database.UserPreferredUnits{DistanceRaw: "mi", ElevationRaw: "ft"},
++		},
++	}
++}
++
++type pvCell struct {
++	text string
++	col  int
++}
++
++// pvCells returns the visible text of each cell in a row together with the
++// table column it starts in (colspan aware).
++func pvCells(row string) []pvCell {
++	cellRe := regexp.MustCompile(`(?is)<(?:td|th)(\s[^>]*)?>(.*?)</(?:td|th)>`)
++	spanRe := regexp.MustCompile(`(?i)colspan\s*=\s*["']?([0-9]+)`)
++	cells := []pvCell{}
++	col := 0
++	for _, m := range cellRe.FindAllStringSubmatch(row, -1) {
++		span := 1
++		if sm := spanRe.FindStringSubmatch(m[1]); sm != nil {
++			fmt.Sscanf(sm[1], "%d", &span)
++			if span < 1 {
++				span = 1
++			}
++		}
++		cells = append(cells, pvCell{text(m[2]), col})
++		col += span
++	}
++	return cells
++}
++
++// pvColumnOf returns the column of the cell whose text equals want, or -1.
++func pvColumnOf(row, want string) int {
++	for _, c := range pvCells(row) {
++		if c.text == want {
++			return c.col
++		}
++	}
++	return -1
++}
++
++// pvFootRowWith returns the footer row that has a cell reading exactly want.
++func pvFootRowWith(rendered, want string) (string, bool) {
++	for _, row := range elements(stringsBetween(rendered, "<tfoot", "</tfoot>"), "tr") {
++		if pvColumnOf(row, want) >= 0 {
++			return row, true
++		}
++	}
++	return "", false
++}
++
++func pvBodyRows(rendered string) []string {
++	return elements(stringsBetween(rendered, "<tbody", "</tbody>"), "tr")
++}
++
++func TestSegmentFooterDurationPRVerify(t *testing.T) {
++	t.Run("test_C5_footer_sums_segment_durations_per_type_PRVerify", func(t *testing.T) {
++		workout := pvFooterWorkout(t, "climb", "descent")
++		for _, tc := range []struct {
++			locale            string
++			user              *database.User
++			climbLen, descLen string
++		}{
++			{"en", nil, "4 km", "2.5 km"},
++			{"nl", pvImperialUser(), "2.49 mi", "1.55 mi"},
++		} {
++			rendered := pvRender(t, workout, tc.locale, tc.user)
++			body := pvBodyRows(rendered)
++			if len(body) != 4 {
++				t.Errorf("[%s] expected 4 segment rows, got %d; html=%s", tc.locale, len(body), rendered)
++				continue
++			}
++			durationCol := pvColumnOf(body[0], "6m 40s")
++			if durationCol < 0 {
++				t.Errorf("[%s] expected the first segment row to show its duration 6m 40s; row=%q", tc.locale, text(body[0]))
++				continue
++			}
++			for _, want := range []struct{ kind, length, duration string }{
++				{"climb", tc.climbLen, "21m 40s"},
++				{"descent", tc.descLen, "5m 20s"},
++			} {
++				row, ok := pvFootRowWith(rendered, want.length)
++				if !ok {
++					t.Errorf("[%s] expected a %s totals row with total length %s; html=%s", tc.locale, want.kind, want.length, rendered)
++					continue
++				}
++				if col := pvColumnOf(row, want.duration); col != durationCol {
++					t.Errorf("[%s] expected %s totals row to show total duration %s in the duration column (%d), got column %d; row=%q",
++						tc.locale, want.kind, want.duration, durationCol, col, text(row))
++				}
++			}
++		}
++	})
++}
++
++func TestSegmentFooterAverageSlopePRVerify(t *testing.T) {
++	t.Run("test_C6_footer_shows_length_weighted_average_slope_per_type_PRVerify", func(t *testing.T) {
++		workout := pvFooterWorkout(t, "climb", "descent")
++		for _, tc := range []struct {
++			locale            string
++			user              *database.User
++			climbLen, descLen string
++		}{
++			{"en", nil, "4 km", "2.5 km"},
++			{"en", pvImperialUser(), "2.49 mi", "1.55 mi"},
++		} {
++			rendered := pvRender(t, workout, tc.locale, tc.user)
++			body := pvBodyRows(rendered)
++			if len(body) != 4 {
++				t.Errorf("expected 4 segment rows, got %d; html=%s", len(body), rendered)
++				continue
++			}
++			slopeCol := pvColumnOf(body[0], "10 %")
++			if slopeCol < 0 {
++				t.Errorf("expected the first segment row to show its slope 10 %%; row=%q", text(body[0]))
++				continue
++			}
++			for _, want := range []struct{ kind, length, slope string }{
++				{"climb", tc.climbLen, "4 %"},
++				{"descent", tc.descLen, "7 %"},
++			} {
++				row, ok := pvFootRowWith(rendered, want.length)
++				if !ok {
++					t.Errorf("expected a %s totals row with total length %s; html=%s", want.kind, want.length, rendered)
++					continue
++				}
++				got := ""
++				for _, c := range pvCells(row) {
++					if c.col == slopeCol {
++						// A descent slope may carry a minus sign, as in the segment rows.
++						got = strings.TrimSpace(strings.TrimLeft(c.text, "-−"))
++					}
++				}
++				if got != want.slope {
++					t.Errorf("expected %s totals row to show the overall (length-weighted) average slope %s in the slope column, got %q; row=%q",
++						want.kind, want.slope, got, text(row))
++				}
++			}
++		}
++	})
++}
++
++func TestSegmentFooterRowsPerTypePRVerify(t *testing.T) {
++	t.Run("test_C7_footer_lists_only_types_present_climbs_first_PRVerify", func(t *testing.T) {
++		for _, tc := range []struct {
++			name  string
++			kinds []string
++			want  []string // total length per expected footer row, in order
++		}{
++			{"climbs only", []string{"climb"}, []string{"4 km"}},
++			{"descents only", []string{"descent"}, []string{"2.5 km"}},
++			{"climbs and descents", []string{"climb", "descent"}, []string{"4 km", "2.5 km"}},
++		} {
++			rendered := pvRender(t, pvFooterWorkout(t, tc.kinds...), "en", nil)
++			foot := stringsBetween(rendered, "<tfoot", "</tfoot>")
++			if foot == "" {
++				t.Errorf("[%s] expected a totals footer; html=%s", tc.name, rendered)
++				continue
++			}
++			rows := elements(foot, "tr")
++			if len(rows) != len(tc.want) {
++				t.Errorf("[%s] expected %d totals row(s), got %d; footer=%q", tc.name, len(tc.want), len(rows), text(foot))
++				continue
++			}
++			for i, length := range tc.want {
++				if pvColumnOf(rows[i], length) < 0 {
++					t.Errorf("[%s] expected totals row %d to show total length %s; row=%q", tc.name, i+1, length, text(rows[i]))
++				}
++			}
++		}
++	})
++}

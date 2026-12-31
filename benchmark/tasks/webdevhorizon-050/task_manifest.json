@@ -1,0 +1,37 @@
+{
+  "task_id": "webdevhorizon-050",
+  "ordinal": 50,
+  "instance_id": "immich-app_immich_v3.0.0_t21",
+  "source_task_key": "t-1840ee6dca29081cddb6",
+  "repository": "immich-app/immich",
+  "upstream_url": "https://github.com/immich-app/immich",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "97c62136b724cce4708bc73fb9bddfd016fefd28",
+  "release_tag": "v3.0.0",
+  "release_date": "2026-07-02",
+  "release_url": "https://github.com/immich-app/immich/releases/tag/v3.0.0",
+  "pr_urls": [
+    "https://github.com/immich-app/immich/pull/28003"
+  ],
+  "domain": "Media services",
+  "primary_intent": "API & integration",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "db",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 655,
+  "reference_patch_files_nontest": 40,
+  "reference_patch_lines_nontest": 878,
+  "target_check_count": 19,
+  "regression_check_count": 5,
+  "log_parser": "vitest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

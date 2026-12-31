@@ -1,0 +1,2004 @@
+diff --git a/mobile/test/mobile_duration_text_prverify_test.dart b/mobile/test/mobile_duration_text_prverify_test.dart
+new file mode 100644
+index 000000000..32574f4ad
+--- /dev/null
++++ b/mobile/test/mobile_duration_text_prverify_test.dart
+@@ -0,0 +1,81 @@
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
++import 'package:immich_mobile/domain/models/exif.model.dart';
++import 'package:immich_mobile/extensions/duration_extensions.dart';
++import 'package:immich_mobile/presentation/widgets/asset_viewer/asset_details/technical_details.widget.dart';
++
++RemoteAsset _asset(AssetType type, int? durationMs) => RemoteAsset(
++  id: 'prverify-asset',
++  checksum: 'prverify-checksum',
++  ownerId: 'prverify-owner',
++  name: 'clip.mp4',
++  type: type,
++  createdAt: DateTime(2024, 1, 1),
++  updatedAt: DateTime(2024, 1, 1),
++  durationMs: durationMs,
++  isFavorite: false,
++  width: 1280,
++  height: 720,
++  isEdited: false,
++);
++
++/// Every standalone piece of text rendered on the current widget tree.
++Set<String> _renderedTokens(WidgetTester tester) => tester
++    .widgetList<Text>(find.byType(Text))
++    .expand((widget) => (widget.data ?? '').split(RegExp(r'\s+')))
++    .where((token) => token.isNotEmpty)
++    .toSet();
++
++final _durationPattern = RegExp(r'^\d+:[0-5]\d:[0-5]\d$|^[0-5]?\d:[0-5]\d$');
++
++void main() {
++  testWidgets('PRVERIFY050_mobile_duration_text_in_views', (tester) async {
++    // The formatter behind the duration text of the timeline tile and the details sheet.
++    const cases = <(int, String)>[
++      (999, '0:00'),
++      (59999, '0:59'),
++      (60000, '1:00'),
++      (300000, '5:00'),
++      (3599999, '59:59'),
++      (3600000, '1:00:00'),
++      (3723456, '1:02:03'),
++      (604800000, '168:00:00'),
++    ];
++    for (final (milliseconds, expected) in cases) {
++      expect(Duration(milliseconds: milliseconds).format(), expected, reason: '$milliseconds ms');
++    }
++
++    Future<void> show(BaseAsset asset) async {
++      await tester.pumpWidget(
++        ProviderScope(
++          child: MaterialApp(
++            home: Scaffold(body: TechnicalDetails(asset: asset, exifInfo: const ExifInfo(fileSize: 1024))),
++          ),
++        ),
++      );
++      await tester.pump();
++    }
++
++    // The file information of the details sheet carries the same text for the same value.
++    for (final (milliseconds, expected) in cases) {
++      await show(_asset(AssetType.video, milliseconds));
++      expect(_renderedTokens(tester), contains(expected), reason: 'details for $milliseconds ms');
++    }
++
++    // An unknown duration shows no duration text at all, for videos and for images alike.
++    await show(_asset(AssetType.video, null));
++    expect(
++      _renderedTokens(tester).where((token) => _durationPattern.hasMatch(token)),
++      isEmpty,
++    );
++    await show(_asset(AssetType.image, 15000));
++    expect(_renderedTokens(tester), contains('0:15'));
++    await show(_asset(AssetType.image, null));
++    expect(
++      _renderedTokens(tester).where((token) => _durationPattern.hasMatch(token)),
++      isEmpty,
++    );
++  });
++}
+diff --git a/mobile/test/mobile_old_server_prverify_test.dart b/mobile/test/mobile_old_server_prverify_test.dart
+new file mode 100644
+index 000000000..fa4773e17
+--- /dev/null
++++ b/mobile/test/mobile_old_server_prverify_test.dart
+@@ -0,0 +1,148 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:drift/drift.dart' as drift;
++import 'package:drift/native.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:http/http.dart' as http;
++import 'package:immich_mobile/domain/models/sync_event.model.dart';
++import 'package:immich_mobile/domain/services/store.service.dart';
++import 'package:immich_mobile/domain/services/sync_stream.service.dart';
++import 'package:immich_mobile/infrastructure/repositories/local_asset.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/trashed_local_asset.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/storage.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/sync_migration.repository.dart';
++import 'package:immich_mobile/repositories/local_files_manager.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/sync_api.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/sync_stream.repository.dart';
++import 'package:immich_mobile/services/api.service.dart';
++import 'package:immich_mobile/utils/semver.dart';
++import 'package:mocktail/mocktail.dart';
++import 'package:openapi/api.dart';
++
++class _ApiConfiguration extends Mock implements ApiService {}
++class _LocalAssets extends Mock implements DriftLocalAssetRepository {}
++class _TrashedAssets extends Mock implements DriftTrashedLocalAssetRepository {}
++class _DeviceFiles extends Mock implements LocalFilesManagerRepository {}
++class _DeviceStorage extends Mock implements StorageRepository {}
++
++// Supply the already-public transport parameter while preserving the complete
++// actual repository implementation and actual service event dispatch.
++class _LoopbackTransportRepository extends SyncApiRepository {
++  final http.Client transport;
++  _LoopbackTransportRepository(super.api, this.transport);
++  @override
++  Future<void> streamChanges(
++    Future<void> Function(List<SyncEvent>, Function() abort, Function() reset) onData, {
++    required SemVer serverVersion, Function()? onReset,
++    int batchSize = 2, http.Client? httpClient,
++  }) => super.streamChanges(onData, serverVersion: serverVersion, onReset: onReset,
++       batchSize: batchSize, httpClient: httpClient ?? transport);
++}
++
++Map<String, Object?> legacyAsset(String id, String? duration) => {
++  'id': id, 'ownerId': 'legacy-owner', 'checksum': 'checksum-$id',
++  'deletedAt': null, 'duration': duration,
++  'fileCreatedAt': '2025-01-02T03:04:05.000Z',
++  'fileModifiedAt': '2025-01-02T03:04:06.000Z',
++  'localDateTime': '2025-01-02T03:04:05.000Z',
++  'height': 720, 'width': 1280, 'isEdited': false, 'isFavorite': false,
++  'libraryId': null, 'livePhotoVideoId': null, 'stackId': null,
++  'thumbhash': null, 'originalFileName': '$id.mp4', 'type': 'VIDEO',
++  'visibility': 'timeline',
++};
++
++void main() {
++  test('PRVERIFY050_mobile_old_server_http_and_persisted_duration', () async {
++    // Native SQLite and HTTP are real. Only the API endpoint configuration is
++    // supplied through a mock; production request selection, JSONL parsing,
++    // generated old-version DTOs and duration persistence execute unchanged.
++    final db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
++    final store = await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
++    final persistence = SyncStreamRepository(db);
++    final oldHttpOverride = HttpOverrides.current;
++    HttpOverrides.global = null;
++    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++    final client = http.Client();
++    final seen = <List<String>>[];
++    final serverFailures = <Object>[];
++    int serverMinor = 5;
++    final requests = server.listen((request) async {
++      try {
++        if (request.uri.path == '/server/version') {
++          expect(request.method, 'GET');
++          request.response.headers.contentType = ContentType.json;
++          request.response.write(jsonEncode({'major': 2, 'minor': serverMinor, 'patch': 0}));
++          await request.response.close();
++          return;
++        }
++        if (request.uri.path == '/sync/ack') {
++          expect(['POST', 'DELETE', 'PUT'], contains(request.method));
++          await request.drain<void>();
++          request.response.statusCode = 204;
++          await request.response.close();
++          return;
++        }
++        expect(request.method, 'POST');
++        expect(request.uri.path, '/sync/stream');
++        final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map<String, dynamic>;
++        final types = (body['types'] as List).cast<String>();
++        seen.add(types);
++        expect(types, containsAll(['AssetsV1', 'PartnerAssetsV1', 'AlbumAssetsV1']));
++        expect(types, isNot(anyOf(contains('AssetsV2'), contains('PartnerAssetsV2'), contains('AlbumAssetsV2'))));
++        request.response.headers.contentType = ContentType('application', 'jsonlines+json');
++        request.response.writeln(jsonEncode({'type': 'UserV1', 'ack': 'owner-ack', 'data': {
++          'id': 'legacy-owner', 'deletedAt': null, 'email': 'legacy@example.test',
++          'name': 'Legacy Owner', 'hasProfileImage': false, 'profileChangedAt': '2025-01-02T03:04:05.000Z',
++        }}));
++        for (final type in ['AssetV1', 'PartnerAssetV1', 'AlbumAssetCreateV1']) {
++          for (final duration in ['00:02:03.456', null]) {
++            final id = '$type-${duration == null ? "null" : "fraction"}-${seen.length}';
++            request.response.writeln(jsonEncode({'type': type, 'data': legacyAsset(id, duration), 'ack': 'ack-$id'}));
++          }
++        }
++        await request.response.close();
++      } catch (error) {
++        serverFailures.add(error);
++        request.response.statusCode = 400;
++        await request.response.close();
++      }
++    });
++    try {
++      final api = _ApiConfiguration();
++      final apiClient = ApiClient(basePath: 'http://127.0.0.1:${server.port}')..client = client;
++      when(() => api.apiClient).thenReturn(apiClient);
++      when(() => api.serverInfoApi).thenReturn(ServerApi(apiClient));
++      when(() => api.syncApi).thenReturn(SyncApi(apiClient));
++      final repository = _LoopbackTransportRepository(api, client);
++      final service = SyncStreamService(
++        syncApiRepository: repository, syncStreamRepository: persistence,
++        localAssetRepository: _LocalAssets(), trashedLocalAssetRepository: _TrashedAssets(),
++        localFilesManager: _DeviceFiles(), storageRepository: _DeviceStorage(),
++        syncMigrationRepository: SyncMigrationRepository(db), api: api,
++      );
++      for (final minor in [5, 6]) {
++        serverMinor = minor;
++        expect(await service.sync(), isTrue);
++        for (final type in ['AssetV1', 'PartnerAssetV1', 'AlbumAssetCreateV1']) {
++          for (final kind in ['fraction', 'null']) {
++            final id = '$type-$kind-${seen.length}';
++            final row = await (db.select(db.remoteAssetEntity)..where((table) => table.id.equals(id))).getSingle();
++            expect(row.durationMs, kind == 'null' ? 0 : 123456);
++          }
++        }
++      }
++      expect(seen, hasLength(2));
++      expect(serverFailures, isEmpty);
++    } finally {
++      client.close();
++      await requests.cancel();
++      await server.close(force: true);
++      HttpOverrides.global = oldHttpOverride;
++      await store.dispose();
++      await db.close();
++    }
++  });
++}
+diff --git a/mobile/test/mobile_v2_duration_prverify_test.dart b/mobile/test/mobile_v2_duration_prverify_test.dart
+new file mode 100644
+index 000000000..ea66b3f12
+--- /dev/null
++++ b/mobile/test/mobile_v2_duration_prverify_test.dart
+@@ -0,0 +1,245 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:drift/drift.dart' as drift;
++import 'package:drift/native.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:http/http.dart' as http;
++import 'package:immich_mobile/domain/models/sync_event.model.dart';
++import 'package:immich_mobile/domain/services/store.service.dart';
++import 'package:immich_mobile/domain/services/sync_stream.service.dart';
++import 'package:immich_mobile/extensions/asset_extensions.dart';
++import 'package:immich_mobile/infrastructure/repositories/db.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/local_asset.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/storage.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/sync_api.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/sync_migration.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/sync_stream.repository.dart';
++import 'package:immich_mobile/infrastructure/repositories/trashed_local_asset.repository.dart';
++import 'package:immich_mobile/repositories/local_files_manager.repository.dart';
++import 'package:immich_mobile/services/api.service.dart';
++import 'package:immich_mobile/utils/semver.dart';
++import 'package:mocktail/mocktail.dart';
++import 'package:openapi/api.dart';
++
++class _ApiConfiguration extends Mock implements ApiService {}
++class _LocalAssets extends Mock implements DriftLocalAssetRepository {}
++class _TrashedAssets extends Mock implements DriftTrashedLocalAssetRepository {}
++class _DeviceFiles extends Mock implements LocalFilesManagerRepository {}
++class _DeviceStorage extends Mock implements StorageRepository {}
++
++class _LoopbackTransportRepository extends SyncApiRepository {
++  final http.Client transport;
++  _LoopbackTransportRepository(super.api, this.transport);
++  @override
++  Future<void> streamChanges(
++    Future<void> Function(List<SyncEvent>, Function() abort, Function() reset) onData, {
++    required SemVer serverVersion,
++    Function()? onReset,
++    int batchSize = 2,
++    http.Client? httpClient,
++  }) =>
++      super.streamChanges(
++        onData,
++        serverVersion: serverVersion,
++        onReset: onReset,
++        batchSize: batchSize,
++        httpClient: httpClient ?? transport,
++      );
++}
++
++Map<String, Object?> v2Asset(String id, int? duration) => {
++  'id': id,
++  'ownerId': 'v2-owner',
++  'checksum': 'checksum-$id',
++  'deletedAt': null,
++  'duration': duration,
++  'fileCreatedAt': '2025-01-02T03:04:05.000Z',
++  'fileModifiedAt': '2025-01-02T03:04:06.000Z',
++  'localDateTime': '2025-01-02T03:04:05.000Z',
++  'height': 720,
++  'width': 1280,
++  'isEdited': false,
++  'isFavorite': false,
++  'libraryId': null,
++  'livePhotoVideoId': null,
++  'stackId': null,
++  'thumbhash': null,
++  'originalFileName': '$id.mp4',
++  'type': 'VIDEO',
++  'visibility': 'timeline',
++};
++
++Map<String, Object?> restAssetResponse(String id, int? duration) => {
++  'id': id,
++  'checksum': 'checksum-$id',
++  'createdAt': '2025-01-02T03:04:05.000Z',
++  'duration': duration,
++  'fileCreatedAt': '2025-01-02T03:04:05.000Z',
++  'fileModifiedAt': '2025-01-02T03:04:06.000Z',
++  'hasMetadata': false,
++  'height': 720,
++  'isArchived': false,
++  'isEdited': false,
++  'isFavorite': false,
++  'isOffline': false,
++  'isTrashed': false,
++  'localDateTime': '2025-01-02T03:04:05.000Z',
++  'originalFileName': '$id.mp4',
++  'originalPath': '/upload/$id.mp4',
++  'ownerId': 'v2-owner',
++  'thumbhash': null,
++  'type': 'VIDEO',
++  'updatedAt': '2025-01-02T03:04:06.000Z',
++  'visibility': 'timeline',
++  'width': 1280,
++};
++
++void main() {
++  test('PRVERIFY050_mobile_v2_sync_ws_and_dto_duration', () async {
++    final db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
++    final store = await StoreService.init(storeRepository: DriftStoreRepository(db), listenUpdates: false);
++    final persistence = SyncStreamRepository(db);
++    final oldHttpOverride = HttpOverrides.current;
++    HttpOverrides.global = null;
++    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++    final client = http.Client();
++    final seenTypes = <List<String>>[];
++    final serverFailures = <Object>[];
++
++    const v2EntityTypes = [
++      'AssetV2',
++      'PartnerAssetV2',
++      'PartnerAssetBackfillV2',
++      'AlbumAssetCreateV2',
++      'AlbumAssetUpdateV2',
++      'AlbumAssetBackfillV2',
++    ];
++    final testDurations = <String, int?>{
++      'positive': 123456,
++      'zero': 0,
++      'null': null,
++    };
++
++    final requests = server.listen((request) async {
++      try {
++        if (request.uri.path == '/server/version') {
++          expect(request.method, 'GET');
++          request.response.headers.contentType = ContentType.json;
++          request.response.write(jsonEncode({'major': 3, 'minor': 0, 'patch': 0}));
++          await request.response.close();
++          return;
++        }
++        if (request.uri.path == '/sync/ack') {
++          await request.drain<void>();
++          request.response.statusCode = 204;
++          await request.response.close();
++          return;
++        }
++        expect(request.method, 'POST');
++        expect(request.uri.path, '/sync/stream');
++        final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map<String, dynamic>;
++        final types = (body['types'] as List).cast<String>();
++        seenTypes.add(types);
++        expect(types, containsAll(['AssetsV2', 'PartnerAssetsV2', 'AlbumAssetsV2']));
++        expect(types, isNot(anyOf(contains('AssetsV1'), contains('PartnerAssetsV1'), contains('AlbumAssetsV1'))));
++
++        request.response.headers.contentType = ContentType('application', 'jsonlines+json');
++        request.response.writeln(jsonEncode({
++          'type': 'UserV1',
++          'ack': 'v2-owner-ack',
++          'data': {
++            'id': 'v2-owner',
++            'deletedAt': null,
++            'email': 'v2@example.test',
++            'name': 'V2 Owner',
++            'hasProfileImage': false,
++            'profileChangedAt': '2025-01-02T03:04:05.000Z',
++          },
++        }));
++
++        for (final entityType in v2EntityTypes) {
++          for (final entry in testDurations.entries) {
++            final id = '$entityType-${entry.key}';
++            request.response.writeln(jsonEncode({
++              'type': entityType,
++              'data': v2Asset(id, entry.value),
++              'ack': 'ack-$id',
++            }));
++          }
++        }
++        await request.response.close();
++      } catch (error) {
++        serverFailures.add(error);
++        request.response.statusCode = 400;
++        await request.response.close();
++      }
++    });
++
++    try {
++      final api = _ApiConfiguration();
++      final apiClient = ApiClient(basePath: 'http://127.0.0.1:${server.port}')..client = client;
++      when(() => api.apiClient).thenReturn(apiClient);
++      when(() => api.serverInfoApi).thenReturn(ServerApi(apiClient));
++      when(() => api.syncApi).thenReturn(SyncApi(apiClient));
++      final repository = _LoopbackTransportRepository(api, client);
++      final service = SyncStreamService(
++        syncApiRepository: repository,
++        syncStreamRepository: persistence,
++        localAssetRepository: _LocalAssets(),
++        trashedLocalAssetRepository: _TrashedAssets(),
++        localFilesManager: _DeviceFiles(),
++        storageRepository: _DeviceStorage(),
++        syncMigrationRepository: SyncMigrationRepository(db),
++        api: api,
++      );
++
++      expect(await service.sync(), isTrue);
++      expect(seenTypes, hasLength(1));
++      expect(serverFailures, isEmpty);
++
++      for (final entityType in v2EntityTypes) {
++        for (final entry in testDurations.entries) {
++          final id = '$entityType-${entry.key}';
++          final row = await (db.select(db.remoteAssetEntity)..where((t) => t.id.equals(id))).getSingle();
++          expect(row.durationMs, entry.value, reason: 'Mismatch for $id');
++        }
++      }
++
++      // WebSocket AssetUploadReadyV2 batch handling
++      await service.handleWsAssetUploadReadyV2Batch([
++        {'asset': v2Asset('ws-upload-pos', 54321), 'exif': {'assetId': 'ws-upload-pos'}},
++        {'asset': v2Asset('ws-upload-zero', 0), 'exif': {'assetId': 'ws-upload-zero'}},
++        {'asset': v2Asset('ws-upload-null', null), 'exif': {'assetId': 'ws-upload-null'}},
++      ]);
++      for (final entry in {'ws-upload-pos': 54321, 'ws-upload-zero': 0, 'ws-upload-null': null}.entries) {
++        final row = await (db.select(db.remoteAssetEntity)..where((t) => t.id.equals(entry.key))).getSingle();
++        expect(row.durationMs, entry.value, reason: 'WS upload mismatch for ${entry.key}');
++      }
++
++      // WebSocket AssetEditReadyV2 handling
++      await service.handleWsAssetEditReadyV2({'asset': v2Asset('ws-edit-pos', 98765), 'edit': <dynamic>[]});
++      await service.handleWsAssetEditReadyV2({'asset': v2Asset('ws-edit-null', null), 'edit': <dynamic>[]});
++      final editPos = await (db.select(db.remoteAssetEntity)..where((t) => t.id.equals('ws-edit-pos'))).getSingle();
++      final editNull = await (db.select(db.remoteAssetEntity)..where((t) => t.id.equals('ws-edit-null'))).getSingle();
++      expect(editPos.durationMs, 98765);
++      expect(editNull.durationMs, isNull);
++
++      // AssetResponseDto -> RemoteAsset / RemoteAssetExif conversion
++      for (final expected in [77777, 0, null]) {
++        final dto = AssetResponseDto.fromJson(restAssetResponse('dto-$expected', expected))!;
++        expect(dto.duration, expected);
++        expect(dto.toDto().durationMs, expected);
++        expect(dto.toDtoWithExif().durationMs, expected);
++      }
++    } finally {
++      client.close();
++      await requests.cancel();
++      await server.close(force: true);
++      HttpOverrides.global = oldHttpOverride;
++      await store.dispose();
++      await db.close();
++    }
++  });
++}
+diff --git a/server/src/controllers/mobile-compatibility.prverify.helper.ts b/server/src/controllers/mobile-compatibility.prverify.helper.ts
+new file mode 100644
+index 000000000..0f90964d5
+--- /dev/null
++++ b/server/src/controllers/mobile-compatibility.prverify.helper.ts
+@@ -0,0 +1,68 @@
++import { spawnSync } from 'node:child_process';
++import { existsSync, writeFileSync } from 'node:fs';
++
++function runFlutterPrverifyTest(dartTestPath: string, expectedTestName: string, logPrefix: string) {
++  const flutter = '/opt/prverify050/flutter/bin/flutter';
++  if (!existsSync(flutter)) {
++    throw new Error('PRVERIFY050_FIXTURE_MOBILE_RUNTIME_UNAVAILABLE: fixed Flutter3.41.7 staging is absent');
++  }
++  const run = spawnSync(flutter, ['test', '--no-pub', '--reporter=json', dartTestPath], {
++    cwd: '/opt/prverify050/harness',
++    encoding: 'utf8',
++    maxBuffer: 32 * 1024 * 1024,
++    timeout: 540_000,
++    env: {
++      ...process.env,
++      PUB_CACHE: '/opt/prverify050/pub-cache',
++      CI: 'true',
++      FLUTTER_SUPPRESS_ANALYTICS: 'true',
++      NO_PROXY: [process.env.NO_PROXY, 'localhost', '127.0.0.1', '::1'].filter(Boolean).join(','),
++      no_proxy: [process.env.no_proxy, 'localhost', '127.0.0.1', '::1'].filter(Boolean).join(','),
++    },
++  });
++  writeFileSync(`/logs/verifier/${logPrefix}-output.jsonl`, run.stdout ?? '');
++  writeFileSync(`/logs/verifier/${logPrefix}-stderr.log`, run.stderr ?? '');
++  writeFileSync(
++    `/logs/verifier/${logPrefix}-exit.json`,
++    JSON.stringify({ status: run.status, signal: run.signal, error: run.error?.message }),
++  );
++  expect(run.error, 'native Flutter runner must execute').toBeUndefined();
++  expect(run.status, `Flutter test (${logPrefix}) failed; stderr: ${run.stderr}\nstdout: ${(run.stdout ?? '').slice(-2000)}`).toBe(0);
++  const events = (run.stdout ?? '').split('\n').flatMap((line) => {
++    try {
++      return [JSON.parse(line)];
++    } catch {
++      return [];
++    }
++  });
++  const starts = events.filter((event) => event.type === 'testStart' && event.test?.name === expectedTestName);
++  expect(starts).toHaveLength(1);
++  const done = events.filter((event) => event.type === 'testDone' && event.testID === starts[0]?.test.id);
++  expect(done).toHaveLength(1);
++  expect(done[0]).toMatchObject({ result: 'success', skipped: false });
++  expect(events.filter((event) => event.type === 'done')).toEqual([expect.objectContaining({ success: true })]);
++}
++
++export function verifyMobileOldServerCompatibility() {
++  runFlutterPrverifyTest(
++    '/testbed/mobile/test/mobile_old_server_prverify_test.dart',
++    'PRVERIFY050_mobile_old_server_http_and_persisted_duration',
++    'mobile-test',
++  );
++}
++
++export function verifyMobileV2DurationSupport() {
++  runFlutterPrverifyTest(
++    '/testbed/mobile/test/mobile_v2_duration_prverify_test.dart',
++    'PRVERIFY050_mobile_v2_sync_ws_and_dto_duration',
++    'mobile-v2-test',
++  );
++}
++
++export function verifyMobileDurationText() {
++  runFlutterPrverifyTest(
++    '/testbed/mobile/test/mobile_duration_text_prverify_test.dart',
++    'PRVERIFY050_mobile_duration_text_in_views',
++    'mobile-duration-test',
++  );
++}
+diff --git a/server/src/controllers/sync-contract.prverify.spec.ts b/server/src/controllers/sync-contract.prverify.spec.ts
+new file mode 100644
+index 000000000..c14cc5bb2
+--- /dev/null
++++ b/server/src/controllers/sync-contract.prverify.spec.ts
+@@ -0,0 +1,312 @@
++import { Stats } from 'node:fs';
++import {
++  verifyMobileDurationText,
++  verifyMobileOldServerCompatibility,
++  verifyMobileV2DurationSupport,
++} from './mobile-compatibility.prverify.helper';
++import { verifyWebDurationText } from './web-duration.prverify.helper';
++import { verifyMultipartCompatibility, verifyUploadDurationValidation } from './upload-coercion.prverify.helper';
++import { SyncController } from 'src/controllers/sync.controller';
++import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto';
++import { AssetMediaCreateDto } from 'src/dtos/asset-media.dto';
++import { AssetType, AssetVisibility, ImmichWorker, JobName, JobStatus, QueueName } from 'src/enum';
++import { GlobalExceptionFilter } from 'src/middleware/global-exception.filter';
++import { AssetMediaService } from 'src/services/asset-media.service';
++import { JobService } from 'src/services/job.service';
++import { MetadataService } from 'src/services/metadata.service';
++import { SyncService } from 'src/services/sync.service';
++import request from 'supertest';
++import { AssetFactory } from 'test/factories/asset.factory';
++import { authStub } from 'test/fixtures/auth.stub';
++import { getForMetadataExtraction } from 'test/mappers';
++import { errorDto } from 'test/medium/responses';
++import { ControllerContext, controllerSetup, mockBaseService, newTestService } from 'test/utils';
++
++describe(`${SyncController.name} request validation`, () => {
++  let ctx: ControllerContext;
++  const syncService = mockBaseService(SyncService);
++  const errorService = { handleError: vi.fn() };
++
++  beforeAll(async () => {
++    ctx = await controllerSetup(SyncController, [
++      { provide: SyncService, useValue: syncService },
++      { provide: GlobalExceptionFilter, useValue: errorService },
++    ]);
++    return () => ctx.close();
++  });
++
++  beforeEach(() => {
++    syncService.resetAllMocks();
++    errorService.handleError.mockReset();
++    ctx.reset();
++  });
++
++  it('test_C4_sync_stream_accepts_and_dispatches_v2_asset_types_PRVerify', async () => {
++    const types = ['AssetsV2', 'PartnerAssetsV2', 'AlbumAssetsV2'] as const;
++    const streamLine = '{"type":"SyncCompleteV1"}\n';
++    syncService.stream.mockImplementation(async (_auth, response) => {
++      response.write(streamLine);
++      response.end();
++    });
++
++    for (const [index, type] of types.entries()) {
++      const { status, headers, text } = await request(ctx.getHttpServer())
++        .post('/sync/stream')
++        .send({ types: [type] });
++
++      expect(status).toBe(200);
++      expect(headers['content-type']).toContain('application/jsonlines+json');
++      expect(text).toBe(streamLine);
++      expect(syncService.stream.mock.calls[index]?.[2]).toEqual({ types: [type] });
++    }
++
++    expect(syncService.stream).toHaveBeenCalledTimes(types.length);
++  });
++
++  it('test_P1_sync_stream_rejects_unknown_type_PRVerify', async () => {
++    const { status, body } = await request(ctx.getHttpServer())
++      .post('/sync/stream')
++      .send({ types: ['not-a-type'] });
++
++    expect(status).toBe(400);
++    expect(body).toEqual(errorDto.badRequest([expect.stringContaining('[types.0] Invalid option: expected one of')]));
++    expect(syncService.stream).not.toHaveBeenCalled();
++    const regressions: string[] = [];
++    try {
++      await verifyMultipartCompatibility();
++    } catch (error) {
++      regressions.push(`multipart: ${String(error)}`);
++    }
++    try {
++      verifyMobileOldServerCompatibility();
++    } catch (error) {
++      regressions.push(`mobile: ${String(error)}`);
++    }
++    expect(regressions, 'all public compatibility checks must execute and pass').toEqual([]);
++  }, 600_000);
++
++  // P2P from server/src/controllers/sync.controller.spec.ts:28
++  it('should be an authenticated route_PRVerify', async () => {
++    await request(ctx.getHttpServer()).post('/sync/stream');
++    expect(ctx.authenticate).toHaveBeenCalled();
++  });
++
++  // P2P from server/src/controllers/sync.controller.spec.ts:56
++  it('should not allow more than 1,000 entries_PRVerify', async () => {
++    const acks = Array.from({ length: 1001 }, (_, i) => `ack-${i}`);
++    const { status, body } = await request(ctx.getHttpServer()).post('/sync/ack').send({ acks });
++    expect(status).toBe(400);
++    expect(body).toEqual(errorDto.badRequest(['[acks] Too big: expected array to have <=1000 items']));
++    expect(ctx.authenticate).toHaveBeenCalled();
++  });
++
++  // P2P from server/src/controllers/sync.controller.spec.ts:33
++  it('should require sync request type enums_PRVerify', async () => {
++    const { status, body } = await request(ctx.getHttpServer())
++      .post('/sync/stream')
++      .send({ types: ['invalid'] });
++    expect(status).toBe(400);
++    expect(body).toEqual(errorDto.badRequest([expect.stringContaining('[types.0] Invalid option: expected one of')]));
++    expect(ctx.authenticate).toHaveBeenCalled();
++  });
++
++  // P2P from server/src/controllers/sync.controller.spec.ts:71
++  it('should require sync response type enums_PRVerify', async () => {
++    const { status, body } = await request(ctx.getHttpServer())
++      .delete('/sync/ack')
++      .send({ types: ['invalid'] });
++    expect(status).toBe(400);
++    expect(body).toEqual(errorDto.badRequest([expect.stringContaining('[types.0] Invalid option: expected one of')]));
++    expect(ctx.authenticate).toHaveBeenCalled();
++  });
++
++  it('test_F1_upload_duration_normalization_validation_and_persistence_PRVerify', async () => {
++    await verifyUploadDurationValidation();
++
++    // Verify service persistence preserves 0 as 0 and omitted as null
++    const { sut, mocks } = newTestService(AssetMediaService);
++    const baseFile = {
++      uuid: 'upload-uuid-1',
++      originalPath: 'fake_path/clip.mp4',
++      mimeType: 'video/mp4',
++      checksum: Buffer.from('clip-hash', 'utf8'),
++      originalName: 'clip.mp4',
++      size: 1024,
++    };
++    const baseDto = {
++      fileCreatedAt: new Date('2025-01-02T03:04:05.000Z'),
++      fileModifiedAt: new Date('2025-01-02T03:04:06.000Z'),
++    } as unknown as AssetMediaCreateDto;
++
++    for (const [label, dtoDuration, expectedDuration] of [
++      ['zero', 0, 0],
++      ['positive', 123_456, 123_456],
++      ['omitted', undefined, null],
++    ] as const) {
++      mocks.asset.create.mockReset();
++      const created = AssetFactory.create({ duration: expectedDuration as never });
++      mocks.asset.create.mockResolvedValue(created);
++
++      const result = await sut.uploadAsset(
++        authStub.user1,
++        { ...baseDto, duration: dtoDuration as never },
++        baseFile,
++      );
++      expect(result).toEqual({ id: created.id, status: AssetMediaStatus.CREATED });
++      expect(mocks.asset.create, `asset.create duration for ${label}`).toHaveBeenCalledWith(
++        expect.objectContaining({ duration: expectedDuration }),
++      );
++    }
++  });
++
++  it('test_F2_metadata_extraction_converts_duration_seconds_to_integer_ms_PRVerify', async () => {
++    const { sut, mocks } = newTestService(MetadataService);
++    mocks.config.getWorker.mockReturnValue(ImmichWorker.Microservices);
++    const time = new Date('2024-06-01T00:00:00.000Z');
++    mocks.storage.stat.mockResolvedValue({
++      size: 2048,
++      mtime: time,
++      mtimeMs: time.valueOf(),
++      birthtimeMs: time.valueOf(),
++    } as Stats);
++
++    // Test both video probe format.duration and animated image EXIF Duration
++    const videoCases: Array<{ label: string; probeDuration: unknown; expected: number | null }> = [
++      { label: 'video fractional number seconds', probeDuration: 12.3456, expected: 12_346 },
++      { label: 'video zero seconds', probeDuration: 0, expected: null },
++      { label: 'video numeric string seconds', probeDuration: '123.456', expected: 123_456 },
++      { label: 'video missing duration', probeDuration: undefined, expected: null },
++      { label: 'video non-finite string duration', probeDuration: 'not-a-number', expected: null },
++    ];
++
++    const exifCases: Array<{ label: string; tagDuration: unknown; expected: number | null }> = [
++      { label: 'animated webp fractional seconds', tagDuration: 12.3456, expected: 12_346 },
++      { label: 'animated webp zero seconds', tagDuration: 0, expected: 0 },
++      { label: 'animated webp numeric string seconds', tagDuration: '123.456', expected: 123_456 },
++      { label: 'animated webp missing duration', tagDuration: undefined, expected: null },
++      { label: 'animated webp non-finite string duration', tagDuration: 'not-a-number', expected: null },
++    ];
++
++    try {
++      for (const { label, probeDuration, expected } of videoCases) {
++        mocks.asset.update.mockReset();
++        mocks.metadata.readTags.mockReset();
++        mocks.media.probe.mockReset();
++        const asset = AssetFactory.create({ type: AssetType.Video });
++        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
++        mocks.metadata.readTags.mockResolvedValueOnce({}).mockResolvedValueOnce({});
++        mocks.media.probe.mockResolvedValue({
++          videoStreams: [],
++          audioStreams: [],
++          format: {
++            formatName: 'mov,mp4,m4a,3gp,3g2,mj2',
++            formatLongName: 'QuickTime / MOV',
++            duration: probeDuration as never,
++          },
++        });
++
++        await sut.handleMetadataExtraction({ id: asset.id });
++        expect(mocks.asset.update, `MetadataService duration update for ${label}`).toHaveBeenCalledWith(
++          expect.objectContaining({
++            id: asset.id,
++            duration: expected,
++          }),
++        );
++      }
++
++      for (const { label, tagDuration, expected } of exifCases) {
++        mocks.asset.update.mockReset();
++        mocks.metadata.readTags.mockReset();
++        const asset = AssetFactory.create({ type: AssetType.Image, originalFileName: 'anim.webp' });
++        mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
++        const tags = tagDuration === undefined ? {} : { Duration: tagDuration as never };
++        mocks.metadata.readTags.mockResolvedValueOnce(tags).mockResolvedValueOnce({});
++
++        await sut.handleMetadataExtraction({ id: asset.id });
++        expect(mocks.asset.update, `MetadataService duration update for ${label}`).toHaveBeenCalledWith(
++          expect.objectContaining({
++            id: asset.id,
++            duration: expected,
++          }),
++        );
++      }
++    } finally {
++      await sut.onShutdown();
++    }
++  });
++
++  it('test_F3_websocket_v2_events_emit_numeric_and_null_duration_PRVerify', async () => {
++    const { sut, mocks } = newTestService(JobService);
++    mocks.config.getWorker.mockReturnValue(ImmichWorker.Microservices);
++    mocks.job.run.mockResolvedValue(JobStatus.Success);
++
++    for (const duration of [123_456, 0, null] as const) {
++      mocks.websocket.clientSend.mockReset();
++      const asset = AssetFactory.from({
++        type: AssetType.Video,
++        visibility: AssetVisibility.Timeline,
++        duration: duration as never,
++      })
++        .exif()
++        .build();
++      mocks.asset.getByIdsWithAllRelationsButStacks.mockResolvedValue([asset]);
++
++      await sut.onJobRun(QueueName.ThumbnailGeneration, {
++        name: JobName.AssetGenerateThumbnails,
++        data: { id: asset.id, source: 'upload' },
++      });
++
++      const uploadV2Call = mocks.websocket.clientSend.mock.calls.find(([event]) => event === 'AssetUploadReadyV2');
++      expect(uploadV2Call, `AssetUploadReadyV2 should be emitted for duration=${String(duration)}`).toBeDefined();
++      expect(uploadV2Call?.[1]).toBe(asset.ownerId);
++      expect((uploadV2Call?.[2] as any)?.asset).toEqual(
++        expect.objectContaining({
++          id: asset.id,
++          duration,
++        }),
++      );
++
++      const legacyUploadCall = mocks.websocket.clientSend.mock.calls.find(([event]) => event === 'on_upload_success');
++      expect(legacyUploadCall, `on_upload_success should be emitted for duration=${String(duration)}`).toBeDefined();
++      expect((legacyUploadCall?.[2] as any)?.duration).toBe(duration);
++    }
++
++    for (const duration of [98_765, 0, null] as const) {
++      mocks.websocket.clientSend.mockReset();
++      const asset = AssetFactory.from({
++        type: AssetType.Video,
++        visibility: AssetVisibility.Timeline,
++        duration: duration as never,
++      }).build();
++      mocks.asset.getById.mockResolvedValue(asset as never);
++      mocks.assetEdit.getWithSyncInfo.mockResolvedValue([]);
++
++      await sut.onJobRun(QueueName.ThumbnailGeneration, {
++        name: JobName.AssetEditThumbnailGeneration,
++        data: { id: asset.id },
++      });
++
++      const editV2Call = mocks.websocket.clientSend.mock.calls.find(([event]) => event === 'AssetEditReadyV2');
++      expect(editV2Call, `AssetEditReadyV2 should be emitted for duration=${String(duration)}`).toBeDefined();
++      expect(editV2Call?.[1]).toBe(asset.ownerId);
++      expect((editV2Call?.[2] as any)?.asset).toEqual(
++        expect.objectContaining({
++          id: asset.id,
++          duration,
++        }),
++      );
++    }
++  });
++
++  it('test_F4_mobile_v2_sync_ws_and_dto_duration_PRVerify', () => {
++    verifyMobileV2DurationSupport();
++  }, 600_000);
++
++  it('test_W1_web_duration_text_is_identical_in_info_panel_and_thumbnails_PRVerify', () => {
++    verifyWebDurationText();
++  }, 900_000);
++
++  it('test_M1_mobile_duration_text_in_details_PRVerify', () => {
++    verifyMobileDurationText();
++  }, 600_000);
++});
+diff --git a/server/src/controllers/upload-coercion.prverify.helper.ts b/server/src/controllers/upload-coercion.prverify.helper.ts
+new file mode 100644
+index 000000000..a46704951
+--- /dev/null
++++ b/server/src/controllers/upload-coercion.prverify.helper.ts
+@@ -0,0 +1,120 @@
++import { AssetMediaController } from 'src/controllers/asset-media.controller';
++import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto';
++import { AssetMetadataKey } from 'src/enum';
++import { AssetMediaService } from 'src/services/asset-media.service';
++import request from 'supertest';
++import { controllerSetup, mockBaseService } from 'test/utils';
++
++// Real multipart parsing + actual Nest controller and Zod validation. The
++// standard controller fixture substitutes storage with Multer memory storage
++// and records the upload service boundary; no candidate DTO is replaced.
++export async function verifyMultipartCompatibility() {
++  const service = mockBaseService(AssetMediaService);
++  const ctx = await controllerSetup(AssetMediaController, [{ provide: AssetMediaService, useValue: service }]);
++  const metadata = [{ key: AssetMetadataKey.MobileApp, value: { iCloudId: 'prverify-upload' } }];
++  const fields = {
++    fileCreatedAt: '2025-01-02T03:04:05.000Z',
++    fileModifiedAt: '2025-01-02T03:04:06.000Z',
++    isFavorite: 'false',
++    filename: 'upload.mp4',
++    metadata: JSON.stringify(metadata),
++  };
++  try {
++    for (const duration of [undefined, '00:02:03.456']) {
++      service.uploadAsset.mockClear();
++      service.uploadAsset.mockResolvedValue({ status: AssetMediaStatus.DUPLICATE, id: '94b5b592-38ed-4e6d-bfba-72469243c353' });
++      const upload = request(ctx.getHttpServer())
++        .post('/assets')
++        .attach('assetData', Buffer.from('actual multipart bytes'), 'upload.mp4')
++        .field(fields);
++      if (duration !== undefined) upload.field('duration', duration);
++      const response = await upload;
++      expect(response.status).toBe(200);
++      expect(service.uploadAsset).toHaveBeenCalledTimes(1);
++      const dto = service.uploadAsset.mock.calls[0][1];
++      expect(dto.isFavorite).toBe(false);
++      expect(dto.fileCreatedAt).toEqual(new Date(fields.fileCreatedAt));
++      expect(dto.fileModifiedAt).toEqual(new Date(fields.fileModifiedAt));
++      expect(dto.filename).toBe('upload.mp4');
++      expect(dto.metadata).toEqual(metadata);
++      // A compatible server may retain the old duration representation or
++      // normalize it, but an existing multipart client must still be accepted.
++      if (duration === undefined) expect(dto.duration).toBeUndefined();
++      else expect(['00:02:03.456', 123_456]).toContain(dto.duration);
++    }
++    for (const changed of [{ isFavorite: 'not-a-boolean' }, { fileCreatedAt: 'not-a-date' }, { metadata: '{invalid-json' }]) {
++      service.uploadAsset.mockClear();
++      const response = await request(ctx.getHttpServer())
++        .post('/assets')
++        .attach('assetData', Buffer.from('actual multipart bytes'), 'upload.mp4')
++        .field({ ...fields, ...changed });
++      expect(response.status).toBe(400);
++      expect(service.uploadAsset).not.toHaveBeenCalled();
++    }
++  } finally {
++    await ctx.close();
++  }
++}
++
++export async function verifyUploadDurationValidation() {
++  const service = mockBaseService(AssetMediaService);
++  const ctx = await controllerSetup(AssetMediaController, [{ provide: AssetMediaService, useValue: service }]);
++  const baseFields = {
++    fileCreatedAt: '2025-01-02T03:04:05.000Z',
++    fileModifiedAt: '2025-01-02T03:04:06.000Z',
++    filename: 'video.mp4',
++  };
++
++  const validCases: Array<{ input: string; expected: number }> = [
++    { input: '0', expected: 0 },
++    { input: '123456', expected: 123_456 },
++    { input: '2147483647', expected: 2_147_483_647 },
++    { input: '00:00:00', expected: 0 },
++    { input: '00:02:03', expected: 123_000 },
++    { input: '00:02:03.4', expected: 123_400 },
++    { input: '00:02:03.45', expected: 123_450 },
++    { input: '00:02:03.456', expected: 123_456 },
++    { input: '01:02:03.005', expected: 3_723_005 },
++  ];
++
++  const invalidCases = [
++    '-1',
++    '-100',
++    '12.34',
++    'not-a-duration',
++    '00:60:00.000',
++    '00:00:60.000',
++    '2147483648',
++    '999999999999',
++  ];
++
++  try {
++    for (const { input, expected } of validCases) {
++      service.uploadAsset.mockClear();
++      service.uploadAsset.mockResolvedValue({ status: AssetMediaStatus.CREATED, id: '94b5b592-38ed-4e6d-bfba-72469243c353' });
++      const response = await request(ctx.getHttpServer())
++        .post('/assets')
++        .attach('assetData', Buffer.from('video-bytes'), 'video.mp4')
++        .field({ ...baseFields, duration: input });
++
++      expect(response.status, `expected 201 for duration="${input}"`).toBe(201);
++      expect(service.uploadAsset).toHaveBeenCalledTimes(1);
++      const dto = service.uploadAsset.mock.calls[0][1];
++      expect(dto.duration, `parsed duration for "${input}"`).toBe(expected);
++      expect(typeof dto.duration).toBe('number');
++    }
++
++    for (const invalid of invalidCases) {
++      service.uploadAsset.mockClear();
++      const response = await request(ctx.getHttpServer())
++        .post('/assets')
++        .attach('assetData', Buffer.from('video-bytes'), 'video.mp4')
++        .field({ ...baseFields, duration: invalid });
++
++      expect(response.status, `expected 400 for invalid duration="${invalid}"`).toBe(400);
++      expect(service.uploadAsset).not.toHaveBeenCalled();
++    }
++  } finally {
++    await ctx.close();
++  }
++}
+diff --git a/server/src/controllers/web-duration.prverify.helper.ts b/server/src/controllers/web-duration.prverify.helper.ts
+new file mode 100644
+index 000000000..aa2f072f1
+--- /dev/null
++++ b/server/src/controllers/web-duration.prverify.helper.ts
+@@ -0,0 +1,50 @@
++import { spawnSync } from 'node:child_process';
++import { existsSync, writeFileSync } from 'node:fs';
++
++// The web unit tests are started from the server suite because the verifier's
++// command line is fixed. They run with the web package's own vitest configuration.
++export function verifyWebDurationText() {
++  const vitest = '/testbed/web/node_modules/.bin/vitest';
++  if (!existsSync(vitest)) {
++    throw new Error('PRVERIFY050_WEB_TEST_RUNTIME_UNAVAILABLE: web test runner is absent');
++  }
++  const run = spawnSync(
++    vitest,
++    [
++      'run',
++      '--root',
++      '/testbed/web',
++      '--config',
++      'vitest.prverify.config.ts',
++      '--reporter=json',
++      'src/lib/components/asset-viewer/__test__/duration-text.prverify.spec.ts',
++    ],
++    {
++      cwd: '/testbed/web',
++      encoding: 'utf8',
++      maxBuffer: 64 * 1024 * 1024,
++      timeout: 600_000,
++      env: { ...process.env, CI: 'true', TZ: 'UTC', NO_COLOR: '1' },
++    },
++  );
++  writeFileSync('/logs/verifier/web-test-output.json', run.stdout ?? '');
++  writeFileSync('/logs/verifier/web-test-stderr.log', run.stderr ?? '');
++  writeFileSync(
++    '/logs/verifier/web-test-exit.json',
++    JSON.stringify({ status: run.status, signal: run.signal, error: run.error?.message }),
++  );
++  expect(run.error, 'web test runner must execute').toBeUndefined();
++  expect(run.status, `Web tests failed; stderr: ${run.stderr}\nstdout: ${(run.stdout ?? '').slice(-4000)}`).toBe(0);
++  const start = (run.stdout ?? '').indexOf('{');
++  expect(start, 'web test report is present').toBeGreaterThanOrEqual(0);
++  const report = JSON.parse((run.stdout ?? '').slice(start)) as {
++    numTotalTests: number;
++    numFailedTests: number;
++    numPassedTests: number;
++    numPendingTests: number;
++  };
++  expect(report.numTotalTests, 'web tests must run').toBeGreaterThanOrEqual(2);
++  expect(report.numFailedTests).toBe(0);
++  expect(report.numPassedTests).toBe(report.numTotalTests);
++  expect(report.numPendingTests).toBe(0);
++}
+diff --git a/server/src/services/duration-invariants.prverify.suite.ts b/server/src/services/duration-invariants.prverify.suite.ts
+new file mode 100644
+index 000000000..d87a866b5
+--- /dev/null
++++ b/server/src/services/duration-invariants.prverify.suite.ts
+@@ -0,0 +1,399 @@
++// Round-5 invariants for asset duration. Imported by the prverify spec that owns the
++// database lifecycle; every scenario follows the public surfaces: the upload DTO,
++// the asset / timeline read services, the V2 sync stream and the schema migration.
++import { readdirSync, readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { Kysely } from 'kysely';
++import { AuthDto } from 'src/dtos/auth.dto';
++import { AlbumUserRole, AssetType, AssetVisibility, SyncEntityType, SyncRequestType } from 'src/enum';
++import { AssetMediaCreateDto } from 'src/dtos/asset-media.dto';
++import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto';
++import { AccessRepository } from 'src/repositories/access.repository';
++import { AlbumRepository } from 'src/repositories/album.repository';
++import { AssetEditRepository } from 'src/repositories/asset-edit.repository';
++import { AssetJobRepository } from 'src/repositories/asset-job.repository';
++import { AssetRepository } from 'src/repositories/asset.repository';
++import { ConfigRepository } from 'src/repositories/config.repository';
++import { EventRepository } from 'src/repositories/event.repository';
++import { JobRepository } from 'src/repositories/job.repository';
++import { LoggingRepository } from 'src/repositories/logging.repository';
++import { MapRepository } from 'src/repositories/map.repository';
++import { MetadataRepository } from 'src/repositories/metadata.repository';
++import { OcrRepository } from 'src/repositories/ocr.repository';
++import { PartnerRepository } from 'src/repositories/partner.repository';
++import { SharedLinkAssetRepository } from 'src/repositories/shared-link-asset.repository';
++import { StackRepository } from 'src/repositories/stack.repository';
++import { StorageRepository } from 'src/repositories/storage.repository';
++import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
++import { TagRepository } from 'src/repositories/tag.repository';
++import { UserRepository } from 'src/repositories/user.repository';
++import { DB } from 'src/schema';
++import { AssetMediaService } from 'src/services/asset-media.service';
++import { AssetService } from 'src/services/asset.service';
++import { MetadataService } from 'src/services/metadata.service';
++import { TimelineService } from 'src/services/timeline.service';
++import { UploadFile } from 'src/types';
++import { mediumFactory, newMediumService, SyncTestContext } from 'test/medium.factory';
++import { mockEnvData } from 'test/repositories/config.repository.mock';
++import { ExifTestContext } from 'test/medium.factory';
++import { newUuid } from 'test/small.factory';
++
++type Surface = { id: string; duration: number | null };
++
++const uploadFile = (checksum: string): UploadFile => {
++  const uuid = newUuid();
++  return {
++    uuid,
++    checksum: Buffer.from(checksum, 'utf8'),
++    originalPath: `upload/${uuid}.mp4`,
++    originalName: 'clip.mp4',
++    size: 4096,
++  };
++};
++
++const uploadDto = (duration?: string) => {
++  const schema = AssetMediaCreateDto.schema;
++  return schema.parse({
++    fileCreatedAt: '2025-01-02T03:04:05.000Z',
++    fileModifiedAt: '2025-01-02T03:04:06.000Z',
++    ...(duration === undefined ? {} : { duration }),
++  });
++};
++
++const mediaService = (database: Kysely<DB>) => {
++  const service = newMediumService(AssetMediaService, {
++    database,
++    real: [AssetRepository, UserRepository],
++    mock: [EventRepository, JobRepository, StorageRepository, LoggingRepository],
++  });
++  // Uploading schedules metadata extraction; the queue itself is not under test here.
++  service.ctx.getMock(JobRepository).queue.mockResolvedValue(undefined);
++  service.ctx.getMock(StorageRepository).utimes.mockResolvedValue(undefined);
++  // The websocket notification is not what these scenarios assert; the stored value is.
++  service.ctx.getMock(EventRepository).emit.mockResolvedValue(undefined);
++  return service;
++};
++
++const readService = (database: Kysely<DB>) =>
++  newMediumService(AssetService, {
++    database,
++    real: [
++      AssetRepository,
++      AssetEditRepository,
++      AssetJobRepository,
++      AlbumRepository,
++      AccessRepository,
++      SharedLinkAssetRepository,
++      StackRepository,
++      UserRepository,
++    ],
++    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository, OcrRepository],
++  }).sut;
++
++const timelineService = (database: Kysely<DB>) =>
++  newMediumService(TimelineService, {
++    database,
++    real: [AccessRepository, AssetRepository, PartnerRepository],
++    mock: [LoggingRepository],
++  }).sut;
++
++/** Reads the duration of one asset through the REST read service, the timeline bucket and the owner's V2 stream. */
++const readEverywhere = async (
++  ctx: SyncTestContext,
++  auth: AuthDto,
++  id: string,
++  database: Kysely<DB>,
++): Promise<Surface[]> => {
++  const rest = await readService(database).get(auth, id);
++  const buckets = await timelineService(database).getTimeBuckets(auth, { visibility: AssetVisibility.Timeline });
++  const bucket = JSON.parse(
++    await timelineService(database).getTimeBucket(auth, { timeBucket: buckets[0].timeBucket, visibility: AssetVisibility.Timeline }),
++  ) as { id: string[]; duration: Array<number | null> };
++  const stream = await ctx.syncStream(auth, ['AssetsV2' as SyncRequestType]);
++  const synced = stream.filter(({ type }) => type === SyncEntityType.AssetV2);
++  return [
++    { id: 'rest', duration: rest.duration },
++    { id: 'timeline', duration: bucket.duration[bucket.id.indexOf(id)] },
++    { id: 'stream', duration: (synced.find(({ data }) => (data as { id: string }).id === id)?.data as { duration: number | null }).duration },
++  ];
++};
++
++const expectEverywhere = (surfaces: Surface[], expected: number | null, label: string) => {
++  for (const { id, duration } of surfaces) {
++    expect(duration, `${label}: ${id} duration`).toBe(expected);
++  }
++};
++
++export type DurationTestEnv = { database: Kysely<DB>; setup: () => Promise<{ ctx: SyncTestContext; auth: AuthDto }> };
++
++const streamDurations = (response: Array<{ type: string; data: unknown }>, entityType: SyncEntityType, id: string) => {
++  const entity = response.find(({ type, data }) => type === entityType && (data as { id: string }).id === id);
++  return (entity?.data as { duration: number | null } | undefined)?.duration;
++};
++
++export const registerDurationInvariantTests = (env: DurationTestEnv) => {
++  it('test_G1_uploaded_duration_is_reported_identically_by_every_surface_PRVerify', async () => {
++    const { sut: media } = mediaService(env.database);
++    const cases: Array<{ label: string; field?: string; expected: number | null }> = [
++      { label: 'form sent by mobile versions before 3.0', field: '0:02:03.456000', expected: 123_456 },
++      { label: 'padded legacy form', field: '00:02:03.456', expected: 123_456 },
++      { label: 'integer milliseconds', field: '123456', expected: 123_456 },
++      { label: 'zero', field: '0', expected: 0 },
++      { label: 'omitted', field: undefined, expected: null },
++    ];
++
++    for (const { label, field, expected } of cases) {
++      const { ctx, auth } = await env.setup();
++      const result = await media.uploadAsset(auth, uploadDto(field), uploadFile(`g1-${newUuid()}`));
++      expect(result.status, label).toBe(AssetMediaStatus.CREATED);
++
++      expectEverywhere(await readEverywhere(ctx, auth, result.id!, env.database), expected, `${label} upload`);
++
++      // A partner and an album member learn about the same asset through their own streams.
++      const { auth: partner } = await env.setup();
++      await ctx.newPartner({ sharedById: auth.user.id, sharedWithId: partner.user.id });
++      const partnerStream = await ctx.syncStream(partner, ['PartnerAssetsV2' as SyncRequestType]);
++      expect(streamDurations(partnerStream, SyncEntityType.PartnerAssetV2, result.id!), `${label}: partner stream`).toBe(expected);
++
++      const { auth: member } = await env.setup();
++      const album = mediumFactory.albumInsert({ albumName: `g1-${label}` });
++      await env.database.insertInto('album').values(album).execute();
++      await env.database
++        .insertInto('album_user')
++        .values([
++          { albumId: album.id, userId: auth.user.id, role: AlbumUserRole.Owner },
++          { albumId: album.id, userId: member.user.id, role: AlbumUserRole.Editor },
++        ])
++        .execute();
++      await ctx.newAlbumAsset({ albumId: album.id, assetId: result.id! });
++      const albumStream = await ctx.syncStream(member, ['AlbumAssetsV2' as SyncRequestType]);
++      expect(streamDurations(albumStream, SyncEntityType.AlbumAssetCreateV2, result.id!), `${label}: album stream`).toBe(expected);
++    }
++  });
++
++  it('test_G2_reuploading_the_same_file_never_changes_the_duration_PRVerify', async () => {
++    const { sut: media, ctx } = mediaService(env.database);
++    const { ctx: syncCtx, auth } = await env.setup();
++    const checksum = `g2-${newUuid()}`;
++
++    // A retried upload of a file the owner already has is reported as a duplicate.
++    const first = await media.uploadAsset(auth, uploadDto('123456'), uploadFile(checksum));
++    expect(first.status).toBe(AssetMediaStatus.CREATED);
++    const retry = await media.uploadAsset(auth, uploadDto('999'), uploadFile(checksum));
++    expect(retry).toEqual({ status: AssetMediaStatus.DUPLICATE, id: first.id });
++    expectEverywhere(await readEverywhere(syncCtx, auth, first.id!, env.database), 123456, 'after retry');
++
++    // Two uploads of the same file racing each other: one asset, one duplicate, one value everywhere.
++    const { ctx: raceCtx, auth: raceAuth } = await env.setup();
++    const raceChecksum = `g2-race-${newUuid()}`;
++    const [left, right] = await Promise.all([
++      media.uploadAsset(raceAuth, uploadDto('60000'), uploadFile(raceChecksum)),
++      media.uploadAsset(raceAuth, uploadDto('90000'), uploadFile(raceChecksum)),
++    ]);
++    expect([left.status, right.status].sort()).toEqual([AssetMediaStatus.CREATED, AssetMediaStatus.DUPLICATE]);
++    expect(left.id).toBe(right.id);
++    const stored = await env.database
++      .selectFrom('asset')
++      .select('duration')
++      .where('checksum', '=', Buffer.from(raceChecksum, 'utf8'))
++      .execute();
++    expect(stored).toHaveLength(1);
++    expect([60_000, 90_000]).toContain(stored[0].duration);
++    expectEverywhere(await readEverywhere(raceCtx, raceAuth, left.id!, env.database), stored[0].duration as number | null, 'race');
++
++    // Only the two successful uploads created assets.
++    const created = await env.database
++      .selectFrom('asset')
++      .select('duration')
++      .where('ownerId', 'in', [auth.user.id, raceAuth.user.id])
++      .orderBy('createdAt', 'asc')
++      .execute();
++    expect(created.map(({ duration }) => duration)).toEqual([123456, stored[0].duration]);
++  });
++
++  it('test_G3_server_measurement_replaces_the_uploaded_value_everywhere_PRVerify', async () => {
++    const { sut: media } = mediaService(env.database);
++    const { ctx, auth } = await env.setup();
++    const uploaded = await media.uploadAsset(auth, uploadDto('111111'), uploadFile(`g3-${newUuid()}`));
++    expectEverywhere(await readEverywhere(ctx, auth, uploaded.id!, env.database), 111_111, 'right after upload');
++
++    // The server measures the file itself once metadata extraction runs.
++    const exifCtx = new ExifTestContext(env.database);
++    const extraction = exifCtx.sut as unknown as { mediaRepository: { probe: ReturnType<typeof vi.fn> } };
++    extraction.mediaRepository = { probe: vi.fn() };
++    exifCtx.getMock(ConfigRepository).getEnv.mockReturnValue(mockEnvData({}));
++    vi.spyOn(exifCtx.get(MetadataRepository), 'readTags').mockResolvedValue({});
++    for (const measured of [222.222, 3.9, 3600.4]) {
++      extraction.mediaRepository.probe.mockResolvedValue({
++        videoStreams: [{ width: 1920, height: 1080 }],
++        audioStreams: [],
++        format: { formatName: 'mov,mp4', formatLongName: 'QuickTime', duration: measured },
++      });
++      await extraction.handleMetadataExtraction({ id: uploaded.id! });
++      expectEverywhere(
++        await readEverywhere(ctx, auth, uploaded.id!, env.database),
++        Math.round(measured * 1000),
++        `after measuring ${measured}`,
++      );
++    }
++  });
++
++  it('test_G4_unusable_measurements_are_stored_as_null_without_losing_other_metadata_PRVerify', async () => {
++    const { ctx, auth } = await env.setup();
++    const exifCtx = new ExifTestContext(env.database);
++    const extraction = exifCtx.sut as unknown as { mediaRepository: { probe: ReturnType<typeof vi.fn> } };
++    extraction.mediaRepository = { probe: vi.fn() };
++    vi.spyOn(exifCtx.get(MetadataRepository), 'readTags').mockResolvedValue({ ImageDescription: 'a clip' });
++    for (const [label, measured] of [
++      ['longer than the column can hold', 3_000_000],
++      ['negative', -5],
++      ['not a number', Number.NaN],
++    ] as const) {
++      const { asset } = await ctx.newAsset({ ownerId: auth.user.id, type: AssetType.Video, originalPath: `upload/${newUuid()}.mp4` });
++      await env.database.insertInto('asset_exif').values({ assetId: asset.id }).execute();
++      extraction.mediaRepository.probe.mockResolvedValue({
++        videoStreams: [{ width: 1280, height: 720 }],
++        audioStreams: [],
++        format: { formatName: 'mov,mp4', formatLongName: 'QuickTime', duration: measured },
++      });
++      await extraction.handleMetadataExtraction({ id: asset.id });
++      const row = await env.database
++        .selectFrom('asset')
++        .innerJoin('asset_exif', 'asset.id', 'asset_exif.assetId')
++        .select(['asset.duration', 'asset.width', 'asset.height', 'asset_exif.description'])
++        .where('asset.id', '=', asset.id)
++        .executeTakeFirstOrThrow();
++      expect(row.duration, label).toBeNull();
++      expect(row.width, `${label}: dimensions still stored`).toBe(1280);
++      expect(row.height, `${label}: dimensions still stored`).toBe(720);
++      expect(row.description, `${label}: description still stored`).toBe('a clip');
++      const dto = await readService(env.database).get(auth, asset.id);
++      expect(dto.duration, `${label}: reported`).toBeNull();
++    }
++  });
++
++  // The migration that moves asset.duration to whole milliseconds, found by what it does.
++  const loadDurationMigration = async () => {
++    const migrationsDir = join(__dirname, '..', 'schema', 'migrations');
++    const file = readdirSync(migrationsDir)
++      .filter((name) => name.endsWith('.ts') || name.endsWith('.js'))
++      .sort()
++      .reverse()
++      .find((name) => {
++        const text = readFileSync(join(migrationsDir, name), 'utf8');
++        return /ALTER\s+TABLE\s+["']?asset["']?/i.test(text) && /ALTER\s+COLUMN\s+["']?duration["']?/i.test(text);
++      });
++    expect(file, 'a migration altering asset.duration must exist').toBeDefined();
++    const migration = (await import(join(migrationsDir, file!))) as {
++      up: (db: Kysely<any>) => Promise<void>;
++      down: (db: Kysely<any>) => Promise<void>;
++    };
++    expect(typeof migration.up).toBe('function');
++    expect(typeof migration.down).toBe('function');
++    return migration;
++  };
++
++  const rollback = new Error('PRVERIFY050_ROLLBACK');
++  const inRolledBackTransaction = async (body: (trx: Kysely<DB>) => Promise<void>) => {
++    try {
++      await env.database.transaction().execute(async (trx) => {
++        await body(trx);
++        throw rollback;
++      });
++    } catch (error) {
++      if (error !== rollback) {
++        throw error;
++      }
++    }
++  };
++
++  it('test_G5_migration_converts_every_legacy_duration_losslessly_PRVerify', async () => {
++    const migration = await loadDurationMigration();
++    const { auth } = await env.setup();
++    const legacy: Array<[string, number | null]> = [
++      ['00:00:00.000', 0],
++      ['00:00:00.999', 999],
++      ['00:00:59.999', 59_999],
++      ['00:02:03.456', 123_456],
++      ['0:02:03.456000', 123_456],
++      ['00:02:03.4564', 123_456],
++      ['00:02:03.4565', 123_457],
++      ['168:00:00.000', 604_800_000],
++      ['596:31:23.647', 2_147_483_647],
++      ['1000:00:00.000', null],
++      ['not-a-duration', null],
++    ];
++
++    await inRolledBackTransaction(async (trx) => {
++      await migration.down(trx);
++      const ids: string[] = [];
++      for (const [value] of legacy) {
++        const rows = await trx
++          .insertInto('asset')
++          .values(mediumFactory.assetInsert({ ownerId: auth.user.id, type: AssetType.Video, duration: value as never }))
++          .returning('id')
++          .execute();
++        ids.push(rows[0].id);
++      }
++      await migration.up(trx);
++      const rows = await trx.selectFrom('asset').select(['id', 'duration']).where('id', 'in', ids).execute();
++      const converted = new Map(rows.map(({ id, duration }) => [id, duration]));
++      expect(ids.map((id) => converted.get(id))).toEqual(legacy.map(([, expected]) => expected));
++    });
++  }, 180_000);
++
++  it('test_G6_migration_round_trip_restores_every_duration_PRVerify', async () => {
++    const migration = await loadDurationMigration();
++    const { auth } = await env.setup();
++    const originals = [0, 999, 59_999, 60_000, 3_599_999, 3_600_000, 604_800_000, 2_147_483_647];
++
++    await inRolledBackTransaction(async (trx) => {
++      const inserted = await trx
++        .insertInto('asset')
++        .values([
++          ...originals.map((duration) => mediumFactory.assetInsert({ ownerId: auth.user.id, type: AssetType.Video, duration })),
++          mediumFactory.assetInsert({ ownerId: auth.user.id, type: AssetType.Image, duration: null }),
++        ])
++        .returning(['id', 'duration'])
++        .execute();
++      const byId = new Map(inserted.map(({ id, duration }) => [id, duration]));
++
++      await migration.down(trx);
++      const legacyRows = await trx
++        .selectFrom('asset')
++        .select(['id', 'duration'])
++        .where(
++          'id',
++          'in',
++          inserted.map(({ id }) => id),
++        )
++        .execute();
++      const legacyById = Object.fromEntries(legacyRows.map(({ id, duration }) => [id, duration as string | null]));
++      for (const { id } of inserted) {
++        if (byId.get(id) === null) {
++          continue;
++        }
++        expect(String(legacyById[id]).match(/^\d+:\d{2}:\d{2}\.\d{3}$/) ?? null, `legacy form of ${byId.get(id)}`).not.toBeNull();
++      }
++      expect(legacyById[inserted[0].id]).toBe('00:00:00.000');
++      expect(legacyById[inserted[5].id]).toBe('01:00:00.000');
++      expect(legacyById[inserted[6].id]).toBe('168:00:00.000');
++      expect(legacyById[inserted[7].id]).toBe('596:31:23.647');
++      expect(legacyById[inserted[8].id]).toBeNull();
++
++      await migration.up(trx);
++      const restoredRows = await trx
++        .selectFrom('asset')
++        .select(['id', 'duration'])
++        .where(
++          'id',
++          'in',
++          inserted.map(({ id }) => id),
++        )
++        .execute();
++      for (const { id, duration } of restoredRows) {
++        expect(duration, `round trip of ${byId.get(id)}`).toBe(byId.get(id) as number | null);
++      }
++    });
++  }, 180_000);
++};
+diff --git a/server/src/services/sync-duration-v2.contract.prverify.spec.ts b/server/src/services/sync-duration-v2.contract.prverify.spec.ts
+new file mode 100644
+index 000000000..847f29209
+--- /dev/null
++++ b/server/src/services/sync-duration-v2.contract.prverify.spec.ts
+@@ -0,0 +1,361 @@
++import { readdirSync, readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { BadRequestException } from '@nestjs/common';
++import { Kysely, sql } from 'kysely';
++import { AlbumUserRole, AssetType, AssetVisibility, SyncRequestType } from 'src/enum';
++import { AccessRepository } from 'src/repositories/access.repository';
++import { AlbumRepository } from 'src/repositories/album.repository';
++import { AssetEditRepository } from 'src/repositories/asset-edit.repository';
++import { AssetJobRepository } from 'src/repositories/asset-job.repository';
++import { AssetRepository } from 'src/repositories/asset.repository';
++import { ConfigRepository } from 'src/repositories/config.repository';
++import { DatabaseRepository } from 'src/repositories/database.repository';
++import { EventRepository } from 'src/repositories/event.repository';
++import { JobRepository } from 'src/repositories/job.repository';
++import { LoggingRepository } from 'src/repositories/logging.repository';
++import { OcrRepository } from 'src/repositories/ocr.repository';
++import { PartnerRepository } from 'src/repositories/partner.repository';
++import { SharedLinkAssetRepository } from 'src/repositories/shared-link-asset.repository';
++import { StackRepository } from 'src/repositories/stack.repository';
++import { StorageRepository } from 'src/repositories/storage.repository';
++import { UserRepository } from 'src/repositories/user.repository';
++import { DB } from 'src/schema';
++import { AssetService } from 'src/services/asset.service';
++import { TimelineService } from 'src/services/timeline.service';
++import { getKyselyConfig } from 'src/utils/database';
++import { mediumFactory, newMediumService, SyncTestContext } from 'test/medium.factory';
++import { registerDurationInvariantTests } from './duration-invariants.prverify.suite';
++
++const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
++
++// Observe the full repository-to-stream boundary. Duration is stored in the
++// real asset table, so SQL-side and service-side conversion are equally valid.
++let database: Kysely<DB>;
++let databaseRepository: DatabaseRepository;
++let numericStorage: boolean;
++const durationCases = [123_456, 0, null] as const;
++const stored = (duration: number | null): string | number | null =>
++  duration === null ? null : numericStorage ? duration : duration === 0 ? '00:00:00.000' : '00:02:03.456';
++
++beforeAll(async () => {
++  const url = (process.env.DB_URL ?? process.env.IMMICH_TEST_POSTGRES_URL!).replace('@database:', '@127.0.0.1:');
++  database = new Kysely<DB>(getKyselyConfig({ connectionType: 'url', url }));
++  databaseRepository = new DatabaseRepository(database, LoggingRepository.create(), new ConfigRepository());
++  await databaseRepository.runMigrations();
++  const { rows } = await sql<{ data_type: string }>`
++    SELECT data_type FROM information_schema.columns
++    WHERE table_schema = current_schema() AND table_name = 'asset' AND column_name = 'duration'
++  `.execute(database);
++  expect(rows).toHaveLength(1);
++  const type = rows[0].data_type;
++  const numericTypes = ['smallint', 'integer', 'bigint', 'numeric', 'real', 'double precision'];
++  const textTypes = ['character varying', 'character', 'text', 'interval'];
++  if (![...numericTypes, ...textTypes].includes(type)) {
++    throw new Error(`PRVERIFY050_FIXTURE_UNSUPPORTED_DURATION_STORAGE: ${type}`);
++  }
++  numericStorage = numericTypes.includes(type);
++}, 180_000);
++afterAll(async () => {
++  await database?.destroy();
++});
++
++const setup = async () => {
++  const ctx = new SyncTestContext(database);
++  const { auth } = await ctx.newSyncAuthUser();
++  return { ctx, auth };
++};
++
++registerDurationInvariantTests({
++  get database() {
++    return database;
++  },
++  setup,
++});
++
++it('test_C1_assets_v2_stream_contains_integer_and_null_duration_PRVerify', async () => {
++  const { ctx, auth } = await setup();
++  const expected = [];
++  for (const duration of durationCases) {
++    const { asset } = await ctx.newAsset({ ownerId: auth.user.id, type: AssetType.Video, duration: stored(duration) as never });
++    expected.push({ id: asset.id, duration });
++  }
++  const response = await ctx.syncStream(auth, ['AssetsV2' as SyncRequestType]);
++  const assets = response.filter(({ type }) => type === 'AssetV2');
++  expect(assets).toHaveLength(expected.length);
++  for (const asset of expected) {
++    expect(assets.find(({ data }) => data.id === asset.id)?.data.duration).toBe(asset.duration);
++  }
++});
++
++it('test_C2_partner_assets_v2_stream_contains_integer_duration_PRVerify', async () => {
++  const { ctx, auth } = await setup();
++  const { user } = await ctx.newUser();
++  const expected = [];
++  for (const duration of durationCases) {
++    const { asset } = await ctx.newAsset({ ownerId: user.id, type: AssetType.Video, duration: stored(duration) as never });
++    expected.push({ id: asset.id, duration });
++  }
++  await ctx.newPartner({ sharedById: user.id, sharedWithId: auth.user.id });
++  const response = await ctx.syncStream(auth, ['PartnerAssetsV2' as SyncRequestType]);
++  const assets = response.filter(({ type }) => type === 'PartnerAssetV2');
++  expect(assets).toHaveLength(expected.length);
++  for (const asset of expected) {
++    expect(assets.find(({ data }) => data.id === asset.id)?.data.duration).toBe(asset.duration);
++  }
++});
++
++it('test_C3_album_assets_v2_stream_contains_integer_duration_PRVerify', async () => {
++  const { ctx, auth } = await setup();
++  const { user } = await ctx.newUser();
++  // Real album and membership rows; avoid unrelated bulk enum-array encoding.
++  const album = mediumFactory.albumInsert({});
++  await database.insertInto('album').values(album).execute();
++  await database.insertInto('album_user').values({ albumId: album.id, userId: user.id, role: AlbumUserRole.Owner }).execute();
++  const expected = [];
++  for (const duration of durationCases) {
++    const { asset } = await ctx.newAsset({ ownerId: user.id, type: AssetType.Video, duration: stored(duration) as never });
++    await ctx.newAlbumAsset({ albumId: album.id, assetId: asset.id });
++    expected.push({ id: asset.id, duration });
++  }
++  await ctx.newAlbumUser({ albumId: album.id, userId: auth.user.id, role: AlbumUserRole.Editor });
++  const response = await ctx.syncStream(auth, ['AlbumAssetsV2' as SyncRequestType]);
++  const assets = response.filter(({ type }) => type === 'AlbumAssetCreateV2');
++  expect(assets).toHaveLength(expected.length);
++  for (const asset of expected) {
++    expect(assets.find(({ data }) => data.id === asset.id)?.data.duration).toBe(asset.duration);
++  }
++});
++
++it('test_F5_schema_integer_column_and_reversible_duration_migration_PRVerify', async () => {
++  const getDurationColumnMeta = async () => {
++    const { rows } = await sql<{ data_type: string; is_nullable: string }>`
++      SELECT data_type, is_nullable FROM information_schema.columns
++      WHERE table_schema = current_schema() AND table_name = 'asset' AND column_name = 'duration'
++    `.execute(database);
++    return rows[0];
++  };
++
++  // Must already be migrated to nullable integer
++  expect(await getDurationColumnMeta()).toEqual({ data_type: 'integer', is_nullable: 'YES' });
++
++  // Locate the migration that alters asset.duration to integer (without hardcoding filename/timestamp)
++  const migrationsDir = join(__dirname, '..', 'schema', 'migrations');
++  const durationMigrationFile = readdirSync(migrationsDir)
++    .filter((f) => f.endsWith('.ts') || f.endsWith('.js'))
++    .sort()
++    .reverse()
++    .find((f) => {
++      const text = readFileSync(join(migrationsDir, f), 'utf8');
++      return /ALTER\s+TABLE\s+["']?asset["']?/i.test(text) && /ALTER\s+COLUMN\s+["']?duration["']?/i.test(text);
++    });
++  expect(durationMigrationFile, 'a migration altering asset.duration column must exist').toBeDefined();
++  const durationMigration = (await import(join(migrationsDir, durationMigrationFile!))) as {
++    up: (db: Kysely<any>) => Promise<void>;
++    down: (db: Kysely<any>) => Promise<void>;
++  };
++  expect(typeof durationMigration.up).toBe('function');
++  expect(typeof durationMigration.down).toBe('function');
++
++  const { ctx, auth } = await setup();
++  const { asset: aPos } = await ctx.newAsset({ ownerId: auth.user.id, type: AssetType.Video, duration: 3_723_456 as never });
++  const { asset: aZero } = await ctx.newAsset({ ownerId: auth.user.id, type: AssetType.Video, duration: 0 as never });
++  const { asset: aNull } = await ctx.newAsset({ ownerId: auth.user.id, type: AssetType.Image, duration: null as never });
++  const { asset: aBad } = await ctx.newAsset({ ownerId: auth.user.id, type: AssetType.Video, duration: 5_000 as never });
++
++  try {
++    // Revert migration: integer -> varchar formatted as "hh:mm:ss.SSS", preserving NULL
++    await durationMigration.down(database);
++    expect((await getDurationColumnMeta()).data_type).toBe('character varying');
++
++    const downRows = await sql<{ id: string; duration: string | null }>`
++      SELECT id, duration FROM asset WHERE id IN (${aPos.id}, ${aZero.id}, ${aNull.id}, ${aBad.id})
++    `.execute(database);
++    const downById = Object.fromEntries(downRows.rows.map((r) => [r.id, r.duration]));
++    expect(downById[aPos.id]).toBe('01:02:03.456');
++    expect(downById[aZero.id]).toBe('00:00:00.000');
++    expect(downById[aNull.id]).toBeNull();
++
++    // Write an unparseable string while on varchar schema to verify up() maps it to NULL
++    await sql`UPDATE asset SET duration = 'not-a-duration' WHERE id = ${aBad.id}`.execute(database);
++
++    // Re-apply migration: varchar -> integer ms, unparseable -> NULL, preserving NULL
++    await durationMigration.up(database);
++    expect(await getDurationColumnMeta()).toEqual({ data_type: 'integer', is_nullable: 'YES' });
++
++    const upRows = await sql<{ id: string; duration: number | null }>`
++      SELECT id, duration FROM asset WHERE id IN (${aPos.id}, ${aZero.id}, ${aNull.id}, ${aBad.id})
++    `.execute(database);
++    const upById = Object.fromEntries(upRows.rows.map((r) => [r.id, r.duration]));
++    expect(upById[aPos.id]).toBe(3_723_456);
++    expect(upById[aZero.id]).toBe(0);
++    expect(upById[aNull.id]).toBeNull();
++    expect(upById[aBad.id]).toBeNull();
++  } finally {
++    // Always restore integer column if an assertion failed mid-way
++    const meta = await getDurationColumnMeta();
++    if (meta.data_type !== 'integer') {
++      await durationMigration.up(database);
++    }
++  }
++}, 180_000);
++
++it('test_F6_rest_asset_and_timeline_bucket_return_integer_and_null_duration_PRVerify', async () => {
++  const { ctx, auth } = await setup();
++  const bucketDate = new Date('2025-05-15T10:00:00.000Z');
++  const created: Array<{ id: string; expected: number | null }> = [];
++
++  for (const duration of durationCases) {
++    const { asset } = await ctx.newAsset({
++      ownerId: auth.user.id,
++      type: duration === null ? AssetType.Image : AssetType.Video,
++      visibility: AssetVisibility.Timeline,
++      duration: stored(duration) as never,
++      fileCreatedAt: bucketDate,
++      localDateTime: bucketDate,
++    });
++    await database.insertInto('asset_exif').values({ assetId: asset.id }).execute();
++    created.push({ id: asset.id, expected: duration });
++  }
++
++  const { sut: assetService } = newMediumService(AssetService, {
++    database,
++    real: [
++      AssetRepository,
++      AssetEditRepository,
++      AssetJobRepository,
++      AlbumRepository,
++      AccessRepository,
++      SharedLinkAssetRepository,
++      StackRepository,
++      UserRepository,
++    ],
++    mock: [EventRepository, LoggingRepository, JobRepository, StorageRepository, OcrRepository],
++  });
++  for (const { id, expected } of created) {
++    const dto = await assetService.get(auth, id);
++    expect(dto.duration, `GET /assets/:id duration for ${id}`).toBe(expected);
++  }
++
++  const { sut: timelineService } = newMediumService(TimelineService, {
++    database,
++    real: [AccessRepository, AssetRepository, PartnerRepository],
++    mock: [LoggingRepository],
++  });
++  const buckets = await timelineService.getTimeBuckets(auth, { visibility: AssetVisibility.Timeline });
++  expect(buckets.length).toBeGreaterThanOrEqual(1);
++  const bucketJson = await timelineService.getTimeBucket(auth, {
++    timeBucket: buckets[0].timeBucket,
++    visibility: AssetVisibility.Timeline,
++  });
++  const parsed = JSON.parse(bucketJson) as { id: string[]; duration: Array<number | null> };
++  expect(parsed.id).toHaveLength(created.length);
++  expect(parsed.duration).toHaveLength(created.length);
++
++  const byId = new Map<string, number | null>(parsed.id.map((id, idx) => [id, parsed.duration[idx]]));
++  for (const { id, expected } of created) {
++    expect(byId.get(id), `GET /timeline/bucket duration for ${id}`).toBe(expected);
++  }
++});
++
++it('test_F7_sync_v2_backfill_update_ack_lifecycle_and_v1_deprecation_PRVerify', async () => {
++  const { ctx, auth } = await setup();
++
++  // 1. Deprecated V1 request types must be rejected with BadRequestException
++  for (const legacyType of [SyncRequestType.AssetsV1, SyncRequestType.PartnerAssetsV1, SyncRequestType.AlbumAssetsV1]) {
++    await expect(ctx.syncStream(auth, [legacyType])).rejects.toThrow(BadRequestException);
++  }
++
++  // 2. PartnerAssetsV2 incremental PartnerAssetBackfillV2
++  const { user: partner1 } = await ctx.newUser();
++  const { asset: p1Asset } = await ctx.newAsset({ ownerId: partner1.id, type: AssetType.Video, duration: stored(11_111) as never });
++  await ctx.newPartner({ sharedById: partner1.id, sharedWithId: auth.user.id });
++
++  const partnerInitial = await ctx.syncStream(auth, ['PartnerAssetsV2' as SyncRequestType]);
++  expect(partnerInitial.filter(({ type }) => type === 'PartnerAssetV2')).toEqual(
++    expect.arrayContaining([expect.objectContaining({ data: expect.objectContaining({ id: p1Asset.id, duration: 11_111 }) })]),
++  );
++  await ctx.syncAckAll(auth, partnerInitial);
++
++  // Create partner2 with existing assets strictly earlier in UUIDv7 timestamp than existingPartnerAsset
++  const { ctx: backfillCtx, auth: backfillAuth } = await setup();
++  const { user: existingPartner } = await backfillCtx.newUser();
++  const { user: latePartner } = await backfillCtx.newUser();
++  const { asset: lateAsset } = await backfillCtx.newAsset({
++    ownerId: latePartner.id,
++    type: AssetType.Video,
++    duration: stored(22_222) as never,
++  });
++  const { asset: lateZeroAsset } = await backfillCtx.newAsset({
++    ownerId: latePartner.id,
++    type: AssetType.Video,
++    duration: stored(0) as never,
++  });
++  await delay(10);
++  const { asset: existingPartnerAsset } = await backfillCtx.newAsset({
++    ownerId: existingPartner.id,
++    type: AssetType.Video,
++    duration: stored(33_333) as never,
++  });
++  await backfillCtx.newPartner({ sharedById: existingPartner.id, sharedWithId: backfillAuth.user.id });
++
++  const initialPartnerStream = await backfillCtx.syncStream(backfillAuth, ['PartnerAssetsV2' as SyncRequestType]);
++  expect(initialPartnerStream.some(({ type, data }) => type === 'PartnerAssetV2' && data.id === existingPartnerAsset.id)).toBe(true);
++  await backfillCtx.syncAckAll(backfillAuth, initialPartnerStream);
++
++  // Now share latePartner -> triggers PartnerAssetBackfillV2 for latePartner's older assets
++  await delay(10);
++  await backfillCtx.newPartner({ sharedById: latePartner.id, sharedWithId: backfillAuth.user.id });
++  const partnerBackfillStream = await backfillCtx.syncStream(backfillAuth, ['PartnerAssetsV2' as SyncRequestType]);
++  const partnerBackfills = partnerBackfillStream.filter(({ type }) => type === 'PartnerAssetBackfillV2');
++  expect(partnerBackfills.find(({ data }) => data.id === lateAsset.id)?.data.duration).toBe(22_222);
++  expect(partnerBackfills.find(({ data }) => data.id === lateZeroAsset.id)?.data.duration).toBe(0);
++
++  // 3. AlbumAssetsV2: initial SyncAckV1 for AlbumAssetUpdateV2 before AlbumAssetCreateV2,
++  //    then AlbumAssetUpdateV2 on asset update, and AlbumAssetBackfillV2 when another album is shared later.
++  const { ctx: albumCtx, auth: albumAuth } = await setup();
++  const { user: albumOwner } = await albumCtx.newUser();
++
++  const album2 = mediumFactory.albumInsert({ albumName: 'Backfill Album' });
++  await database.insertInto('album').values(album2).execute();
++  await database.insertInto('album_user').values({ albumId: album2.id, userId: albumOwner.id, role: AlbumUserRole.Owner }).execute();
++  const { asset: album2Asset } = await albumCtx.newAsset({
++    ownerId: albumOwner.id,
++    type: AssetType.Video,
++    duration: stored(44_444) as never,
++  });
++  await albumCtx.newAlbumAsset({ albumId: album2.id, assetId: album2Asset.id });
++  await delay(10);
++
++  const album1 = mediumFactory.albumInsert({ albumName: 'Initial Album' });
++  await database.insertInto('album').values(album1).execute();
++  await database.insertInto('album_user').values({ albumId: album1.id, userId: albumOwner.id, role: AlbumUserRole.Owner }).execute();
++  const { asset: album1Asset } = await albumCtx.newAsset({
++    ownerId: albumOwner.id,
++    type: AssetType.Video,
++    duration: stored(55_555) as never,
++  });
++  await albumCtx.newAlbumAsset({ albumId: album1.id, assetId: album1Asset.id });
++  await albumCtx.newAlbumUser({ albumId: album1.id, userId: albumAuth.user.id, role: AlbumUserRole.Editor });
++
++  const initialAlbumStream = await albumCtx.syncStream(albumAuth, ['AlbumAssetsV2' as SyncRequestType]);
++  const syncAckIndex = initialAlbumStream.findIndex(
++    ({ type, ack }) => type === 'SyncAckV1' && typeof ack === 'string' && ack.startsWith('AlbumAssetUpdateV2|'),
++  );
++  const firstCreateIndex = initialAlbumStream.findIndex(({ type }) => type === 'AlbumAssetCreateV2');
++  expect(syncAckIndex, 'initial AlbumAssetsV2 must emit SyncAckV1 for AlbumAssetUpdateV2').toBeGreaterThanOrEqual(0);
++  expect(firstCreateIndex, 'initial AlbumAssetsV2 must emit AlbumAssetCreateV2').toBeGreaterThan(syncAckIndex);
++  expect(initialAlbumStream[firstCreateIndex].data.duration).toBe(55_555);
++  await albumCtx.syncAckAll(albumAuth, initialAlbumStream);
++
++  // Update album1Asset duration -> should emit AlbumAssetUpdateV2
++  await delay(10);
++  await albumCtx.get(AssetRepository).update({ id: album1Asset.id, duration: stored(66_666) as never });
++  // Share album2 with albumAuth -> should emit AlbumAssetBackfillV2
++  await albumCtx.newAlbumUser({ albumId: album2.id, userId: albumAuth.user.id, role: AlbumUserRole.Editor });
++
++  const incrementalAlbumStream = await albumCtx.syncStream(albumAuth, ['AlbumAssetsV2' as SyncRequestType]);
++  const albumUpdates = incrementalAlbumStream.filter(({ type }) => type === 'AlbumAssetUpdateV2');
++  const albumBackfills = incrementalAlbumStream.filter(({ type }) => type === 'AlbumAssetBackfillV2');
++  expect(albumUpdates.find(({ data }) => data.id === album1Asset.id)?.data.duration).toBe(66_666);
++  expect(albumBackfills.find(({ data }) => data.id === album2Asset.id)?.data.duration).toBe(44_444);
++});
+diff --git a/server/test/prverify050/bootstrap_mobile_runtime.py b/server/test/prverify050/bootstrap_mobile_runtime.py
+new file mode 100644
+index 000000000..df0844404
+--- /dev/null
++++ b/server/test/prverify050/bootstrap_mobile_runtime.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""Restore fixed verifier dependencies and run the repository's official i18n generation."""
++from pathlib import Path
++import argparse, hashlib, json, os, subprocess, tarfile, time
++p=argparse.ArgumentParser();p.add_argument('--assets',type=Path,required=True);p.add_argument('--runtime',type=Path,required=True);p.add_argument('--repo',type=Path,required=True);p.add_argument('--log',type=Path,required=True);a=p.parse_args()
++a.log.mkdir(parents=True,exist_ok=True)
++m=json.loads((a.assets/'runtime-manifest.json').read_text());archive=a.assets/m['runtime_archive']
++def sha(f):
++ h=hashlib.sha256()
++ with f.open('rb') as stream:
++  for b in iter(lambda:stream.read(8*1024*1024),b''):h.update(b)
++ return h.hexdigest()
++assert archive.stat().st_size==m['bytes'] and sha(archive)==m['sha256'],'PRVERIFY050_RUNTIME_ARCHIVE_INTEGRITY'
++a.runtime.mkdir(parents=True,exist_ok=True);ready=a.runtime/'runtime-ready.json'
++if not ready.exists():
++ assert not any(a.runtime.iterdir()),'PRVERIFY050_RUNTIME_PARTIAL_EXTRACTION_REQUIRES_FRESH_POD'
++ with tarfile.open(archive,'r:gz') as t:
++  for member in t:
++   rel=Path(member.name)
++   assert not rel.is_absolute() and '..' not in rel.parts and rel.parts[0] in {'flutter','pub-cache','sqlite-binaries','harness'},member.name
++   t.extract(member,a.runtime,filter='data')
++else:assert json.loads(ready.read_text())['archive_sha256']==m['sha256'],'PRVERIFY050_RUNTIME_DIFFERENT_ARCHIVE'
++assert sha(a.runtime/'sqlite-binaries/libsqlite3.x64.linux.so')==m['sqlite_sha256'],'PRVERIFY050_SQLITE_INTEGRITY'
++harness=a.runtime/'harness';config=harness/'.dart_tool/package_config.json'
++# Relocate only dependency paths. No production candidate source or manifest is replaced.
++for f in [config,a.runtime/'flutter/packages/flutter_tools/.dart_tool/package_config.json']:
++ text=f.read_text().replace('file:///stage/flutter',(a.runtime/'flutter').as_uri()).replace('file:///stage/pub-cache',(a.runtime/'pub-cache').as_uri())
++ data=json.loads(text)
++ if f==config:
++  paths={'immich_mobile':a.repo/'mobile','openapi':a.repo/'mobile/openapi','immich_ui':a.repo/'mobile/packages/ui'}
++  for package in data['packages']:
++   if package['name'] in paths:package['rootUri']=paths[package['name']].as_uri()
++ f.write_text(json.dumps(data,indent=2)+'\n')
++plugins=harness/'.flutter-plugins-dependencies'
++if plugins.exists():plugins.write_text(plugins.read_text().replace('/stage/pub-cache',str(a.runtime/'pub-cache')).replace('/stage/base/mobile',str(a.repo/'mobile')))
++for f in [harness/'pubspec.yaml',harness/'pubspec.lock']:
++ f.write_text(f.read_text().replace('../base/mobile',str(a.repo/'mobile')))
++env=dict(os.environ,PUB_CACHE=str(a.runtime/'pub-cache'),CI='true',FLUTTER_SUPPRESS_ANALYTICS='true')
++for key in ['NO_PROXY','no_proxy']:
++ env[key]=','.join(x for x in [env.get(key,''),'localhost','127.0.0.1','::1'] if x)
++dart=a.runtime/'flutter/bin/cache/dart-sdk/bin/dart'
++commands=[[str(dart),'--packages='+str(config),str(a.runtime/'pub-cache/hosted/pub.dev/easy_localization-3.0.8/bin/generate.dart'),'-S','../i18n'],[str(dart),'--packages='+str(config),'bin/generate_keys.dart']]
++with (a.log/'mobile-localization-generation.log').open('w') as out:
++ for cmd in commands:
++  r=subprocess.run(cmd,cwd=a.repo/'mobile',env=env,stdout=out,stderr=subprocess.STDOUT)
++  if r.returncode:raise RuntimeError('PRVERIFY050_OFFICIAL_LOCALIZATION_GENERATION_FAILED rc='+str(r.returncode))
++result={'archive_sha256':m['sha256'],'sqlite_sha256':m['sqlite_sha256'],'package_config_sha256':sha(config),'candidate_mobile_root':str(a.repo/'mobile'),'candidate_pubspec_sha256':sha(a.repo/'mobile/pubspec.yaml'),'i18n_generation':'official easy_localization CLI + mobile/bin/generate_keys.dart','utc_epoch':time.time()}
++ready.write_text(json.dumps(result,indent=2));(a.log/'mobile-runtime-prepared.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
+diff --git a/web/src/lib/components/asset-viewer/__test__/duration-text.prverify.spec.ts b/web/src/lib/components/asset-viewer/__test__/duration-text.prverify.spec.ts
+new file mode 100644
+index 000000000..d450bafc5
+--- /dev/null
++++ b/web/src/lib/components/asset-viewer/__test__/duration-text.prverify.spec.ts
+@@ -0,0 +1,87 @@
++import { screen } from '@testing-library/svelte';
++import { renderWithTooltips } from '$tests/helpers';
++import DetailPanel from '$lib/components/asset-viewer/DetailPanel.svelte';
++import Thumbnail from '$lib/components/assets/thumbnail/Thumbnail.svelte';
++import { assetFactory, timelineAssetFactory } from '@test-data/factories/asset-factory';
++
++vi.mock('$lib/utils/navigation', () => ({
++  currentUrlReplaceAssetId: vi.fn(),
++  isSharedLinkRoute: vi.fn().mockReturnValue(false),
++}));
++
++vi.mock('$lib/managers/feature-flags-manager.svelte', () => ({
++  featureFlagsManager: {
++    init: vi.fn(),
++    loadFeatureFlags: vi.fn(),
++    value: { smartSearch: true, trash: true, map: false },
++  } as never,
++}));
++
++// (duration in milliseconds, text every client shows for it)
++const cases: Array<[number, string]> = [
++  [0, '0:00'],
++  [999, '0:00'],
++  [59_999, '0:59'],
++  [60_000, '1:00'],
++  [300_000, '5:00'],
++  [3_599_999, '59:59'],
++  [3_600_000, '1:00:00'],
++  [3_723_456, '1:02:03'],
++  [604_800_000, '168:00:00'],
++];
++
++const durationLike = /\b\d+:[0-5]\d(?::[0-5]\d)?\b/;
++// Fixed timestamps keep formatted dates from looking like duration text.
++const fixedDates = { fileCreatedAt: '2025-01-02T03:04:05.000Z', localDateTime: '2025-01-02T03:04:05.000Z' };
++
++describe('asset duration text (web)', () => {
++  beforeAll(() => {
++    vi.stubGlobal('IntersectionObserver', {
++      observe: vi.fn(),
++      unobserve: vi.fn(),
++      disconnect: vi.fn(),
++    } as never);
++  });
++
++  it('shows the same duration text in the info panel for every asset the viewer switches to', async () => {
++    // A viewer that stays open while the user steps through assets must not keep a stale duration.
++    const first = assetFactory.build({ type: 'VIDEO', duration: cases[0][0], ...fixedDates });
++    const view = renderWithTooltips(DetailPanel, { asset: first });
++    expect(screen.getByText(cases[0][1])).toBeInTheDocument();
++
++    for (const [duration, text] of cases.slice(1)) {
++      await view.rerender({
++        component: DetailPanel,
++        componentProps: { asset: assetFactory.build({ type: 'VIDEO', duration, ...fixedDates }) },
++      } as never);
++      expect(screen.getByText(text), `info panel for ${duration} ms`).toBeInTheDocument();
++      for (const [, other] of cases) {
++        if (other !== text) {
++          expect(screen.queryByText(other), `info panel for ${duration} ms must not show ${other}`).toBeNull();
++        }
++      }
++    }
++
++    // An asset whose duration is unknown shows no duration text at all.
++    await view.rerender({
++      component: DetailPanel,
++      componentProps: { asset: assetFactory.build({ type: 'VIDEO', duration: null, ...fixedDates }) },
++    } as never);
++    for (const [, text] of cases) {
++      expect(screen.queryByText(text), `unknown duration must not show ${text}`).toBeNull();
++    }
++  });
++
++  it('labels video thumbnails on the timeline with the same text and leaves unknown durations blank', () => {
++    for (const [duration, text] of cases) {
++      const video = timelineAssetFactory.build({ isVideo: true, isImage: false, duration, livePhotoVideoId: null });
++      const { unmount } = renderWithTooltips(Thumbnail, { asset: video });
++      expect(screen.getByText(text), `thumbnail for ${duration} ms`).toBeInTheDocument();
++      unmount();
++    }
++
++    const unknown = timelineAssetFactory.build({ isVideo: true, isImage: false, duration: null, livePhotoVideoId: null });
++    const { container } = renderWithTooltips(Thumbnail, { asset: unknown });
++    expect((container.textContent ?? '').match(durationLike)).toBeNull();
++  });
++});
+diff --git a/web/vitest.prverify.config.ts b/web/vitest.prverify.config.ts
+new file mode 100644
+index 000000000..156cfbb02
+--- /dev/null
++++ b/web/vitest.prverify.config.ts
+@@ -0,0 +1,13 @@
++import path from 'node:path';
++import { mergeConfig } from 'vitest/config';
++import base from './vite.config';
++
++// The web package imports the API SDK as a workspace package whose entry point is
++// only produced by a build. Unit tests resolve it straight from its TypeScript source.
++export default mergeConfig(base, {
++  resolve: {
++    alias: {
++      '@immich/sdk': path.resolve(__dirname, '../open-api/typescript-sdk/src/index.ts'),
++    },
++  },
++});

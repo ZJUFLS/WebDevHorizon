@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_document_rename_updates_list_and_document_view_PRVerify",
+    "test_C2_rename_action_respects_management_and_title_state_PRVerify",
+    "test_C3_template_rename_updates_template_list_PRVerify",
+    "test_C4_document_view_rename_updates_heading_recent_activity_and_list_PRVerify",
+    "test_C5_template_detail_rename_updates_heading_list_and_search_PRVerify",
+    "test_C6_rename_dialog_validation_cancel_reset_and_error_recovery_PRVerify",
+    "test_C7_server_and_ui_enforce_lifecycle_and_cross_team_permissions_PRVerify",
+    "test_C8_rejected_rename_refreshes_document_view_state_PRVerify",
+    "test_C9_rejected_rename_refreshes_documents_list_row_PRVerify",
+    "test_C10_concurrent_title_updates_keep_audit_trail_consistent_PRVerify",
+    "test_C11_title_only_updates_leave_other_settings_unchanged_PRVerify"
+  ],
+  "instance_id": "t-eb7fe52bcc4702e5f9a2",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "should reject unauthenticated requests_PRVerify",
+    "should block unauthorized access to the draft document page_PRVerify",
+    "should not reveal templates from other teams_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/documents/rename-envelopes.spec.ts"
+  ]
+}

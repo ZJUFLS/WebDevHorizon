@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_copy_markdown_contains_external_signed_links_PRVerify",
+    "test_C2_export_honors_signed_url_duration_seconds_PRVerify",
+    "test_C3_copy_action_requests_30_day_signed_markdown_PRVerify",
+    "test_H1_copy_action_requests_exact_30_day_duration_seconds",
+    "test_H2_documents_export_validates_signed_urls_bounds_and_conflicts",
+    "test_H3_documents_export_signed_markdown_and_html_return_standalone_files",
+    "test_H4_documents_export_enforces_team_isolation_for_signed_urls",
+    "test_H5_revisions_export_supports_and_validates_signed_urls_across_formats"
+  ],
+  "instance_id": "t-eb55781942ad39fddd82",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should require authorization without token_PRVerify",
+    "should require authorization with incorrect token_PRVerify",
+    "should fail for invalid userId_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/routes/api/documents/documents.test.ts",
+    "server/routes/api/documents/documents.signedUrls.test.ts",
+    "app/actions/definitions/documents.test.tsx"
+  ]
+}

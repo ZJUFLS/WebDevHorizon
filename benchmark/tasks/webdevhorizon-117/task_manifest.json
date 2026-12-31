@@ -1,0 +1,37 @@
+{
+  "task_id": "webdevhorizon-117",
+  "ordinal": 117,
+  "instance_id": "twentyhq_twenty_twenty_v2.13.0_t34",
+  "source_task_key": "t-ca7b75a0702621cff0c4",
+  "repository": "twentyhq/twenty",
+  "upstream_url": "https://github.com/twentyhq/twenty",
+  "upstream_license": "AGPL-3.0 / Twenty EE (source-available paths)",
+  "base_commit": "e4a0dfe26285219480effc64f0df37fecf962cc7",
+  "release_tag": "twenty/v2.13.0",
+  "release_date": "2026-06-15",
+  "release_url": "https://github.com/twentyhq/twenty/releases/tag/twenty/v2.13.0",
+  "pr_urls": [
+    "https://github.com/twentyhq/twenty/pull/21527"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACLSU",
+  "architectural_layers": [
+    "backend",
+    "db",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 498,
+  "reference_patch_files_nontest": 26,
+  "reference_patch_lines_nontest": 265,
+  "target_check_count": 16,
+  "regression_check_count": 8,
+  "log_parser": "jest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

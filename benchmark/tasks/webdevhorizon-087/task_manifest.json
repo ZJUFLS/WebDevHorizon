@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-087",
+  "ordinal": 87,
+  "instance_id": "outline_outline_v1.5.0_t13",
+  "source_task_key": "t-de47eb02493d2da0effa",
+  "repository": "outline/outline",
+  "upstream_url": "https://github.com/outline/outline",
+  "upstream_license": "BSL-1.1 (source-available)",
+  "base_commit": "797c28a12e53d836a8162515fa2e3aae38841f0d",
+  "release_tag": "v1.5.0",
+  "release_date": "2026-02-15",
+  "release_url": "https://github.com/outline/outline/releases/tag/v1.5.0",
+  "pr_urls": [
+    "https://github.com/outline/outline/pull/11436"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Interface & visualization",
+  "behavior_categories": "CELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 87,
+  "reference_patch_files_nontest": 10,
+  "reference_patch_lines_nontest": 171,
+  "target_check_count": 3,
+  "regression_check_count": 1,
+  "log_parser": "jest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "reconstruct_from_upstream"
+}

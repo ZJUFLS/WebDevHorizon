@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "TestWorkoutClimbTablePRVerify/test_C1_lists_segment_metrics_with_short_icon_headers_PRVerify",
+    "TestDetectedSegmentMagnitudesPRVerify/test_C2_accumulates_own_points_as_absolute_magnitudes_PRVerify",
+    "TestMixedSegmentOrderAndIndicesPRVerify/test_C3_orders_mixed_segments_chronologically_with_independent_indices_PRVerify",
+    "TestImperialUnitsAndTotalsFooterPRVerify/test_C4_renders_imperial_units_and_totals_footer_PRVerify",
+    "TestSegmentFooterDurationPRVerify/test_C5_footer_sums_segment_durations_per_type_PRVerify",
+    "TestSegmentFooterAverageSlopePRVerify/test_C6_footer_shows_length_weighted_average_slope_per_type_PRVerify",
+    "TestSegmentFooterRowsPerTypePRVerify/test_C7_footer_lists_only_types_present_climbs_first_PRVerify"
+  ],
+  "instance_id": "t-56b72eee6adf0a8ca7a0",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "TestGorm_Connect_PRVerify",
+    "TestWorkoutType_String_PRVerify",
+    "TestWorkoutType_IsDistance_PRVerify",
+    "TestStatisticsItem_CalcultateSpeed_PRVerify",
+    "TestStatisticsItem_CanHave_PRVerify"
+  ],
+  "scoped_test_files": [
+    "views/workouts/workouts_slope_prverify_test.go",
+    "pkg/database/workouts_slope_prverify_test.go"
+  ]
+}

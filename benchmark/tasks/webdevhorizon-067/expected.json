@@ -1,0 +1,21 @@
+{
+  "fail_to_pass": [
+    "Tests\\Feature\\Acl\\ResourcePermissionEndpointTest::test_C1_rejects_per_resource_permission_queries_PRVerify",
+    "Tests\\Feature\\Acl\\ResourcePermissionEndpointTest::test_song_payloads_carry_community_permissions_and_episode_restrictions",
+    "Tests\\Feature\\Acl\\ResourcePermissionEndpointTest::test_song_payload_permissions_match_plus_ownership_and_mutations",
+    "Tests\\Feature\\Acl\\ResourcePermissionEndpointTest::test_embed_payload_omits_song_permissions",
+    "evaluates song edit and delete policies strictly from payload permissions",
+    "drives song context menu actions independently from payload edit and delete flags",
+    "drives lyrics pane add-lyrics button from song payload permissions.edit"
+  ],
+  "instance_id": "t-f64952d02cabb0c6e198",
+  "log_parser": "vitest_phpunit",
+  "pass_to_pass": [
+    "Tests\\Feature\\Acl\\ResourcePermissionEndpointTest::getAssignableRolesForUser_PRVerify",
+    "test_C2_drives_resource_actions_from_payload_permissions_PRVerify"
+  ],
+  "scoped_test_files": [
+    "tests/Feature/Acl/ResourcePermissionEndpointTest.php",
+    "resources/assets/js/components/ResourcePermissionFlags.spec.ts"
+  ]
+}

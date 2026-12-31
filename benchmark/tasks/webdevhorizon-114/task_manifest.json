@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-114",
+  "ordinal": 114,
+  "instance_id": "suitenumerique_docs_v4.6.0_t13",
+  "source_task_key": "t-cf67ef0e15ce6269e1bf",
+  "repository": "suitenumerique/docs",
+  "upstream_url": "https://github.com/suitenumerique/docs",
+  "upstream_license": "MIT",
+  "base_commit": "9af540de3564a5f61581260b072ac8633592f9da",
+  "release_tag": "v4.6.0",
+  "release_date": "2026-03-05",
+  "release_url": "https://github.com/suitenumerique/docs/releases/tag/v4.6.0",
+  "pr_urls": [
+    "https://github.com/suitenumerique/docs/pull/1802"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Search & navigation",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": false,
+  "request_words": 373,
+  "reference_patch_files_nontest": 8,
+  "reference_patch_lines_nontest": 162,
+  "target_check_count": 9,
+  "regression_check_count": 2,
+  "log_parser": "pytest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

@@ -1,0 +1,574 @@
+diff --git a/src/main/webapp/app/programming/manage/delete-programming-exercise.spec.ts b/src/main/webapp/app/programming/manage/delete-programming-exercise.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/src/main/webapp/app/programming/manage/delete-programming-exercise.spec.ts
+@@ -0,0 +1,569 @@
++import { ComponentFixture, TestBed, fakeAsync, flush, tick } from '@angular/core/testing';
++import { HttpHeaders, HttpResponse, provideHttpClient } from '@angular/common/http';
++import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
++import { ActivatedRoute, convertToParamMap, RouterLink } from '@angular/router';
++import { TranslateModule, TranslateService } from '@ngx-translate/core';
++import { By } from '@angular/platform-browser';
++import { FormsModule } from '@angular/forms';
++import { Subject, of } from 'rxjs';
++import { MockComponent, MockDirective, MockPipe, MockProvider } from 'ng-mocks';
++import { SlicePipe } from '@angular/common';
++import * as fs from 'fs';
++import * as path from 'path';
++import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap';
++
++import { Course } from 'app/core/course/shared/entities/course.model';
++import { ExerciseFilter } from 'app/exercise/shared/entities/exercise/exercise-filter.model';
++import { Exam } from 'app/exam/shared/entities/exam.model';
++import { ProgrammingExercise } from 'app/programming/shared/entities/programming-exercise.model';
++import { ProgrammingExerciseComponent } from 'app/programming/manage/exercise/programming-exercise.component';
++import { ProgrammingExerciseDetailComponent } from 'app/programming/manage/detail/programming-exercise-detail.component';
++import { ExamExerciseRowButtonsComponent } from 'app/exercise/exam-exercise-row-buttons/exam-exercise-row-buttons.component';
++import { CourseExerciseService } from 'app/exercise/course-exercises/course-exercise.service';
++import { MockCourseExerciseService } from 'test/helpers/mocks/service/mock-course-exercise.service';
++import { LocalStorageService } from 'app/shared/service/local-storage.service';
++import { SessionStorageService } from 'app/shared/service/session-storage.service';
++import { EventManager } from 'app/shared/service/event-manager.service';
++import { ProfileService } from 'app/core/layouts/profiles/shared/profile.service';
++import { MockProfileService } from 'test/helpers/mocks/service/mock-profile.service';
++import { AccountService } from 'app/core/auth/account.service';
++import { MockAccountService } from 'test/helpers/mocks/service/mock-account.service';
++import { DeleteButtonDirective } from 'app/shared/delete-dialog/directive/delete-button.directive';
++import { ExerciseCategoriesComponent } from 'app/exercise/exercise-categories/exercise-categories.component';
++import { ProgrammingExerciseGradingDirtyWarningComponent } from 'app/programming/manage/grading/warning/programming-exercise-grading-dirty-warning.component';
++import { ProgrammingAssessmentRepoExportButtonComponent } from 'app/programming/manage/assess/repo-export/export-button/programming-assessment-repo-export-button.component';
++import { ExerciseScoresExportButtonComponent } from 'app/exercise/exercise-scores/export-button/exercise-scores-export-button.component';
++import { FeatureToggleDirective } from 'app/shared/feature-toggle/feature-toggle.directive';
++import { FeatureToggleLinkDirective } from 'app/shared/feature-toggle/feature-toggle-link.directive';
++import { SortByDirective } from 'app/shared/sort/directive/sort-by.directive';
++import { SortDirective } from 'app/shared/sort/directive/sort.directive';
++import { TranslateDirective } from 'app/shared/language/translate.directive';
++import { ArtemisDatePipe } from 'app/shared/pipes/artemis-date.pipe';
++import { FaIconComponent } from '@fortawesome/angular-fontawesome';
++import { DialogService, DynamicDialogConfig, DynamicDialogRef } from 'primeng/dynamicdialog';
++import { DeleteDialogComponent } from 'app/shared/delete-dialog/component/delete-dialog.component';
++import { AlertService } from 'app/shared/service/alert.service';
++import { DocumentationButtonComponent } from 'app/shared/components/buttons/documentation-button/documentation-button.component';
++import { ProgrammingExerciseInstructorExerciseDownloadComponent } from 'app/programming/shared/actions/instructor-exercise-download/programming-exercise-instructor-exercise-download.component';
++import { ProgrammingExerciseResetButtonDirective } from 'app/programming/manage/reset/button/programming-exercise-reset-button.directive';
++import { ExerciseDetailStatisticsComponent } from 'app/exercise/statistics/exercise-detail-statistic/exercise-detail-statistics.component';
++import { DetailOverviewListComponent } from 'app/shared/detail-overview-list/detail-overview-list.component';
++import { FeatureOverlayComponent } from 'app/shared/components/feature-overlay/feature-overlay.component';
++import { ProgrammingExerciseInstructorExerciseSharingComponent } from 'app/programming/shared/actions/programming-exercise-instructor-exercise-sharing.component';
++import { ArtemisMarkdownService } from 'app/shared/service/markdown.service';
++import { SubmissionPolicyService } from 'app/programming/manage/services/submission-policy.service';
++import { StatisticsService } from 'app/shared/statistics-graph/service/statistics.service';
++import { ProgrammingLanguageFeatureService } from 'app/programming/shared/services/programming-language-feature/programming-language-feature.service';
++import { ConsistencyCheckService } from 'app/programming/manage/consistency-check/consistency-check.service';
++import { AeolusService } from 'app/programming/shared/services/aeolus.service';
++import { ProgrammingExerciseSharingService } from 'app/programming/manage/services/programming-exercise-sharing.service';
++import { ProgrammingExerciseService } from 'app/programming/manage/services/programming-exercise.service';
++import { TextExerciseService } from 'app/text/manage/text-exercise/service/text-exercise.service';
++import { FileUploadExerciseService } from 'app/fileupload/manage/services/file-upload-exercise.service';
++import { QuizExerciseService } from 'app/quiz/manage/service/quiz-exercise.service';
++import { ModelingExerciseService } from 'app/modeling/manage/services/modeling-exercise.service';
++
++jest.mock('app/programming/shared/utils/diff.utils', () => ({
++    processRepositoryDiff: jest.fn().mockResolvedValue(undefined),
++}));
++
++describe('Programming exercise deletion confirmation dialog', () => {
++    const course = { id: 123, title: 'Algorithms 101', testCourse: false, isAtLeastInstructor: true } as Course;
++    const programmingExercise = new ProgrammingExercise(course, undefined);
++    programmingExercise.id = 456;
++    programmingExercise.title = 'Sorting Exercise';
++    programmingExercise.isAtLeastInstructor = true;
++
++    const secondProgrammingExercise = new ProgrammingExercise(course, undefined);
++    secondProgrammingExercise.id = 789;
++    secondProgrammingExercise.title = 'Graph Exercise';
++    secondProgrammingExercise.isAtLeastInstructor = true;
++
++    // Counts the server reports for the exercise. The values are pairwise different so that a count cannot be attributed to the wrong label.
++    const deletionSummaryResponse = () => ({
++        numberOfStudentParticipations: 5,
++        numberOfBuilds: 10,
++        numberOfCommunicationPosts: 3,
++        numberOfAnswerPosts: 2,
++        courseTitle: course.title,
++        testCourse: course.testCourse,
++    });
++
++    let fixture: ComponentFixture<ProgrammingExerciseComponent>;
++    let comp: ProgrammingExerciseComponent;
++    let dialogConfig: DynamicDialogConfig;
++    let openedDialogConfig: DynamicDialogConfig | undefined;
++    let dialogFixture: ComponentFixture<DeleteDialogComponent> | undefined;
++    let routeData$: Subject<{ programmingExercise: ProgrammingExercise }>;
++
++    function loadEnglishTranslations(translateService: TranslateService): void {
++        // all English texts of the application, so that text added to any i18n file is rendered like in production
++        const i18nDirectory = path.resolve(__dirname, '../../../i18n/en');
++        for (const file of fs.readdirSync(i18nDirectory).filter((fileName) => fileName.endsWith('.json'))) {
++            translateService.setTranslation('en', JSON.parse(fs.readFileSync(path.join(i18nDirectory, file), 'utf8')), true);
++        }
++    }
++
++    function createProgrammingExercisePage(exercises: ProgrammingExercise[] = [programmingExercise]): void {
++        fixture = TestBed.createComponent(ProgrammingExerciseComponent);
++        comp = fixture.componentInstance;
++        comp.course = course;
++        comp.programmingExercises = exercises;
++        // filteredProgrammingExercises has no initializer at base 8.7.2 (only set by
++        // loadExercises()/applyFilter()); the template reads it in its first @if, so we
++        // must seed it manually or detectChanges throws on undefined.length.
++        comp.filter = new ExerciseFilter();
++        comp.filteredProgrammingExercises = exercises;
++    }
++
++    beforeEach(() => {
++        course.title = 'Algorithms 101';
++        course.testCourse = false;
++        dialogConfig = { data: {} } as DynamicDialogConfig;
++        openedDialogConfig = undefined;
++        routeData$ = new Subject<{ programmingExercise: ProgrammingExercise }>();
++
++        const route = {
++            snapshot: { paramMap: convertToParamMap({ courseId: course.id }) },
++            data: routeData$.asObservable(),
++        } as unknown as ActivatedRoute;
++
++        TestBed.configureTestingModule({
++            imports: [ProgrammingExerciseComponent, ProgrammingExerciseDetailComponent, ExamExerciseRowButtonsComponent, DeleteDialogComponent, TranslateModule.forRoot(), FormsModule],
++            providers: [
++                SessionStorageService,
++                LocalStorageService,
++                { provide: ActivatedRoute, useValue: route },
++                { provide: CourseExerciseService, useClass: MockCourseExerciseService },
++                { provide: ProfileService, useClass: MockProfileService },
++                { provide: AccountService, useClass: MockAccountService },
++                // The production DeleteDialogService stays in place. Only the PrimeNG dialog host is replaced: it records the
++                // configuration the service passes to it, which is what the real host hands to the dialog component.
++                {
++                    provide: DialogService,
++                    useValue: {
++                        open: jest.fn((_component: unknown, config: DynamicDialogConfig) => {
++                            openedDialogConfig = config;
++                            return { onClose: new Subject<void>(), close: jest.fn() };
++                        }),
++                    },
++                },
++                { provide: DynamicDialogConfig, useValue: dialogConfig },
++                { provide: DynamicDialogRef, useValue: { close: jest.fn() } },
++                MockProvider(EventManager),
++                MockProvider(AlertService),
++                MockProvider(ArtemisMarkdownService, { safeHtmlForMarkdown: () => '' }),
++                MockProvider(SubmissionPolicyService, { getSubmissionPolicyOfProgrammingExercise: () => of(undefined) }),
++                MockProvider(StatisticsService, { getExerciseStatistics: () => of({} as any) }),
++                MockProvider(ProgrammingLanguageFeatureService, { getProgrammingLanguageFeature: () => ({ auxiliaryRepositoriesSupported: false, plagiarismCheckSupported: false } as any) }),
++                MockProvider(ConsistencyCheckService),
++                MockProvider(AeolusService),
++                MockProvider(ProgrammingExerciseSharingService, { isSharingEnabled: () => of(false) }),
++                MockProvider(TextExerciseService),
++                MockProvider(FileUploadExerciseService),
++                MockProvider(QuizExerciseService),
++                MockProvider(ModelingExerciseService),
++                provideHttpClient(),
++                provideHttpClientTesting(),
++            ],
++        })
++            .overrideComponent(ProgrammingExerciseComponent, {
++                // Mock the heavy imports of the page; everything else the component imports stays real.
++                remove: {
++                    imports: [
++                        SortDirective,
++                        SortByDirective,
++                        TranslateDirective,
++                        FeatureToggleDirective,
++                        FeatureToggleLinkDirective,
++                        RouterLink,
++                        FaIconComponent,
++                        ProgrammingExerciseGradingDirtyWarningComponent,
++                        ExerciseCategoriesComponent,
++                        ProgrammingAssessmentRepoExportButtonComponent,
++                        ExerciseScoresExportButtonComponent,
++                        SlicePipe,
++                        ArtemisDatePipe,
++                    ],
++                },
++                add: {
++                    imports: [
++                        MockDirective(SortDirective),
++                        MockDirective(SortByDirective),
++                        MockDirective(TranslateDirective),
++                        MockDirective(FeatureToggleDirective),
++                        MockDirective(FeatureToggleLinkDirective),
++                        MockDirective(RouterLink),
++                        MockComponent(FaIconComponent),
++                        MockComponent(ProgrammingExerciseGradingDirtyWarningComponent),
++                        MockComponent(ExerciseCategoriesComponent),
++                        MockComponent(ProgrammingAssessmentRepoExportButtonComponent),
++                        MockComponent(ExerciseScoresExportButtonComponent),
++                        MockPipe(SlicePipe),
++                        MockPipe(ArtemisDatePipe),
++                    ],
++                },
++            })
++            .overrideComponent(ProgrammingExerciseDetailComponent, {
++                remove: {
++                    imports: [
++                        TranslateDirective,
++                        DocumentationButtonComponent,
++                        RouterLink,
++                        FaIconComponent,
++                        FeatureToggleLinkDirective,
++                        NgbTooltip,
++                        ProgrammingExerciseInstructorExerciseDownloadComponent,
++                        FeatureToggleDirective,
++                        ProgrammingExerciseResetButtonDirective,
++                        ExerciseDetailStatisticsComponent,
++                        DetailOverviewListComponent,
++                        FeatureOverlayComponent,
++                        ProgrammingExerciseInstructorExerciseSharingComponent,
++                    ],
++                },
++                add: {
++                    imports: [
++                        MockDirective(TranslateDirective),
++                        MockComponent(DocumentationButtonComponent),
++                        MockDirective(RouterLink),
++                        MockComponent(FaIconComponent),
++                        MockDirective(FeatureToggleLinkDirective),
++                        MockDirective(NgbTooltip),
++                        MockComponent(ProgrammingExerciseInstructorExerciseDownloadComponent),
++                        MockDirective(FeatureToggleDirective),
++                        MockDirective(ProgrammingExerciseResetButtonDirective),
++                        MockComponent(ExerciseDetailStatisticsComponent),
++                        MockComponent(DetailOverviewListComponent),
++                        MockComponent(FeatureOverlayComponent),
++                        MockComponent(ProgrammingExerciseInstructorExerciseSharingComponent),
++                    ],
++                },
++            })
++            .overrideComponent(ExamExerciseRowButtonsComponent, {
++                remove: {
++                    imports: [RouterLink, FaIconComponent, TranslateDirective, NgbTooltip],
++                },
++                add: {
++                    imports: [MockDirective(RouterLink), MockComponent(FaIconComponent), MockDirective(TranslateDirective), MockDirective(NgbTooltip)],
++                },
++            })
++            .compileComponents();
++
++        const translateService = TestBed.inject(TranslateService);
++        loadEnglishTranslations(translateService);
++        translateService.setDefaultLang('en');
++        translateService.use('en');
++
++        const courseExerciseService = TestBed.inject(CourseExerciseService);
++        const headers = new HttpHeaders().append('link', 'link;link');
++        jest.spyOn(courseExerciseService, 'findAllProgrammingExercisesForCourse').mockReturnValue(
++            of(
++                new HttpResponse({
++                    body: [programmingExercise],
++                    headers,
++                }),
++            ),
++        );
++
++        createProgrammingExercisePage();
++    });
++
++    afterEach(() => {
++        dialogFixture?.destroy();
++        jest.restoreAllMocks();
++    });
++
++    function openDialogFromFixture(targetFixture: ComponentFixture<unknown>, entityTitle?: string): void {
++        targetFixture.detectChanges();
++
++        const buttons = targetFixture.debugElement.queryAll(By.directive(DeleteButtonDirective));
++        const deleteButton = entityTitle
++            ? buttons.find((button) => {
++                  const directive = button.injector.get(DeleteButtonDirective) as any;
++                  return directive.entityTitle() === entityTitle;
++              })
++            : buttons[0];
++
++        expect(deleteButton).toBeDefined();
++        deleteButton?.nativeElement.click();
++    }
++
++    function openDialog(entityTitle: string): void {
++        openDialogFromFixture(fixture, entityTitle);
++    }
++
++    /**
++     * Renders the real delete dialog component with the configuration that the production DeleteDialogService handed to the dialog host,
++     * answers the server requests the dialog (or the page) made to load the deletion summary, and returns the rendered dialog.
++     */
++    function renderOpenedDialog(
++        responseFactory: (url: string) => { body?: unknown; error?: { status: number; statusText: string } } = () => ({ body: deletionSummaryResponse() }),
++    ): { element: HTMLElement; requestUrls: string[] } {
++        expect(openedDialogConfig?.data).toBeDefined();
++
++        dialogConfig.data = openedDialogConfig!.data;
++        dialogFixture?.destroy();
++        dialogFixture = TestBed.createComponent(DeleteDialogComponent);
++        dialogFixture.detectChanges();
++
++        const requestUrls: string[] = [];
++        // Only the server boundary is simulated; whatever endpoint the client calls for the summary receives the configured response.
++        for (const request of TestBed.inject(HttpTestingController).match(() => true)) {
++            if (!request.cancelled) {
++                requestUrls.push(request.request.url);
++                const reply = responseFactory(request.request.url);
++                if (reply.error) {
++                    request.flush('Internal Server Error', reply.error);
++                } else {
++                    request.flush(reply.body);
++                }
++            }
++        }
++        dialogFixture.detectChanges();
++        return { element: dialogFixture.nativeElement as HTMLElement, requestUrls };
++    }
++
++    function normalizedText(element: Element | null): string {
++        return element?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
++    }
++
++    /** True if the text shows the count directly next to the label, in either order ("Builds: 10" or "10 builds"). */
++    function showsCount(text: string, label: RegExp, count: number): boolean {
++        // table cells are concatenated without whitespace ("Builds10"), so the number is delimited by digits, not by word boundaries
++        const number = `(?<![0-9])${count}(?![0-9])`;
++        const labelFirst = new RegExp(`${label.source}[^0-9]{0,60}${number}`, 'i');
++        const countFirst = new RegExp(`${number}[^0-9]{0,60}${label.source}`, 'i');
++        return labelFirst.test(text) || countFirst.test(text);
++    }
++
++    function expectAllSummaryCounts(dialogText: string, counts: { participations: number; builds: number; posts: number; answers: number }): void {
++        const expectedCounts: [RegExp, number][] = [
++            [/student participations/i, counts.participations],
++            [/(?<![a-z])build(?:s|\s+jobs)?(?![a-z])/i, counts.builds],
++            [/communication posts/i, counts.posts],
++            [/answer posts/i, counts.answers],
++        ];
++        for (const [label, count] of expectedCounts) {
++            expect(showsCount(dialogText, label, count)).toBe(true);
++        }
++    }
++
++    it('test_C1_shows_all_deletion_summary_counts_PRVerify', () => {
++        openDialog('Sorting Exercise');
++        const { element } = renderOpenedDialog();
++        expectAllSummaryCounts(normalizedText(element), { participations: 5, builds: 10, posts: 3, answers: 2 });
++
++        // Verify explicit 0 display when some or all counts are zero (must never be omitted or blank)
++        openedDialogConfig = undefined;
++        openDialog('Sorting Exercise');
++        const { element: zeroElement } = renderOpenedDialog(() => ({
++            body: {
++                numberOfStudentParticipations: 0,
++                numberOfBuilds: 7,
++                numberOfCommunicationPosts: 0,
++                numberOfAnswerPosts: 0,
++                courseTitle: course.title,
++                testCourse: course.testCourse,
++            },
++        }));
++        expectAllSummaryCounts(normalizedText(zeroElement), { participations: 0, builds: 7, posts: 0, answers: 0 });
++    });
++
++    it('test_C2_names_course_and_course_type_for_single_and_multiple_prompts_PRVerify', () => {
++        openDialog('Sorting Exercise');
++        const { element: singleDialog } = renderOpenedDialog();
++        const singleText = normalizedText(singleDialog.querySelector('.dialog-content > p'));
++        expect(singleText).toContain('Sorting Exercise');
++        expect(singleText).toContain('Algorithms 101');
++        expect(singleText).toMatch(/\breal\b/i);
++        expect(singleText).toMatch(/\bcourse\b/i);
++
++        // the same course, now a test course, in a freshly opened page with a selection of exercises
++        course.testCourse = true;
++        fixture.destroy();
++        createProgrammingExercisePage();
++        fixture.detectChanges();
++        comp.selectedExercises = [programmingExercise];
++
++        openDialog('Multiple Programming Exercises');
++        const { element: multipleDialog } = renderOpenedDialog();
++        const multipleText = normalizedText(multipleDialog.querySelector('.dialog-content > p'));
++        expect(multipleText).toContain('Algorithms 101');
++        expect(multipleText).toMatch(/\btest\b/i);
++        expect(multipleText).toMatch(/\bcourse\b/i);
++    });
++
++    it('test_C3_shows_summary_and_course_context_in_detail_and_exam_entry_points_PRVerify', () => {
++        // 1. Detail view entry point (real course)
++        const detailCourse = { id: 201, title: 'Compilers 202', testCourse: false, isAtLeastInstructor: true } as Course;
++        const detailExercise = new ProgrammingExercise(detailCourse, undefined);
++        detailExercise.id = 601;
++        detailExercise.title = 'Lexer Exercise';
++        detailExercise.isAtLeastInstructor = true;
++
++        const programmingExerciseService = TestBed.inject(ProgrammingExerciseService);
++        jest.spyOn(programmingExerciseService, 'findWithTemplateAndSolutionParticipationAndLatestResults').mockReturnValue(
++            of(new HttpResponse({ body: detailExercise })),
++        );
++
++        const detailFixture = TestBed.createComponent(ProgrammingExerciseDetailComponent);
++        const detailComp = detailFixture.componentInstance;
++        detailComp.programmingExercise = detailExercise;
++        detailComp.isExamExercise = false;
++        detailComp.baseResource = `/course-management/${detailCourse.id}/programming-exercises/${detailExercise.id}/`;
++        detailComp.shortBaseResource = `/course-management/${detailCourse.id}/`;
++        detailComp.teamBaseResource = `/course-management/${detailCourse.id}/exercises/${detailExercise.id}/`;
++
++        openDialogFromFixture(detailFixture, 'Lexer Exercise');
++        const { element: detailDialog, requestUrls: detailUrls } = renderOpenedDialog(() => ({
++            body: {
++                numberOfStudentParticipations: 12,
++                numberOfBuilds: 34,
++                numberOfCommunicationPosts: 6,
++                numberOfAnswerPosts: 0,
++                courseTitle: detailCourse.title,
++                testCourse: detailCourse.testCourse,
++            },
++        }));
++        expect(detailUrls.length).toBeGreaterThanOrEqual(1);
++        const detailDialogText = normalizedText(detailDialog);
++        expectAllSummaryCounts(detailDialogText, { participations: 12, builds: 34, posts: 6, answers: 0 });
++        const detailPromptText = normalizedText(detailDialog.querySelector('.dialog-content > p'));
++        expect(detailPromptText).toContain('Lexer Exercise');
++        expect(detailPromptText).toContain('Compilers 202');
++        expect(detailPromptText).toMatch(/\breal\b/i);
++        expect(detailPromptText).toMatch(/\bcourse\b/i);
++        detailFixture.destroy();
++
++        // 2. Exam exercise group row entry point (test course)
++        openedDialogConfig = undefined;
++        const examCourse = { id: 301, title: 'Exam Sandbox Course', testCourse: true, isAtLeastInstructor: true } as Course;
++        const examExercise = new ProgrammingExercise(undefined, undefined);
++        examExercise.id = 702;
++        examExercise.title = 'Midterm Coding Task';
++        examExercise.isAtLeastInstructor = true;
++
++        const examRowFixture = TestBed.createComponent(ExamExerciseRowButtonsComponent);
++        const examRowComp = examRowFixture.componentInstance;
++        examRowComp.course = examCourse;
++        examRowComp.exam = { id: 88 } as Exam;
++        examRowComp.exerciseGroupId = 99;
++        examRowComp.exercise = examExercise;
++
++        openDialogFromFixture(examRowFixture, 'Midterm Coding Task');
++        const { element: examDialog, requestUrls: examUrls } = renderOpenedDialog(() => ({
++            body: {
++                numberOfStudentParticipations: 8,
++                numberOfBuilds: 15,
++                numberOfCommunicationPosts: 0,
++                numberOfAnswerPosts: 4,
++                courseTitle: examCourse.title,
++                testCourse: examCourse.testCourse,
++            },
++        }));
++        expect(examUrls.length).toBeGreaterThanOrEqual(1);
++        const examDialogText = normalizedText(examDialog);
++        expectAllSummaryCounts(examDialogText, { participations: 8, builds: 15, posts: 0, answers: 4 });
++        const examPromptText = normalizedText(examDialog.querySelector('.dialog-content > p'));
++        expect(examPromptText).toContain('Midterm Coding Task');
++        expect(examPromptText).toContain('Exam Sandbox Course');
++        expect(examPromptText).toMatch(/\btest\b/i);
++        expect(examPromptText).toMatch(/\bcourse\b/i);
++        examRowFixture.destroy();
++    });
++
++    it('test_C4_aggregates_deletion_summary_for_multiple_selected_exercises_PRVerify', () => {
++        fixture.destroy();
++        createProgrammingExercisePage([programmingExercise, secondProgrammingExercise]);
++        fixture.detectChanges();
++        comp.selectedExercises = [programmingExercise, secondProgrammingExercise];
++
++        openDialog('Multiple Programming Exercises');
++        const { element: multipleDialog, requestUrls } = renderOpenedDialog((url) => {
++            if (url.includes('456')) {
++                return {
++                    body: {
++                        numberOfStudentParticipations: 5,
++                        numberOfBuilds: 10,
++                        numberOfCommunicationPosts: 3,
++                        numberOfAnswerPosts: 2,
++                    },
++                };
++            }
++            if (url.includes('789')) {
++                return {
++                    body: {
++                        numberOfStudentParticipations: 4,
++                        numberOfBuilds: 6,
++                        numberOfCommunicationPosts: 0,
++                        numberOfAnswerPosts: 1,
++                    },
++                };
++            }
++            return { body: deletionSummaryResponse() };
++        });
++
++        expect(requestUrls.some((url) => url.includes('456'))).toBe(true);
++        expect(requestUrls.some((url) => url.includes('789'))).toBe(true);
++        expectAllSummaryCounts(normalizedText(multipleDialog), { participations: 9, builds: 16, posts: 3, answers: 3 });
++    });
++
++    it('test_C5_handles_summary_fetch_failure_gracefully_without_bypassing_confirmation_PRVerify', fakeAsync(() => {
++        openDialog('Sorting Exercise');
++        const { element: errorDialog, requestUrls } = renderOpenedDialog(() => ({
++            error: { status: 500, statusText: 'Internal Server Error' },
++        }));
++        tick();
++        dialogFixture!.detectChanges();
++
++        expect(requestUrls.length).toBeGreaterThanOrEqual(1);
++
++        // Course context and confirmation prompt must still be visible
++        const promptText = normalizedText(errorDialog.querySelector('.dialog-content > p'));
++        expect(promptText).toContain('Sorting Exercise');
++        expect(promptText).toContain('Algorithms 101');
++        expect(promptText).toMatch(/\breal\b/i);
++        expect(promptText).toMatch(/\bcourse\b/i);
++
++        // A visible in-dialog warning/error notice must inform the instructor that the summary could not be loaded
++        const dialogText = normalizedText(errorDialog);
++        expect(dialogText).toMatch(/(summary|overview|details).{0,60}(could not|couldn't|failed|unable|error|unavailable)|(could not|couldn't|failed|unable|error).{0,60}(load|fetch|retrieve).{0,60}(summary|overview|details)/i);
++
++        // Confirm-delete button must stay disabled until the required confirmation text is entered
++        const confirmButton = errorDialog.querySelector<HTMLButtonElement>('button[data-testid="delete-dialog-confirm-button"], #delete button, button#delete');
++        expect(confirmButton).not.toBeNull();
++        expect(confirmButton!.disabled).toBe(true);
++
++        // Entering the exact exercise title enables the confirm-delete button
++        const confirmInput = errorDialog.querySelector<HTMLInputElement>('#confirm-entity-name');
++        expect(confirmInput).not.toBeNull();
++        confirmInput!.value = 'Sorting Exercise';
++        confirmInput!.dispatchEvent(new Event('input'));
++        dialogFixture!.detectChanges();
++        tick();
++        dialogFixture!.detectChanges();
++        expect(confirmButton!.disabled).toBe(false);
++        flush();
++    }));
++
++    // P2P from src/main/webapp/app/programming/manage/exercise/programming-exercise.component.spec.ts:146
++    it('should return exercise id', () => {
++        expect(comp.trackId(0, programmingExercise)).toBe(456);
++    });
++
++    // P2P from src/main/webapp/app/programming/manage/exercise/programming-exercise.component.spec.ts:197
++    it('should add selected exercise to list_PRVerify', () => {
++        createProgrammingExercisePage();
++        comp.toggleExercise(programmingExercise);
++        expect(comp.selectedExercises[0]).toContainEntry(['id', programmingExercise.id]);
++    });
++
++    // P2P from src/main/webapp/app/programming/manage/exercise/programming-exercise.component.spec.ts:205
++    it('should remove selected exercise to list_PRVerify', () => {
++        createProgrammingExercisePage();
++        comp.toggleExercise(programmingExercise);
++        comp.toggleExercise(programmingExercise);
++        expect(comp.selectedExercises).toHaveLength(0);
++    });
++});

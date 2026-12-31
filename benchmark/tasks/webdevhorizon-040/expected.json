@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "test_C1_real_service_resolves_existing_owner_before_update_PRVerify",
+    "test_C2_plan_header_saves_with_existing_owner_and_shows_success_PRVerify",
+    "test_C3_unassigned_plan_shows_clear_error_and_sends_no_update_PRVerify",
+    "test_R5_api_resolves_nested_owner_and_blocks_unassigned_or_failed_lookup",
+    "test_R5_api_rejects_explicit_blank_or_null_owner_across_create_and_mutate",
+    "test_R5_client_service_resolves_nested_owner_for_plan_and_task_mutations",
+    "test_R5_work_hours_modal_resolves_nested_owner_and_blocks_timer_on_unassigned",
+    "test_R5_api_and_client_reject_malformed_ids_json_task_ids_and_out_of_range_hours",
+    "test_R5_api_propagates_upstream_errors_across_daily_plan_routes",
+    "test_R5_api_serializes_same_plan_writes_across_routes_and_recovers_after_failure",
+    "test_R5_hook_serializes_same_plan_mutations_and_isolates_failure_across_plans",
+    "test_R5_hook_add_task_auto_assigns_resolved_owner_even_with_missing_member_userid",
+    "test_R5_ui_syncs_plan_props_dedups_rapid_clicks_and_rolls_back_to_committed_hours"
+  ],
+  "instance_id": "t-fd8d113d148299272359",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "explicit_owner_updates_without_lookup_PRVerify",
+    "unchanged_plan_time_skips_network_update_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/core/hooks/daily-plans/use-daily-plan.prverify.spec.tsx"
+  ]
+}

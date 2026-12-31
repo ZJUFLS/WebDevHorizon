@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "test_C1_default_toggle_and_selective_capture_PRVerify",
+    "test_C2_restore_pins_paths_and_warns_aggregate_PRVerify",
+    "test_C3_existing_torrent_save_path_diff_is_informational_PRVerify",
+    "test_C4_include_save_paths_toggle_is_visible_enabled_by_default_and_persists_user_choice_PRVerify",
+    "test_C5_include_save_paths_http_setting_persists_false_then_true_PRVerify",
+    "test_C6_opaque_path_capture_ignores_cleaning_and_auto_tmm_PRVerify",
+    "test_C7_every_mode_reports_save_path_and_restore_does_not_apply_it_PRVerify",
+    "test_C8_manifest_import_round_trips_recorded_save_path_PRVerify"
+  ],
+  "instance_id": "t-90037f31fb39df83762d",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "test_P1_existing_include_categories_toggle_remains_interactive_PRVerify",
+    "TestDeleteRunsOlderThanQuery_PostgresUsesOffsetOnly_PRVerify",
+    "TestDeleteRunsOlderThanQuery_SQLiteUsesLimitMinusOne_PRVerify"
+  ],
+  "scoped_test_files": [
+    "internal/backups/restore_execute_test.go",
+    "internal/backups/restore_plan_test.go",
+    "internal/backups/savepath_test.go",
+    "internal/backups/service_savepath_test.go",
+    "internal/models/postgres_bool_args_test.go",
+    "internal/backups/savepath_prverify_test.go",
+    "web/src/pages/InstanceBackups.prverify.test.tsx",
+    "internal/api/handlers/backup_savepaths_settings_prverify_test.go",
+    "internal/backups/savepath_edges_prverify_test.go",
+    "internal/models/backups_retention_query_prverify_test.go"
+  ]
+}

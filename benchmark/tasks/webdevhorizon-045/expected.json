@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_hides_refresh_stored_tables_from_non_admin_PRVerify",
+    "test_C2_rejects_refresh_without_insights_admin_role_PRVerify",
+    "test_C3_rejects_live_connection_refresh_even_when_payload_spoofed_PRVerify",
+    "test_C4_recursive_linked_queries_and_structured_refresh_classification_PRVerify",
+    "test_C5_get_stored_tables_status_reports_all_states_and_enforces_admin_PRVerify",
+    "test_C6_ui_refresh_guards_inflight_dedup_and_single_toast_feedback_PRVerify",
+    "test_C7_refresh_selected_tables_validates_selection_against_query_PRVerify",
+    "test_C8_status_reports_last_import_status_and_empty_query_PRVerify",
+    "test_C9_missing_linked_queries_reported_by_refresh_and_status_PRVerify"
+  ],
+  "instance_id": "t-9789e05e4db4898478e6",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "test_something_PRVerify",
+    "dashboard_page_PRVerify"
+  ],
+  "scoped_test_files": [
+    "frontend/tests/query_builder_refresh_permissions_prverify.spec.js",
+    "insights/insights/doctype/insights_query_v3/test_refresh_permissions_prverify.py"
+  ]
+}

@@ -1,0 +1,3393 @@
+diff --git a/packages/twenty-front/src/modules/object-record/record-table/components/__tests__/uiCreatableSystemObjectCreate.PRVerify.test.tsx b/packages/twenty-front/src/modules/object-record/record-table/components/__tests__/uiCreatableSystemObjectCreate.PRVerify.test.tsx
+new file mode 100644
+index 0000000..af691d1
+--- /dev/null
++++ b/packages/twenty-front/src/modules/object-record/record-table/components/__tests__/uiCreatableSystemObjectCreate.PRVerify.test.tsx
+@@ -0,0 +1,2491 @@
++import {
++  act,
++  cleanup,
++  render,
++  screen,
++  waitFor,
++} from '@testing-library/react';
++import { i18n } from '@lingui/core';
++import { I18nProvider } from '@lingui/react';
++import { MockedProvider } from '@apollo/client/testing/react';
++import userEvent from '@testing-library/user-event';
++import { createStore, Provider as JotaiProvider } from 'jotai';
++import { type ReactNode } from 'react';
++import { MemoryRouter } from 'react-router-dom';
++import { Temporal } from 'temporal-polyfill';
++import { ThemeProvider } from 'twenty-ui-deprecated/theme-constants';
++
++import { STANDARD_COMMAND_MENU_ITEMS } from '../../../../../../../twenty-server/src/engine/workspace-manager/twenty-standard-application/constants/standard-command-menu-item.constant';
++
++import { CommandMenuContextProviderContent } from '@/command-menu-item/contexts/CommandMenuContextProviderContent';
++import { SidePanelCommandMenuItemDisplayPage } from '@/command-menu-item/display/components/SidePanelCommandMenuItemDisplayPage';
++import { CommandRunner } from '@/command-menu-item/engine-command/components/CommandRunner';
++import { CommandMenuComponentInstanceContext } from '@/command-menu/states/contexts/CommandMenuComponentInstanceContext';
++import { ContextStoreComponentInstanceContext } from '@/context-store/states/contexts/ContextStoreComponentInstanceContext';
++import { contextStoreCurrentObjectMetadataItemIdComponentState } from '@/context-store/states/contextStoreCurrentObjectMetadataItemIdComponentState';
++import { contextStoreCurrentViewIdComponentState } from '@/context-store/states/contextStoreCurrentViewIdComponentState';
++import { currentUserWorkspaceState } from '@/auth/states/currentUserWorkspaceState';
++import { isLayoutCustomizationModeEnabledState } from '@/layout-customization/states/isLayoutCustomizationModeEnabledState';
++import { metadataStoreState } from '@/metadata-store/states/metadataStoreState';
++import { type EnrichedObjectMetadataItem } from '@/object-metadata/types/EnrichedObjectMetadataItem';
++import { isObjectMetadataReadOnly } from '@/object-record/read-only/utils/isObjectMetadataReadOnly';
++import { isRecordFieldReadOnly } from '@/object-record/read-only/utils/isRecordFieldReadOnly';
++import { RecordBoardContext } from '@/object-record/record-board/contexts/RecordBoardContext';
++import { RecordBoardColumnNewRecordButton } from '@/object-record/record-board/record-board-column/components/RecordBoardColumnNewRecordButton';
++import { RecordBoardColumnContext } from '@/object-record/record-board/record-board-column/contexts/RecordBoardColumnContext';
++import { RecordCalendarAddNew } from '@/object-record/record-calendar/components/RecordCalendarAddNew';
++import { RecordCalendarContextProvider } from '@/object-record/record-calendar/contexts/RecordCalendarContext';
++import { FieldDisplay } from '@/object-record/record-field/ui/components/FieldDisplay';
++import { hasAnySoftDeleteFilterOnViewComponentSelector } from '@/object-record/record-filter/states/hasAnySoftDeleteFilterOnView';
++import { RecordGroupContext } from '@/object-record/record-group/states/context/RecordGroupContext';
++import { recordGroupDefinitionFamilyState } from '@/object-record/record-group/states/recordGroupDefinitionFamilyState';
++import { recordGroupDefinitionsComponentSelector } from '@/object-record/record-group/states/selectors/recordGroupDefinitionsComponentSelector';
++import { RecordGroupDefinitionType } from '@/object-record/record-group/types/RecordGroupDefinition';
++import { RecordIndexContextProvider } from '@/object-record/record-index/contexts/RecordIndexContext';
++import { recordIndexCalendarFieldMetadataIdState } from '@/object-record/record-index/states/recordIndexCalendarFieldMetadataIdState';
++import { recordIndexGroupFieldMetadataItemComponentState } from '@/object-record/record-index/states/recordIndexGroupFieldMetadataComponentState';
++import { recordIndexOpenRecordInState } from '@/object-record/record-index/states/recordIndexOpenRecordInState';
++import { MultipleRecordPicker } from '@/object-record/record-picker/multiple-record-picker/components/MultipleRecordPicker';
++import { SingleRecordPickerMenuItemsWithSearch } from '@/object-record/record-picker/single-record-picker/components/SingleRecordPickerMenuItemsWithSearch';
++import { SingleRecordPickerComponentInstanceContext } from '@/object-record/record-picker/single-record-picker/states/contexts/SingleRecordPickerComponentInstanceContext';
++import { recordStoreFamilyState } from '@/object-record/record-store/states/recordStoreFamilyState';
++import { RecordTableNoRecordGroupAddNew } from '@/object-record/record-table/components/RecordTableNoRecordGroupAddNew';
++import { RecordTableNoRecordGroupRows } from '@/object-record/record-table/components/RecordTableNoRecordGroupRows';
++import { RecordTableContextProvider } from '@/object-record/record-table/contexts/RecordTableContext';
++import { RecordTableRowContextProvider } from '@/object-record/record-table/contexts/RecordTableRowContext';
++import { RecordTableCellFieldContextGeneric } from '@/object-record/record-table/record-table-cell/components/RecordTableCellFieldContextGeneric';
++import { RecordTableRecordGroupSectionAddNew } from '@/object-record/record-table/record-table-section/components/RecordTableRecordGroupSectionAddNew';
++import { isRecordTableCellsNonEditableComponentState } from '@/object-record/record-table/states/isRecordTableCellsNonEditableComponentState';
++import { isSoftDeleteFilterActiveComponentState } from '@/object-record/record-table/states/isSoftDeleteFilterActiveComponentState';
++import { UpdateMultipleRecordsForm } from '@/object-record/record-update-multiple/components/UpdateMultipleRecordsForm';
++import { FieldsWidgetFieldList } from '@/page-layout/widgets/fields/components/FieldsWidgetFieldList';
++import { SnackBarComponentInstanceContext } from '@/ui/feedback/snack-bar-manager/contexts/SnackBarComponentInstanceContext';
++import { LayoutRenderingProvider } from '@/ui/layout/contexts/LayoutRenderingContext';
++import { ViewComponentInstanceContext } from '@/views/states/contexts/ViewComponentInstanceContext';
++import { AppPath, ContextStorePageType } from 'twenty-shared/types';
++import {
++  CommandMenuItemAvailabilityType,
++  EngineComponentKey,
++  FieldMetadataType,
++  type CommandMenuItemFieldsFragment,
++  type ObjectPermission,
++  PageLayoutType,
++  ViewOpenRecordIn,
++} from '~/generated-metadata/graphql';
++
++const mockCreateOneRecord = jest.fn(async (recordInput) => recordInput);
++const mockNavigate = jest.fn();
++const mockObjectPermissionsForObject = jest.fn();
++const mockUpsertRecordsInStore = jest.fn();
++const mockLoadRecordsToVirtualRows = jest.fn();
++const mockOpenRecordInSidePanel = jest.fn();
++const mockCloseSidePanelMenu = jest.fn();
++const mockUseAtomComponentSelectorValue = jest.fn((_selector?: any) => false);
++const mockUseAtomComponentStateValue = jest.fn((_state?: any): any => undefined);
++
++jest.mock('@/object-record/hooks/useObjectPermissionsForObject', () => ({
++  useObjectPermissionsForObject: (objectMetadataId: string) =>
++    mockObjectPermissionsForObject(objectMetadataId),
++}));
++
++jest.mock('@/object-record/hooks/useCreateOneRecord', () => ({
++  useCreateOneRecord: () => ({
++    createOneRecord: mockCreateOneRecord,
++    loading: false,
++  }),
++}));
++
++jest.mock('@/object-record/hooks/useBuildRecordInputFromRLSPredicates', () => ({
++  useBuildRecordInputFromRLSPredicates: () => ({
++    buildRecordInputFromRLSPredicates: () => ({}),
++  }),
++}));
++
++jest.mock(
++  '@/object-record/record-table/hooks/useBuildRecordInputFromFilters',
++  () => ({
++    useBuildRecordInputFromFilters: () => ({
++      buildRecordInputFromFilters: () => ({}),
++    }),
++  }),
++);
++
++jest.mock('@/object-record/record-store/hooks/useUpsertRecordsInStore', () => ({
++  useUpsertRecordsInStore: () => ({
++    upsertRecordsInStore: mockUpsertRecordsInStore,
++  }),
++}));
++
++jest.mock(
++  '@/object-record/record-table/virtualization/hooks/useLoadRecordsToVirtualRows',
++  () => ({
++    useLoadRecordsToVirtualRows: () => ({
++      loadRecordsToVirtualRows: mockLoadRecordsToVirtualRows,
++    }),
++  }),
++);
++
++jest.mock('@/side-panel/hooks/useOpenRecordInSidePanel', () => ({
++  useOpenRecordInSidePanel: () => ({
++    openRecordInSidePanel: mockOpenRecordInSidePanel,
++  }),
++}));
++
++jest.mock('@/side-panel/hooks/useSidePanelMenu', () => ({
++  useSidePanelMenu: () => ({
++    closeSidePanelMenu: mockCloseSidePanelMenu,
++    openSidePanelMenu: jest.fn(),
++  }),
++}));
++
++jest.mock('~/hooks/useNavigateApp', () => ({
++  useNavigateApp: () => mockNavigate,
++}));
++
++jest.mock('@/object-record/hooks/useUpdateOneRecord', () => ({
++  useUpdateOneRecord: () => ({
++    updateOneRecord: jest.fn(),
++  }),
++}));
++
++// Test fixtures: the table body stays empty in these tests, and file icons
++// are never shown, so both are replaced by empty components.
++jest.mock(
++  '@/object-record/record-table/virtualization/components/RecordTableRowVirtualizedContainer',
++  () => ({
++    RecordTableRowVirtualizedContainer: () => null,
++  }),
++);
++
++jest.mock('@/file/components/FileIcon', () => ({
++  FileIcon: () => null,
++}));
++
++// A record page field is shown in display mode: the inline cell renders the
++// field display for the field it is given.
++jest.mock(
++  '@/object-record/record-inline-cell/components/RecordInlineCell',
++  () => {
++    const { createElement } = jest.requireActual('react');
++    const { FieldDisplay } = jest.requireActual(
++      '@/object-record/record-field/ui/components/FieldDisplay',
++    );
++
++    return {
++      RecordInlineCell: () => createElement(FieldDisplay),
++    };
++  },
++);
++
++jest.mock(
++  '@/ui/utilities/state/jotai/hooks/useAtomComponentSelectorValue',
++  () => ({
++    useAtomComponentSelectorValue: (selector: any) =>
++      mockUseAtomComponentSelectorValue(selector),
++  }),
++);
++
++jest.mock(
++  '@/ui/utilities/state/jotai/hooks/useAtomComponentStateValue',
++  () => ({
++    useAtomComponentStateValue: (state: any) =>
++      mockUseAtomComponentStateValue(state),
++  }),
++);
++
++// Test fixtures for picker, calendar, and bulk-edit form subcomponents.
++jest.mock(
++  '@/object-record/record-picker/multiple-record-picker/components/MultipleRecordPickerItemsDisplay',
++  () => ({
++    MultipleRecordPickerItemsDisplay: () => null,
++  }),
++);
++jest.mock(
++  '@/object-record/record-picker/multiple-record-picker/components/MultipleRecordPickerOnClickOutsideEffect',
++  () => ({
++    MultipleRecordPickerOnClickOutsideEffect: () => null,
++  }),
++);
++jest.mock(
++  '@/object-record/record-picker/multiple-record-picker/components/MultipleRecordPickerSearchInput',
++  () => ({
++    MultipleRecordPickerSearchInput: () => null,
++  }),
++);
++jest.mock(
++  '@/ui/utilities/hotkey/hooks/useHotkeysOnFocusedElement',
++  () => ({
++    useHotkeysOnFocusedElement: jest.fn(),
++  }),
++);
++jest.mock(
++  '@/object-record/record-picker/single-record-picker/components/SingleRecordPickerLoadingEffect',
++  () => ({
++    SingleRecordPickerLoadingEffect: () => null,
++  }),
++);
++jest.mock(
++  '@/object-record/record-picker/single-record-picker/components/SingleRecordPickerMenuItems',
++  () => ({
++    SingleRecordPickerMenuItems: () => null,
++  }),
++);
++jest.mock(
++  '@/object-record/record-picker/single-record-picker/hooks/useSingleRecordPickerRecords',
++  () => ({
++    useSingleRecordPickerRecords: () => ({
++      pickableMorphItems: [],
++      loading: false,
++    }),
++  }),
++);
++jest.mock(
++  '@/object-record/record-picker/single-record-picker/hooks/useSingleRecordPickerSearch',
++  () => ({
++    useSingleRecordPickerSearch: () => ({
++      handleSearchFilterChange: jest.fn(),
++    }),
++  }),
++);
++jest.mock(
++  '@/ui/input/components/internal/date/hooks/useUserTimezone',
++  () => ({
++    useUserTimezone: () => ({
++      userTimezone: 'UTC',
++      isSystemTimezone: true,
++    }),
++  }),
++);
++jest.mock(
++  '@/object-record/record-field/ui/components/FormFieldInput',
++  () => {
++    const { createElement } = jest.requireActual('react');
++
++    return {
++      FormFieldInput: ({ field, readonly }: any) =>
++        createElement(
++          'label',
++          null,
++          field.label,
++          createElement('input', {
++            'aria-label': field.label,
++            readOnly: Boolean(readonly),
++          }),
++        ),
++    };
++  },
++);
++
++const labelFieldMetadataItem = {
++  id: 'field-name',
++  name: 'name',
++  label: 'Name',
++} as const;
++const labelIdentifierFieldMetadataItem = labelFieldMetadataItem;
++
++const objectPermissionsAllowingUpdate = {
++  objectMetadataId: 'message-list-object-id',
++  canReadObjectRecords: true,
++  canUpdateObjectRecords: true,
++  canSoftDeleteObjectRecords: true,
++  canDestroyObjectRecords: true,
++  restrictedFields: {},
++} as ObjectPermission;
++
++const objectPermissionsReadOnly = {
++  ...objectPermissionsAllowingUpdate,
++  canUpdateObjectRecords: false,
++} as ObjectPermission;
++
++const createObjectMetadataItem = (
++  overrides: Partial<EnrichedObjectMetadataItem> = {},
++): EnrichedObjectMetadataItem =>
++  ({
++    id: 'message-list-object-id',
++    nameSingular: 'messageList',
++    namePlural: 'messageLists',
++    labelSingular: 'message list',
++    labelPlural: 'Message lists',
++    isSystem: true,
++    isUICreatable: true,
++    isUIEditable: true,
++    isRemote: false,
++    applicationId: null,
++    fields: [labelFieldMetadataItem],
++    readableFields: [labelFieldMetadataItem],
++    updatableFields: [labelFieldMetadataItem],
++    indexMetadatas: [],
++    ...overrides,
++  }) as EnrichedObjectMetadataItem;
++
++const workflowVersionObjectMetadataItem = createObjectMetadataItem({
++  id: 'workflow-version-object-id',
++  nameSingular: 'workflowVersion',
++  namePlural: 'workflowVersions',
++  labelSingular: 'workflow version',
++  labelPlural: 'Workflow Versions',
++  isSystem: true,
++  isUICreatable: false,
++  fields: [],
++  readableFields: [],
++  updatableFields: [],
++});
++
++const buildCreateNewRecordCommandMenuItem =
++  (): CommandMenuItemFieldsFragment => {
++    const sourceItem = STANDARD_COMMAND_MENU_ITEMS.createNewRecord;
++
++    return {
++      __typename: 'CommandMenuItem',
++      id: sourceItem.universalIdentifier,
++      workflowVersionId: null,
++      frontComponentId: null,
++      frontComponent: null,
++      engineComponentKey:
++        sourceItem.engineComponentKey as unknown as EngineComponentKey,
++      label: sourceItem.label,
++      icon: sourceItem.icon,
++      shortLabel: sourceItem.shortLabel,
++      position: sourceItem.position,
++      isPinned: sourceItem.isPinned,
++      hotKeys: sourceItem.hotKeys,
++      conditionalAvailabilityExpression:
++        sourceItem.conditionalAvailabilityExpression,
++      availabilityType:
++        sourceItem.availabilityType as unknown as CommandMenuItemAvailabilityType,
++      availabilityObjectMetadataId: null,
++      payload: null,
++    };
++  };
++
++const buildStandardCommandMenuItem = (
++  key: 'createNewRecord' | 'importRecords' | 'exportView',
++): CommandMenuItemFieldsFragment => {
++  const sourceItem = STANDARD_COMMAND_MENU_ITEMS[key];
++
++  return {
++    __typename: 'CommandMenuItem',
++    id: sourceItem.universalIdentifier,
++    workflowVersionId: null,
++    frontComponentId: null,
++    frontComponent: null,
++    engineComponentKey:
++      sourceItem.engineComponentKey as unknown as EngineComponentKey,
++    label: sourceItem.label,
++    icon: sourceItem.icon,
++    shortLabel: sourceItem.shortLabel,
++    position: sourceItem.position,
++    isPinned: sourceItem.isPinned,
++    hotKeys: sourceItem.hotKeys,
++    conditionalAvailabilityExpression:
++      sourceItem.conditionalAvailabilityExpression,
++    availabilityType:
++      sourceItem.availabilityType as unknown as CommandMenuItemAvailabilityType,
++    availabilityObjectMetadataId: null,
++    payload: null,
++  };
++};
++
++const buildCreateImportAndExportCommandMenuItems = () => [
++  buildStandardCommandMenuItem('createNewRecord'),
++  buildStandardCommandMenuItem('importRecords'),
++  buildStandardCommandMenuItem('exportView'),
++];
++
++const createCommandMenuContextApi = ({
++  objectMetadataItem,
++  objectPermissions = objectPermissionsAllowingUpdate,
++  permissionFlags = {},
++  isLayoutCustomizationModeEnabled = false,
++}: {
++  objectMetadataItem: EnrichedObjectMetadataItem;
++  objectPermissions?: ObjectPermission;
++  permissionFlags?: Record<string, boolean>;
++  isLayoutCustomizationModeEnabled?: boolean;
++}) => ({
++  pageType: ContextStorePageType.Index,
++  isInSidePanel: false,
++  isDashboardPageLayoutInEditMode: false,
++  isLayoutCustomizationModeEnabled,
++  favoriteRecordIds: [],
++  isSelectAll: false,
++  hasAnySoftDeleteFilterOnView: false,
++  numberOfSelectedRecords: 0,
++  objectPermissions,
++  selectedRecords: [],
++  featureFlags: {},
++  permissionFlags,
++  targetObjectReadPermissions: {
++    [objectMetadataItem.nameSingular]: true,
++  },
++  targetObjectWritePermissions: {
++    [objectMetadataItem.nameSingular]: objectPermissions.canUpdateObjectRecords,
++  },
++  canImpersonate: false,
++  canAccessFullAdminPanel: false,
++  objectMetadataItem,
++  objectMetadataLabel: objectMetadataItem.labelPlural,
++});
++
++const seedStoreForObject = ({
++  store,
++  objectMetadataItem,
++  commandMenuItems = [buildCreateNewRecordCommandMenuItem()],
++}: {
++  store: ReturnType<typeof createStore>;
++  objectMetadataItem: EnrichedObjectMetadataItem;
++  commandMenuItems?: CommandMenuItemFieldsFragment[];
++}) => {
++  store.set(recordIndexOpenRecordInState.atom, ViewOpenRecordIn.RECORD_PAGE);
++  store.set(
++    metadataStoreState.atomFamily('objectMetadataItems'),
++    {
++      current: [objectMetadataItem, workflowVersionObjectMetadataItem],
++      draft: [],
++      status: 'up-to-date',
++    },
++  );
++  store.set(
++    metadataStoreState.atomFamily('fieldMetadataItems'),
++    {
++      current: [],
++      draft: [],
++      status: 'up-to-date',
++    },
++  );
++  store.set(
++    metadataStoreState.atomFamily('indexMetadataItems'),
++    {
++      current: [],
++      draft: [],
++      status: 'up-to-date',
++    },
++  );
++  store.set(
++    metadataStoreState.atomFamily('commandMenuItems'),
++    {
++      current: commandMenuItems,
++      draft: [],
++      status: 'up-to-date',
++    },
++  );
++  store.set(
++    metadataStoreState.atomFamily('frontComponents'),
++    {
++      current: [],
++      draft: [],
++      status: 'up-to-date',
++    },
++  );
++  store.set(
++    contextStoreCurrentObjectMetadataItemIdComponentState.atomFamily({
++      instanceId: 'record-index-context',
++    }),
++    objectMetadataItem.id,
++  );
++  store.set(
++    contextStoreCurrentViewIdComponentState.atomFamily({
++      instanceId: 'record-index-context',
++    }),
++    'view-id',
++  );
++};
++
++const RecordProviders = ({
++  children,
++  objectMetadataItem,
++  objectPermissions = objectPermissionsAllowingUpdate,
++  store = createStore(),
++}: {
++  children: ReactNode;
++  objectMetadataItem: EnrichedObjectMetadataItem;
++  objectPermissions?: ObjectPermission;
++  store?: ReturnType<typeof createStore>;
++}) => {
++  seedStoreForObject({ store, objectMetadataItem });
++
++  return (
++    <JotaiProvider store={store}>
++      <MockedProvider>
++        <I18nProvider i18n={i18n}>
++          <MemoryRouter>
++            <ThemeProvider colorScheme="light">
++              <ViewComponentInstanceContext.Provider
++                value={{ instanceId: 'record-index-view' }}
++              >
++                <RecordIndexContextProvider
++                  value={{
++                    indexIdentifierUrl: (recordId: string) =>
++                      `/object/${recordId}`,
++                    onIndexRecordsLoaded: jest.fn(),
++                    objectNamePlural: objectMetadataItem.namePlural,
++                    objectNameSingular: objectMetadataItem.nameSingular,
++                    objectMetadataItem,
++                    objectPermissionsByObjectMetadataId: {
++                      [objectMetadataItem.id]: objectPermissions,
++                    },
++                    recordIndexId: 'record-index-id',
++                    viewBarInstanceId: 'view-bar-id',
++                    recordFieldByFieldMetadataItemId: {},
++                    labelIdentifierFieldMetadataItem,
++                    fieldMetadataItemByFieldMetadataItemId: {},
++                    fieldDefinitionByFieldMetadataItemId: {},
++                  }}
++                >
++                  <RecordTableContextProvider
++                    value={{
++                      recordTableId: 'record-table-id',
++                      viewBarId: 'view-bar-id',
++                      objectNameSingular: objectMetadataItem.nameSingular,
++                      objectMetadataItem,
++                      objectMetadataItems: [objectMetadataItem],
++                      objectPermissions,
++                      visibleRecordFields: [
++                        {
++                          fieldMetadataItemId: labelFieldMetadataItem.id,
++                          size: 180,
++                        },
++                      ],
++                      triggerEvent: 'CLICK',
++                    }}
++                  >
++                    {children}
++                  </RecordTableContextProvider>
++                </RecordIndexContextProvider>
++              </ViewComponentInstanceContext.Provider>
++            </ThemeProvider>
++          </MemoryRouter>
++        </I18nProvider>
++      </MockedProvider>
++    </JotaiProvider>
++  );
++};
++
++const renderCreateAffordance = ({
++  objectMetadataItem,
++  objectPermissions = objectPermissionsAllowingUpdate,
++  store,
++}: {
++  objectMetadataItem: EnrichedObjectMetadataItem;
++  objectPermissions?: ObjectPermission;
++  store?: ReturnType<typeof createStore>;
++}) => {
++  mockObjectPermissionsForObject.mockReturnValue(objectPermissions);
++
++  return render(
++    <RecordProviders
++      objectMetadataItem={objectMetadataItem}
++      objectPermissions={objectPermissions}
++      store={store}
++    >
++      <RecordTableNoRecordGroupAddNew />
++    </RecordProviders>,
++  );
++};
++
++// Renders the rows of an index-page table without record groups, which is
++// where the "Add New" row lives, rather than the row component alone.
++const renderTableRows = ({
++  objectMetadataItem,
++  objectPermissions = objectPermissionsAllowingUpdate,
++  store,
++}: {
++  objectMetadataItem: EnrichedObjectMetadataItem;
++  objectPermissions?: ObjectPermission;
++  store?: ReturnType<typeof createStore>;
++}) => {
++  mockObjectPermissionsForObject.mockReturnValue(objectPermissions);
++
++  return render(
++    <RecordProviders
++      objectMetadataItem={objectMetadataItem}
++      objectPermissions={objectPermissions}
++      store={store}
++    >
++      <RecordTableNoRecordGroupRows />
++    </RecordProviders>,
++  );
++};
++
++const renderCommandPalette = ({
++  objectMetadataItem,
++  objectPermissions = objectPermissionsAllowingUpdate,
++  runCommands = false,
++  commandMenuItems,
++  permissionFlags,
++  isLayoutCustomizationModeEnabled,
++}: {
++  objectMetadataItem: EnrichedObjectMetadataItem;
++  objectPermissions?: ObjectPermission;
++  runCommands?: boolean;
++  commandMenuItems?: CommandMenuItemFieldsFragment[];
++  permissionFlags?: Record<string, boolean>;
++  isLayoutCustomizationModeEnabled?: boolean;
++}) => {
++  const store = createStore();
++
++  seedStoreForObject({ store, objectMetadataItem, commandMenuItems });
++  store.set(
++    isLayoutCustomizationModeEnabledState.atom,
++    isLayoutCustomizationModeEnabled === true,
++  );
++
++  render(
++    <JotaiProvider store={store}>
++      <MockedProvider>
++        <I18nProvider i18n={i18n}>
++          <MemoryRouter>
++            <ThemeProvider colorScheme="light">
++              <ContextStoreComponentInstanceContext.Provider
++                value={{ instanceId: 'record-index-context' }}
++              >
++                <CommandMenuComponentInstanceContext.Provider
++                  value={{ instanceId: 'command-menu' }}
++                >
++                  <CommandMenuContextProviderContent
++                    displayType="listItem"
++                    containerType="command-menu-list"
++                    commandMenuContextApi={createCommandMenuContextApi({
++                      objectMetadataItem,
++                      objectPermissions,
++                      permissionFlags,
++                      isLayoutCustomizationModeEnabled,
++                    })}
++                    isInPreviewMode={false}
++                  >
++                    <SidePanelCommandMenuItemDisplayPage />
++                  </CommandMenuContextProviderContent>
++                  {runCommands && (
++                    <SnackBarComponentInstanceContext.Provider
++                      value={{ instanceId: 'snack-bar-manager' }}
++                    >
++                      <CommandRunner />
++                    </SnackBarComponentInstanceContext.Provider>
++                  )}
++                </CommandMenuComponentInstanceContext.Provider>
++              </ContextStoreComponentInstanceContext.Provider>
++            </ThemeProvider>
++          </MemoryRouter>
++        </I18nProvider>
++      </MockedProvider>
++    </JotaiProvider>,
++  );
++
++  return store;
++};
++
++describe('UI-creatable system object create surfaces', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    mockObjectPermissionsForObject.mockReturnValue(objectPermissionsAllowingUpdate);
++  });
++
++  it('test_C1_ui_creatable_hidden_system_object_shows_and_runs_generic_create_PRVerify', async () => {
++    const user = userEvent.setup();
++    const objectMetadataItem = createObjectMetadataItem();
++
++    renderCreateAffordance({ objectMetadataItem });
++
++    const addNewEntry = screen.getByText('Add New');
++
++    expect(addNewEntry).toBeVisible();
++
++    await user.click(addNewEntry);
++
++    await waitFor(() => {
++      expect(mockCreateOneRecord).toHaveBeenCalledTimes(1);
++      expect(mockNavigate).toHaveBeenCalledTimes(1);
++    });
++
++    const createdInput = mockCreateOneRecord.mock.calls[0][0];
++
++    expect(createdInput).toEqual(
++      expect.objectContaining({
++        position: 'last',
++      }),
++    );
++    expect(mockNavigate).toHaveBeenCalledWith(
++      AppPath.RecordShowPage,
++      {
++        objectNameSingular: 'messageList',
++        objectRecordId: createdInput.id,
++      },
++      undefined,
++      expect.objectContaining({
++        state: expect.objectContaining({
++          isNewRecord: true,
++          objectRecordId: createdInput.id,
++          labelIdentifierFieldName: 'name',
++        }),
++      }),
++    );
++  });
++
++  it('test_C1_command_palette_shows_and_runs_create_new_for_hidden_system_object_PRVerify', async () => {
++    const user = userEvent.setup();
++    const objectMetadataItem = createObjectMetadataItem();
++    renderCommandPalette({ objectMetadataItem, runCommands: true });
++
++    const createCommand = await screen.findByText('Create new Message list');
++
++    expect(createCommand).toBeVisible();
++
++    await user.click(createCommand);
++
++    await waitFor(() => {
++      expect(mockCreateOneRecord).toHaveBeenCalledTimes(1);
++      expect(mockNavigate).toHaveBeenCalledTimes(1);
++    });
++
++    const createdInput = mockCreateOneRecord.mock.calls[0][0];
++
++    expect(mockNavigate).toHaveBeenCalledWith(
++      AppPath.RecordShowPage,
++      {
++        objectNameSingular: 'messageList',
++        objectRecordId: createdInput.id,
++      },
++      undefined,
++      expect.anything(),
++    );
++  });
++
++  it('test_C2_sync_managed_system_object_has_no_create_affordance_or_command_PRVerify', () => {
++    const syncManagedObjectMetadataItem = createObjectMetadataItem({
++      id: 'message-object-id',
++      nameSingular: 'message',
++      namePlural: 'messages',
++      labelSingular: 'message',
++      labelPlural: 'Messages',
++      isSystem: true,
++      isUICreatable: false,
++    });
++
++    const { rerender } = renderCreateAffordance({
++      objectMetadataItem: syncManagedObjectMetadataItem,
++    });
++
++    expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++
++    rerender(<></>);
++
++    renderCommandPalette({
++      objectMetadataItem: syncManagedObjectMetadataItem,
++    });
++
++    expect(screen.queryByText('Create new Message')).not.toBeInTheDocument();
++  });
++
++  it('test_P1_non_system_creatable_object_still_runs_generic_create_PRVerify', async () => {
++    const user = userEvent.setup();
++    const objectMetadataItem = createObjectMetadataItem({
++      id: 'customer-object-id',
++      nameSingular: 'customer',
++      namePlural: 'customers',
++      labelSingular: 'customer',
++      labelPlural: 'Customers',
++      isSystem: false,
++    });
++
++    renderCreateAffordance({
++      objectMetadataItem,
++      objectPermissions: {
++        ...objectPermissionsAllowingUpdate,
++        objectMetadataId: objectMetadataItem.id,
++      },
++    });
++
++    const addNewEntry = screen.getByText('Add New');
++
++    expect(addNewEntry).toBeVisible();
++
++    await user.click(addNewEntry);
++
++    await waitFor(() => {
++      expect(mockCreateOneRecord).toHaveBeenCalledTimes(1);
++    });
++  });
++
++  it('test_P2_read_only_object_has_no_generic_create_affordance_PRVerify', async () => {
++    // Each public guard must independently suppress both production surfaces,
++    // including hidden system objects. Keep every other guard permissive.
++    const deniedCases = [
++      { reason: 'missing edit permission', overrides: {}, permissions: objectPermissionsReadOnly },
++      { reason: 'not UI editable', overrides: { isUIEditable: false }, permissions: objectPermissionsAllowingUpdate },
++      { reason: 'remote object', overrides: { isRemote: true }, permissions: objectPermissionsAllowingUpdate },
++      { reason: 'not UI creatable', overrides: { isUICreatable: false }, permissions: objectPermissionsAllowingUpdate },
++    ];
++    for (const isSystem of [false, true]) {
++      for (const denied of deniedCases) {
++        const objectMetadataItem = createObjectMetadataItem({ isSystem, ...denied.overrides });
++        await act(async () => {
++          renderCreateAffordance({ objectMetadataItem, objectPermissions: denied.permissions });
++        });
++        expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++        cleanup();
++        await act(async () => {
++          renderCommandPalette({ objectMetadataItem, objectPermissions: denied.permissions });
++        });
++        expect(screen.queryByText('Create new Message list')).not.toBeInTheDocument();
++        console.log('PRVERIFY117_PUBLIC_GUARDS', JSON.stringify({ isSystem, reason: denied.reason, tableCreateAbsent: true, paletteCreateAbsent: true }));
++        cleanup();
++      }
++    }
++  });
++});
++
++const syncManagedMessageObjectMetadataItem = () =>
++  createObjectMetadataItem({
++    id: 'message-object-id',
++    nameSingular: 'message',
++    namePlural: 'messages',
++    labelSingular: 'message',
++    labelPlural: 'Messages',
++    isSystem: true,
++    isUICreatable: false,
++  });
++
++const customerObjectMetadataItem = (
++  overrides: Partial<EnrichedObjectMetadataItem> = {},
++) =>
++  createObjectMetadataItem({
++    id: 'customer-object-id',
++    nameSingular: 'customer',
++    namePlural: 'customers',
++    labelSingular: 'customer',
++    labelPlural: 'Customers',
++    isSystem: false,
++    ...overrides,
++  });
++
++const importAndExportPermissionFlags = { IMPORT_CSV: true, EXPORT_CSV: true };
++
++const renderPaletteAndWaitForExportView = async (
++  params: Parameters<typeof renderCommandPalette>[0],
++) => {
++  await act(async () => {
++    renderCommandPalette({
++      commandMenuItems: buildCreateImportAndExportCommandMenuItems(),
++      permissionFlags: importAndExportPermissionFlags,
++      ...params,
++    });
++  });
++
++  // Export View does not create records, so it is always offered here and
++  // proves that the palette finished evaluating its commands.
++  expect(await screen.findByText('Export View')).toBeVisible();
++};
++
++const buildFieldMetadataItem = ({
++  id,
++  objectMetadataId,
++  name,
++  isCustom = false,
++  isUIEditable = true,
++}: {
++  id: string;
++  objectMetadataId: string;
++  name: string;
++  isCustom?: boolean;
++  isUIEditable?: boolean;
++}) => ({
++  __typename: 'Field',
++  id,
++  objectMetadataId,
++  name,
++  label: name,
++  type: FieldMetadataType.RATING,
++  icon: 'IconStar',
++  description: null,
++  isCustom,
++  isActive: true,
++  isSystem: false,
++  isNullable: true,
++  isUnique: false,
++  isUIEditable,
++  isLabelSyncedWithName: false,
++  defaultValue: null,
++  options: null,
++  settings: null,
++  relation: null,
++  morphRelations: null,
++  createdAt: '2024-01-01T00:00:00.000Z',
++  updatedAt: '2024-01-01T00:00:00.000Z',
++});
++
++// Opens the record page fields of one record and hovers the third star of a
++// rating field. An editable rating previews the hovered value; a read-only one
++// keeps showing the stored (empty) value.
++const isFieldReadOnlyOnRecordPage = async ({
++  objectMetadataItem,
++  fieldMetadataItems,
++  fieldMetadataId,
++  isRecordDeleted = false,
++  objectPermissions,
++  isLayoutCustomizationModeEnabled = false,
++}: {
++  objectMetadataItem: EnrichedObjectMetadataItem;
++  fieldMetadataItems: ReturnType<typeof buildFieldMetadataItem>[];
++  fieldMetadataId: string;
++  isRecordDeleted?: boolean;
++  objectPermissions?: ObjectPermission;
++  isLayoutCustomizationModeEnabled?: boolean;
++}) => {
++  const user = userEvent.setup();
++  const store = createStore();
++  const recordId = 'record-under-edit';
++  const fieldMetadataItem = fieldMetadataItems.find(
++    (field) => field.id === fieldMetadataId,
++  );
++
++  if (fieldMetadataItem === undefined) {
++    throw new Error(`Unknown field ${fieldMetadataId}`);
++  }
++
++  store.set(metadataStoreState.atomFamily('objectMetadataItems'), {
++    current: [objectMetadataItem],
++    draft: [],
++    status: 'up-to-date',
++  });
++  store.set(metadataStoreState.atomFamily('fieldMetadataItems'), {
++    current: fieldMetadataItems,
++    draft: [],
++    status: 'up-to-date',
++  });
++  store.set(metadataStoreState.atomFamily('indexMetadataItems'), {
++    current: [],
++    draft: [],
++    status: 'up-to-date',
++  });
++  store.set(recordStoreFamilyState.atomFamily(recordId), {
++    __typename: 'Record',
++    id: recordId,
++    deletedAt: isRecordDeleted ? '2024-02-01T00:00:00.000Z' : null,
++    ...Object.fromEntries(fieldMetadataItems.map((field) => [field.name, null])),
++  });
++  store.set(
++    isLayoutCustomizationModeEnabledState.atom,
++    isLayoutCustomizationModeEnabled,
++  );
++
++  if (objectPermissions !== undefined) {
++    store.set(currentUserWorkspaceState.atom, {
++      permissionFlags: [],
++      objectsPermissions: [
++        { ...objectPermissions, objectMetadataId: objectMetadataItem.id },
++      ],
++    } as never);
++  }
++
++  await act(async () => {
++    render(
++      <JotaiProvider store={store}>
++        <MockedProvider>
++          <I18nProvider i18n={i18n}>
++            <MemoryRouter>
++              <ThemeProvider colorScheme="light">
++                <LayoutRenderingProvider
++                  value={{
++                    targetRecordIdentifier: {
++                      id: recordId,
++                      targetObjectNameSingular: objectMetadataItem.nameSingular,
++                    },
++                    layoutType: PageLayoutType.RECORD_PAGE,
++                    isInSidePanel: false,
++                  }}
++                >
++                  <FieldsWidgetFieldList
++                    fields={[
++                      {
++                        fieldMetadataItem: fieldMetadataItem as never,
++                        position: 0,
++                        isVisible: true,
++                        globalIndex: 0,
++                      },
++                    ]}
++                    instanceId="record-page-fields"
++                  />
++                </LayoutRenderingProvider>
++              </ThemeProvider>
++            </MemoryRouter>
++          </I18nProvider>
++        </MockedProvider>
++      </JotaiProvider>,
++    );
++  });
++
++  const rating = await screen.findByRole('slider');
++
++  expect(rating).toHaveAttribute('aria-valuenow', '0');
++
++  await user.hover(rating.children[2] as HTMLElement);
++
++  const isReadOnly = rating.getAttribute('aria-valuenow') === '0';
++
++  if (!isReadOnly) {
++    expect(rating).toHaveAttribute('aria-valuenow', '3');
++  }
++
++  cleanup();
++
++  return isReadOnly;
++};
++
++describe('UI-creatable system object follow-up rules', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    mockObjectPermissionsForObject.mockReturnValue(
++      objectPermissionsAllowingUpdate,
++    );
++  });
++
++  afterEach(() => {
++    cleanup();
++  });
++
++  it('test_C3_import_command_offered_only_for_ui_creatable_objects_PRVerify', async () => {
++    await renderPaletteAndWaitForExportView({
++      objectMetadataItem: createObjectMetadataItem(),
++    });
++
++    expect(screen.getByText('Import Message lists')).toBeVisible();
++    cleanup();
++
++    await renderPaletteAndWaitForExportView({
++      objectMetadataItem: syncManagedMessageObjectMetadataItem(),
++    });
++
++    expect(screen.queryByText('Import Messages')).not.toBeInTheDocument();
++    cleanup();
++
++    await renderPaletteAndWaitForExportView({
++      objectMetadataItem: customerObjectMetadataItem({ isUICreatable: false }),
++    });
++
++    expect(screen.queryByText('Import Customers')).not.toBeInTheDocument();
++  });
++
++  it('test_C3_import_command_hidden_when_records_are_not_editable_PRVerify', async () => {
++    const deniedCases: {
++      reason: string;
++      overrides: Partial<EnrichedObjectMetadataItem>;
++      permissions: ObjectPermission;
++      permissionFlags: Record<string, boolean>;
++    }[] = [
++      {
++        reason: 'missing edit permission',
++        overrides: {},
++        permissions: objectPermissionsReadOnly,
++        permissionFlags: importAndExportPermissionFlags,
++      },
++      {
++        reason: 'not UI editable',
++        overrides: { isUIEditable: false },
++        permissions: objectPermissionsAllowingUpdate,
++        permissionFlags: importAndExportPermissionFlags,
++      },
++      {
++        reason: 'remote object',
++        overrides: { isRemote: true },
++        permissions: objectPermissionsAllowingUpdate,
++        permissionFlags: importAndExportPermissionFlags,
++      },
++      {
++        reason: 'missing IMPORT_CSV',
++        overrides: {},
++        permissions: objectPermissionsAllowingUpdate,
++        permissionFlags: { EXPORT_CSV: true },
++      },
++    ];
++
++    for (const isSystem of [true, false]) {
++      for (const denied of deniedCases) {
++        await renderPaletteAndWaitForExportView({
++          objectMetadataItem: createObjectMetadataItem({
++            isSystem,
++            ...denied.overrides,
++          }),
++          objectPermissions: denied.permissions,
++          permissionFlags: denied.permissionFlags,
++        });
++
++        expect(
++          screen.queryByText('Import Message lists'),
++        ).not.toBeInTheDocument();
++        cleanup();
++      }
++    }
++  });
++
++  it('test_C4_ui_creatable_system_object_standard_fields_are_editable_PRVerify', async () => {
++    const objectMetadataItem = createObjectMetadataItem();
++    const fieldMetadataItems = [
++      buildFieldMetadataItem({
++        id: 'message-list-name-field',
++        objectMetadataId: objectMetadataItem.id,
++        name: 'priority',
++      }),
++      buildFieldMetadataItem({
++        id: 'message-list-description-field',
++        objectMetadataId: objectMetadataItem.id,
++        name: 'relevance',
++      }),
++    ];
++
++    for (const fieldMetadataItem of fieldMetadataItems) {
++      expect(
++        await isFieldReadOnlyOnRecordPage({
++          objectMetadataItem,
++          fieldMetadataItems,
++          fieldMetadataId: fieldMetadataItem.id,
++        }),
++      ).toBe(false);
++    }
++  });
++
++  it('test_P3_record_field_read_only_rules_still_apply_PRVerify', async () => {
++    const syncManagedObjectMetadataItem =
++      syncManagedMessageObjectMetadataItem();
++    const syncManagedFields = [
++      buildFieldMetadataItem({
++        id: 'message-subject-field',
++        objectMetadataId: syncManagedObjectMetadataItem.id,
++        name: 'importance',
++      }),
++      buildFieldMetadataItem({
++        id: 'message-custom-note-field',
++        objectMetadataId: syncManagedObjectMetadataItem.id,
++        name: 'customScore',
++        isCustom: true,
++      }),
++    ];
++
++    // Standard fields of a system object that is not UI-creatable stay
++    // read-only; custom fields added to it stay editable.
++    expect(
++      await isFieldReadOnlyOnRecordPage({
++        objectMetadataItem: syncManagedObjectMetadataItem,
++        fieldMetadataItems: syncManagedFields,
++        fieldMetadataId: 'message-subject-field',
++      }),
++    ).toBe(true);
++    expect(
++      await isFieldReadOnlyOnRecordPage({
++        objectMetadataItem: syncManagedObjectMetadataItem,
++        fieldMetadataItems: syncManagedFields,
++        fieldMetadataId: 'message-custom-note-field',
++      }),
++    ).toBe(false);
++
++    const objectMetadataItem = createObjectMetadataItem();
++    const fieldMetadataItems = [
++      buildFieldMetadataItem({
++        id: 'message-list-name-field',
++        objectMetadataId: objectMetadataItem.id,
++        name: 'priority',
++      }),
++      buildFieldMetadataItem({
++        id: 'message-list-locked-field',
++        objectMetadataId: objectMetadataItem.id,
++        name: 'lockedScore',
++        isUIEditable: false,
++      }),
++    ];
++    const readOnlyCases = [
++      { fieldMetadataId: 'message-list-locked-field' },
++      { fieldMetadataId: 'message-list-name-field', isRecordDeleted: true },
++      {
++        fieldMetadataId: 'message-list-name-field',
++        objectPermissions: objectPermissionsReadOnly,
++      },
++      {
++        fieldMetadataId: 'message-list-name-field',
++        isLayoutCustomizationModeEnabled: true,
++      },
++    ];
++
++    for (const readOnlyCase of readOnlyCases) {
++      expect(
++        await isFieldReadOnlyOnRecordPage({
++          objectMetadataItem,
++          fieldMetadataItems,
++          ...readOnlyCase,
++        }),
++      ).toBe(true);
++    }
++
++    expect(
++      await isFieldReadOnlyOnRecordPage({
++        objectMetadataItem: createObjectMetadataItem({ isUIEditable: false }),
++        fieldMetadataItems,
++        fieldMetadataId: 'message-list-name-field',
++      }),
++    ).toBe(true);
++
++    const customerObject = customerObjectMetadataItem();
++    const customerFields = [
++      buildFieldMetadataItem({
++        id: 'customer-name-field',
++        objectMetadataId: customerObject.id,
++        name: 'priority',
++      }),
++    ];
++
++    expect(
++      await isFieldReadOnlyOnRecordPage({
++        objectMetadataItem: customerObject,
++        fieldMetadataItems: customerFields,
++        fieldMetadataId: 'customer-name-field',
++      }),
++    ).toBe(false);
++  });
++
++  it('test_C5_table_add_new_hidden_in_layout_customization_mode_PRVerify', async () => {
++    for (const objectMetadataItem of [
++      createObjectMetadataItem(),
++      customerObjectMetadataItem(),
++    ]) {
++      const store = createStore();
++
++      store.set(isLayoutCustomizationModeEnabledState.atom, true);
++
++      await act(async () => {
++        renderTableRows({ objectMetadataItem, store });
++      });
++
++      expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++
++      await act(async () => {
++        store.set(isLayoutCustomizationModeEnabledState.atom, false);
++      });
++
++      expect(await screen.findByText('Add New')).toBeVisible();
++
++      await act(async () => {
++        store.set(isLayoutCustomizationModeEnabledState.atom, true);
++      });
++
++      await waitFor(() => {
++        expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++      });
++      cleanup();
++    }
++  });
++
++  it('test_C5_command_palette_hides_create_and_import_in_layout_customization_mode_PRVerify', async () => {
++    await renderPaletteAndWaitForExportView({
++      objectMetadataItem: createObjectMetadataItem(),
++      isLayoutCustomizationModeEnabled: true,
++    });
++
++    expect(screen.queryByText('Create new Message list')).not.toBeInTheDocument();
++    expect(screen.queryByText('Import Message lists')).not.toBeInTheDocument();
++  });
++});
++
++describe('isRecordFieldReadOnly regressions', () => {
++  // P2P from packages/twenty-front/src/modules/object-record/read-only/utils/__tests__/isRecordFieldReadOnly.test.ts:5
++  const mockObjectPermissions = {
++    canUpdateObjectRecords: true,
++    objectMetadataId: '123',
++    restrictedFields: {},
++  };
++
++  const mockParams = {
++    isRecordReadOnly: false,
++    objectPermissions: mockObjectPermissions,
++    fieldMetadataId: 'field-123',
++    fieldMetadataType: FieldMetadataType.TEXT,
++    isUIEditable: true,
++  };
++
++  // P2P from packages/twenty-front/src/modules/object-record/read-only/utils/__tests__/isRecordFieldReadOnly.test.ts:69
++  it('should return true when field is marked as UI read-only_PRVerify', () => {
++    const result = isRecordFieldReadOnly({
++      ...mockParams,
++      fieldMetadataItem: {
++        id: 'field-123',
++        isUIEditable: false,
++        isCustom: false,
++      },
++    });
++
++    expect(result).toBe(true);
++  });
++
++  // P2P from packages/twenty-front/src/modules/object-record/read-only/utils/__tests__/isRecordFieldReadOnly.test.ts:109
++  it('should return false when field is custom on a system object_PRVerify', () => {
++    const result = isRecordFieldReadOnly({
++      ...mockParams,
++      isSystemObject: true,
++      fieldMetadataItem: {
++        id: 'field-123',
++        isUIEditable: true,
++        isCustom: true,
++      },
++    });
++
++    expect(result).toBe(false);
++  });
++});
++
++describe('isObjectMetadataReadOnly regressions', () => {
++  // P2P from packages/twenty-front/src/modules/object-record/read-only/utils/__tests__/isObjectMetadataReadOnly.test.ts:4
++  it('should return false if object can be updated and is not UI read only and is not remote_PRVerify', () => {
++    const result = isObjectMetadataReadOnly({
++      objectPermissions: {
++        canUpdateObjectRecords: true,
++        objectMetadataId: '123',
++        restrictedFields: {},
++      },
++      objectMetadataItem: {
++        isUIEditable: true,
++        isRemote: false,
++      },
++    });
++
++    expect(result).toBe(false);
++  });
++
++  // P2P from packages/twenty-front/src/modules/object-record/read-only/utils/__tests__/isObjectMetadataReadOnly.test.ts:34
++  it('should return true if object metadata is UI read only_PRVerify', () => {
++    const result = isObjectMetadataReadOnly({
++      objectPermissions: {
++        canUpdateObjectRecords: true,
++        objectMetadataId: '123',
++        restrictedFields: {},
++      },
++      objectMetadataItem: {
++        isUIEditable: false,
++        isRemote: false,
++      },
++    });
++
++    expect(result).toBe(true);
++  });
++});
++
++const buildAnyStandardCommandMenuItem = (
++  key: keyof typeof STANDARD_COMMAND_MENU_ITEMS,
++): CommandMenuItemFieldsFragment => {
++  const sourceItem = STANDARD_COMMAND_MENU_ITEMS[key];
++
++  return {
++    __typename: 'CommandMenuItem',
++    id: sourceItem.universalIdentifier,
++    workflowVersionId: null,
++    frontComponentId: null,
++    frontComponent: null,
++    engineComponentKey:
++      sourceItem.engineComponentKey as unknown as EngineComponentKey,
++    label: sourceItem.label,
++    icon: sourceItem.icon,
++    shortLabel: sourceItem.shortLabel,
++    position: sourceItem.position,
++    isPinned: sourceItem.isPinned,
++    hotKeys: sourceItem.hotKeys,
++    conditionalAvailabilityExpression:
++      sourceItem.conditionalAvailabilityExpression,
++    availabilityType:
++      sourceItem.availabilityType as unknown as CommandMenuItemAvailabilityType,
++    availabilityObjectMetadataId: null,
++    payload: null,
++  };
++};
++
++const buildTextFieldMetadataItem = ({
++  id,
++  objectMetadataId,
++  name,
++  label,
++  isCustom = false,
++  isUIEditable = true,
++  type = FieldMetadataType.TEXT,
++}: {
++  id: string;
++  objectMetadataId: string;
++  name: string;
++  label: string;
++  isCustom?: boolean;
++  isUIEditable?: boolean;
++  type?: FieldMetadataType;
++}) => ({
++  __typename: 'Field',
++  id,
++  objectMetadataId,
++  name,
++  label,
++  type,
++  icon: 'IconText',
++  description: null,
++  isCustom,
++  isActive: true,
++  isSystem: false,
++  isNullable: true,
++  isUnique: false,
++  isUIEditable,
++  isLabelSyncedWithName: false,
++  defaultValue: null,
++  options: null,
++  settings: null,
++  relation: null,
++  morphRelations: null,
++  createdAt: '2024-01-01T00:00:00.000Z',
++  updatedAt: '2024-01-01T00:00:00.000Z',
++});
++
++describe('Round 5 cross-surface creatability and editability invariants', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    mockObjectPermissionsForObject.mockReturnValue(
++      objectPermissionsAllowingUpdate,
++    );
++    mockUseAtomComponentSelectorValue.mockImplementation(() => false);
++    mockUseAtomComponentStateValue.mockImplementation(() => undefined);
++  });
++
++  afterEach(() => {
++    cleanup();
++  });
++
++  it('test_R5_grouped_table_board_and_calendar_create_surfaces_obey_unified_rules_PRVerify', async () => {
++    const user = userEvent.setup();
++    const stageField = buildTextFieldMetadataItem({
++      id: 'field-stage',
++      objectMetadataId: 'message-list-object-id',
++      name: 'stage',
++      label: 'Stage',
++      type: FieldMetadataType.SELECT,
++    });
++    const dueDateField = buildTextFieldMetadataItem({
++      id: 'field-due-date',
++      objectMetadataId: 'message-list-object-id',
++      name: 'dueDate',
++      label: 'Due Date',
++      type: FieldMetadataType.DATE_TIME,
++    });
++
++    const creatableSystemObject = createObjectMetadataItem({
++      fields: [labelFieldMetadataItem, stageField, dueDateField] as any,
++      readableFields: [labelFieldMetadataItem, stageField, dueDateField] as any,
++      updatableFields: [labelFieldMetadataItem, stageField, dueDateField] as any,
++    });
++    const syncManagedObject = syncManagedMessageObjectMetadataItem();
++    const groupDefinition = {
++      id: 'group-open',
++      type: RecordGroupDefinitionType.Value,
++      title: 'Open',
++      value: 'OPEN',
++      color: 'blue' as const,
++      position: 0,
++      isVisible: true,
++    };
++
++    const configureComponentState = ({
++      softDelete = false,
++      cellsNonEditable = false,
++    }: {
++      softDelete?: boolean;
++      cellsNonEditable?: boolean;
++    }) => {
++      mockUseAtomComponentSelectorValue.mockImplementation((selector: any) => {
++        if (selector === hasAnySoftDeleteFilterOnViewComponentSelector) {
++          return softDelete;
++        }
++        if (selector === recordGroupDefinitionsComponentSelector) {
++          return [groupDefinition];
++        }
++        return false;
++      });
++      mockUseAtomComponentStateValue.mockImplementation((state: any) => {
++        if (state === recordIndexGroupFieldMetadataItemComponentState) {
++          return stageField;
++        }
++        if (state === isRecordTableCellsNonEditableComponentState) {
++          return cellsNonEditable;
++        }
++        if (state === isSoftDeleteFilterActiveComponentState) {
++          return softDelete;
++        }
++        return undefined;
++      });
++    };
++
++    // 1. Grouped table section "Add new": works for UI-creatable system object,
++    // hides for sync-managed, hides when viewing deleted records, and tracks layout mode live.
++    configureComponentState({ softDelete: false });
++    const groupStore = createStore();
++    groupStore.set(
++      recordGroupDefinitionFamilyState.atomFamily('group-open'),
++      groupDefinition,
++    );
++    groupStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++
++    await act(async () => {
++      render(
++        <RecordProviders
++          objectMetadataItem={creatableSystemObject}
++          store={groupStore}
++        >
++          <RecordGroupContext.Provider value={{ recordGroupId: 'group-open' }}>
++            <RecordTableRecordGroupSectionAddNew />
++          </RecordGroupContext.Provider>
++        </RecordProviders>,
++      );
++    });
++
++    const groupedAddNew = screen.getByText('Add new');
++    expect(groupedAddNew).toBeVisible();
++    await user.click(groupedAddNew);
++    await waitFor(() => {
++      expect(mockCreateOneRecord).toHaveBeenCalledWith(
++        expect.objectContaining({
++          position: 'last',
++          stage: 'OPEN',
++        }),
++      );
++    });
++
++    // Live toggle of layout customization mode hides and restores "Add new".
++    await act(async () => {
++      groupStore.set(isLayoutCustomizationModeEnabledState.atom, true);
++    });
++    expect(screen.queryByText('Add new')).not.toBeInTheDocument();
++
++    await act(async () => {
++      groupStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++    });
++    expect(await screen.findByText('Add new')).toBeVisible();
++    cleanup();
++
++    // Soft-delete filter must hide grouped table section "Add new".
++    configureComponentState({ softDelete: true });
++    await act(async () => {
++      render(
++        <RecordProviders
++          objectMetadataItem={creatableSystemObject}
++          store={groupStore}
++        >
++          <RecordGroupContext.Provider value={{ recordGroupId: 'group-open' }}>
++            <RecordTableRecordGroupSectionAddNew />
++          </RecordGroupContext.Provider>
++        </RecordProviders>,
++      );
++    });
++    expect(screen.queryByText('Add new')).not.toBeInTheDocument();
++    cleanup();
++
++    // Sync-managed system object hides grouped table section "Add new".
++    configureComponentState({ softDelete: false });
++    await act(async () => {
++      render(
++        <RecordProviders
++          objectMetadataItem={syncManagedObject}
++          store={groupStore}
++        >
++          <RecordGroupContext.Provider value={{ recordGroupId: 'group-open' }}>
++            <RecordTableRecordGroupSectionAddNew />
++          </RecordGroupContext.Provider>
++        </RecordProviders>,
++      );
++    });
++    expect(screen.queryByText('Add new')).not.toBeInTheDocument();
++    cleanup();
++
++    // 2. Board column "New": obeys creatability, soft-delete, and live layout mode toggle.
++    const boardStore = createStore();
++    boardStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++    seedStoreForObject({
++      store: boardStore,
++      objectMetadataItem: creatableSystemObject,
++    });
++    configureComponentState({ softDelete: false });
++
++    const renderBoardAdd = (
++      item: EnrichedObjectMetadataItem,
++      store = boardStore,
++    ) =>
++      render(
++        <JotaiProvider store={store}>
++          <MockedProvider>
++            <I18nProvider i18n={i18n}>
++              <MemoryRouter>
++                <ThemeProvider colorScheme="light">
++                  <ViewComponentInstanceContext.Provider
++                    value={{ instanceId: 'record-index-view' }}
++                  >
++                    <RecordBoardContext.Provider
++                      value={{
++                        objectMetadataItem: item,
++                        selectFieldMetadataItem: stageField as any,
++                        createOneRecord: mockCreateOneRecord,
++                        updateOneRecord: jest.fn(),
++                        deleteOneRecord: jest.fn(),
++                        recordBoardId: 'record-board-id',
++                        objectPermissions: objectPermissionsAllowingUpdate,
++                      }}
++                    >
++                      <RecordBoardColumnContext.Provider
++                        value={{
++                          columnDefinition: groupDefinition,
++                          columnId: 'group-open',
++                          recordIds: [],
++                          columnIndex: 0,
++                        }}
++                      >
++                        <RecordBoardColumnNewRecordButton />
++                      </RecordBoardColumnContext.Provider>
++                    </RecordBoardContext.Provider>
++                  </ViewComponentInstanceContext.Provider>
++                </ThemeProvider>
++              </MemoryRouter>
++            </I18nProvider>
++          </MockedProvider>
++        </JotaiProvider>,
++      );
++
++    await act(async () => {
++      renderBoardAdd(creatableSystemObject);
++    });
++    expect(screen.getByText('New')).toBeVisible();
++
++    await act(async () => {
++      boardStore.set(isLayoutCustomizationModeEnabledState.atom, true);
++    });
++    expect(screen.queryByText('New')).not.toBeInTheDocument();
++
++    await act(async () => {
++      boardStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++    });
++    expect(await screen.findByText('New')).toBeVisible();
++    cleanup();
++
++    configureComponentState({ softDelete: true });
++    await act(async () => {
++      renderBoardAdd(creatableSystemObject);
++    });
++    expect(screen.queryByText('New')).not.toBeInTheDocument();
++    cleanup();
++
++    configureComponentState({ softDelete: false });
++    await act(async () => {
++      renderBoardAdd(syncManagedObject);
++    });
++    expect(screen.queryByText('New')).not.toBeInTheDocument();
++    cleanup();
++
++    // 3. Calendar day "+": obeys creatability, soft-delete, and live layout mode toggle.
++    const calendarStore = createStore();
++    calendarStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++    calendarStore.set(recordIndexCalendarFieldMetadataIdState.atom, dueDateField.id);
++    seedStoreForObject({
++      store: calendarStore,
++      objectMetadataItem: creatableSystemObject,
++    });
++    configureComponentState({ softDelete: false });
++
++    const renderCalendarAdd = (
++      item: EnrichedObjectMetadataItem,
++      store = calendarStore,
++    ) =>
++      render(
++        <JotaiProvider store={store}>
++          <MockedProvider>
++            <I18nProvider i18n={i18n}>
++              <MemoryRouter>
++                <ThemeProvider colorScheme="light">
++                  <ViewComponentInstanceContext.Provider
++                    value={{ instanceId: 'record-index-view' }}
++                  >
++                    <RecordCalendarContextProvider
++                      value={{
++                        viewBarInstanceId: 'view-bar-id',
++                        objectNameSingular: item.nameSingular,
++                        objectMetadataItem: item,
++                        objectPermissions: objectPermissionsAllowingUpdate,
++                        visibleRecordFields: [],
++                      }}
++                    >
++                      <RecordCalendarAddNew
++                        cardDate={Temporal.PlainDate.from('2026-12-02')}
++                      />
++                    </RecordCalendarContextProvider>
++                  </ViewComponentInstanceContext.Provider>
++                </ThemeProvider>
++              </MemoryRouter>
++            </I18nProvider>
++          </MockedProvider>
++        </JotaiProvider>,
++      );
++
++    await act(async () => {
++      renderCalendarAdd(creatableSystemObject);
++    });
++    expect(screen.getByRole('button')).toBeVisible();
++
++    await act(async () => {
++      calendarStore.set(isLayoutCustomizationModeEnabledState.atom, true);
++    });
++    expect(screen.queryByRole('button')).not.toBeInTheDocument();
++
++    await act(async () => {
++      calendarStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++    });
++    expect(await screen.findByRole('button')).toBeVisible();
++    cleanup();
++
++    configureComponentState({ softDelete: true });
++    await act(async () => {
++      renderCalendarAdd(creatableSystemObject);
++    });
++    expect(screen.queryByRole('button')).not.toBeInTheDocument();
++    cleanup();
++
++    configureComponentState({ softDelete: false });
++    await act(async () => {
++      renderCalendarAdd(
++        createObjectMetadataItem({
++          ...syncManagedObject,
++          fields: [dueDateField] as any,
++        }),
++      );
++    });
++    expect(screen.queryByRole('button')).not.toBeInTheDocument();
++  });
++
++  it('test_R5_relation_record_pickers_obey_creatability_and_layout_mode_PRVerify', async () => {
++    const creatableSystemObject = createObjectMetadataItem();
++    const syncManagedObject = syncManagedMessageObjectMetadataItem();
++    const readOnlySystemObject = createObjectMetadataItem({
++      id: 'readonly-system-object-id',
++      nameSingular: 'readonlyList',
++      namePlural: 'readonlyLists',
++      isUIEditable: false,
++    });
++    const remoteObject = createObjectMetadataItem({
++      id: 'remote-object-id',
++      nameSingular: 'remoteList',
++      namePlural: 'remoteLists',
++      isSystem: false,
++      isRemote: true,
++    });
++
++    const buildPickerStore = (
++      items: EnrichedObjectMetadataItem[],
++      permissions: ObjectPermission[],
++      layoutMode = false,
++    ) => {
++      const store = createStore();
++      store.set(isLayoutCustomizationModeEnabledState.atom, layoutMode);
++      store.set(metadataStoreState.atomFamily('objectMetadataItems'), {
++        current: items,
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(metadataStoreState.atomFamily('fieldMetadataItems'), {
++        current: [],
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(metadataStoreState.atomFamily('indexMetadataItems'), {
++        current: [],
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(currentUserWorkspaceState.atom, {
++        permissionFlags: [],
++        objectsPermissions: permissions,
++      } as never);
++      mockObjectPermissionsForObject.mockImplementation((id: string) => {
++        return (
++          permissions.find((perm) => perm.objectMetadataId === id) ??
++          objectPermissionsReadOnly
++        );
++      });
++      return store;
++    };
++
++    const allObjects = [
++      creatableSystemObject,
++      syncManagedObject,
++      readOnlySystemObject,
++      remoteObject,
++    ];
++    const allAllowPermissions = allObjects.map((obj) => ({
++      ...objectPermissionsAllowingUpdate,
++      objectMetadataId: obj.id,
++    }));
++
++    // 1. MultipleRecordPicker: shows "Add New" for UI-creatable system object,
++    // hides & restores live when layout customization mode toggles, hides for denied objects.
++    const multiStore = buildPickerStore(allObjects, allAllowPermissions, false);
++    await act(async () => {
++      render(
++        <JotaiProvider store={multiStore}>
++          <MockedProvider>
++            <I18nProvider i18n={i18n}>
++              <ThemeProvider colorScheme="light">
++                <MultipleRecordPicker
++                  componentInstanceId="multi-picker"
++                  focusId="multi-picker-focus"
++                  onClickOutside={jest.fn()}
++                  onCreate={jest.fn()}
++                  objectMetadataItemIdForCreate={creatableSystemObject.id}
++                />
++              </ThemeProvider>
++            </I18nProvider>
++          </MockedProvider>
++        </JotaiProvider>,
++      );
++    });
++    expect(screen.getByText('Add New')).toBeVisible();
++
++    await act(async () => {
++      multiStore.set(isLayoutCustomizationModeEnabledState.atom, true);
++    });
++    expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++
++    await act(async () => {
++      multiStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++    });
++    expect(await screen.findByText('Add New')).toBeVisible();
++    cleanup();
++
++    for (const deniedObject of [
++      syncManagedObject,
++      readOnlySystemObject,
++      remoteObject,
++    ]) {
++      await act(async () => {
++        render(
++          <JotaiProvider store={multiStore}>
++            <MockedProvider>
++              <I18nProvider i18n={i18n}>
++                <ThemeProvider colorScheme="light">
++                  <MultipleRecordPicker
++                    componentInstanceId="multi-picker"
++                    focusId="multi-picker-focus"
++                    onClickOutside={jest.fn()}
++                    onCreate={jest.fn()}
++                    objectMetadataItemIdForCreate={deniedObject.id}
++                  />
++                </ThemeProvider>
++              </I18nProvider>
++            </MockedProvider>
++          </JotaiProvider>,
++        );
++      });
++      expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++      cleanup();
++    }
++
++    // Missing update permission hides "Add New" in MultipleRecordPicker.
++    const readOnlyStore = buildPickerStore(
++      allObjects,
++      allObjects.map((obj) => ({
++        ...objectPermissionsReadOnly,
++        objectMetadataId: obj.id,
++      })),
++      false,
++    );
++    await act(async () => {
++      render(
++        <JotaiProvider store={readOnlyStore}>
++          <MockedProvider>
++            <I18nProvider i18n={i18n}>
++              <ThemeProvider colorScheme="light">
++                <MultipleRecordPicker
++                  componentInstanceId="multi-picker"
++                  focusId="multi-picker-focus"
++                  onClickOutside={jest.fn()}
++                  onCreate={jest.fn()}
++                  objectMetadataItemIdForCreate={creatableSystemObject.id}
++                />
++              </ThemeProvider>
++            </I18nProvider>
++          </MockedProvider>
++        </JotaiProvider>,
++      );
++    });
++    expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++    cleanup();
++
++    // 2. SingleRecordPickerMenuItemsWithSearch: same unified rule + live layout mode toggle.
++    const singleStore = buildPickerStore(allObjects, allAllowPermissions, false);
++    await act(async () => {
++      render(
++        <JotaiProvider store={singleStore}>
++          <MockedProvider>
++            <I18nProvider i18n={i18n}>
++              <ThemeProvider colorScheme="light">
++                <SingleRecordPickerComponentInstanceContext.Provider
++                  value={{ instanceId: 'single-picker' }}
++                >
++                  <SingleRecordPickerMenuItemsWithSearch
++                    focusId="single-picker-focus"
++                    objectNameSingulars={[creatableSystemObject.nameSingular]}
++                    onCreate={jest.fn()}
++                    onMorphItemSelected={jest.fn()}
++                  />
++                </SingleRecordPickerComponentInstanceContext.Provider>
++              </ThemeProvider>
++            </I18nProvider>
++          </MockedProvider>
++        </JotaiProvider>,
++      );
++    });
++    expect(screen.getByText('Add New')).toBeVisible();
++
++    await act(async () => {
++      singleStore.set(isLayoutCustomizationModeEnabledState.atom, true);
++    });
++    expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++
++    await act(async () => {
++      singleStore.set(isLayoutCustomizationModeEnabledState.atom, false);
++    });
++    expect(await screen.findByText('Add New')).toBeVisible();
++    cleanup();
++
++    for (const deniedObject of [
++      syncManagedObject,
++      readOnlySystemObject,
++      remoteObject,
++    ]) {
++      await act(async () => {
++        render(
++          <JotaiProvider store={singleStore}>
++            <MockedProvider>
++              <I18nProvider i18n={i18n}>
++                <ThemeProvider colorScheme="light">
++                  <SingleRecordPickerComponentInstanceContext.Provider
++                    value={{ instanceId: 'single-picker' }}
++                  >
++                    <SingleRecordPickerMenuItemsWithSearch
++                      focusId="single-picker-focus"
++                      objectNameSingulars={[deniedObject.nameSingular]}
++                      onCreate={jest.fn()}
++                      onMorphItemSelected={jest.fn()}
++                    />
++                  </SingleRecordPickerComponentInstanceContext.Provider>
++                </ThemeProvider>
++              </I18nProvider>
++            </MockedProvider>
++          </JotaiProvider>,
++        );
++      });
++      expect(screen.queryByText('Add New')).not.toBeInTheDocument();
++      cleanup();
++    }
++  });
++
++  it('test_R5_command_palette_bulk_update_and_merge_obey_editability_deleted_and_layout_gates_PRVerify', async () => {
++    const bulkCommandMenuItems = [
++      buildAnyStandardCommandMenuItem('updateMultipleRecords'),
++      buildAnyStandardCommandMenuItem('mergeMultipleRecords'),
++      buildAnyStandardCommandMenuItem('exportRecords'),
++    ];
++    const activeTwoRecords = [
++      { id: 'rec-1', deletedAt: null },
++      { id: 'rec-2', deletedAt: null },
++    ];
++    const oneDeletedSelected = [
++      { id: 'rec-1', deletedAt: null },
++      { id: 'rec-2', deletedAt: '2026-01-01T00:00:00.000Z' },
++    ];
++
++    const renderSelectionPalette = async ({
++      objectMetadataItem,
++      objectPermissions = objectPermissionsAllowingUpdate,
++      isLayoutCustomizationModeEnabled = false,
++      hasAnySoftDeleteFilterOnView = false,
++      selectedRecords = activeTwoRecords,
++    }: {
++      objectMetadataItem: EnrichedObjectMetadataItem;
++      objectPermissions?: ObjectPermission;
++      isLayoutCustomizationModeEnabled?: boolean;
++      hasAnySoftDeleteFilterOnView?: boolean;
++      selectedRecords?: { id: string; deletedAt: string | null }[];
++    }) => {
++      const store = createStore();
++      seedStoreForObject({
++        store,
++        objectMetadataItem,
++        commandMenuItems: bulkCommandMenuItems,
++      });
++      store.set(
++        isLayoutCustomizationModeEnabledState.atom,
++        isLayoutCustomizationModeEnabled,
++      );
++
++      const contextApi = {
++        ...createCommandMenuContextApi({
++          objectMetadataItem,
++          objectPermissions,
++          permissionFlags: importAndExportPermissionFlags,
++          isLayoutCustomizationModeEnabled,
++        }),
++        hasAnySoftDeleteFilterOnView,
++        numberOfSelectedRecords: selectedRecords.length,
++        selectedRecords,
++      };
++
++      await act(async () => {
++        render(
++          <JotaiProvider store={store}>
++            <MockedProvider>
++              <I18nProvider i18n={i18n}>
++                <MemoryRouter>
++                  <ThemeProvider colorScheme="light">
++                    <ContextStoreComponentInstanceContext.Provider
++                      value={{ instanceId: 'record-index-context' }}
++                    >
++                      <CommandMenuComponentInstanceContext.Provider
++                        value={{ instanceId: 'command-menu' }}
++                      >
++                        <CommandMenuContextProviderContent
++                          displayType="listItem"
++                          containerType="command-menu-list"
++                          commandMenuContextApi={contextApi as any}
++                          isInPreviewMode={false}
++                        >
++                          <SidePanelCommandMenuItemDisplayPage />
++                        </CommandMenuContextProviderContent>
++                      </CommandMenuComponentInstanceContext.Provider>
++                    </ContextStoreComponentInstanceContext.Provider>
++                  </ThemeProvider>
++                </MemoryRouter>
++              </I18nProvider>
++            </MockedProvider>
++          </JotaiProvider>,
++        );
++      });
++
++      expect(
++        await screen.findByText(`Export ${objectMetadataItem.labelPlural}`),
++      ).toBeVisible();
++    };
++
++    const mergeableSystemObject = createObjectMetadataItem({
++      duplicateCriteria: [['name']] as any,
++    });
++
++    // Allowed case: UI-creatable hidden system object with 2 active records selected.
++    await renderSelectionPalette({
++      objectMetadataItem: mergeableSystemObject,
++    });
++    expect(screen.getByText('Update Message lists')).toBeVisible();
++    expect(screen.getByText('Merge Message lists')).toBeVisible();
++    cleanup();
++
++    // Every denied editability/view-mode case must hide BOTH Update and Merge,
++    // while keeping Export visible.
++    const deniedSelectionCases = [
++      {
++        objectMetadataItem: createObjectMetadataItem({
++          duplicateCriteria: [['name']] as any,
++          isUIEditable: false,
++        }),
++      },
++      {
++        objectMetadataItem: createObjectMetadataItem({
++          duplicateCriteria: [['name']] as any,
++          isRemote: true,
++        }),
++      },
++      {
++        objectMetadataItem: mergeableSystemObject,
++        objectPermissions: objectPermissionsReadOnly,
++      },
++      {
++        objectMetadataItem: mergeableSystemObject,
++        isLayoutCustomizationModeEnabled: true,
++      },
++      {
++        objectMetadataItem: mergeableSystemObject,
++        hasAnySoftDeleteFilterOnView: true,
++      },
++      {
++        objectMetadataItem: mergeableSystemObject,
++        selectedRecords: oneDeletedSelected,
++      },
++    ];
++
++    for (const deniedCase of deniedSelectionCases) {
++      await renderSelectionPalette(deniedCase);
++      expect(
++        screen.queryByText('Update Message lists'),
++      ).not.toBeInTheDocument();
++      expect(
++        screen.queryByText('Merge Message lists'),
++      ).not.toBeInTheDocument();
++      cleanup();
++    }
++  });
++
++  it('test_R5_bulk_update_form_and_table_cells_match_field_editability_rules_PRVerify', async () => {
++    const user = userEvent.setup();
++
++    const renderBulkFormAndCheckEditable = async ({
++      objectMetadataItem,
++      fields,
++      objectPermissions = objectPermissionsAllowingUpdate,
++      isLayoutCustomizationModeEnabled = false,
++    }: {
++      objectMetadataItem: EnrichedObjectMetadataItem;
++      fields: ReturnType<typeof buildTextFieldMetadataItem>[];
++      objectPermissions?: ObjectPermission;
++      isLayoutCustomizationModeEnabled?: boolean;
++    }) => {
++      const store = createStore();
++      const permissionsForObject = {
++        ...objectPermissions,
++        objectMetadataId: objectMetadataItem.id,
++      };
++      mockObjectPermissionsForObject.mockReturnValue(permissionsForObject);
++      store.set(
++        isLayoutCustomizationModeEnabledState.atom,
++        isLayoutCustomizationModeEnabled,
++      );
++      store.set(metadataStoreState.atomFamily('objectMetadataItems'), {
++        current: [objectMetadataItem],
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(metadataStoreState.atomFamily('fieldMetadataItems'), {
++        current: fields,
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(metadataStoreState.atomFamily('indexMetadataItems'), {
++        current: [],
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(currentUserWorkspaceState.atom, {
++        permissionFlags: [],
++        objectsPermissions: [permissionsForObject],
++      } as never);
++
++      await act(async () => {
++        render(
++          <JotaiProvider store={store}>
++            <MockedProvider>
++              <I18nProvider i18n={i18n}>
++                <ThemeProvider colorScheme="light">
++                  <UpdateMultipleRecordsForm
++                    objectNameSingular={objectMetadataItem.nameSingular}
++                    values={{}}
++                    onChange={jest.fn()}
++                  />
++                </ThemeProvider>
++              </I18nProvider>
++            </MockedProvider>
++          </JotaiProvider>,
++        );
++      });
++
++      const isFieldEditableInForm = (label: string) => {
++        const input = screen.queryByLabelText(label) as HTMLInputElement | null;
++        return input !== null && !input.readOnly && !input.disabled;
++      };
++
++      return { isFieldEditableInForm };
++    };
++
++    // 1. UI-creatable system object: standard editable fields are editable in bulk update,
++    // while non-editable fields and permission-restricted fields are excluded/read-only.
++    const creatableSystemObj = createObjectMetadataItem();
++    const creatableFields = [
++      buildTextFieldMetadataItem({
++        id: 'ml-summary',
++        objectMetadataId: creatableSystemObj.id,
++        name: 'summary',
++        label: 'Summary',
++      }),
++      buildTextFieldMetadataItem({
++        id: 'ml-locked',
++        objectMetadataId: creatableSystemObj.id,
++        name: 'lockedInfo',
++        label: 'Locked Info',
++        isUIEditable: false,
++      }),
++      buildTextFieldMetadataItem({
++        id: 'ml-restricted',
++        objectMetadataId: creatableSystemObj.id,
++        name: 'restrictedInfo',
++        label: 'Restricted Info',
++      }),
++    ];
++
++    {
++      const { isFieldEditableInForm } = await renderBulkFormAndCheckEditable({
++        objectMetadataItem: creatableSystemObj,
++        fields: creatableFields,
++        objectPermissions: {
++          ...objectPermissionsAllowingUpdate,
++          restrictedFields: {
++            'ml-restricted': { canUpdate: false },
++          },
++        },
++      });
++      expect(isFieldEditableInForm('Summary')).toBe(true);
++      expect(isFieldEditableInForm('Locked Info')).toBe(false);
++      expect(isFieldEditableInForm('Restricted Info')).toBe(false);
++      cleanup();
++    }
++
++    // 2. Sync-managed non-UI-creatable system object: standard fields are NOT editable
++    // in bulk update, while custom fields ARE editable.
++    const syncManagedObj = syncManagedMessageObjectMetadataItem();
++    const syncManagedFields = [
++      buildTextFieldMetadataItem({
++        id: 'msg-subject',
++        objectMetadataId: syncManagedObj.id,
++        name: 'subject',
++        label: 'Subject',
++        isCustom: false,
++      }),
++      buildTextFieldMetadataItem({
++        id: 'msg-custom-note',
++        objectMetadataId: syncManagedObj.id,
++        name: 'customNote',
++        label: 'Custom Note',
++        isCustom: true,
++      }),
++    ];
++
++    {
++      const { isFieldEditableInForm } = await renderBulkFormAndCheckEditable({
++        objectMetadataItem: syncManagedObj,
++        fields: syncManagedFields,
++      });
++      expect(isFieldEditableInForm('Subject')).toBe(false);
++      expect(isFieldEditableInForm('Custom Note')).toBe(true);
++      cleanup();
++    }
++
++    // 3. Layout customization mode, non-editable object, remote object, and read-only
++    // permissions all prevent bulk editing of fields.
++    for (const deniedParams of [
++      {
++        objectMetadataItem: creatableSystemObj,
++        fields: creatableFields,
++        isLayoutCustomizationModeEnabled: true,
++      },
++      {
++        objectMetadataItem: createObjectMetadataItem({ isUIEditable: false }),
++        fields: creatableFields,
++      },
++      {
++        objectMetadataItem: createObjectMetadataItem({ isRemote: true }),
++        fields: creatableFields,
++      },
++      {
++        objectMetadataItem: creatableSystemObj,
++        fields: creatableFields,
++        objectPermissions: objectPermissionsReadOnly,
++      },
++    ]) {
++      const { isFieldEditableInForm } =
++        await renderBulkFormAndCheckEditable(deniedParams);
++      expect(isFieldEditableInForm('Summary')).toBe(false);
++      cleanup();
++    }
++
++    // 4. Index table cell field editability matches record page & bulk update rules.
++    const isTableCellReadOnly = async ({
++      objectMetadataItem,
++      fieldMetadataItem,
++      objectPermissions = objectPermissionsAllowingUpdate,
++      isRecordReadOnly = false,
++    }: {
++      objectMetadataItem: EnrichedObjectMetadataItem;
++      fieldMetadataItem: ReturnType<typeof buildFieldMetadataItem>;
++      objectPermissions?: ObjectPermission;
++      isRecordReadOnly?: boolean;
++    }) => {
++      const store = createStore();
++      const recordId = 'table-cell-record';
++      store.set(recordStoreFamilyState.atomFamily(recordId), {
++        __typename: 'Record',
++        id: recordId,
++        deletedAt: null,
++        [fieldMetadataItem.name]: null,
++      });
++      store.set(metadataStoreState.atomFamily('objectMetadataItems'), {
++        current: [objectMetadataItem],
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(metadataStoreState.atomFamily('fieldMetadataItems'), {
++        current: [fieldMetadataItem],
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(metadataStoreState.atomFamily('indexMetadataItems'), {
++        current: [],
++        draft: [],
++        status: 'up-to-date',
++      });
++      store.set(currentUserWorkspaceState.atom, {
++        permissionFlags: [],
++        objectsPermissions: [
++          { ...objectPermissions, objectMetadataId: objectMetadataItem.id },
++        ],
++      } as never);
++
++      const fieldDefinition = {
++        fieldMetadataId: fieldMetadataItem.id,
++        label: fieldMetadataItem.label,
++        iconName: 'IconStar',
++        type: FieldMetadataType.RATING,
++        metadata: {
++          fieldName: fieldMetadataItem.name,
++          objectMetadataNameSingular: objectMetadataItem.nameSingular,
++          isUIEditable: fieldMetadataItem.isUIEditable,
++          isCustom: fieldMetadataItem.isCustom,
++        },
++      };
++
++      await act(async () => {
++        render(
++          <JotaiProvider store={store}>
++            <MockedProvider>
++              <I18nProvider i18n={i18n}>
++                <MemoryRouter>
++                  <ThemeProvider colorScheme="light">
++                    <ViewComponentInstanceContext.Provider
++                      value={{ instanceId: 'record-index-view' }}
++                    >
++                      <RecordIndexContextProvider
++                        value={{
++                          indexIdentifierUrl: (id: string) => `/object/${id}`,
++                          onIndexRecordsLoaded: jest.fn(),
++                          objectNamePlural: objectMetadataItem.namePlural,
++                          objectNameSingular: objectMetadataItem.nameSingular,
++                          objectMetadataItem,
++                          objectPermissionsByObjectMetadataId: {
++                            [objectMetadataItem.id]: {
++                              ...objectPermissions,
++                              objectMetadataId: objectMetadataItem.id,
++                            },
++                          },
++                          recordIndexId: 'record-index-id',
++                          viewBarInstanceId: 'view-bar-id',
++                          recordFieldByFieldMetadataItemId: {},
++                          labelIdentifierFieldMetadataItem,
++                          fieldMetadataItemByFieldMetadataItemId: {
++                            [fieldMetadataItem.id]: fieldMetadataItem as any,
++                          },
++                          fieldDefinitionByFieldMetadataItemId: {
++                            [fieldMetadataItem.id]: fieldDefinition as any,
++                          },
++                        }}
++                      >
++                        <RecordTableContextProvider
++                          value={{
++                            recordTableId: 'record-table-id',
++                            viewBarId: 'view-bar-id',
++                            objectNameSingular: objectMetadataItem.nameSingular,
++                            objectMetadataItem,
++                            objectMetadataItems: [objectMetadataItem],
++                            objectPermissions: {
++                              ...objectPermissions,
++                              objectMetadataId: objectMetadataItem.id,
++                            },
++                            visibleRecordFields: [
++                              {
++                                id: 'rf-1',
++                                fieldMetadataItemId: fieldMetadataItem.id,
++                                size: 180,
++                                position: 0,
++                                isVisible: true,
++                              },
++                            ],
++                            triggerEvent: 'CLICK',
++                          }}
++                        >
++                          <RecordTableRowContextProvider
++                            value={{
++                              pathToShowPage: `/object/${recordId}`,
++                              objectNameSingular:
++                                objectMetadataItem.nameSingular,
++                              recordId,
++                              rowIndex: 0,
++                              isSelected: false,
++                              isRecordReadOnly,
++                            }}
++                          >
++                            <RecordTableCellFieldContextGeneric
++                              recordField={{
++                                id: 'rf-1',
++                                fieldMetadataItemId: fieldMetadataItem.id,
++                                size: 180,
++                                position: 0,
++                                isVisible: true,
++                              }}
++                            >
++                              <FieldDisplay />
++                            </RecordTableCellFieldContextGeneric>
++                          </RecordTableRowContextProvider>
++                        </RecordTableContextProvider>
++                      </RecordIndexContextProvider>
++                    </ViewComponentInstanceContext.Provider>
++                  </ThemeProvider>
++                </MemoryRouter>
++              </I18nProvider>
++            </MockedProvider>
++          </JotaiProvider>,
++        );
++      });
++
++      const rating = await screen.findByRole('slider');
++      expect(rating).toHaveAttribute('aria-valuenow', '0');
++      await user.hover(rating.children[2] as HTMLElement);
++      const readOnly = rating.getAttribute('aria-valuenow') === '0';
++      if (!readOnly) {
++        expect(rating).toHaveAttribute('aria-valuenow', '3');
++      }
++      cleanup();
++      return readOnly;
++    };
++
++    const mlRatingField = buildFieldMetadataItem({
++      id: 'ml-rating',
++      objectMetadataId: creatableSystemObj.id,
++      name: 'priority',
++    });
++    expect(
++      await isTableCellReadOnly({
++        objectMetadataItem: creatableSystemObj,
++        fieldMetadataItem: mlRatingField,
++      }),
++    ).toBe(false);
++
++    const msgStandardRating = buildFieldMetadataItem({
++      id: 'msg-rating',
++      objectMetadataId: syncManagedObj.id,
++      name: 'importance',
++      isCustom: false,
++    });
++    const msgCustomRating = buildFieldMetadataItem({
++      id: 'msg-custom-rating',
++      objectMetadataId: syncManagedObj.id,
++      name: 'customImportance',
++      isCustom: true,
++    });
++    expect(
++      await isTableCellReadOnly({
++        objectMetadataItem: syncManagedObj,
++        fieldMetadataItem: msgStandardRating,
++      }),
++    ).toBe(true);
++    expect(
++      await isTableCellReadOnly({
++        objectMetadataItem: syncManagedObj,
++        fieldMetadataItem: msgCustomRating,
++      }),
++    ).toBe(false);
++  });
++});
+diff --git a/packages/twenty-server/jest.prverify-upgrade.config.mjs b/packages/twenty-server/jest.prverify-upgrade.config.mjs
+new file mode 100644
+index 0000000..8408f0f
+--- /dev/null
++++ b/packages/twenty-server/jest.prverify-upgrade.config.mjs
+@@ -0,0 +1,11 @@
++import base from './jest.config.mjs';
++// The full production CommandModule reaches graphql-upload's published ESM.
++// Run that real dependency through the existing SWC Jest transform; do not stub it.
++const swc = Object.values(base.transform).find(value => Array.isArray(value) && value[0] === '@swc/jest');
++if (!swc) throw new Error('PRVERIFY117_INFRA: baseline SWC transformer is missing');
++export default {
++  ...base,
++  transform: { ...base.transform, '^.+\\.mjs$': swc },
++  transformIgnorePatterns: base.transformIgnorePatterns.map(pattern =>
++    pattern.replace('/node_modules/', '/node_modules/(?!graphql-upload/)')),
++};
+diff --git a/packages/twenty-server/src/engine/workspace-manager/twenty-standard-application/utils/object-metadata/createStandardObjectUiCreatability.PRVerify.spec.ts b/packages/twenty-server/src/engine/workspace-manager/twenty-standard-application/utils/object-metadata/createStandardObjectUiCreatability.PRVerify.spec.ts
+new file mode 100644
+index 0000000..c7c456d
+--- /dev/null
++++ b/packages/twenty-server/src/engine/workspace-manager/twenty-standard-application/utils/object-metadata/createStandardObjectUiCreatability.PRVerify.spec.ts
+@@ -0,0 +1,873 @@
++import { createEmptyFlatEntityMaps } from 'src/engine/metadata-modules/flat-entity/constant/create-empty-flat-entity-maps.constant';
++import { STANDARD_COMMAND_MENU_ITEMS } from 'src/engine/workspace-manager/twenty-standard-application/constants/standard-command-menu-item.constant';
++import { getStandardObjectMetadataRelatedEntityIds } from 'src/engine/workspace-manager/twenty-standard-application/utils/get-standard-object-metadata-related-entity-ids.util';
++import { STANDARD_FLAT_OBJECT_METADATA_BUILDERS_BY_OBJECT_NAME } from 'src/engine/workspace-manager/twenty-standard-application/utils/object-metadata/create-standard-flat-object-metadata.util';
++import { ContextStorePageType } from 'twenty-shared/types';
++import { evaluateConditionalAvailabilityExpression } from 'twenty-shared/utils';
++
++// Optional remote analytics are outside this isolated database fixture.
++jest.mock('dotenv', () => {
++  const original = jest.requireActual('dotenv');
++  return {
++    ...original,
++    config: (...args: any[]) => {
++      const result = original.config(...args);
++      delete process.env.CLICKHOUSE_URL;
++      process.env.TELEMETRY_ENABLED = 'false';
++      process.env.SENTRY_DSN = '';
++      return result;
++    },
++  };
++});
++
++const syncManagedStandardObjectNames = [
++  'attachment',
++  'blocklist',
++  'calendarChannelEventAssociation',
++  'calendarEventParticipant',
++  'calendarEvent',
++  'callRecording',
++  'messageChannelMessageAssociation',
++  'messageChannelMessageAssociationMessageFolder',
++  'messageParticipant',
++  'messageThread',
++  'message',
++  'noteTarget',
++  'taskTarget',
++  'timelineActivity',
++  'workflowAutomatedTrigger',
++] as const;
++
++const otherNonUiCreatableStandardObjectNames = [
++  'workflowRun',
++  'workflowVersion',
++  'workspaceMember',
++] as const;
++
++const uiCreatableStandardObjectNames = [
++  'company',
++  'person',
++  'opportunity',
++  'note',
++  'task',
++  'workflow',
++  'dashboard',
++] as const;
++
++const metadataBuilderArguments = {
++  now: new Date().toISOString(),
++  workspaceId: '20202020-1c25-4d02-bf25-6aeccf7ea419',
++  twentyStandardApplicationId: '20202020-0000-4000-8000-000000000001',
++  standardObjectMetadataRelatedEntityIds:
++    getStandardObjectMetadataRelatedEntityIds(),
++  dependencyFlatEntityMaps: {
++    flatFieldMetadataMaps: createEmptyFlatEntityMaps(),
++  },
++};
++
++type CommandExpressionSet = {
++  createNewRecord: string | null | undefined;
++  importRecords: string | null | undefined;
++  updateMultipleRecords: string | null | undefined;
++  mergeMultipleRecords: string | null | undefined;
++  exportView: string | null | undefined;
++  exportRecords: string | null | undefined;
++};
++
++const buildCommandEvalContext = (overrides: Record<string, any> = {}) => {
++  const objectMetadataItem = {
++    id: 'message-list-object-id',
++    nameSingular: 'messageList',
++    namePlural: 'messageLists',
++    labelSingular: 'Message list',
++    labelPlural: 'Message lists',
++    isSystem: true,
++    isUICreatable: true,
++    isUIEditable: true,
++    isRemote: false,
++    duplicateCriteria: [['name']],
++    ...(overrides.objectMetadataItem ?? {}),
++  };
++
++  const objectPermissions = {
++    canReadObjectRecords: true,
++    canUpdateObjectRecords: true,
++    canSoftDeleteObjectRecords: true,
++    canDestroyObjectRecords: true,
++    restrictedFields: {},
++    ...(overrides.objectPermissions ?? {}),
++  };
++
++  return {
++    pageType: ContextStorePageType.Index,
++    isInSidePanel: false,
++    isDashboardPageLayoutInEditMode: false,
++    isLayoutCustomizationModeEnabled: false,
++    favoriteRecordIds: [],
++    isSelectAll: false,
++    hasAnySoftDeleteFilterOnView: false,
++    numberOfSelectedRecords: 0,
++    selectedRecords: [],
++    featureFlags: {},
++    permissionFlags: { IMPORT_CSV: true, EXPORT_CSV: true },
++    canImpersonate: false,
++    canAccessFullAdminPanel: false,
++    ...overrides,
++    objectMetadataItem,
++    objectPermissions,
++  };
++};
++
++const assertRecordModifyingCommandMatrix = (
++  expressions: CommandExpressionSet,
++) => {
++  const activeTwoRecords = [
++    { id: 'rec-1', deletedAt: null },
++    { id: 'rec-2', deletedAt: null },
++  ];
++  const oneDeletedSelected = [
++    { id: 'rec-1', deletedAt: null },
++    { id: 'rec-2', deletedAt: '2026-01-01T00:00:00.000Z' },
++  ];
++
++  // 1. UI-creatable hidden system object (normal editable state)
++  const indexContext = buildCommandEvalContext();
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.createNewRecord,
++      indexContext,
++    ),
++  ).toBe(true);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.importRecords,
++      indexContext,
++    ),
++  ).toBe(true);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.exportView,
++      indexContext,
++    ),
++  ).toBe(true);
++
++  const selectionContext = buildCommandEvalContext({
++    numberOfSelectedRecords: 2,
++    selectedRecords: activeTwoRecords,
++  });
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.updateMultipleRecords,
++      selectionContext,
++    ),
++  ).toBe(true);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.mergeMultipleRecords,
++      selectionContext,
++    ),
++  ).toBe(true);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.exportRecords,
++      selectionContext,
++    ),
++  ).toBe(true);
++
++  const selectAllContext = buildCommandEvalContext({
++    isSelectAll: true,
++    numberOfSelectedRecords: 5,
++    selectedRecords: [],
++  });
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.updateMultipleRecords,
++      selectAllContext,
++    ),
++  ).toBe(true);
++
++  // 2. Sync-managed non-UI-creatable system object: create & import hidden, export stays
++  const syncManagedIndex = buildCommandEvalContext({
++    objectMetadataItem: {
++      nameSingular: 'message',
++      isSystem: true,
++      isUICreatable: false,
++      isUIEditable: true,
++      isRemote: false,
++    },
++  });
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.createNewRecord,
++      syncManagedIndex,
++    ),
++  ).toBe(false);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.importRecords,
++      syncManagedIndex,
++    ),
++  ).toBe(false);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.exportView,
++      syncManagedIndex,
++    ),
++  ).toBe(true);
++
++  // 3. Every gate that disables record modification must hide ALL 4 modifying commands
++  const deniedModifyContexts = [
++    {
++      label: 'not UI editable',
++      overrides: { objectMetadataItem: { isUIEditable: false } },
++    },
++    {
++      label: 'remote object',
++      overrides: { objectMetadataItem: { isRemote: true } },
++    },
++    {
++      label: 'no update permission',
++      overrides: { objectPermissions: { canUpdateObjectRecords: false } },
++    },
++    {
++      label: 'layout customization mode',
++      overrides: { isLayoutCustomizationModeEnabled: true },
++    },
++    {
++      label: 'viewing deleted records',
++      overrides: { hasAnySoftDeleteFilterOnView: true },
++    },
++  ];
++
++  for (const isSystem of [true, false]) {
++    for (const denied of deniedModifyContexts) {
++      const deniedIndex = buildCommandEvalContext({
++        ...denied.overrides,
++        objectMetadataItem: {
++          isSystem,
++          ...(denied.overrides.objectMetadataItem ?? {}),
++        },
++      });
++
++      expect(
++        evaluateConditionalAvailabilityExpression(
++          expressions.createNewRecord,
++          deniedIndex,
++        ),
++      ).toBe(false);
++      expect(
++        evaluateConditionalAvailabilityExpression(
++          expressions.importRecords,
++          deniedIndex,
++        ),
++      ).toBe(false);
++      expect(
++        evaluateConditionalAvailabilityExpression(
++          expressions.exportView,
++          deniedIndex,
++        ),
++      ).toBe(true);
++
++      const deniedSelection = buildCommandEvalContext({
++        ...denied.overrides,
++        objectMetadataItem: {
++          isSystem,
++          ...(denied.overrides.objectMetadataItem ?? {}),
++        },
++        numberOfSelectedRecords: 2,
++        selectedRecords: activeTwoRecords,
++      });
++
++      expect(
++        evaluateConditionalAvailabilityExpression(
++          expressions.updateMultipleRecords,
++          deniedSelection,
++        ),
++      ).toBe(false);
++      expect(
++        evaluateConditionalAvailabilityExpression(
++          expressions.mergeMultipleRecords,
++          deniedSelection,
++        ),
++      ).toBe(false);
++      expect(
++        evaluateConditionalAvailabilityExpression(
++          expressions.exportRecords,
++          deniedSelection,
++        ),
++      ).toBe(true);
++    }
++  }
++
++  // 4. Soft-deleted record in selection hides bulk update & merge
++  const deletedSelectionContext = buildCommandEvalContext({
++    numberOfSelectedRecords: 2,
++    selectedRecords: oneDeletedSelected,
++  });
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.updateMultipleRecords,
++      deletedSelectionContext,
++    ),
++  ).toBe(false);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.mergeMultipleRecords,
++      deletedSelectionContext,
++    ),
++  ).toBe(false);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.exportRecords,
++      deletedSelectionContext,
++    ),
++  ).toBe(true);
++
++  // 5. Missing IMPORT_CSV still hides import only
++  const noImportFlagContext = buildCommandEvalContext({
++    permissionFlags: { IMPORT_CSV: false, EXPORT_CSV: true },
++  });
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.importRecords,
++      noImportFlagContext,
++    ),
++  ).toBe(false);
++  expect(
++    evaluateConditionalAvailabilityExpression(
++      expressions.createNewRecord,
++      noImportFlagContext,
++    ),
++  ).toBe(true);
++};
++
++describe('standard object UI creatability PR verification', () => {
++  it('test_C2_seeds_new_workspaces_with_sync_managed_objects_non_creatable_PRVerify', () => {
++    const uiCreatabilityByObjectName = Object.fromEntries(
++      syncManagedStandardObjectNames.map((objectName) => {
++        const builder = (
++          STANDARD_FLAT_OBJECT_METADATA_BUILDERS_BY_OBJECT_NAME as Record<
++            string,
++            | ((arguments_: typeof metadataBuilderArguments) => {
++                isUICreatable?: boolean;
++              })
++            | undefined
++          >
++        )[objectName];
++
++        expect(builder).toBeDefined();
++
++        const objectMetadata = builder?.(metadataBuilderArguments);
++
++        return [objectName, objectMetadata?.isUICreatable];
++      }),
++    );
++
++    expect(uiCreatabilityByObjectName).toEqual(
++      Object.fromEntries(
++        syncManagedStandardObjectNames.map((objectName) => [objectName, false]),
++      ),
++    );
++  });
++
++  it('test_R5_standard_metadata_preserves_creatable_objects_and_gates_record_modifying_commands_PRVerify', () => {
++    const builders =
++      STANDARD_FLAT_OBJECT_METADATA_BUILDERS_BY_OBJECT_NAME as Record<
++        string,
++        (arguments_: typeof metadataBuilderArguments) => {
++          isSystem: boolean;
++          isUICreatable: boolean;
++          isUIEditable: boolean;
++        }
++      >;
++
++    for (const objectName of [
++      ...syncManagedStandardObjectNames,
++      ...otherNonUiCreatableStandardObjectNames,
++    ]) {
++      const built = builders[objectName](metadataBuilderArguments);
++
++      expect(built.isSystem).toBe(true);
++      expect(built.isUICreatable).toBe(false);
++    }
++
++    for (const objectName of uiCreatableStandardObjectNames) {
++      const built = builders[objectName](metadataBuilderArguments);
++
++      expect(built.isSystem).toBe(false);
++      expect(built.isUICreatable).toBe(true);
++      expect(built.isUIEditable).toBe(true);
++    }
++
++    assertRecordModifyingCommandMatrix({
++      createNewRecord:
++        STANDARD_COMMAND_MENU_ITEMS.createNewRecord
++          .conditionalAvailabilityExpression,
++      importRecords:
++        STANDARD_COMMAND_MENU_ITEMS.importRecords
++          .conditionalAvailabilityExpression,
++      updateMultipleRecords:
++        STANDARD_COMMAND_MENU_ITEMS.updateMultipleRecords
++          .conditionalAvailabilityExpression,
++      mergeMultipleRecords:
++        STANDARD_COMMAND_MENU_ITEMS.mergeMultipleRecords
++          .conditionalAvailabilityExpression,
++      exportView:
++        STANDARD_COMMAND_MENU_ITEMS.exportView
++          .conditionalAvailabilityExpression,
++      exportRecords:
++        STANDARD_COMMAND_MENU_ITEMS.exportRecords
++          .conditionalAvailabilityExpression,
++    });
++  });
++
++  describe('production upgrade pipeline verification', () => {
++    const workspaceId = metadataBuilderArguments.workspaceId;
++    let connectionSource: any;
++    let module: any;
++    let source: any;
++    let UpgradeCommandRef: any;
++    let UpgradeSequenceReaderServiceRef: any;
++    let WorkspaceCacheServiceRef: any;
++    let ApplicationServiceRef: any;
++    let TWENTY_CURRENT_VERSION_REF: string;
++    let initialSeededRows: any[] = [];
++
++    const revertWorkspaceToLegacy212Schema = async () => {
++      const sequence = module
++        .get(UpgradeSequenceReaderServiceRef)
++        .getUpgradeSequence();
++      const versionNumber = (version: string) =>
++        version
++          .split('.')
++          .reduce((value, part) => value * 1000 + Number(part), 0);
++      const prior = sequence.filter(
++        (step: any) =>
++          versionNumber(step.version) <
++          versionNumber(TWENTY_CURRENT_VERSION_REF),
++      );
++      const lastWorkspace = [...prior]
++        .reverse()
++        .find((step: any) => step.kind === 'workspace');
++      expect(lastWorkspace).toBeDefined();
++
++      // Restore the complete previous-version schema (fixed base 2.13 rename down ops).
++      for (const table of ['fieldMetadata', 'objectMetadata']) {
++        await source.query(
++          `ALTER TABLE core."${table}" ADD COLUMN "isUIReadOnly" boolean NOT NULL DEFAULT false`,
++        );
++        await source.query(
++          `UPDATE core."${table}" SET "isUIReadOnly" = NOT "isUIEditable"`,
++        );
++        await source.query(
++          `ALTER TABLE core."${table}" DROP COLUMN "isUIEditable"`,
++        );
++      }
++      await source.query(
++        'ALTER TABLE core."objectMetadata" DROP COLUMN "isUICreatable"',
++      );
++
++      const retainedInstanceNames = prior
++        .filter((step: any) => step.kind !== 'workspace')
++        .map((step: any) => step.name);
++      expect(retainedInstanceNames.length).toBeGreaterThan(0);
++
++      await source.query(
++        'DELETE FROM core."upgradeMigration" WHERE "workspaceId" IS NOT NULL OR NOT ("name"=ANY($1::text[]))',
++        [retainedInstanceNames],
++      );
++      await source.query(
++        'INSERT INTO core."upgradeMigration" ("name", "status", "executedByVersion", "workspaceId") VALUES ($1, $2, $3, $4)',
++        [lastWorkspace.name, 'completed', lastWorkspace.version, workspaceId],
++      );
++
++      return { lastWorkspace, retainedInstanceNames };
++    };
++
++    const assertPersistedAndCachedParity = async (
++      customSystemObjectName?: string,
++    ) => {
++      const allNonCreatable = [
++        ...syncManagedStandardObjectNames,
++        ...otherNonUiCreatableStandardObjectNames,
++      ];
++
++      // 1. Check PostgreSQL core."objectMetadata"
++      const dbNonCreatable = await source.query(
++        'SELECT "nameSingular", "isUICreatable" FROM core."objectMetadata" WHERE "workspaceId"=$1 AND "nameSingular"=ANY($2::text[])',
++        [workspaceId, allNonCreatable],
++      );
++      expect(
++        Object.fromEntries(
++          dbNonCreatable.map((row: any) => [
++            row.nameSingular,
++            row.isUICreatable,
++          ]),
++        ),
++      ).toEqual(
++        Object.fromEntries(allNonCreatable.map((name) => [name, false])),
++      );
++
++      const dbCreatable = await source.query(
++        'SELECT "nameSingular", "isUICreatable" FROM core."objectMetadata" WHERE "workspaceId"=$1 AND "nameSingular"=ANY($2::text[])',
++        [workspaceId, [...uiCreatableStandardObjectNames]],
++      );
++      expect(
++        Object.fromEntries(
++          dbCreatable.map((row: any) => [row.nameSingular, row.isUICreatable]),
++        ),
++      ).toEqual(
++        Object.fromEntries(
++          uiCreatableStandardObjectNames.map((name) => [name, true]),
++        ),
++      );
++
++      if (customSystemObjectName !== undefined) {
++        const dbCustomSystem = await source.query(
++          'SELECT "nameSingular", "isSystem", "isUICreatable", "isUIEditable" FROM core."objectMetadata" WHERE "workspaceId"=$1 AND "nameSingular"=$2',
++          [workspaceId, customSystemObjectName],
++        );
++        expect(dbCustomSystem).toEqual([
++          {
++            nameSingular: customSystemObjectName,
++            isSystem: true,
++            isUICreatable: true,
++            isUIEditable: true,
++          },
++        ]);
++      }
++
++      // 2. Check PostgreSQL core."commandMenuItem"
++      const commandKeys = [
++        'CREATE_NEW_RECORD',
++        'IMPORT_RECORDS',
++        'UPDATE_MULTIPLE_RECORDS',
++        'MERGE_MULTIPLE_RECORDS',
++        'EXPORT_VIEW',
++        'EXPORT_RECORDS',
++      ];
++      const dbCommands = await source.query(
++        'SELECT "engineComponentKey", "universalIdentifier", "conditionalAvailabilityExpression" FROM core."commandMenuItem" WHERE "workspaceId"=$1 AND "engineComponentKey"=ANY($2::text[])',
++        [workspaceId, commandKeys],
++      );
++      const dbCommandByKey = Object.fromEntries(
++        dbCommands.map((row: any) => [row.engineComponentKey, row]),
++      );
++
++      for (const key of commandKeys) {
++        expect(dbCommandByKey[key]).toBeDefined();
++      }
++
++      // 3. Check Redis workspace cache parity (WITHOUT flushing first!)
++      const { flatObjectMetadataMaps, flatCommandMenuItemMaps } = await module
++        .get(WorkspaceCacheServiceRef)
++        .getOrRecompute(workspaceId, [
++          'flatObjectMetadataMaps',
++          'flatCommandMenuItemMaps',
++        ]);
++
++      const cachedObjectsByName = Object.fromEntries(
++        Object.values(flatObjectMetadataMaps.byUniversalIdentifier)
++          .filter(Boolean)
++          .map((item: any) => [item.nameSingular, item]),
++      );
++
++      for (const name of allNonCreatable) {
++        expect(cachedObjectsByName[name]?.isUICreatable).toBe(false);
++      }
++      for (const name of uiCreatableStandardObjectNames) {
++        expect(cachedObjectsByName[name]?.isUICreatable).toBe(true);
++      }
++      if (customSystemObjectName !== undefined) {
++        expect(cachedObjectsByName[customSystemObjectName]?.isSystem).toBe(
++          true,
++        );
++        expect(cachedObjectsByName[customSystemObjectName]?.isUICreatable).toBe(
++          true,
++        );
++        expect(cachedObjectsByName[customSystemObjectName]?.isUIEditable).toBe(
++          true,
++        );
++      }
++
++      const cachedExprByKey: Record<string, string | null | undefined> = {};
++      for (const key of commandKeys) {
++        const uid = dbCommandByKey[key].universalIdentifier;
++        const cachedItem =
++          flatCommandMenuItemMaps.byUniversalIdentifier[uid];
++        expect(cachedItem).toBeDefined();
++        expect(cachedItem.conditionalAvailabilityExpression).toEqual(
++          dbCommandByKey[key].conditionalAvailabilityExpression,
++        );
++        cachedExprByKey[key] = cachedItem.conditionalAvailabilityExpression;
++      }
++
++      // 4. Evaluate the ACTUAL persisted + cached expressions end-to-end
++      assertRecordModifyingCommandMatrix({
++        createNewRecord: cachedExprByKey.CREATE_NEW_RECORD,
++        importRecords: cachedExprByKey.IMPORT_RECORDS,
++        updateMultipleRecords: cachedExprByKey.UPDATE_MULTIPLE_RECORDS,
++        mergeMultipleRecords: cachedExprByKey.MERGE_MULTIPLE_RECORDS,
++        exportView: cachedExprByKey.EXPORT_VIEW,
++        exportRecords: cachedExprByKey.EXPORT_RECORDS,
++      });
++    };
++
++    beforeAll(async () => {
++      jest.useRealTimers();
++      const { Test } = await import('@nestjs/testing');
++      const { getDataSourceToken } = await import('@nestjs/typeorm');
++      const { Client } = await import('pg');
++      const pg = new Client({
++        connectionString: 'postgres://postgres:postgres@127.0.0.1:5432/test',
++      });
++      await pg.connect();
++      await pg.query('CREATE SCHEMA IF NOT EXISTS core');
++      await pg.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"');
++      await pg.end();
++
++      ({ connectionSource } = await import(
++        'src/database/typeorm/core/core.datasource'
++      ));
++      await connectionSource.initialize();
++      await connectionSource.runMigrations();
++
++      const { CommandModule } = await import('src/command/command.module');
++      const { RunInstanceCommandsCommand } = await import(
++        'src/database/commands/run-instance-commands.command'
++      );
++      ({ UpgradeCommand: UpgradeCommandRef } = await import(
++        'src/database/commands/upgrade-version-command/upgrade.command'
++      ));
++      const { UpgradeCommandRegistryService } = await import(
++        'src/engine/core-modules/upgrade/services/upgrade-command-registry.service'
++      );
++      ({ UpgradeSequenceReaderService: UpgradeSequenceReaderServiceRef } =
++        await import(
++          'src/engine/core-modules/upgrade/services/upgrade-sequence-reader.service'
++        ));
++      const { DevSeederService } = await import(
++        'src/engine/workspace-manager/dev-seeder/services/dev-seeder.service'
++      );
++      ({ WorkspaceCacheService: WorkspaceCacheServiceRef } = await import(
++        'src/engine/workspace-cache/services/workspace-cache.service'
++      ));
++      ({ ApplicationService: ApplicationServiceRef } = await import(
++        'src/engine/core-modules/application/application.service'
++      ));
++      ({ TWENTY_CURRENT_VERSION: TWENTY_CURRENT_VERSION_REF } = await import(
++        'src/engine/core-modules/upgrade/constants/twenty-current-version.constant'
++      ));
++
++      module = await Test.createTestingModule({
++        imports: [CommandModule],
++      }).compile();
++      module.get(UpgradeCommandRegistryService).onModuleInit();
++      await module
++        .get(RunInstanceCommandsCommand)
++        .run([], { force: true, includeSlow: true });
++      await module.init();
++
++      await module.get(DevSeederService).seedDev(workspaceId, { light: true });
++      source = module.get(getDataSourceToken());
++      initialSeededRows = await source.query(
++        'SELECT "nameSingular", "isUICreatable" FROM core."objectMetadata" WHERE "workspaceId"=$1 AND "nameSingular"=ANY($2::text[])',
++        [workspaceId, [...syncManagedStandardObjectNames]],
++      );
++      expect(
++        initialSeededRows.map((row: any) => row.nameSingular).sort(),
++      ).toEqual([...syncManagedStandardObjectNames].sort());
++      console.log(
++        'PRVERIFY117_NEW_WORKSPACE_FLAGS',
++        JSON.stringify(initialSeededRows),
++      );
++    }, 900_000);
++
++    afterAll(async () => {
++      await module?.close();
++      if (connectionSource?.isInitialized) {
++        await connectionSource.destroy();
++      }
++    });
++
++    it('test_C2_backfills_upgraded_workspaces_with_sync_managed_objects_non_creatable_PRVerify', async () => {
++      await source.query(
++        'UPDATE core."objectMetadata" SET "isUICreatable"=true WHERE "workspaceId"=$1 AND "nameSingular"=ANY($2::text[])',
++        [workspaceId, [...syncManagedStandardObjectNames]],
++      );
++
++      const { lastWorkspace, retainedInstanceNames } =
++        await revertWorkspaceToLegacy212Schema();
++
++      const legacyInstanceHistory = await source.query(
++        'SELECT DISTINCT "name", "status" FROM core."upgradeMigration" WHERE "workspaceId" IS NULL ORDER BY "name"',
++      );
++      expect(legacyInstanceHistory).toEqual(
++        [...retainedInstanceNames]
++          .sort()
++          .map((name) => ({ name, status: 'completed' })),
++      );
++      const legacyWorkspaceHistory = await source.query(
++        'SELECT "name", "status" FROM core."upgradeMigration" WHERE "workspaceId"=$1',
++        [workspaceId],
++      );
++      expect(legacyWorkspaceHistory).toEqual([
++        { name: lastWorkspace.name, status: 'completed' },
++      ]);
++      const legacyColumns = await source.query(
++        `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema='core' AND table_name=ANY($1::text[]) AND column_name=ANY($2::text[]) ORDER BY table_name, column_name`,
++        [
++          ['fieldMetadata', 'objectMetadata'],
++          ['isUIReadOnly', 'isUIEditable', 'isUICreatable'],
++        ],
++      );
++      expect(legacyColumns).toEqual([
++        { table_name: 'fieldMetadata', column_name: 'isUIReadOnly' },
++        { table_name: 'objectMetadata', column_name: 'isUIReadOnly' },
++      ]);
++      console.log(
++        'PRVERIFY117_LEGACY_SCHEMA',
++        JSON.stringify({
++          legacyColumns,
++          legacyInstanceHistory,
++          legacyWorkspaceHistory,
++        }),
++      );
++
++      await module
++        .get(WorkspaceCacheServiceRef)
++        .flush(workspaceId, ['flatObjectMetadataMaps']);
++
++      await module.get(UpgradeCommandRef).run([], {});
++
++      const after = await source.query(
++        'SELECT "nameSingular", "isUICreatable" FROM core."objectMetadata" WHERE "workspaceId"=$1 AND "nameSingular"=ANY($2::text[])',
++        [workspaceId, [...syncManagedStandardObjectNames]],
++      );
++      expect(
++        Object.fromEntries(
++          after.map((row: any) => [row.nameSingular, row.isUICreatable]),
++        ),
++      ).toEqual(
++        Object.fromEntries(
++          syncManagedStandardObjectNames.map((name) => [name, false]),
++        ),
++      );
++
++      const failed = await source.query(
++        'SELECT "name", "errorMessage" FROM core."upgradeMigration" WHERE "status"=$1',
++        ['failed'],
++      );
++      expect(failed).toEqual([]);
++
++      expect(
++        Object.fromEntries(
++          initialSeededRows.map((row: any) => [
++            row.nameSingular,
++            row.isUICreatable,
++          ]),
++        ),
++      ).toEqual(
++        Object.fromEntries(
++          syncManagedStandardObjectNames.map((name) => [name, false]),
++        ),
++      );
++    }, 900_000);
++
++    it('test_R5_upgrade_syncs_command_availability_cache_and_preserves_custom_system_objects_PRVerify', async () => {
++      const { workspaceCustomFlatApplication } = await module
++        .get(ApplicationServiceRef)
++        .findWorkspaceTwentyStandardAndCustomApplicationOrThrow({
++          workspaceId,
++        });
++
++      const customSystemObjectId = '30303030-0000-4000-8000-000000000117';
++      const customSystemUniversalId = '30303030-0000-4000-8000-000000000118';
++
++      await source.query(
++        'DELETE FROM core."objectMetadata" WHERE "workspaceId"=$1 AND "nameSingular"=$2',
++        [workspaceId, 'messageList'],
++      );
++
++      await source.query(
++        `INSERT INTO core."objectMetadata" (
++          "id", "universalIdentifier", "applicationId", "workspaceId",
++          "nameSingular", "namePlural", "labelSingular", "labelPlural",
++          "targetTableName", "isRemote", "isActive", "isSystem",
++          "isUIEditable", "isUICreatable", "isAuditLogged", "isSearchable",
++          "isLabelSyncedWithName"
++        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, true, true, true, true, true, false, false)`,
++        [
++          customSystemObjectId,
++          customSystemUniversalId,
++          workspaceCustomFlatApplication.id,
++          workspaceId,
++          'messageList',
++          'messageLists',
++          'Message list',
++          'Message lists',
++          'DEPRECATED',
++        ],
++      );
++
++      // Plant stale pre-upgrade 2.12 expressions on all record-modifying standard commands.
++      const legacyCommandExpressions: Record<string, string> = {
++        CREATE_NEW_RECORD:
++          'pageType == "INDEX_PAGE" and objectPermissions.canUpdateObjectRecords and not hasAnySoftDeleteFilterOnView and not objectMetadataItem.isSystem and not objectMetadataItem.isRemote',
++        IMPORT_RECORDS:
++          'pageType == "INDEX_PAGE" and not hasAnySoftDeleteFilterOnView and permissionFlags.IMPORT_CSV',
++        UPDATE_MULTIPLE_RECORDS:
++          'numberOfSelectedRecords >= 2 and objectPermissions.canUpdateObjectRecords',
++        MERGE_MULTIPLE_RECORDS:
++          'not isSelectAll and numberOfSelectedRecords >= 2 and isDefined(objectMetadataItem.duplicateCriteria) and objectPermissions.canUpdateObjectRecords and objectPermissions.canDestroyObjectRecords and numberOfSelectedRecords <= 9',
++      };
++
++      for (const [engineKey, legacyExpr] of Object.entries(
++        legacyCommandExpressions,
++      )) {
++        await source.query(
++          'UPDATE core."commandMenuItem" SET "conditionalAvailabilityExpression"=$1 WHERE "workspaceId"=$2 AND "engineComponentKey"=$3',
++          [legacyExpr, workspaceId, engineKey],
++        );
++      }
++
++      // Warm caches with stale pre-upgrade data so the upgrade must also invalidate/refresh caches.
++      await module
++        .get(WorkspaceCacheServiceRef)
++        .flush(workspaceId, [
++          'flatObjectMetadataMaps',
++          'flatCommandMenuItemMaps',
++        ]);
++      await module
++        .get(WorkspaceCacheServiceRef)
++        .getOrRecompute(workspaceId, ['flatCommandMenuItemMaps']);
++
++      await revertWorkspaceToLegacy212Schema();
++      await module
++        .get(WorkspaceCacheServiceRef)
++        .flush(workspaceId, ['flatObjectMetadataMaps']);
++
++      await module.get(UpgradeCommandRef).run([], {});
++
++      const failed = await source.query(
++        'SELECT "name", "errorMessage" FROM core."upgradeMigration" WHERE "status"=$1',
++        ['failed'],
++      );
++      expect(failed).toEqual([]);
++
++      await assertPersistedAndCachedParity('messageList');
++    }, 900_000);
++
++    it('test_R5_upgrade_is_idempotent_on_already_upgraded_workspace_PRVerify', async () => {
++      await module.get(UpgradeCommandRef).run([], {});
++
++      const failed = await source.query(
++        'SELECT "name", "errorMessage" FROM core."upgradeMigration" WHERE "status"=$1',
++        ['failed'],
++      );
++      expect(failed).toEqual([]);
++
++      await assertPersistedAndCachedParity('messageList');
++    }, 900_000);
++  });
++});

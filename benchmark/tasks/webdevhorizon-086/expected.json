@@ -1,0 +1,17 @@
+{
+  "fail_to_pass": [
+    "test_C1_offers_sort_options_and_updates_url_PRVerify",
+    "test_C2_search_endpoints_sort_validate_and_default_PRVerify"
+  ],
+  "instance_id": "t-a277c28f1d3b831df789",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should return results_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/models/helpers/SearchHelper.test.ts",
+    "server/routes/api/documents/documents.test.ts",
+    "app/scenes/Search/Search.PRVerify.test.tsx",
+    "server/routes/api/documents/searchSorting.PRVerify.test.ts"
+  ]
+}

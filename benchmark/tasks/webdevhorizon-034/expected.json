@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_tracks_failures_preserves_timestamp_and_resets_PRVerify",
+    "test_C2_renders_warning_badge_with_consecutive_failure_number_PRVerify",
+    "test_C3_records_failure_diagnostics_and_clears_on_success_PRVerify",
+    "test_C4_missing_api_key_no_pairs_and_service_isolation_PRVerify",
+    "test_C5_auto_deactivates_at_threshold_and_validates_max_failures_PRVerify",
+    "test_C6_manual_reset_endpoint_and_reactivation_clears_failures_PRVerify",
+    "test_C7_list_shows_error_tooltip_reset_action_and_failing_filter_PRVerify"
+  ],
+  "instance_id": "t-16067cf1eb69005cad9e",
+  "log_parser": "unittest",
+  "pass_to_pass": [
+    "test_get_balance_nonexistent_account_PRVerify",
+    "test_currency_decimal_places_validation_PRVerify",
+    "test_currency_decimal_places_negative_PRVerify"
+  ],
+  "scoped_test_files": [
+    "app/apps/currencies/tests/__init__.py",
+    "app/apps/currencies/tests/test_automatic_exchange_rates.py",
+    "app/apps/currencies/tests/test_exchange_rate_failures_prverify.py"
+  ]
+}

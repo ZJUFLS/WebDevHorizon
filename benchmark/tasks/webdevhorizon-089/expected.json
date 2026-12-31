@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_accepts_code_block_comment_via_api_PRVerify",
+    "test_C2_user_creates_and_submits_code_block_comment_in_real_editor_PRVerify",
+    "test_C3_normalizes_fenced_code_block_languages_in_markdown_comments",
+    "test_C4_updates_comment_with_code_block_via_data_and_markdown_text",
+    "test_C5_rejects_empty_and_whitespace_code_block_comments",
+    "test_C6_composer_code_block_button_toggles_code_block_and_submits",
+    "test_C7_pasted_markdown_normalizes_aliased_code_block_languages",
+    "test_C8_code_block_toolbar_changes_language_and_wrap_and_shows_in_read_only"
+  ],
+  "instance_id": "t-f8ef7926811f44c74d95",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "renders an empty doc_PRVerify",
+    "test_P1_plain_text_comment_still_submits_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/routes/api/comments/codeBlocks.test.ts",
+    "app/scenes/Document/components/Comments/CommentEditor.codeBlocks.test.tsx"
+  ]
+}

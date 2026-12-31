@@ -1,0 +1,30 @@
+{
+  "fail_to_pass": [
+    "test_C1_expanded_card_uses_daily_plan_tasks_without_profile_tab_state_PRVerify",
+    "test_C2_loaded_daily_plan_updates_default_but_keeps_explicit_card_choice_PRVerify",
+    "test_C3_expanded_card_renders_daily_plan_tasks_instead_of_leaked_profile_tab_PRVerify",
+    "test_C4_card_updates_visible_tasks_when_daily_plan_finishes_loading_PRVerify",
+    "test_C5_empty_plan_lists_and_blank_titles_do_not_count_as_daily_plans_PRVerify",
+    "test_C6_future_plan_tasks_select_the_planned_tab_PRVerify",
+    "test_C7_removing_every_plan_task_returns_the_default_to_assigned_PRVerify",
+    "test_C8_two_expanded_cards_keep_independent_tab_choices_PRVerify",
+    "test_C9_search_on_the_card_narrows_the_visible_tasks_PRVerify",
+    "test_C10_member_summary_aggregates_team_plan_tasks_PRVerify",
+    "test_C11_member_summary_rejects_unauthenticated_and_non_members_PRVerify",
+    "test_C12_member_summary_returns_no_summary_when_upstream_fails_PRVerify",
+    "test_C13_card_uses_member_summary_instead_of_stale_client_plans_PRVerify",
+    "test_C14_member_summary_without_tasks_keeps_card_on_assigned_PRVerify",
+    "test_C15_viewer_tab_choice_wins_over_a_late_member_summary_PRVerify",
+    "test_C16_card_uses_the_summary_of_the_member_it_displays_PRVerify",
+    "test_C17_search_narrows_member_summary_plan_tasks_PRVerify"
+  ],
+  "instance_id": "t-c6d3dc032f507d3617c3",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should render_PRVerify",
+    "card_keeps_explicit_assigned_choice_when_daily_plan_refreshes_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/core/components/pages/teams/team/team-members-views/user-team-card/index.spec.tsx"
+  ]
+}

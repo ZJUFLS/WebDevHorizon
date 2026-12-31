@@ -1,0 +1,1003 @@
+diff --git a/src/backend/core/tests/documents/test_api_documents_retrieve.py b/src/backend/core/tests/documents/test_api_documents_retrieve.py
+index 59c5e02..b1e25f5 100644
+--- a/src/backend/core/tests/documents/test_api_documents_retrieve.py
++++ b/src/backend/core/tests/documents/test_api_documents_retrieve.py
+@@ -1057,3 +1057,50 @@ def test_api_documents_retrieve_permanently_deleted_related(role, depth):
+ 
+     assert response.status_code == 404
+     assert response.json() == {"detail": "Not found."}
++
++
++def test_api_documents_retrieve_without_content():
++    """
++    Test retrieve using without_content query string should remove the content in the response
++    """
++
++    user = factories.UserFactory()
++
++    document = factories.DocumentFactory(creator=user, users=[(user, "owner")])
++
++    client = APIClient()
++    client.force_login(user)
++
++    with mock.patch("core.models.Document.content") as mock_document_content:
++        response = client.get(
++            f"/api/v1.0/documents/{document.id!s}/?without_content=true"
++        )
++
++    assert response.status_code == 200
++
++    payload = response.json()
++    assert "content" not in payload
++    mock_document_content.assert_not_called()
++
++
++def test_api_documents_retrieve_without_content_invalid_value():
++    """
++    Test retrieve using without_content query string but an invalid value
++    should return a 400
++    """
++
++    user = factories.UserFactory()
++
++    document = factories.DocumentFactory(creator=user, users=[(user, "owner")])
++
++    client = APIClient()
++    client.force_login(user)
++
++    response = client.get(
++        f"/api/v1.0/documents/{document.id!s}/?without_content=invalid-value"
++    )
++    assert response.status_code == 400
++
++    # The request only asks for a validation error; the wording is not specified.
++    assert response.json()
++    assert "id" not in response.json()
+diff --git a/src/backend/core/tests/documents/test_api_documents_retrieve_without_content.py b/src/backend/core/tests/documents/test_api_documents_retrieve_without_content.py
+new file mode 100644
+index 0000000..4ba6ecf
+--- /dev/null
++++ b/src/backend/core/tests/documents/test_api_documents_retrieve_without_content.py
+@@ -0,0 +1,581 @@
++"""
++Tests for retrieving and mutating documents without content.
++"""
++
++import time
++from contextlib import contextmanager
++from datetime import timedelta
++from unittest import mock
++
++from django.core.files.storage import default_storage
++from django.utils import timezone
++
++import pytest
++from botocore.client import BaseClient
++from rest_framework.test import APIClient
++
++from core import factories, models
++
++pytestmark = pytest.mark.django_db
++
++
++@contextmanager
++def _count_storage_body_downloads():
++    """
++    Count object-storage body downloads (S3 `GetObject` calls) issued by any
++    botocore client, whatever code path issues them (model property, direct
++    client call, resource `Object.get()`, `download_fileobj`...). Metadata calls
++    such as `HeadObject` are not counted.
++    """
++    downloads = []
++    original_make_api_call = BaseClient._make_api_call
++
++    def counting_make_api_call(client, operation_name, api_params):
++        if operation_name == "GetObject":
++            downloads.append(api_params.get("Key"))
++        return original_make_api_call(client, operation_name, api_params)
++
++    with mock.patch.object(BaseClient, "_make_api_call", counting_make_api_call):
++        yield downloads
++
++
++def test_C1_retrieve_without_content_omits_content_PRVerify():
++    user = factories.UserFactory()
++    document = factories.DocumentFactory(creator=user, users=[(user, "owner")])
++
++    client = APIClient()
++    client.force_login(user)
++
++    with _count_storage_body_downloads() as downloads:
++        response = client.get(
++            f"/api/v1.0/documents/{document.id!s}/?without_content=true"
++        )
++    assert response.status_code == 200
++    assert "content" not in response.json()
++    assert response.json()["id"] == str(document.id)
++    assert downloads == []
++
++    # Positive control: the same counter sees the download of a normal retrieve.
++    with _count_storage_body_downloads() as downloads:
++        baseline = client.get(f"/api/v1.0/documents/{document.id!s}/")
++    assert baseline.status_code == 200
++    assert baseline.json()["content"] == document.content
++    assert len(downloads) >= 1
++
++
++def test_C1_retrieve_without_content_rejects_invalid_value_PRVerify():
++    user = factories.UserFactory()
++    document = factories.DocumentFactory(creator=user, users=[(user, "owner")])
++
++    client = APIClient()
++    client.force_login(user)
++
++    response = client.get(
++        f"/api/v1.0/documents/{document.id!s}/?without_content=invalid-value"
++    )
++
++    assert response.status_code == 400
++
++
++# P2P from src/backend/core/tests/documents/test_api_documents_retrieve.py:18
++def test_api_documents_retrieve_anonymous_public_standalone_PRVerify():
++    """Anonymous users should be allowed to retrieve public documents."""
++    document = factories.DocumentFactory(link_reach="public")
++
++    response = APIClient().get(f"/api/v1.0/documents/{document.id!s}/")
++
++    assert response.status_code == 200
++    assert response.json() == {
++        "id": str(document.id),
++        "abilities": {
++            "accesses_manage": False,
++            "accesses_view": False,
++            "ai_transform": False,
++            "ai_translate": False,
++            "attachment_upload": document.link_role == "editor",
++            "can_edit": document.link_role == "editor",
++            "children_create": False,
++            "children_list": True,
++            "collaboration_auth": True,
++            "comment": document.link_role in ["commenter", "editor"],
++            "cors_proxy": True,
++            "content": True,
++            "descendants": True,
++            "destroy": False,
++            "duplicate": False,
++            # Anonymous user can't favorite a document even with read access
++            "favorite": False,
++            "invite_owner": False,
++            "link_configuration": False,
++            "link_select_options": {
++                "authenticated": ["reader", "commenter", "editor"],
++                "public": ["reader", "commenter", "editor"],
++                "restricted": None,
++            },
++            "mask": False,
++            "media_auth": True,
++            "media_check": True,
++            "move": False,
++            "partial_update": document.link_role == "editor",
++            "restore": False,
++            "retrieve": True,
++            "tree": True,
++            "update": document.link_role == "editor",
++            "versions_destroy": False,
++            "versions_list": False,
++            "versions_retrieve": False,
++        },
++        "ancestors_link_reach": None,
++        "ancestors_link_role": None,
++        "computed_link_reach": document.computed_link_reach,
++        "computed_link_role": document.computed_link_role,
++        "content": document.content,
++        "created_at": document.created_at.isoformat().replace("+00:00", "Z"),
++        "creator": str(document.creator.id),
++        "deleted_at": None,
++        "depth": 1,
++        "excerpt": document.excerpt,
++        "is_favorite": False,
++        "link_reach": "public",
++        "link_role": document.link_role,
++        "nb_accesses_ancestors": 0,
++        "nb_accesses_direct": 0,
++        "numchild": 0,
++        "path": document.path,
++        "title": document.title,
++        "updated_at": document.updated_at.isoformat().replace("+00:00", "Z"),
++        "user_role": None,
++    }
++
++
++# P2P from src/backend/core/tests/documents/test_api_documents_retrieve.py:184
++def test_api_documents_retrieve_anonymous_restricted_or_authenticated_PRVerify():
++    """Anonymous users should not be able to retrieve a document that is not public."""
++    document = factories.DocumentFactory(link_reach="restricted")
++
++    response = APIClient().get(f"/api/v1.0/documents/{document.id!s}/")
++
++    assert response.status_code == 401
++    assert response.json() == {
++        "detail": "Authentication credentials were not provided."
++    }
++
++
++# P2P from src/backend/core/tests/documents/test_api_documents_retrieve.py:904
++def test_api_documents_retrieve_soft_deleted_anonymous_PRVerify():
++    """
++    A soft/permanently deleted public document should not be accessible via its
++    detail endpoint for anonymous users, and should return a 404.
++    """
++    document = factories.DocumentFactory(link_reach="public")
++
++    response = APIClient().get(f"/api/v1.0/documents/{document.id!s}/")
++
++    assert response.status_code == 200
++
++    document.soft_delete()
++
++    response = APIClient().get(f"/api/v1.0/documents/{document.id!s}/")
++
++    assert response.status_code == 404
++    assert response.json() == {"detail": "Not found."}
++
++
++def test_H1_retrieve_without_content_boolean_variants_and_link_trace():
++    """
++    Boolean variants (`false`, `0`, `1`, `True`, empty string) are handled per DRF
++    boolean semantics, and invalid values must not create LinkTrace side effects.
++    """
++    user = factories.UserFactory()
++    document = factories.DocumentFactory(link_reach="authenticated", link_role="reader")
++
++    client = APIClient()
++    client.force_login(user)
++
++    # Empty query value is invalid and must NOT create a LinkTrace.
++    empty_resp = client.get(f"/api/v1.0/documents/{document.id!s}/?without_content=")
++    assert empty_resp.status_code == 400
++    assert not models.LinkTrace.objects.filter(document=document, user=user).exists()
++
++    # Invalid value must NOT create a LinkTrace either.
++    invalid_resp = client.get(
++        f"/api/v1.0/documents/{document.id!s}/?without_content=notabool"
++    )
++    assert invalid_resp.status_code == 400
++    assert not models.LinkTrace.objects.filter(document=document, user=user).exists()
++
++    # Truthy variants omit content without downloading it and record LinkTrace.
++    for truthy in ("1", "True", "true"):
++        with _count_storage_body_downloads() as downloads:
++            resp = client.get(
++                f"/api/v1.0/documents/{document.id!s}/?without_content={truthy}"
++            )
++        assert resp.status_code == 200
++        payload = resp.json()
++        assert "content" not in payload
++        assert payload["id"] == str(document.id)
++        assert payload["abilities"]["retrieve"] is True
++        assert downloads == []
++
++    assert models.LinkTrace.objects.filter(document=document, user=user).exists()
++
++    # Falsy variants include content and download stored content.
++    for falsy in ("0", "false", "False"):
++        with _count_storage_body_downloads() as downloads:
++            resp = client.get(
++                f"/api/v1.0/documents/{document.id!s}/?without_content={falsy}"
++            )
++        assert resp.status_code == 200
++        payload = resp.json()
++        assert payload["content"] == document.content
++        assert len(downloads) >= 1
++
++
++def test_H2_retrieve_without_content_access_control_and_deleted_states():
++    """
++    `without_content=true` works for anonymous public documents while preserving
++    401/403/404 access checks for restricted and deleted documents.
++    """
++    owner = factories.UserFactory()
++    other_user = factories.UserFactory()
++
++    public_doc = factories.DocumentFactory(link_reach="public", link_role="reader")
++    restricted_doc = factories.DocumentFactory(
++        creator=owner, users=[(owner, "owner")], link_reach="restricted"
++    )
++
++    with _count_storage_body_downloads() as downloads:
++        anon_client = APIClient()
++        pub_resp = anon_client.get(
++            f"/api/v1.0/documents/{public_doc.id!s}/?without_content=true"
++        )
++        assert pub_resp.status_code == 200
++        pub_data = pub_resp.json()
++        assert "content" not in pub_data
++        assert pub_data["id"] == str(public_doc.id)
++        assert pub_data["abilities"]["retrieve"] is True
++        assert downloads == []
++
++        # Anonymous cannot access restricted doc
++        assert (
++            anon_client.get(
++                f"/api/v1.0/documents/{restricted_doc.id!s}/?without_content=true"
++            ).status_code
++            == 401
++        )
++
++        # Authenticated unrelated user gets 403
++        other_client = APIClient()
++        other_client.force_login(other_user)
++        assert (
++            other_client.get(
++                f"/api/v1.0/documents/{restricted_doc.id!s}/?without_content=true"
++            ).status_code
++            == 403
++        )
++
++        # Soft-deleted document: owner can retrieve without content, permanently deleted -> 404
++        restricted_doc.soft_delete()
++        owner_client = APIClient()
++        owner_client.force_login(owner)
++        soft_resp = owner_client.get(
++            f"/api/v1.0/documents/{restricted_doc.id!s}/?without_content=true"
++        )
++        assert soft_resp.status_code == 200
++        assert "content" not in soft_resp.json()
++        assert soft_resp.json()["deleted_at"] is not None
++        assert downloads == []
++
++        perm_doc = factories.DocumentFactory(creator=owner, users=[(owner, "owner")])
++        forty_days_ago = timezone.now() - timedelta(days=40)
++        with mock.patch("django.utils.timezone.now", return_value=forty_days_ago):
++            perm_doc.soft_delete()
++        assert (
++            owner_client.get(
++                f"/api/v1.0/documents/{perm_doc.id!s}/?without_content=true"
++            ).status_code
++            == 404
++        )
++
++
++def test_H3_create_and_child_create_without_content_persists_and_validates():
++    """
++    POST /documents/ and POST /documents/{id}/children/ with without_content=true
++    must still validate and persist submitted content, while omitting content from
++    the response without downloading from object storage. Invalid without_content returns 400
++    without creating any document.
++    """
++    user = factories.UserFactory()
++    client = APIClient()
++    client.force_login(user)
++
++    # Invalid without_content must fail with 400 and create nothing
++    bad_create = client.post(
++        "/api/v1.0/documents/?without_content=bogus",
++        {"title": "Should Not Exist", "content": factories.YDOC_HELLO_WORLD_BASE64},
++        format="json",
++    )
++    assert bad_create.status_code == 400
++    assert models.Document.objects.filter(title="Should Not Exist").count() == 0
++
++    # Invalid base64 content must STILL be rejected when without_content=true
++    bad_b64 = client.post(
++        "/api/v1.0/documents/?without_content=true",
++        {"title": "Bad Base64 Doc", "content": "%%%not-valid-base64%%%"},
++        format="json",
++    )
++    assert bad_b64.status_code == 400
++    assert models.Document.objects.filter(title="Bad Base64 Doc").count() == 0
++
++    # Valid root creation with without_content=true saves content but omits it from response
++    with _count_storage_body_downloads() as downloads:
++        resp = client.post(
++            "/api/v1.0/documents/?without_content=true",
++            {
++                "title": "Root Without Content",
++                "content": factories.YDOC_HELLO_WORLD_BASE64,
++            },
++            format="json",
++        )
++        assert resp.status_code == 201
++        data = resp.json()
++        assert "content" not in data
++        assert data["title"] == "Root Without Content"
++        assert downloads == []
++
++    created_root = models.Document.objects.get(id=data["id"])
++    assert created_root.content == factories.YDOC_HELLO_WORLD_BASE64
++
++    # Child creation with invalid base64 content must still return 400 under without_content=true
++    bad_child_b64 = client.post(
++        f"/api/v1.0/documents/{created_root.id!s}/children/?without_content=true",
++        {"title": "Bad Child", "content": "%%%not-valid-base64%%%"},
++        format="json",
++    )
++    assert bad_child_b64.status_code == 400
++    assert created_root.get_children().count() == 0
++
++    # Child creation with invalid without_content returns 400 and creates no child
++    bad_child_param = client.post(
++        f"/api/v1.0/documents/{created_root.id!s}/children/?without_content=nope",
++        {"title": "Bad Param Child", "content": factories.YDOC_HELLO_WORLD_BASE64},
++        format="json",
++    )
++    assert bad_child_param.status_code == 400
++    assert created_root.get_children().count() == 0
++
++    # Valid child creation with without_content=true saves content and omits it in response
++    with _count_storage_body_downloads() as downloads:
++        child_resp = client.post(
++            f"/api/v1.0/documents/{created_root.id!s}/children/?without_content=true",
++            {
++                "title": "Child Without Content",
++                "content": factories.YDOC_HELLO_WORLD_BASE64,
++            },
++            format="json",
++        )
++        assert child_resp.status_code == 201
++        child_data = child_resp.json()
++        assert "content" not in child_data
++        assert child_data["title"] == "Child Without Content"
++        assert downloads == []
++
++    created_child = models.Document.objects.get(id=child_data["id"])
++    assert created_child.content == factories.YDOC_HELLO_WORLD_BASE64
++
++
++def test_H4_update_and_partial_update_without_content_persists_and_avoids_read():
++    """
++    PATCH and PUT /documents/{id}/ with without_content=true must validate & persist
++    submitted content, avoid downloading the stored body for the response,
++    and reject invalid without_content without mutating the document.
++    """
++    user = factories.UserFactory()
++    document = factories.DocumentFactory(
++        creator=user,
++        users=[(user, "owner")],
++        title="Initial Title",
++        content="dGVzdA==",
++    )
++
++    client = APIClient()
++    client.force_login(user)
++
++    # Invalid without_content must not mutate title or stored content
++    bad_patch = client.patch(
++        f"/api/v1.0/documents/{document.id!s}/?without_content=invalid",
++        {
++            "title": "Mutated Title",
++            "content": factories.YDOC_HELLO_WORLD_BASE64,
++            "websocket": True,
++        },
++        format="json",
++    )
++    assert bad_patch.status_code == 400
++    unchanged = models.Document.objects.get(id=document.id)
++    assert unchanged.title == "Initial Title"
++    assert unchanged.content == "dGVzdA=="
++
++    # PATCH metadata-only with without_content=true must NOT download stored content
++    with _count_storage_body_downloads() as downloads:
++        patch_meta = client.patch(
++            f"/api/v1.0/documents/{document.id!s}/?without_content=true",
++            {"title": "Updated Metadata Title", "websocket": True},
++            format="json",
++        )
++    assert patch_meta.status_code == 200
++    payload = patch_meta.json()
++    assert "content" not in payload
++    assert payload["title"] == "Updated Metadata Title"
++    assert downloads == []
++
++    after_meta = models.Document.objects.get(id=document.id)
++    assert after_meta.title == "Updated Metadata Title"
++    assert after_meta.content == "dGVzdA=="
++
++    # PATCH with invalid base64 content under without_content=true must still return 400
++    bad_b64_patch = client.patch(
++        f"/api/v1.0/documents/{document.id!s}/?without_content=true",
++        {"content": "not*valid*base64!", "websocket": True},
++        format="json",
++    )
++    assert bad_b64_patch.status_code == 400
++    assert models.Document.objects.get(id=document.id).content == "dGVzdA=="
++
++    # PUT with new valid content under without_content=true persists content and omits it
++    with _count_storage_body_downloads() as downloads:
++        put_resp = client.put(
++            f"/api/v1.0/documents/{document.id!s}/?without_content=true",
++            {
++                "title": "PUT Updated Title",
++                "content": factories.YDOC_HELLO_WORLD_BASE64,
++                "websocket": True,
++            },
++            format="json",
++        )
++    assert put_resp.status_code == 200
++    put_data = put_resp.json()
++    assert "content" not in put_data
++    assert put_data["title"] == "PUT Updated Title"
++    assert downloads == []
++
++    reloaded = models.Document.objects.get(id=document.id)
++    assert reloaded.title == "PUT Updated Title"
++    assert reloaded.content == factories.YDOC_HELLO_WORLD_BASE64
++
++    # PATCH with without_content=false returns content as usual
++    patch_with_content = client.patch(
++        f"/api/v1.0/documents/{document.id!s}/?without_content=false",
++        {"title": "Title With Content", "websocket": True},
++        format="json",
++    )
++    assert patch_with_content.status_code == 200
++    assert patch_with_content.json()["content"] == factories.YDOC_HELLO_WORLD_BASE64
++
++
++def test_H5_versions_detail_without_content_uses_metadata_and_enforces_access():
++    """
++    GET /documents/{id}/versions/{version_id}/ supports without_content:
++    - without_content=true returns `id`/`last_modified` without downloading the
++      version body, and preserves access-date cutoff (404) & missing version (404).
++    - without_content=false/omitted returns `content`.
++    - invalid or empty without_content returns 400 without downloading the body.
++    """
++    s3_client = default_storage.connection.meta.client
++    # Ensure bucket versioning is enabled (e.g., moto test bucket starts unversioned)
++    s3_client.put_bucket_versioning(
++        Bucket=default_storage.bucket_name,
++        VersioningConfiguration={"Status": "Enabled"},
++    )
++
++    user = factories.UserFactory()
++    client = APIClient()
++    client.force_login(user)
++
++    # Create document and an initial version BEFORE granting user access.
++    # Sleep >1s around S3 writes because S3 LastModified has 1-second resolution
++    # while Django DateTimeField has microsecond resolution, and get_versions_slice
++    # excludes IsLatest=True and LastModified < min_datetime.
++    document = factories.DocumentFactory()
++    time.sleep(1.1)
++    document.content = "before access content 1"
++    document.save()
++    document.content = "before access content 2"
++    document.save()
++    pre_access_versions = document.get_versions_slice()["versions"]
++    assert len(pre_access_versions) == 1
++    pre_access_version_id = pre_access_versions[0]["version_id"]
++
++    time.sleep(1.1)
++    access = factories.UserDocumentAccessFactory(
++        document=document, user=user, role="owner"
++    )
++    time.sleep(1.1)
++
++    document.content = "version after access 1"
++    document.save()
++    document.content = "version after access 2"
++    document.save()
++
++    post_access_versions = document.get_versions_slice(
++        min_datetime=access.created_at
++    )["versions"]
++    assert len(post_access_versions) == 1
++    accessible_version_id = post_access_versions[0]["version_id"]
++
++    # Positive control: the counter sees the body download of a normal version read.
++    with _count_storage_body_downloads() as downloads:
++        full_resp = client.get(
++            f"/api/v1.0/documents/{document.id!s}/versions/{accessible_version_id}/"
++        )
++    assert full_resp.status_code == 200
++    full_data = full_resp.json()
++    assert full_data["id"] == accessible_version_id
++    assert full_data["content"] == "version after access 1"
++    assert len(downloads) >= 1
++
++    with _count_storage_body_downloads() as downloads:
++        # 1. without_content=true on accessible version: metadata only, no body download
++        resp = client.get(
++            f"/api/v1.0/documents/{document.id!s}/versions/{accessible_version_id}/?without_content=true"
++        )
++        assert resp.status_code == 200
++        data = resp.json()
++        assert "content" not in data
++        assert data["id"] == accessible_version_id
++        assert data["last_modified"] == full_data["last_modified"]
++        assert downloads == []
++
++        # 2. Pre-access version still returns 404 without downloading the body
++        pre_resp = client.get(
++            f"/api/v1.0/documents/{document.id!s}/versions/{pre_access_version_id}/?without_content=true"
++        )
++        assert pre_resp.status_code == 404
++        assert downloads == []
++
++        # 3. Non-existent version returns 404 without downloading a body
++        missing_resp = client.get(
++            f"/api/v1.0/documents/{document.id!s}/versions/non-existent-version-id/?without_content=true"
++        )
++        assert missing_resp.status_code == 404
++        assert downloads == []
++
++        # 4. Invalid or empty without_content returns 400 without downloading the body
++        for bad_value in ("invalid", ""):
++            invalid_resp = client.get(
++                f"/api/v1.0/documents/{document.id!s}/versions/{accessible_version_id}/"
++                f"?without_content={bad_value}"
++            )
++            assert invalid_resp.status_code == 400
++        assert downloads == []
++
++    # 5. without_content=false returns full version payload including content
++    with _count_storage_body_downloads() as downloads:
++        false_resp = client.get(
++            f"/api/v1.0/documents/{document.id!s}/versions/{accessible_version_id}/?without_content=false"
++        )
++    assert false_resp.status_code == 200
++    false_data = false_resp.json()
++    assert false_data["id"] == accessible_version_id
++    assert false_data["content"] == "version after access 1"
++    assert len(downloads) >= 1
+diff --git a/src/frontend/servers/y-provider/__tests__/collaborationBackend.test.ts b/src/frontend/servers/y-provider/__tests__/collaborationBackend.test.ts
+index d5b7678..d3699ff 100644
+--- a/src/frontend/servers/y-provider/__tests__/collaborationBackend.test.ts
++++ b/src/frontend/servers/y-provider/__tests__/collaborationBackend.test.ts
+@@ -16,20 +16,42 @@ describe('CollaborationBackend', () => {
+       },
+     });
+ 
+-    const { fetchDocument } = await import('@/api/collaborationBackend');
++    const collaborationBackend = await import('@/api/collaborationBackend');
++    // The calling convention of fetchDocument is an implementation detail:
++    // accept either a plain document name or a `{ name }` options object.
++    const fetchDocument = collaborationBackend.fetchDocument as unknown as (
++      document: unknown,
++      requestHeaders: Record<string, string>,
++    ) => Promise<unknown>;
+     const documentId = 'test-document-123';
++    const documentUrl = `http://app-dev:8000/api/v1.0/documents/${documentId}/`;
+ 
+-    await fetchDocument(documentId, { cookie: 'test-cookie' });
+-
+-    expect(axiosGetSpy).toHaveBeenCalledWith(
+-      `http://app-dev:8000/api/v1.0/documents/${documentId}/`,
+-      expect.objectContaining({
+-        headers: expect.objectContaining({
+-          'X-Y-Provider-Key': 'test-yprovider-key',
++    for (const documentArg of [documentId, { name: documentId }]) {
++      try {
++        await fetchDocument(documentArg, {
+           cookie: 'test-cookie',
+-        }),
+-      }),
++          origin: 'http://localhost:3000',
++        });
++      } catch {
++        /* the other calling convention is tried as well */
++      }
++    }
++
++    const documentCalls = axiosGetSpy.mock.calls.filter(
++      ([url]) => typeof url === 'string' && url.split('?')[0] === documentUrl,
+     );
++    expect(documentCalls.length).toBeGreaterThanOrEqual(1);
++    documentCalls.forEach(([, config]) => {
++      expect(config).toEqual(
++        expect.objectContaining({
++          headers: expect.objectContaining({
++            'X-Y-Provider-Key': 'test-yprovider-key',
++            cookie: 'test-cookie',
++            origin: 'http://localhost:3000',
++          }),
++        }),
++      );
++    });
+ 
+     axiosGetSpy.mockRestore();
+   });
+diff --git a/src/frontend/servers/y-provider/__tests__/hocuspocusWS.test.ts b/src/frontend/servers/y-provider/__tests__/hocuspocusWS.test.ts
+index eaaa785..5c10881 100644
+--- a/src/frontend/servers/y-provider/__tests__/hocuspocusWS.test.ts
++++ b/src/frontend/servers/y-provider/__tests__/hocuspocusWS.test.ts
+@@ -1,3 +1,8 @@
++import {
++  IncomingHttpHeaders,
++  Server as HttpServer,
++  createServer,
++} from 'node:http';
+ import { Server } from 'node:net';
+ 
+ import {
+@@ -17,6 +22,9 @@ import {
+ import WebSocket from 'ws';
+ 
+ const portWS = 6666;
++const backendPort = 6668;
++const providerKey = 'test-yprovider-key';
++const sessionCookie = 'docs_sessionid=session-123; csrftoken=abc';
+ 
+ vi.mock('../src/env', async (importOriginal) => {
+   return {
+@@ -24,40 +32,116 @@ vi.mock('../src/env', async (importOriginal) => {
+     PORT: 5559,
+     COLLABORATION_SERVER_ORIGIN: 'http://localhost:3000',
+     COLLABORATION_SERVER_SECRET: 'test-secret-api-key',
+-    COLLABORATION_BACKEND_BASE_URL: 'http://app-dev:8000',
++    COLLABORATION_BACKEND_BASE_URL: 'http://127.0.0.1:6668',
++    Y_PROVIDER_API_KEY: 'test-yprovider-key',
+     COLLABORATION_LOGGING: 'true',
+   };
+ });
+ 
+-vi.mock('../src/api/collaborationBackend', () => ({
+-  fetchCurrentUser: vi.fn(),
+-  fetchDocument: vi.fn(),
+-}));
+-
+ console.error = vi.fn();
+ console.log = vi.fn();
+ 
+-import * as CollaborationBackend from '@/api/collaborationBackend';
+ import { COLLABORATION_SERVER_ORIGIN as origin, PORT as port } from '@/env';
+ import { promiseDone } from '@/helpers';
+ import { hocuspocusServer, initApp } from '@/servers';
+ 
++/**
++ * Stub of the Django backend: records every request the collaboration server
++ * actually sends over the network and answers with the configured response.
++ */
++type BackendRequest = {
++  method?: string;
++  url: URL;
++  headers: IncomingHttpHeaders;
++};
++type BackendResponse = { status: number; body: unknown };
++
++const backendRequests: BackendRequest[] = [];
++let documentResponse: BackendResponse = { status: 404, body: {} };
++let userResponse: BackendResponse = { status: 401, body: {} };
++
++const backend: HttpServer = createServer((req, res) => {
++  const url = new URL(req.url ?? '/', `http://127.0.0.1:${backendPort}`);
++  backendRequests.push({ method: req.method, url, headers: req.headers });
++
++  let response: BackendResponse = { status: 404, body: {} };
++  if (url.pathname.startsWith('/api/v1.0/documents/')) {
++    response = documentResponse;
++  } else if (url.pathname === '/api/v1.0/users/me/') {
++    response = userResponse;
++  }
++
++  res.writeHead(response.status, { 'Content-Type': 'application/json' });
++  res.end(JSON.stringify(response.body));
++});
++
++/**
++ * Browser-like client: the collaboration connection carries the session cookie
++ * and the origin, which the server must forward to the backend.
++ */
++class WebSocketWithHeaders extends WebSocket {
++  constructor(address: string | URL) {
++    super(address, {
++      headers: {
++        Cookie: sessionCookie,
++        Origin: origin,
++      },
++    });
++  }
++}
++
++const TRUE_VALUES = ['true', '1', 'yes', 'y', 'on', 't'];
++
++const expectForwardedHeaders = (headers: IncomingHttpHeaders) => {
++  expect(headers.cookie).toBe(sessionCookie);
++  expect(headers.origin).toBe(origin);
++  expect(headers['x-y-provider-key']).toBe(providerKey);
++};
++
++/**
++ * The connection must look the document up through the backend document
++ * endpoint, ask for metadata only and forward the caller's credentials.
++ */
++const expectMetadataOnlyDocumentRequest = (room: string) => {
++  const documentRequests = backendRequests.filter(
++    (request) => request.url.pathname === `/api/v1.0/documents/${room}/`,
++  );
++
++  expect(documentRequests.length).toBeGreaterThanOrEqual(1);
++  documentRequests.forEach((request) => {
++    expect(request.method).toBe('GET');
++    expect(TRUE_VALUES).toContain(
++      request.url.searchParams.get('without_content')?.toLowerCase(),
++    );
++    expectForwardedHeaders(request.headers);
++  });
++};
++
+ describe('Server Tests', () => {
+   let server: Server;
+ 
+   afterEach(() => {
+     vi.clearAllMocks();
+     vi.restoreAllMocks();
++    backendRequests.length = 0;
++    documentResponse = { status: 404, body: {} };
++    userResponse = { status: 401, body: {} };
+   });
+ 
+   beforeAll(async () => {
++    process.env.NO_PROXY = '127.0.0.1,localhost';
++    process.env.no_proxy = '127.0.0.1,localhost';
++    await new Promise<void>((resolve) =>
++      backend.listen(backendPort, '127.0.0.1', resolve),
++    );
+     server = initApp().listen(port);
+     await hocuspocusServer.listen(portWS);
+   });
+ 
+-  afterAll(() => {
++  afterAll(async () => {
+     void hocuspocusServer.destroy();
+     server.close();
++    await new Promise<void>((resolve) => backend.close(() => resolve()));
+   });
+ 
+   test('WebSocket connection with bad origin should be closed', () => {
+@@ -206,13 +290,11 @@ describe('Server Tests', () => {
+ 
+     const room = uuidv4();
+ 
+-    const fetchDocumentMock = vi
+-      .spyOn(CollaborationBackend, 'fetchDocument')
+-      .mockRejectedValue(new Error('some error'));
++    documentResponse = { status: 403, body: { detail: 'Forbidden' } };
+ 
+     const wsHocus = new HocuspocusProviderWebsocket({
+       url: `ws://localhost:${portWS}/?room=${room}`,
+-      WebSocketPolyfill: WebSocket,
++      WebSocketPolyfill: WebSocketWithHeaders,
+       maxAttempts: 1,
+     });
+ 
+@@ -227,10 +309,7 @@ describe('Server Tests', () => {
+ 
+         wsHocus.stopConnectionAttempt();
+         expect(data.reason).toBe('permission-denied');
+-        expect(fetchDocumentMock).toHaveBeenCalledExactlyOnceWith(
+-          room,
+-          expect.any(Object),
+-        );
++        expectMetadataOnlyDocumentRequest(room);
+         wsHocus.webSocket?.close();
+         wsHocus.disconnect();
+         provider.destroy();
+@@ -249,13 +328,14 @@ describe('Server Tests', () => {
+ 
+     const room = uuidv4();
+ 
+-    const fetchDocumentMock = vi
+-      .spyOn(CollaborationBackend, 'fetchDocument')
+-      .mockResolvedValue({ abilities: { retrieve: false } } as any);
++    documentResponse = {
++      status: 200,
++      body: { id: room, abilities: { retrieve: false, update: false } },
++    };
+ 
+     const wsHocus = new HocuspocusProviderWebsocket({
+       url: `ws://localhost:${portWS}/?room=${room}`,
+-      WebSocketPolyfill: WebSocket,
++      WebSocketPolyfill: WebSocketWithHeaders,
+       maxAttempts: 1,
+     });
+ 
+@@ -272,10 +352,7 @@ describe('Server Tests', () => {
+ 
+         wsHocus.stopConnectionAttempt();
+         expect(data.reason).toBe('permission-denied');
+-        expect(fetchDocumentMock).toHaveBeenCalledExactlyOnceWith(
+-          room,
+-          expect.any(Object),
+-        );
++        expectMetadataOnlyDocumentRequest(room);
+         wsHocus.webSocket?.close();
+         wsHocus.disconnect();
+         provider.destroy();
+@@ -293,16 +370,15 @@ describe('Server Tests', () => {
+     test(`WebSocket connection ${canEdit ? 'can' : 'can not'} edit document`, () => {
+       const { promise, done } = promiseDone();
+ 
+-      const fetchDocumentMock = vi
+-        .spyOn(CollaborationBackend, 'fetchDocument')
+-        .mockResolvedValue({
+-          abilities: { retrieve: true, update: canEdit },
+-        } as any);
+-
+       const room = uuidv4();
++      documentResponse = {
++        status: 200,
++        body: { id: room, abilities: { retrieve: true, update: canEdit } },
++      };
++
+       const wsHocus = new HocuspocusProviderWebsocket({
+         url: `ws://localhost:${portWS}/?room=${room}`,
+-        WebSocketPolyfill: WebSocket,
++        WebSocketPolyfill: WebSocketWithHeaders,
+       });
+ 
+       const provider = new HocuspocusProvider({
+@@ -321,10 +397,7 @@ describe('Server Tests', () => {
+               provider.destroy();
+               wsHocus.destroy();
+ 
+-              expect(fetchDocumentMock).toHaveBeenCalledWith(
+-                room,
+-                expect.any(Object),
+-              );
++              expectMetadataOnlyDocumentRequest(room);
+ 
+               done();
+             });
+@@ -340,20 +413,16 @@ describe('Server Tests', () => {
+   test('Add request header x-user-id if found', () => {
+     const { promise, done } = promiseDone();
+ 
+-    const fetchDocumentMock = vi
+-      .spyOn(CollaborationBackend, 'fetchDocument')
+-      .mockResolvedValue({
+-        abilities: { retrieve: true, update: true },
+-      } as any);
+-
+-    const fetchCurrentUserMock = vi
+-      .spyOn(CollaborationBackend, 'fetchCurrentUser')
+-      .mockResolvedValue({ id: 'test-user-id' } as any);
+-
+     const room = uuidv4();
++    documentResponse = {
++      status: 200,
++      body: { id: room, abilities: { retrieve: true, update: true } },
++    };
++    userResponse = { status: 200, body: { id: 'test-user-id' } };
++
+     const wsHocus = new HocuspocusProviderWebsocket({
+       url: `ws://localhost:${portWS}/?room=${room}`,
+-      WebSocketPolyfill: WebSocket,
++      WebSocketPolyfill: WebSocketWithHeaders,
+     });
+ 
+     const provider = new HocuspocusProvider({
+@@ -361,21 +430,23 @@ describe('Server Tests', () => {
+       name: room,
+       onConnect: () => {
+         const document = hocuspocusServer.hocuspocus.documents.get(room);
+-        if (document) {
+-          document.getConnections().forEach((connection) => {
+-            expect(connection.context.userId).toBe('test-user-id');
+-          });
+-        }
++        expect(document).toBeDefined();
++        document?.getConnections().forEach((connection) => {
++          expect(connection.context.userId).toBe('test-user-id');
++        });
+ 
+         provider.destroy();
+         wsHocus.destroy();
+ 
+-        expect(fetchDocumentMock).toHaveBeenCalledWith(
+-          room,
+-          expect.any(Object),
+-        );
++        expectMetadataOnlyDocumentRequest(room);
+ 
+-        expect(fetchCurrentUserMock).toHaveBeenCalled();
++        const userRequests = backendRequests.filter(
++          (request) => request.url.pathname === '/api/v1.0/users/me/',
++        );
++        expect(userRequests.length).toBeGreaterThanOrEqual(1);
++        userRequests.forEach((request) =>
++          expectForwardedHeaders(request.headers),
++        );
+ 
+         done();
+       },

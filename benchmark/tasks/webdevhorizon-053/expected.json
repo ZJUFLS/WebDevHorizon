@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_moves_face_details_to_asset_faces_endpoint_PRVerify",
+    "test_C2_refreshes_separately_fetched_people_when_viewed_asset_changes_PRVerify",
+    "test_C3_labels_highlights_and_refreshes_faces_after_mutation_PRVerify",
+    "test_C4_omits_hidden_people_unless_faces_include_hidden_PRVerify",
+    "test_C5_lists_one_person_and_highlights_every_owned_face_PRVerify",
+    "test_C6_hides_hidden_faces_from_non_owners_and_validates_include_hidden_PRVerify",
+    "test_C7_orders_faces_and_people_left_to_right_PRVerify",
+    "test_C8_reports_face_loading_failure_and_recovers_on_next_asset_PRVerify",
+    "test_C9_edit_faces_panel_still_lists_hidden_people_PRVerify"
+  ],
+  "instance_id": "t-b534c24337761b113db3",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "should get the asset info_PRVerify",
+    "should download the file_PRVerify",
+    "should throw an error when the id is not found_PRVerify",
+    "should create a person_PRVerify",
+    "should return person information_PRVerify"
+  ],
+  "scoped_test_files": [
+    "e2e/src/specs/web/asset-viewer/face-delivery.e2e-spec.ts"
+  ]
+}

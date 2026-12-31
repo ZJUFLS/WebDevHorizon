@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-070",
+  "ordinal": 70,
+  "instance_id": "ls1intum_Artemis_8.7.2_t3",
+  "source_task_key": "t-3d93e1aa53a875440524",
+  "repository": "ls1intum/Artemis",
+  "upstream_url": "https://github.com/ls1intum/Artemis",
+  "upstream_license": "MIT",
+  "base_commit": "adb1f20f096c2f7ef41dafc327131fb44149c7e8",
+  "release_tag": "8.7.2",
+  "release_date": "2026-01-19",
+  "release_url": "https://github.com/ls1intum/Artemis/releases/tag/8.7.2",
+  "pr_urls": [
+    "https://github.com/ls1intum/Artemis/pull/11944"
+  ],
+  "domain": "Education",
+  "primary_intent": "Data & content",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": false,
+  "request_words": 264,
+  "reference_patch_files_nontest": 31,
+  "reference_patch_lines_nontest": 2951,
+  "target_check_count": 7,
+  "regression_check_count": 3,
+  "log_parser": "vitest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

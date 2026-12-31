@@ -1,0 +1,1403 @@
+diff --git a/apps/web/modules/settings/billing/billing-view.prverify.test.tsx b/apps/web/modules/settings/billing/billing-view.prverify.test.tsx
+new file mode 100644
+index 0000000..0d5bd07
+--- /dev/null
++++ b/apps/web/modules/settings/billing/billing-view.prverify.test.tsx
+@@ -0,0 +1,1324 @@
++// @vitest-environment jsdom
++import {appendFileSync} from "node:fs";
++import { cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import en from "../../../public/static/locales/en/common.json";
++
++import { NuqsTestingAdapter } from "nuqs/adapters/testing";
++
++import { OrgBrandingProvider } from "@calcom/features/ee/organizations/context/provider";
++
++import BillingView from "./billing-view";
++
++// Initial production router handlers are lazy-imported. Wait for real UI/data,
++// rather than failing before the first legitimate local HTTP response arrives.
++configure({ asyncUtilTimeout: 30_000 });
++vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
++
++const queryState = vi.hoisted(() => ({
++  inputs: [] as Array<Record<string, unknown>>,
++  responses: [] as Array<Record<string, unknown>>,
++  forceEmpty: false,
++  // When set, the fake billing provider answers invoice listings with a server error.
++  failInvoices: false,
++  refetchers: new Set<() => void>(),
++  pathname: "/settings/teams/123/billing",
++  pending: new Set<Promise<unknown>>(),
++  testName: "setup",
++  fetchInvoices: null as null | ((name: string, input: Record<string, unknown>) => Promise<unknown>),
++}));
++
++vi.mock("next/navigation", () => ({
++  usePathname: () => queryState.pathname,
++  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
++  useParams: () => ({ id: "123" }),
++  useSearchParams: () => new URLSearchParams(),
++}));
++
++vi.mock("next-auth/react", () => ({
++  useSession: () => ({ data: { user: { id: 7, org: { id: 456 } } }, status: "authenticated" }),
++}));
++
++vi.mock("@calcom/lib/hooks/useLocale", () => {
++  const translations: Record<string, string> = {
++    invoices: "Invoices",
++    date: "Date",
++    invoice_number: "Invoice #",
++    amount: "Amount",
++    status: "Status",
++    description: "Description",
++    actions: "Actions",
++    invoice_status_paid: "Paid",
++    invoice_status_open: "Open",
++    download_pdf: "Download PDF",
++    previous: "Previous",
++    next: "Next",
++    last_number_of_days: "Last {{count}} days",
++    today: "Today",
++    month_to_date: "Month to date",
++    year_to_date: "Year to date",
++    custom_range: "Custom range",
++    date_range: "Date range",
++    no_invoices_in_date_range: "No invoices found in the selected date range",
++  };
++  // Production useLocale retains t across ordinary query-driven renders.
++  const t = (key: string, opts?: Record<string, unknown>) =>
++    (translations[key] ?? key.split(".").reduce((value: any, part: string) => value?.[part], en as any) ?? key).replace(/\{\{(\w+)\}\}/g, (_match, name) => String(opts?.[name]));
++  const i18n = { language: "en" };
++  return { useLocale: () => ({ t, i18n }) };
++});
++
++vi.mock("@calcom/trpc/react", async () => {
++  const ReactModule = await import("react");
++  // The invoice query is any team-scoped viewer.teams query other than the
++  // pre-existing subscription-status probe, or any route whose name says invoice.
++  const isInvoiceQuery = (route: string[], input: any) =>
++    !!input && typeof input === "object" && (route.some(part => /invoice/i.test(part)) ||
++      (route[0] === "viewer" && route[1] === "teams" && route.length === 3 &&
++        route[2] !== "getSubscriptionStatus" && typeof input.teamId === "number"));
++  const createNode = (route: string[] = []): unknown => new Proxy(() => undefined, {
++    get: (_target, property) => {
++      if (property === "useQuery") return (input: Record<string, unknown> | undefined) => {
++        const [state, setState] = ReactModule.useState<any>({ data: undefined, isLoading: true, isFetching: true });
++        // A refetch (from the query result or from useUtils) re-runs the same request.
++        const [attempt, setAttempt] = ReactModule.useState(0);
++        const key = JSON.stringify(input);
++        const tracked = isInvoiceQuery(route, input);
++        ReactModule.useEffect(() => {
++          if (!tracked) return;
++          const again = () => setAttempt((n: number) => n + 1);
++          queryState.refetchers.add(again);
++          return () => { queryState.refetchers.delete(again); };
++        }, [tracked]);
++        ReactModule.useEffect(() => {
++          if (!tracked) return;
++          let active = true;
++          queryState.inputs.push(input!);
++          (queryState as any).route = route.at(-1);
++          writeInvoiceEvidence("query-input", {route, input});
++          setState((old: any) => ({ ...old, isLoading: !old.data, isFetching: true }));
++          const sourceTest = queryState.testName;
++          const pending = queryState.fetchInvoices!(route.at(-1)!, input!).then(data => {
++            writeInvoiceEvidence("query-resolved", {test: sourceTest, route, input, active, data});
++            if (active) setState({ data, isLoading: false, isFetching: false });
++          }, error => { writeInvoiceEvidence("query-error", {test:sourceTest,route,input,active,error:String(error)}); if (active) setState({ data: undefined, error, isLoading: false, isFetching: false }); });
++          queryState.pending.add(pending);
++          void pending.finally(() => queryState.pending.delete(pending));
++          return () => { active = false; };
++        }, [key, attempt]);
++        const view = tracked ? state : { data: undefined, isLoading: false, isFetching: false };
++        // The usual react-query result surface, so any hook consumer can render.
++        return { ...view, error: view.error ?? null, isPending: !!view.isLoading, isError: !!view.error,
++          isSuccess: view.data !== undefined && !view.error, isFetched: !view.isLoading, isPlaceholderData: false,
++          status: view.error ? "error" : view.data !== undefined ? "success" : view.isLoading ? "pending" : "idle",
++          fetchStatus: view.isFetching ? "fetching" : "idle",
++          refetch: async () => { if (tracked) setAttempt((n: number) => n + 1); return { data: view.data }; } };
++      };
++      if (property === "useMutation") return () => ({ mutate: vi.fn(), isPending: false });
++      if (property === "useUtils" || property === "useContext") return () => createUtilsNode();
++      return createNode([...route, String(property)]);
++    },
++  });
++  // utils.<path>.invalidate()/refetch()/reset() re-run the tracked invoice queries.
++  const createUtilsNode = (route: string[] = []): unknown => new Proxy(() => undefined, {
++    get: (_target, property) => property === "then" ? undefined : createUtilsNode([...route, String(property)]),
++    apply: () => {
++      if (["invalidate", "refetch", "reset"].includes(route.at(-1) ?? "")) {
++        queryState.refetchers.forEach(again => again());
++      }
++      return Promise.resolve();
++    },
++  });
++  return { trpc: createNode() };
++});
++
++function writeInvoiceEvidence(phase: string, detail: Record<string, unknown>) {
++  // Vitest is configured silent:true. File evidence survives console suppression
++  // and is copied verbatim to test-output.log by the task runner after Vitest.
++  appendFileSync('/logs/verifier/invoice-diagnostics.jsonl', JSON.stringify({
++    phase, test: queryState.testName, at: new Date().toISOString(), ...detail,
++  }) + '\n');
++}
++function invoiceDomEvidence() {
++  return {
++    renderedInvoices: [...document.querySelectorAll('a')].map(link=>link.textContent).filter(name=>name?.startsWith('INV-')),
++    buttons: [...document.querySelectorAll('button')].map(button=>({text:button.textContent,disabled:button.disabled})),
++    html: document.body.innerHTML,
++  };
++}
++
++async function drainInvoiceQueries() {
++  const deadline = Date.now() + 10_000;
++  while (queryState.pending.size) {
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    try {
++      await Promise.race([
++        Promise.allSettled([...queryState.pending]),
++        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("HARNESS_PREREQUISITE: invoice HTTP requests did not settle")), Math.max(1, deadline - Date.now())); }),
++      ]);
++    } finally { if (timer) clearTimeout(timer); }
++  }
++}
++
++afterEach(async ({task}) => {
++  cleanup();
++  await drainInvoiceQueries();
++  writeInvoiceEvidence("after-each-settled", {test: task.name, pending: queryState.pending.size,
++    forceEmpty: queryState.forceEmpty, inputs: queryState.inputs, responses: queryState.responses,
++    stripeRequests: stripeRequests.map(request => ({pathname: request.pathname, query: Object.fromEntries(request.searchParams)})),
++  });
++});
++
++function renderBillingView() {
++  return render(
++    <NuqsTestingAdapter hasMemory onUrlUpdate={event => writeInvoiceEvidence("url-update", {queryString:event.queryString})}>
++      <OrgBrandingProvider value={{ orgBrand: null }}>
++        <BillingView />
++      </OrgBrandingProvider>
++    </NuqsTestingAdapter>
++  );
++}
++
++// Drive the quick ranges that the implementation actually offers. The request
++// prescribes no default label, preset, row element, or text on icon buttons.
++const INVOICE_NUMBER = /^\W{0,3}((?:INV|ORG|FOREIGN)-[A-Z0-9-]+)\W{0,3}$/;
++const numberLinks = (root: ParentNode) => [...root.querySelectorAll('a')].filter(a => INVOICE_NUMBER.test(a.textContent?.trim() ?? ''));
++function invoiceLinkNames() {
++  return numberLinks(document.body).map(link => INVOICE_NUMBER.exec(link.textContent!.trim())![1]);
++}
++// A row is the largest element that holds exactly one invoice-number link, so
++// <tr>, <li>, card and grid layouts are all accepted.
++function invoiceRowOf(link: HTMLElement): HTMLElement {
++  let row: HTMLElement = link;
++  while (row.parentElement && row.parentElement !== document.body && numberLinks(row.parentElement).length === 1) row = row.parentElement;
++  return row;
++}
++function pageControl(direction: 'next' | 'previous', required = true) {
++  const label = direction === 'next' ? /\bnext\b|^\s*[›»>→]\s*$/i : /\bprev(?:ious)?\b|^\s*[‹«<←]\s*$/i;
++  const icon = direction === 'next' ? /(?:arrow|chevron)s?-?right/i : /(?:arrow|chevron)s?-?left/i;
++  const buttons = screen.queryAllByRole('button');
++  const found = buttons.find(button => label.test([
++    button.textContent, button.getAttribute('aria-label'), button.getAttribute('title'), button.getAttribute('data-testid'),
++  ].filter(Boolean).join(' '))) ?? buttons.find(button =>
++    [...button.querySelectorAll('svg')].some(svg => icon.test(svg.getAttribute('class') ?? '')) ||
++    [...button.querySelectorAll('svg use')].some(use => {
++      const href = use.getAttribute('href') ?? use.getAttribute('xlink:href')
++        ?? use.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
++      return icon.test(href ?? '');
++    }));
++  if (required) expect(found, `invoice ${direction} page control must exist`).toBeDefined();
++  return found!;
++}
++const RANGE_TEXT = /today|yesterday|(?:last|past).+(?:day|week|month|year)|\d+\s*days?\b|month.to.date|year.to.date|this.(?:year|month|week)|quarter/i;
++const NOT_RANGE = /all.time|custom|clear|reset|apply/i;
++const SAFE_RANGE = /(?:last|past)\s*(?:\d+\s*)?(?:days?|weeks?|months?|years?)|\d+\s*days?\b/i;
++const rangeText = (el: Element) => (el.textContent ?? '').trim();
++function rangeChoices(exclude?: Element) {
++  const found = new Set<HTMLElement>();
++  for (const role of ['option', 'menuitem', 'menuitemradio', 'menuitemcheckbox', 'radio', 'tab', 'button'])
++    screen.queryAllByRole(role).forEach(el => found.add(el));
++  return [...found].filter(el => el !== exclude && !el.getAttribute('aria-haspopup') && !el.closest('select') &&
++    rangeText(el).length < 40 && RANGE_TEXT.test(rangeText(el)) && !NOT_RANGE.test(rangeText(el)));
++}
++const isChosen = (el: Element) => el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-checked') === 'true'
++  || el.getAttribute('aria-pressed') === 'true' || ['checked', 'on', 'active', 'selected'].includes(el.getAttribute('data-state') ?? '');
++async function chooseQuickRange(user: ReturnType<typeof userEvent.setup>, preferred?: string) {
++  const find = () => {
++    const direct = rangeChoices();
++    if (direct.length >= 2) return { direct };
++    const select = screen.queryAllByRole('combobox').find(el => el.tagName === 'SELECT') as HTMLSelectElement | undefined;
++    const buttons = screen.queryAllByRole('button');
++    const ranked = [
++      ...buttons.filter(button =>
++        /today|last.+(?:day|week|month|year)|month.to.date|year.to.date|this.year|all.time|date.range|period/i.test(button.textContent ?? '') ||
++        /filter-popover-trigger/i.test(button.getAttribute('data-testid') ?? '')),
++      ...buttons.filter(button => /range/i.test(button.getAttribute('data-testid') ?? '') && !/pick a date/i.test(button.textContent ?? '')),
++      ...buttons.filter(button => ['menu', 'listbox'].includes(button.getAttribute('aria-haspopup') ?? '')),
++      ...screen.queryAllByRole('combobox'),
++    ];
++    const controls = select ? [select] : [...new Set(ranked)];
++    expect(controls.length, 'invoice quick-range control must exist after initial loading').toBeGreaterThan(0);
++    return { controls: controls as HTMLElement[] };
++  };
++  const opened = await waitFor(find);
++  let opener: HTMLElement | undefined;
++  let choices: HTMLElement[] = [];
++  if ('controls' in opened) {
++    // The quick-range control is the candidate that, once opened, offers at least two ranges.
++    for (const candidate of opened.controls) {
++      if (candidate.tagName === 'SELECT') {
++        opener = candidate;
++        choices = [...(candidate as HTMLSelectElement).options].filter(o => RANGE_TEXT.test(rangeText(o)) && !NOT_RANGE.test(rangeText(o)));
++        break;
++      }
++      await user.click(candidate);
++      try {
++        choices = await waitFor(() => {
++          const list = rangeChoices(candidate);
++          expect(list.length).toBeGreaterThanOrEqual(2);
++          return list;
++        }, { timeout: 1500 });
++        opener = candidate;
++        break;
++      } catch {
++        await user.keyboard('{Escape}');
++      }
++    }
++    expect(opener, 'at least two quick-range choices are required after opening the range control').toBeDefined();
++  } else choices = opened.direct!;
++  const chosen = (el: HTMLElement) => isChosen(el) || (el as HTMLOptionElement).selected === true
++    || (opener !== undefined && opener.tagName !== 'SELECT' && rangeText(opener) === rangeText(el));
++  const rank = (el: HTMLElement) => (SAFE_RANGE.test(rangeText(el)) ? 0 : /^today$/i.test(rangeText(el)) ? 2 : 1) + (chosen(el) ? 0.5 : 0);
++  const ordered = [...choices].sort((a, b) => rank(a) - rank(b));
++  const target = preferred ? ordered.find(el => rangeText(el) === preferred) : ordered[0];
++  expect(target, 'requested actual quick-range option must exist').toBeDefined();
++  const selected = rangeText(target!);
++  const alternatives = ordered.map(rangeText).filter(text => text !== selected);
++  // A changed selection must issue its own query before it can settle. If
++  // already selected, a legitimate implementation may keep its existing query.
++  const wasAlreadySelected = chosen(target!);
++  const inputCountBefore = queryState.inputs.length;
++  if (opener?.tagName === 'SELECT') await user.selectOptions(opener, target as HTMLOptionElement);
++  else await user.click(target!);
++  return { selected, wasAlreadySelected, inputCountBefore, alternatives };
++}
++function classifyDate(value: unknown): number | undefined {
++  if (value instanceof Date) return value.getTime();
++  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(value)) {
++    const time = Date.parse(value);
++    return Number.isNaN(time) ? undefined : time;
++  }
++  if (typeof value === 'number' && Number.isFinite(value)) {
++    if (value > 1e11 && value < 1e14) return value;
++    if (value > 1e8 && value <= 1e11) return value * 1000;
++  }
++  return undefined;
++}
++// The two date-valued fields of a UI request, identified by their values only.
++function dateKeysOf(input: any): { start?: string; end?: string } {
++  const found = Object.entries(input ?? {}).map(([key, value]) => [key, classifyDate(value)] as const)
++    .filter(([, time]) => time !== undefined);
++  if (found.length !== 2) return {};
++  found.sort((a, b) => a[1]! - b[1]!);
++  return { start: found[0][0], end: found[1][0] };
++}
++function actualRange(input: any) {
++  const keys = dateKeysOf(input);
++  return keys.start ? [input[keys.start], input[keys.end!]] : [];
++}
++function hasActualDateRange(input: any) {
++  return !!dateKeysOf(input).start;
++}
++function latestInvoiceReply() {
++  const latestInput = queryState.inputs.at(-1);
++  if (!hasActualDateRange(latestInput)) return undefined;
++  const key = JSON.stringify(latestInput);
++  return [...queryState.responses].reverse().find((reply: any) => reply.response
++    && JSON.stringify(reply.input) === key);
++}
++function expectQuickRangeSettled(selection: {wasAlreadySelected: boolean; inputCountBefore: number}) {
++  // pending=0 alone is insufficient before the new React effect registers.
++  if (!selection.wasAlreadySelected) expect(queryState.inputs.length).toBeGreaterThan(selection.inputCountBefore);
++  expect(queryState.pending.size, 'current invoice requests must settle').toBe(0);
++  expect(latestInvoiceReply(), 'reply must match the latest actual bounded query input').toBeDefined();
++}
++function expectVisibleReply(reply: any) {
++  expect(reply, 'actual bounded-range HTTP response must exist').toBeDefined();
++  const names = findInvoiceRows(reply.response).map(rowNumber).filter((value): value is string => !!value);
++  expect(names.length, 'response must contain nonempty named invoices').toBeGreaterThan(0);
++  expect([...invoiceLinkNames()].sort()).toEqual([...names].sort());
++}
++// Text of a row with cell boundaries kept, so adjacent cells never fuse into one word.
++function rowText(row: Element) {
++  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
++  const parts: string[] = [];
++  for (let node = walker.nextNode(); node; node = walker.nextNode()) if (node.textContent?.trim()) parts.push(node.textContent.trim());
++  return parts.join(' | ');
++}
++const PAID = /(?<![A-Za-z_])(?:paid|succeeded)(?![A-Za-z_])/i;
++const OPEN = /(?<![A-Za-z_])(?:open|unpaid|outstanding|due)(?![A-Za-z_])/i;
++function dateTexts(seconds: number) {
++  const date = new Date(seconds * 1000);
++  const texts = [undefined, 'en-US', 'en-GB'].flatMap(locale => (['medium', 'long', 'short'] as const).map(dateStyle =>
++    new Intl.DateTimeFormat(locale, { dateStyle, timeZone: 'UTC' }).format(date)));
++  texts.push(date.toISOString().slice(0, 10), date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }));
++  return texts;
++}
++
++describe("team billing invoice experience", () => {
++  beforeEach(({task}) => {
++    queryState.testName = task.name;
++    writeInvoiceEvidence("test-start",{});
++    queryState.inputs.length = 0;
++    queryState.responses.length = 0;
++    stripeRequests.length = 0;
++    queryState.forceEmpty = false;
++    // Never create a future invoice before UTC noon: end=now is a valid range.
++    const now = Math.floor(Date.now() / 1000);
++    const idOf = (index: number) => index === 0 ? 'inv_today' : index === 1 ? 'inv_yesterday' : `inv_page_${index}`;
++    stripeInvoices = Array.from({ length: 305 }, (_, index) => ({
++      ...invoice(idOf(index),
++        index === 0 ? 'INV-TODAY' : index === 1 ? 'INV-YESTERDAY' : `INV-PAGE-${index}`,
++        index === 0 ? 'Current team subscription' : 'Seats'),
++      created: index === 0 ? now : now - 86400,
++      amount_due: index === 0 ? 12345 : 5000, total: index === 0 ? 12345 : 5000, subtotal: index === 0 ? 12345 : 5000,
++      amount_paid: index === 0 ? 12345 : 0, amount_remaining: index === 0 ? 0 : 5000,
++      currency: index === 0 ? 'usd' : 'eur', status: index === 0 ? 'paid' : 'open',
++      hosted_invoice_url: `https://billing.example.test/invoices/${idOf(index)}`,
++      invoice_pdf: `https://billing.example.test/invoices/${idOf(index)}.pdf`,
++    }));
++  });
++
++  it("test_C1_displays_complete_invoice_rows_PRVerify", async () => {
++    renderBillingView();
++    const paidLink = await screen.findByRole("link", { name: /^\W{0,3}INV-TODAY\W{0,3}$/ });
++    expect(paidLink).toHaveAttribute("href", "https://billing.example.test/invoices/inv_today");
++    const paidRow = invoiceRowOf(paidLink);
++    const openLink = screen.getByRole("link", { name: /^\W{0,3}INV-YESTERDAY\W{0,3}$/ });
++    expect(openLink).toHaveAttribute("href", "https://billing.example.test/invoices/inv_yesterday");
++    const openRow = invoiceRowOf(openLink);
++    expect(paidRow).not.toBe(openRow);
++    // Explicit fixture instants agree with the calendar date shown in the row.
++    for (const [row, source] of [[paidRow, stripeInvoices[0]], [openRow, stripeInvoices[1]]] as const) {
++      expect(dateTexts(Number(source.created)).some(text => row.textContent!.includes(text)),
++        `row must show the invoice date: ${row.textContent}`).toBe(true);
++    }
++    const paidText = rowText(paidRow), openText = rowText(openRow);
++    expect(paidText).toMatch(/123[.,]45/);
++    expect(paidText).toMatch(/\$|USD/);
++    expect(paidText).toMatch(PAID);
++    expect(paidText).not.toMatch(OPEN);
++    expect(openText).toMatch(OPEN);
++    expect(openText).not.toMatch(PAID);
++    expect(openText).toMatch(/50[.,]00/);
++    expect(openText).toMatch(/€|EUR/);
++    expect(paidText).toContain("Current team subscription");
++    expect(openText).toContain("Seats");
++    const pdf = screen
++      .getAllByRole("link")
++      .find((link) => link.getAttribute("href") === "https://billing.example.test/invoices/inv_today.pdf");
++    expect(pdf, "invoice PDF download link must exist").toBeDefined();
++  });
++
++  it("test_C2_filters_nonempty_range_and_resets_pagination_PRVerify", async () => {
++    const user = userEvent.setup();
++    const view = renderBillingView();
++    try {
++    await screen.findByRole("link", { name: /^\W{0,3}INV-TODAY\W{0,3}$/ });
++    const range = await chooseQuickRange(user);
++    await waitFor(() => {
++      expectQuickRangeSettled(range);
++      expectVisibleReply(latestInvoiceReply());
++    });
++    const firstPage = invoiceLinkNames();
++    const firstInput = latestInvoiceReply()!.input;
++    const beforeRange = JSON.stringify(actualRange(firstInput));
++    await waitFor(() => expect(pageControl('next')).toBeEnabled());
++    writeInvoiceEvidence("C2-before-next",invoiceDomEvidence());
++    await user.click(pageControl('next'));
++    await waitFor(() => {
++      expectVisibleReply(latestInvoiceReply());
++      const nextPage = invoiceLinkNames();
++      expect(nextPage.some(name => !firstPage.includes(name))).toBe(true);
++    });
++    const secondPage = invoiceLinkNames();
++    // Whatever request fields moved the list to page two are the pagination fields.
++    const secondInput = latestInvoiceReply()!.input;
++    const dateKeys = dateKeysOf(firstInput);
++    const pageKeys = [...new Set([...Object.keys(firstInput), ...Object.keys(secondInput)])].filter(key =>
++      key !== dateKeys.start && key !== dateKeys.end && JSON.stringify(firstInput[key] ?? null) !== JSON.stringify(secondInput[key] ?? null));
++    await waitFor(() => expect(pageControl('previous')).toBeEnabled());
++    await user.click(pageControl('previous'));
++    await waitFor(() => {
++      expectVisibleReply(latestInvoiceReply());
++      expect([...invoiceLinkNames()].sort()).toEqual([...firstPage].sort());
++    });
++    await user.click(pageControl('next'));
++    await waitFor(() => expect([...invoiceLinkNames()].sort()).toEqual([...secondPage].sort()));
++
++    const responseCount = queryState.responses.length;
++    await chooseQuickRange(user, range.alternatives[0]);
++    await waitFor(() => {
++      expect(queryState.responses.length).toBeGreaterThan(responseCount);
++      const reply = latestInvoiceReply()!;
++      expect(JSON.stringify(actualRange(reply.input))).not.toBe(beforeRange);
++      expectVisibleReply(reply);
++      // The fixture's first invoice must return after changing range from page2.
++      expect(invoiceLinkNames()).toContain('INV-TODAY');
++      for (const key of pageKeys) expect(JSON.stringify(reply.input[key] ?? null), `${key} must reset to its first-page value`)
++        .toBe(JSON.stringify(firstInput[key] ?? null));
++    });
++    const resetPrevious = pageControl('previous', false);
++    if (resetPrevious) expect(resetPrevious).toBeDisabled();
++
++    view.unmount();
++    await drainInvoiceQueries();
++    queryState.forceEmpty = true;
++    const beforeEmpty = queryState.responses.length;
++    renderBillingView();
++    await chooseQuickRange(user);
++    await waitFor(() => {
++      expect(queryState.responses.length).toBeGreaterThan(beforeEmpty);
++      expect(findInvoiceRows(latestInvoiceReply()!.response)).toEqual([]);
++      expect(invoiceLinkNames()).toEqual([]);
++      expect(screen.getAllByText(/no (?:\w+ ){0,3}invoices?|no.+invoices.+range|no invoices.+found|no results|no data|no records|nothing.+(?:invoice|range)/i).length).toBeGreaterThan(0);
++    });
++    } finally {writeInvoiceEvidence("C2-final",invoiceDomEvidence());}
++  });
++});
++
++class IntersectionObserverStub {
++  observe() {}
++  unobserve() {}
++  disconnect() {}
++  takeRecords() { return []; }
++}
++globalThis.IntersectionObserver = IntersectionObserverStub as unknown as typeof IntersectionObserver;
++
++
++// Locate the invoice collection by shape, not by key name or id format.
++function findInvoiceRows(value: any): any[] {
++  const arrays: Array<[string, any[]]> = [];
++  const walk = (node: any, key: string, depth: number) => {
++    if (Array.isArray(node)) {
++      if (node.every(row => row && typeof row === 'object' && !Array.isArray(row))) arrays.push([key, node]);
++      return;
++    }
++    if (node && typeof node === 'object' && depth < 4) for (const [childKey, child] of Object.entries(node)) walk(child, childKey, depth + 1);
++  };
++  walk(value, '', 0);
++  const best = arrays.find(([key]) => /invoice|item|row|result|data|list/i.test(key)) ?? arrays[0];
++  if (!best) throw new Error('Invoice page contains no invoice collection');
++  return best[1];
++}
++
++// An invoice is identified by its number, or by its id mapped through the fixtures.
++function rowNumber(row: any): string | undefined {
++  const strings: string[] = [];
++  const walk = (node: any, depth: number) => {
++    if (typeof node === 'string') strings.push(node);
++    else if (node && typeof node === 'object' && depth < 3) Object.values(node).forEach(child => walk(child, depth + 1));
++  };
++  walk(row, 0);
++  return strings.find(text => /^[A-Z]{2,}-[A-Z0-9-]+$/.test(text))
++    ?? strings.map(text => stripeInvoices.find(item => item.id === text)?.number as string | undefined).find(Boolean);
++}
++
++function paginationHasMore(value: any): boolean | undefined {
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
++  for (const [key, child] of Object.entries(value)) {
++    if (/^(hasMore|has_more|hasNextPage|hasNext)$/i.test(key) && typeof child === 'boolean') return child;
++  }
++  if ('nextCursor' in value) return value.nextCursor != null && value.nextCursor !== '';
++  if ('nextPage' in value) return value.nextPage != null && value.nextPage !== false;
++  if (typeof value.totalPages === 'number' && typeof value.page === 'number') return value.page < value.totalPages;
++  for (const child of Object.values(value)) {
++    if (child && typeof child === 'object' && !Array.isArray(child)) {
++      const found = paginationHasMore(child);
++      if (found !== undefined) return found;
++    }
++  }
++  return undefined;
++}
++
++function hasPagination(value: any): boolean {
++  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.entries(value).some(([key, child]) =>
++    /^(hasMore|has_more|hasNextPage|hasNext|nextCursor|nextPage|pageInfo|pagination|totalPages|totalCount)$/i.test(key) ||
++    (!!child && typeof child === 'object' && !Array.isArray(child) && hasPagination(child)));
++}
++
++import { createServer as createNodeServer, type Server } from "node:http";
++import type { AddressInfo } from "node:net";
++
++import superjson from "superjson";
++import Stripe from "stripe";
++
++import { StripeBillingService } from "@calcom/features/ee/billing/service/billingProvider/StripeBillingService";
++import { prisma } from "@calcom/prisma";
++
++import { createTRPCProxyClient, httpBatchLink } from "@trpc/client";
++import { createHTTPServer } from "@trpc/server/adapters/standalone";
++
++import { viewerTeamsRouter } from "@calcom/trpc/server/routers/viewer/teams/_router";
++
++const deps = vi.hoisted(() => ({
++  findTeam: vi.fn(),
++  checkPermission: vi.fn(),
++  getBillingProviderService: vi.fn(),
++  authenticated: true,
++  billingEnabled: true,
++  pbacEnabled: true,
++  membershipRole: "MEMBER",
++}));
++
++vi.mock("@calcom/lib/constants", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("@calcom/lib/constants")>()),
++  get IS_TEAM_BILLING_ENABLED() { return deps.billingEnabled; },
++}));
++
++vi.mock("@calcom/features/users/repositories/UserRepository", () => ({
++  UserRepository: class {
++    findUnlockedUserForSession = async () => ({
++      id: 7,
++      email: "billing-admin@example.com",
++      username: "billing-admin",
++      name: "Billing Admin",
++      uuid: "usr-7",
++      metadata: {},
++      locale: "en",
++      requiresBookerEmailVerification: false,
++      profile: { organization: { id: 456, metadata: {}, members: [] } },
++    });
++    enrichUserWithTheProfile = async ({ user }: { user: Record<string, unknown> }) => user;
++  },
++}));
++
++// TeamRepository and TeamService remain production implementations. Their shared
++// Prisma reads are wired to the same team rows below, regardless of endpoint design.
++
++// Keep membership reads inside the same authenticated team fixture instead of leaking
++// to a real Prisma database. An ordinary MEMBER must still pass the billing permission
++// check below; the explicit denied-permission test therefore remains a negative case.
++vi.mock("@calcom/features/membership/repositories/MembershipRepository", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("@calcom/features/membership/repositories/MembershipRepository")>();
++  return {
++    ...actual,
++    MembershipRepository: class extends actual.MembershipRepository {
++      findUniqueByUserIdAndTeamId = async ({ userId, teamId }: { userId: number; teamId: number }) =>
++        userId === 7 && [123, 456].includes(teamId)
++          ? { userId, teamId, accepted: true, role: deps.membershipRole }
++          : null;
++      hasMembership = async ({ userId, teamId }: { userId: number; teamId: number }) =>
++        userId === 7 && [123, 456].includes(teamId);
++    },
++  };
++});
++
++vi.mock("@calcom/features/pbac/services/permission-check.service", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("@calcom/features/pbac/services/permission-check.service")>();
++  // Exercise the actual permission implementation's PBAC/fallback logic for every
++  // method. Only persistence and feature-flag boundaries are fixtures. The role id
++  // encodes the team, so deps.checkPermission sees the exact team and permission asked.
++  return { ...actual, PermissionCheckService: class extends actual.PermissionCheckService {
++    constructor() {
++      const memberOf = (userId: number, teamId: number) => userId === 7 ? {userId: 7, teamId, role: deps.membershipRole,
++        accepted: true, customRoleId: `fixture-billing-role-${teamId}`, team: {parentId: null}} : null;
++      const teamOfRole = (roleId: string) => Number(String(roleId).split("-").at(-1));
++      const repository = {
++        getTeamById: async (id: number) => ({id, parentId: null}),
++        getMembershipByUserAndTeam: async (userId: number, teamId: number) => memberOf(userId, teamId),
++        getMembershipByMembershipId: async () => null,
++        getOrgMembership: async () => null,
++        getUserMemberships: async () => [],
++        getResourcePermissionsByRoleId: async () => [],
++        getTeamIdsWithPermission: async () => [],
++        getTeamIdsWithPermissions: async () => [],
++        checkRolePermission: async (roleId: string, permission: string) =>
++          deps.checkPermission({userId: 7, teamId: teamOfRole(roleId), permission}),
++        checkRolePermissions: async (roleId: string, permissions: string[]) => {
++          for (const permission of permissions)
++            if (!(await deps.checkPermission({userId: 7, teamId: teamOfRole(roleId), permission}))) return false;
++          return true;
++        },
++      };
++      super(repository as any, {checkIfTeamHasFeature: async () => deps.pbacEnabled} as any, undefined,
++        {findUniqueByUserIdAndTeamId: async ({userId, teamId}: any) => memberOf(userId, teamId)} as any);
++    }
++  }};
++});
++
++vi.mock("@calcom/ee/billing/di/containers/Billing", async () => {
++  // Recompose the existing DI boundary using production factory/repository classes.
++  // No invoice, permission, subscription or pagination behavior is substituted.
++  const { prisma: db } = await import("@calcom/prisma");
++  const { TeamBillingServiceFactory } = await import("@calcom/features/ee/billing/service/teams/TeamBillingServiceFactory");
++  const { PrismaTeamBillingDataRepository } = await import("@calcom/features/ee/billing/repository/teamBillingData/PrismaTeamBillingRepository");
++  const { PrismaTeamBillingRepository } = await import("@calcom/features/ee/billing/repository/billing/PrismaTeamBillingRepository");
++  const { PrismaOrganizationBillingRepository } = await import("@calcom/features/ee/billing/repository/billing/PrismaOrganizationBillingRepository");
++  const teamBillingDataRepository = new PrismaTeamBillingDataRepository(db);
++  return {
++    getBillingProviderService: deps.getBillingProviderService,
++    getTeamBillingDataRepository: () => teamBillingDataRepository,
++    getTeamBillingServiceFactory: () => new TeamBillingServiceFactory({
++      billingProviderService: deps.getBillingProviderService(),
++      teamBillingDataRepository,
++      billingRepositoryFactory: (isOrganization: boolean) => isOrganization
++        ? new PrismaOrganizationBillingRepository(db) : new PrismaTeamBillingRepository(db),
++      isTeamBillingEnabled: deps.billingEnabled,
++    }),
++  };
++});
++
++// Infer wire representation from actual bounded quick-range UI values under a
++// known clock, never from schema number/string types alone. All application
++// timestamps, API calls and HTTP date-filter assertions remain unchanged.
++function proveDateWire(observed: [unknown, unknown], now: Date) {
++  const values = observed;
++  const all = (test: (value: any) => boolean) => values.every(test);
++  let codec: { name: string; encode: (date: Date) => unknown; decode: (value: any) => number };
++  if (all(value => value instanceof Date)) {
++    codec = {name: 'Date', encode: date => new Date(date.getTime()), decode: value => value.getTime()};
++  } else if (all(value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value))) {
++    codec = {name: 'calendar-date', encode: date => date.toISOString().slice(0,10), decode: value => new Date(value).getTime()};
++  } else if (all(value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value))) {
++    codec = {name: 'ISO-datetime', encode: date => date.toISOString(), decode: value => new Date(value).getTime()};
++  } else if (all(value => typeof value === 'number' && Number.isFinite(value))) {
++    const ms = values.every(value => Number(value) > 1e11);
++    const seconds = values.every(value => Number(value) > 1e8 && Number(value) < 1e11);
++    if (!ms && !seconds) throw new Error('HARNESS_PREREQUISITE: actual UI date wire numbers have unsupported units');
++    codec = ms ? {name: 'epoch-milliseconds', encode: date => date.getTime(), decode: value => value}
++      : values.every(value => Number.isInteger(value))
++        ? {name: 'Unix-seconds', encode: date => Math.floor(date.getTime()/1000), decode: value => value*1000}
++        : {name: 'Unix-fractional-seconds', encode: date => date.getTime()/1000, decode: value => value*1000};
++  } else {
++    throw new Error('HARNESS_PREREQUISITE: actual UI date wire representation is unsupported');
++  }
++  const decoded = values.map(codec.decode);
++  expect(decoded.every(value => Number.isFinite(value) && value > now.getTime()-20*366*86400000 && value <= now.getTime()+86400000)).toBe(true);
++  expect(decoded[0]).toBeLessThanOrEqual(decoded[1]);
++  return codec;
++}
++type InvoiceQueryInput = {
++  teamId: number;
++  limit: number;
++  cursor?: string;
++  page?: number;
++  startDate?: Date;
++  endDate?: Date;
++};
++
++type InvoiceHTTPClient = {
++  listInvoices: { query: (input: InvoiceQueryInput) => Promise<Record<string, unknown>> };
++};
++
++type StripeRequest = { pathname: string; searchParams: URLSearchParams };
++
++const stripeRequests: StripeRequest[] = [];
++let stripeInvoices: Array<Record<string, unknown>> = [];
++let stripeServer: Server;
++let trpcServer: Server;
++let client: InvoiceHTTPClient;
++
++let rawClient: any;
++const PROVIDER_FAILURE_TEXT = "Upstream shard eu-7 timed out for acct_1PRIVATE (req_9f8e7d)";
++const API_INVOICE_CREATED = Math.floor(Date.parse("2025-01-15T12:00:00.000Z") / 1000);
++const invoice = (id: string, number: string, description: string) => ({
++  id,
++  object: "invoice",
++  customer: id.startsWith('inv_org') ? 'cus_org_456' : 'cus_team_123',
++  subscription: id.startsWith('inv_org') ? 'sub_org_456' : 'sub_team_123',
++  number,
++  created: API_INVOICE_CREATED,
++  amount_due: 12500,
++  amount_paid: 12500,
++  amount_remaining: 0,
++  total: 12500,
++  subtotal: 12500,
++  currency: "usd",
++  status: "paid",
++  hosted_invoice_url: `https://billing.example.test/${id}`,
++  invoice_pdf: `https://billing.example.test/${id}.pdf`,
++  description,
++  default_payment_method: {
++    id: `pm_${id}`,
++    object: "payment_method",
++    type: "card",
++    card: { last4: "4242", brand: "visa" },
++  },
++  lines: {
++    object: "list",
++    data: [{ id: `line_${id}`, object: "line_item", description, amount: 12500, quantity: 1 }],
++    has_more: false,
++    url: `/v1/invoices/${id}/lines`,
++  },
++});
++
++function json(response: import("node:http").ServerResponse, body: unknown, status = 200) {
++  response.writeHead(status, { "content-type": "application/json", "request-id": "req_local" });
++  response.end(JSON.stringify(body));
++}
++
++function listen(server: Server) {
++  return new Promise<number>((resolve) => {
++    server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port));
++  });
++}
++
++function close(server?: Server) {
++  if (!server) return Promise.resolve();
++  return new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
++}
++
++beforeAll(async () => {
++  // Cal.com's shared Vitest setup mocks fetch globally. This test deliberately exercises the real
++  // tRPC HTTP adapter over loopback, so let the tRPC client use Node's native fetch implementation.
++  fetchMock.disableMocks();
++  // The same persisted row feeds all legitimate production team access paths.
++  // Reject unknown IDs rather than returning an unrelated authorized team.
++  const projectRow = (row: any, selection: any): any => {
++    if (row === null || row === undefined) return row;
++    if (Array.isArray(row)) return row.map(item => projectRow(item, selection));
++    if (!selection) return {...row};
++    const projected: any = {};
++    for (const [key, selected] of Object.entries(selection)) {
++      if (!selected) continue;
++      // A column the fixture does not model reads as an unset nullable column.
++      if (!(key in row)) { projected[key] = null; continue; }
++      projected[key] = selected === true ? row[key] : projectRow(row[key], (selected as any).select);
++    }
++    return projected;
++  };
++  const readTeam = async ({where, select, include}: any, lenient = false) => {
++    const row = await deps.findTeam();
++    if (!row) return null;
++    const wanted = where?.id;
++    const idMatches = wanted === undefined ? lenient : (wanted === row.id || (Array.isArray(wanted?.in) && wanted.in.includes(row.id)));
++    const subscriptionPath = where?.metadata?.equals;
++    if (!idMatches || (subscriptionPath !== undefined && subscriptionPath !== row.metadata?.subscriptionId)) return null;
++    const persisted = {name: "Billing fixture", slug: "billing-fixture", logoUrl: null,
++      parentId: null, organizationSettings: null, activeOrgWorkflows: [], ...row};
++    if (select) return projectRow(persisted, select);
++    // Prisma's default result contains scalar fields, not unrequested relations.
++    const {organizationSettings, platformBilling, ...scalars} = persisted;
++    return {...scalars, ...(include ? projectRow(persisted, include) : {})};
++  };
++  // Supply the Prisma reads any legitimate production access path uses.
++  const install = (delegate: any, name: string, impl: (args: any) => Promise<any>) => {
++    // Prisma delegates are proxies: spyOn cannot resolve their dynamic method descriptors.
++    Object.defineProperty(delegate, name, {configurable: true, writable: true, value: vi.fn(impl)});
++  };
++  const orThrow = (read: (args: any) => Promise<any>) => async (args: any) => {
++    const row = await read(args);
++    if (!row) throw Object.assign(new Error("Record not found"), {code: "P2025"});
++    return row;
++  };
++  install(prisma.team, "findUnique", args => readTeam(args));
++  install(prisma.team, "findUniqueOrThrow", orThrow(args => readTeam(args)));
++  install(prisma.team, "findFirst", args => readTeam(args, true));
++  install(prisma.team, "findFirstOrThrow", orThrow(args => readTeam(args, true)));
++  install(prisma.team, "findMany", async args => [await readTeam(args, true)].filter(Boolean));
++  // The subscription is persisted both on Team.metadata and on the billing tables.
++  const readBilling = (kind: "team" | "organization") => async ({where, select}: any) => {
++    const team = await deps.findTeam();
++    const subscriptionId = team?.metadata?.subscriptionId;
++    if (!team || !subscriptionId || !!team.isOrganization !== (kind === "organization")) return null;
++    const row = {id: `billing_${team.id}`, teamId: team.id, subscriptionId, subscriptionItemId: `si_${team.id}`,
++      customerId: subscriptionId === "sub_org_456" ? "cus_org_456" : "cus_team_123", status: "active",
++      planName: kind === "organization" ? "ORGANIZATION" : "TEAM", subscriptionStart: null, subscriptionTrialEnd: null,
++      subscriptionEnd: null, billingPeriod: "MONTHLY", pricePerSeat: null, paidSeats: null,
++      createdAt: new Date(0), updatedAt: new Date(0)};
++    for (const key of ["teamId", "subscriptionId", "id", "customerId"] as const)
++      if (where?.[key] !== undefined && where[key] !== row[key]) return null;
++    return select ? projectRow(row, select) : row;
++  };
++  for (const [kind, delegate] of [["team", prisma.teamBilling], ["organization", prisma.organizationBilling]] as const) {
++    const read = readBilling(kind);
++    install(delegate, "findUnique", read);
++    install(delegate, "findFirst", read);
++    install(delegate, "findUniqueOrThrow", orThrow(read));
++    install(delegate, "findFirstOrThrow", orThrow(read));
++    install(delegate, "findMany", async args => [await read(args)].filter(Boolean));
++  }
++  const readMemberships = async ({where, select}: any) => {
++    const filter = {...where, ...where?.userId_teamId};
++    if (filter.userId !== undefined && filter.userId !== 7) return [];
++    return [123, 456].filter(id => filter.teamId === undefined || filter.teamId === id || filter.teamId?.in?.includes?.(id))
++      .map(teamId => projectRow({id: teamId, userId: 7, teamId, accepted: true, role: deps.membershipRole,
++        disableImpersonation: false, customRoleId: null}, select));
++  };
++  install(prisma.membership, "findMany", readMemberships);
++  install(prisma.membership, "findFirst", async args => (await readMemberships(args))[0] ?? null);
++  install(prisma.membership, "findUnique", async args => (await readMemberships(args))[0] ?? null);
++  stripeServer = createNodeServer((request, response) => {
++    const url = new URL(request.url ?? "/", "http://127.0.0.1");
++    stripeRequests.push({ pathname: url.pathname, searchParams: url.searchParams });
++    writeInvoiceEvidence("stripe-request",{pathname:url.pathname,query:Object.fromEntries(url.searchParams)});
++    if (url.pathname.startsWith("/v1/subscriptions/")) {
++      const subscriptionId = url.pathname.split("/").at(-1);
++      return json(response, {
++        id: subscriptionId,
++        object: "subscription",
++        customer: subscriptionId === "sub_org_456" ? "cus_org_456" : "cus_team_123",
++        status: "active",
++        current_period_start: 1735689600,
++        current_period_end: 1738368000,
++        trial_end: null,
++        items: { object: "list", data: [], has_more: false, url: `/v1/subscription_items` },
++      });
++    }
++    if (url.pathname === "/v1/invoices" && queryState.failInvoices) {
++      return json(response, { error: { type: "api_error", message: PROVIDER_FAILURE_TEXT } }, 500);
++    }
++    if (url.pathname === "/v1/invoices") {
++      // Respect actual Stripe tenant filters and inclusive/exclusive bounds.
++      // An unscoped or over-wide request really sees distractor invoices; no
++      // assertion can be satisfied by a fabricated already-filtered response.
++      const lower = Number(url.searchParams.get('created[gte]') ?? '-Infinity');
++      const lowerExclusive = Number(url.searchParams.get('created[gt]') ?? '-Infinity');
++      const upper = Number(url.searchParams.get('created[lte]') ?? 'Infinity');
++      const upperExclusive = Number(url.searchParams.get('created[lt]') ?? 'Infinity');
++      const customer = url.searchParams.get('customer');
++      const subscription = url.searchParams.get('subscription');
++      const rows = queryState.forceEmpty ? [] : stripeInvoices.filter(row =>
++        (!customer || row.customer === customer) &&
++        (!subscription || row.subscription === subscription) &&
++        Number(row.created) >= lower && Number(row.created) > lowerExclusive &&
++        Number(row.created) <= upper && Number(row.created) < upperExclusive);
++      const cursor = url.searchParams.get('starting_after');
++      const offset = cursor ? rows.findIndex(row => row.id === cursor) + 1 : 0;
++      const limit = Number(url.searchParams.get('limit') ?? 10);
++      const page = {object:"list",data:rows.slice(offset,offset+limit),has_more:offset+limit<rows.length,url:"/v1/invoices"};
++      writeInvoiceEvidence("stripe-page",{cursor,offset,limit,filteredCount:rows.length,ids:page.data.map(row=>row.id),hasMore:page.has_more});
++      return json(response,page);
++    }
++    return json(response, { error: { message: `Unexpected Stripe path ${url.pathname}` } }, 404);
++  });
++  const stripePort = await listen(stripeServer);
++  const stripe = new Stripe("sk_test_local", {
++    apiVersion: "2020-08-27",
++    host: "127.0.0.1",
++    port: String(stripePort),
++    protocol: "http",
++    maxNetworkRetries: 0,
++    timeout: 2000,
++  });
++  deps.getBillingProviderService.mockReturnValue(new StripeBillingService(stripe));
++
++  trpcServer = createHTTPServer({
++    router: viewerTeamsRouter,
++    createContext: ({ req, res }) =>
++      ({
++        req,
++        res,
++        locale: "en",
++        session: deps.authenticated ? {
++          user: { id: 7, email: "billing-admin@example.com", name: "Billing Admin" },
++          upId: "usr-7",
++          profileId: null,
++        } : null,
++      }) as never,
++  });
++  const trpcPort = await listen(trpcServer);
++  client = createTRPCProxyClient<typeof viewerTeamsRouter>({
++    transformer: superjson,
++    links: [httpBatchLink({ url: `http://127.0.0.1:${trpcPort}` })],
++  }) as unknown as InvoiceHTTPClient;
++  rawClient = client as any;
++  queryState.fetchInvoices = async (name, input) => {
++    try {
++      const response = await rawClient[name].query(input);
++      queryState.responses.push({ name, input, response });
++      return response;
++    } catch (error) {
++      queryState.responses.push({ name, input, error: String(error) });
++      throw error;
++    }
++  };
++});
++
++afterAll(async () => {
++  await close(trpcServer);
++  await close(stripeServer);
++  fetchMock.enableMocks();
++});
++
++// The wire format (route, date fields and encoding, size and paging fields) is
++// learned once from the UI's own request under a fixed clock, so API-level checks
++// speak whatever protocol the implementation's own page speaks.
++type Wire = {
++  route: string; startKey: string; endKey: string; codec: ReturnType<typeof proveDateWire>;
++  sizeKey?: string; uiSize: number;
++  pageKey?: string; pageFirst?: number; pageSecond?: number; pageStep: number; pageIsOffset: boolean;
++  cursorKey?: string; cursorPath?: string[]; cursorLeaf?: string;
++};
++let learned: Wire | undefined;
++function findPath(node: any, target: unknown, path: string[] = [], depth = 0): string[] | undefined {
++  if (node === target) return path;
++  if (node && typeof node === 'object' && depth < 5) for (const [key, child] of Object.entries(node)) {
++    const found = findPath(child, target, [...path, key], depth + 1);
++    if (found) return found;
++  }
++  return undefined;
++}
++async function learnWire(): Promise<Wire> {
++  if (learned) return learned;
++  expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe('UTC');
++  const saved = { invoices: stripeInvoices, pathname: queryState.pathname };
++  const clock = new Date('2025-01-15T12:00:00.000Z');
++  stripeInvoices = Array.from({ length: 305 }, (_, i) => ({
++    ...invoice(`inv_learn_${i}`, `INV-LEARN-${String(i).padStart(3, '0')}`, 'Learning fixture'),
++    created: Math.floor(clock.getTime() / 1000) - 60 * (i + 1),
++  }));
++  queryState.pathname = "/settings/teams/123/billing";
++  const prior = queryState.inputs.length;
++  // Only Date is frozen: networking, React timers and userEvent remain real.
++  vi.useFakeTimers({toFake: ['Date']});
++  vi.setSystemTime(clock);
++  try {
++    const user = userEvent.setup();
++    renderBillingView();
++    const range = await chooseQuickRange(user);
++    // Only the request/response protocol is learned here; what the page then renders is judged by C1/C2.
++    await waitFor(() => expectQuickRangeSettled(range));
++    const first = queryState.inputs.at(-1)!;
++    const firstReply = latestInvoiceReply()!;
++    const firstNames = invoiceLinkNames();
++    const keys = dateKeysOf(first);
++    const codec = proveDateWire([first[keys.start!], first[keys.end!]], new Date());
++    let second: any;
++    try {
++      await waitFor(() => expect(pageControl('next')).toBeEnabled(), { timeout: 3000 });
++      const before = queryState.inputs.length;
++      await user.click(pageControl('next'));
++      await waitFor(() => {
++        expect(queryState.inputs.length).toBeGreaterThan(before);
++        expect(queryState.pending.size).toBe(0);
++        expect(latestInvoiceReply()).toBeDefined();
++      }, { timeout: 5000 });
++      second = queryState.inputs.at(-1);
++    } catch { second = undefined; }
++    const moved = second ? Object.keys({ ...first, ...second }).filter(key => key !== keys.start && key !== keys.end &&
++      JSON.stringify(first[key] ?? null) !== JSON.stringify(second[key] ?? null)) : [];
++    const pageKey = moved.find(key => typeof second[key] === 'number');
++    const cursorKey = moved.find(key => typeof second[key] === 'string' && classifyDate(second[key]) === undefined);
++    const numeric = Object.keys(first).filter(key => typeof first[key] === 'number' && key !== 'teamId' &&
++      key !== keys.start && key !== keys.end && key !== pageKey);
++    const sizeKey = numeric.find(key => /^(limit|pageSize|perPage|take|size|count)$/i.test(key)) ?? numeric[0];
++    const uiSize = sizeKey ? Number(first[sizeKey]) : firstNames.length;
++    const delta = pageKey ? Number(second[pageKey]) - Number(first[pageKey] ?? 0) : 0;
++    const pageIsOffset = !!pageKey && uiSize > 1 && delta === uiSize;
++    const cursorPath = cursorKey ? findPath(firstReply.response, second[cursorKey]) : undefined;
++    const rowBased = !!cursorPath?.some(part => /^\d+$/.test(part));
++    learned = {
++      route: (queryState as any).route as string, startKey: keys.start!, endKey: keys.end!, codec,
++      sizeKey, uiSize, pageKey, pageFirst: pageKey ? first[pageKey] : undefined,
++      pageSecond: pageKey ? second[pageKey] : undefined, pageStep: pageIsOffset ? uiSize : (delta || 1), pageIsOffset,
++      cursorKey, cursorPath: rowBased ? undefined : cursorPath, cursorLeaf: rowBased ? cursorPath!.at(-1) : undefined,
++    };
++    writeInvoiceEvidence('wire-learned', { learned: { ...learned, codec: codec.name }, first, second });
++    return learned;
++  } finally {
++    cleanup();
++    try { await drainInvoiceQueries(); } finally { vi.useRealTimers(); }
++    stripeInvoices = saved.invoices;
++    queryState.pathname = saved.pathname;
++    queryState.inputs.length = 0;
++    queryState.responses.length = 0;
++    stripeRequests.length = 0;
++    void prior;
++  }
++}
++const WINDOW = { start: new Date("2025-01-01T00:00:00.000Z"), end: new Date("2025-01-31T23:59:59.000Z") };
++// A fully valid request in the implementation's own protocol: always bounded,
++// so schemas that require a date window are satisfied.
++function wireInput(wire: Wire, teamId: number, size?: number) {
++  const input: Record<string, unknown> = { teamId,
++    [wire.startKey]: wire.codec.encode(WINDOW.start), [wire.endKey]: wire.codec.encode(WINDOW.end) };
++  if (wire.sizeKey) input[wire.sizeKey] = size ?? 10;
++  return input;
++}
++const callInvoices = (wire: Wire, input: Record<string, unknown>) => rawClient[wire.route].query(input);
++// Permission and empty-state claims do not depend on the date codec: ask without
++// a date window first, and bound the request only if the schema demands dates.
++async function callLoose(wire: Wire, teamId: number, size = 10) {
++  const bare: Record<string, unknown> = { teamId };
++  if (wire.sizeKey) bare[wire.sizeKey] = size;
++  try {
++    return await callInvoices(wire, bare);
++  } catch (error: any) {
++    if (error?.data?.code !== 'BAD_REQUEST') throw error;
++    return callInvoices(wire, wireInput(wire, teamId, size));
++  }
++}
++const numbersOf = (page: any) => findInvoiceRows(page).map(rowNumber).filter((value): value is string => !!value).sort();
++// Walk every page the API offers, using only the paging fields the UI itself used.
++async function walkInvoices(wire: Wire, base: Record<string, unknown>, size?: number) {
++  const pages: any[] = [];
++  const numbers: string[] = [];
++  let cursor: string | undefined;
++  for (let n = 0; n < 80; n++) {
++    const input = { ...base };
++    if (wire.pageKey) {
++      const step = wire.pageIsOffset ? (size ?? wire.uiSize) : wire.pageStep;
++      const origin = wire.pageSecond! - wire.pageStep;
++      if (n > 0 || wire.pageFirst !== undefined) input[wire.pageKey] = n === 0 ? wire.pageFirst : origin + n * step;
++    }
++    if (wire.cursorKey && cursor !== undefined) input[wire.cursorKey] = cursor;
++    const response = await callInvoices(wire, input);
++    pages.push(response);
++    const rows = findInvoiceRows(response);
++    const found = rows.map(rowNumber);
++    expect(found.every(Boolean), 'every returned row must carry an invoice number or id').toBe(true);
++    numbers.push(...(found as string[]));
++    const more = paginationHasMore(response);
++    if (more === false || !rows.length) break;
++    if (more === undefined && size !== undefined && rows.length < size) break;
++    if (wire.cursorKey) {
++      const viaPath = wire.cursorPath?.reduce((node: any, part) => node?.[part], response);
++      const viaRow = wire.cursorLeaf ? (rows.at(-1) as any)?.[wire.cursorLeaf] : undefined;
++      const next = viaPath ?? viaRow;
++      if (typeof next !== 'string' || !next) break;
++      cursor = next;
++    } else if (!wire.pageKey) break;
++  }
++  return { pages, numbers };
++}
++
++beforeEach(async ({task}) => {
++  // Never reset shared provider/dependency state while a previous UI request can
++  // still reach the real HTTP server. This applies to both describes.
++  cleanup();
++  await drainInvoiceQueries();
++  queryState.forceEmpty = false;
++  queryState.failInvoices = false;
++  queryState.pathname = "/settings/teams/123/billing";
++  deps.authenticated = true;
++  deps.billingEnabled = true;
++  deps.pbacEnabled = true;
++  deps.membershipRole = "MEMBER";
++  queryState.testName = task.name;
++  queryState.inputs.length = 0;
++  queryState.responses.length = 0;
++  writeInvoiceEvidence("test-start-isolated", {pending: queryState.pending.size, forceEmpty: queryState.forceEmpty});
++  vi.clearAllMocks();
++  stripeRequests.length = 0;
++  stripeInvoices = [invoice("inv_1", "INV-001", "Team plan"), invoice("inv_2", "INV-002", "Seats")];
++  deps.findTeam.mockResolvedValue({
++    id: 123,
++    isOrganization: false,
++    isPlatform: false,
++    metadata: { subscriptionId: "sub_team_123" },
++    platformBilling: null,
++  });
++  deps.checkPermission.mockResolvedValue(true);
++});
++
++describe("authenticated invoice HTTP contract", () => {
++  it("test_C3_returns_invoice_page_with_pagination_PRVerify", async () => {
++    const wire = await learnWire();
++    // Both cursor and page-number APIs are legitimate. Drive the same paging
++    // fields the page itself uses; no response or pagination state is synthesized.
++    const midWindow = Math.floor(Date.UTC(2025, 0, 20, 12) / 1000);
++    const own = Array.from({ length: 23 }, (_, i) => ({
++      ...invoice(`inv_own_${i}`, `INV-OWN-${String(i).padStart(2, '0')}`, 'Team plan'), created: midWindow - 3600 * i }));
++    const outside = [
++      {...invoice('inv_before_window','OUTSIDE-BEFORE','Outside requested window'), created: WINDOW.start.getTime()/1000-1},
++      {...invoice('inv_after_window','OUTSIDE-AFTER','Outside requested window'), created: WINDOW.end.getTime()/1000+1},
++    ];
++    const foreign = {...invoice('inv_foreign','FOREIGN-001','Another tenant'), customer:'cus_foreign', subscription:'sub_foreign', created: midWindow + 60};
++    // Same billing customer, but another subscription (e.g. a second team paid by the same customer).
++    const sibling = {...invoice('inv_sibling','FOREIGN-SIBLING','Another subscription of the same customer'), subscription:'sub_other_team', created: midWindow + 120};
++    stripeInvoices = [foreign, ...own.slice(0, 9), outside[0], ...own.slice(9, 13), sibling, ...own.slice(13, 17), outside[1], ...own.slice(17)];
++    const size = wire.sizeKey ? 5 : undefined;
++    const { pages, numbers } = await walkInvoices(wire, wireInput(wire, 123, size), size);
++    expect(pages.length, 'paging must terminate').toBeLessThan(80);
++    expect(new Set(numbers).size, 'no invoice may repeat across pages').toBe(numbers.length);
++    expect([...numbers].sort(), 'pages must cover exactly this team\'s invoices inside the window').toEqual(own.map(row => String(row.number)).sort());
++    pages.forEach((page, index) => {
++      expect(hasPagination(page), 'every page must carry pagination information').toBe(true);
++      const more = paginationHasMore(page);
++      expect(more, `page ${index + 1} must expose an evaluable continuation signal`).toBeDefined();
++      expect(more, `hasMore on page ${index + 1}`).toBe(index < pages.length - 1);
++    });
++    if (wire.sizeKey) expect(pages.length, 'a page size of 5 must split 23 invoices').toBeGreaterThanOrEqual(2);
++    writeInvoiceEvidence('C3-real-pages', {pages, numbers});
++  });
++
++  it("test_C3_rejects_user_without_billing_permission_PRVerify", async () => {
++    const wire = await learnWire();
++    const call = () => callLoose(wire, 123);
++    const denied = { data: { code: expect.stringMatching(/^(FORBIDDEN|UNAUTHORIZED)$/) } };
++    // Exercise the production authentication middleware over the same HTTP route.
++    deps.authenticated = false;
++    try {
++      await expect(call()).rejects.toMatchObject({ data: { code: "UNAUTHORIZED" } });
++    } finally {
++      deps.authenticated = true;
++    }
++    expect(stripeRequests).toHaveLength(0);
++    deps.checkPermission.mockResolvedValue(false);
++    await expect(call()).rejects.toMatchObject(denied);
++    expect(stripeRequests).toHaveLength(0);
++    // No PBAC permission: the real existing service must permit admin/owner
++    // fallback and continue to reject ordinary members.
++    deps.pbacEnabled = false;
++    for (const role of ["ADMIN", "OWNER"]) {
++      deps.membershipRole = role;
++      expect(numbersOf(await call())).toEqual(["INV-001", "INV-002"]);
++    }
++    deps.membershipRole = "MEMBER";
++    const beforeDenied = stripeRequests.length;
++    await expect(call()).rejects.toMatchObject(denied);
++    expect(stripeRequests).toHaveLength(beforeDenied);
++  });
++
++  it("test_C3_returns_empty_page_without_team_subscription_PRVerify", async () => {
++    const wire = await learnWire();
++    const call = () => callLoose(wire, 123);
++    deps.findTeam.mockResolvedValue({
++      id: 123,
++      isOrganization: false,
++      isPlatform: false,
++      metadata: {},
++      platformBilling: null,
++    });
++    const empty = await call();
++    expect(findInvoiceRows(empty)).toEqual([]);
++    expect(hasPagination(empty)).toBe(true);
++    expect(stripeRequests).toHaveLength(0);
++    // A subscribed team is also empty when deployment billing is disabled.
++    deps.findTeam.mockResolvedValue({id:123,isOrganization:false,isPlatform:false,
++      metadata:{subscriptionId:"sub_team_123"},platformBilling:null});
++    deps.billingEnabled = false;
++    const disabled = await call();
++    expect(findInvoiceRows(disabled)).toEqual([]);
++    expect(hasPagination(disabled)).toBe(true);
++    expect(stripeRequests).toHaveLength(0);
++  });
++
++  it("test_C4_organization_invoice_http_flow_uses_organization_permission_PRVerify", async () => {
++    const wire = await learnWire();
++    deps.findTeam.mockResolvedValue({
++      id: 456,
++      isOrganization: true,
++      isPlatform: false,
++      metadata: { subscriptionId: "sub_org_456" },
++      platformBilling: null,
++    });
++    const foreign = {...invoice('inv_foreign','FOREIGN-001','Another tenant'),customer:'cus_foreign',subscription:'sub_foreign'};
++    stripeInvoices = [invoice("inv_org", "ORG-001", "Organization plan"), foreign];
++    // The organization permission, and only that one, grants access to an organization.
++    const holds = (...held: string[]) =>
++      deps.checkPermission.mockImplementation(async (input: any) => held.includes(input.permission));
++    const call = () => callLoose(wire, 456);
++    holds("organization.manageBilling");
++    const result = await call();
++    expect(numbersOf(result)).toEqual(["ORG-001"]);
++    holds("team.manageBilling");
++    await expect(call()).rejects.toMatchObject({ data: { code: expect.stringMatching(/^(FORBIDDEN|UNAUTHORIZED)$/) } });
++    holds("organization.manageBilling");
++    // Mount the same actual settings entry point in organization route context.
++    queryState.pathname = "/settings/organizations/billing";
++    const today = new Date(); // Keep organization invoice at or before real query end=now.
++    const created = Math.floor(today.getTime()/1000);
++    stripeInvoices = [{...invoice("inv_org", "ORG-001", "Organization plan"),
++      created,currency:"eur",amount_paid:12500,amount_due:12500,total:12500},
++      {...invoice("inv_org_2", "ORG-002", "Organization seats"),created,currency:"eur"},
++      {...foreign,created}];
++    renderBillingView();
++    const orgLink = await screen.findByRole("link",{name:/^\W{0,3}ORG-001\W{0,3}$/});
++    expect(orgLink).toHaveAttribute("href","https://billing.example.test/inv_org");
++    const orgRow = invoiceRowOf(orgLink);
++    expect(rowText(orgRow)).toMatch(/125[.,]00/);
++    expect(rowText(orgRow)).toMatch(/€|EUR/);
++    expect(rowText(orgRow)).toContain("Organization plan");
++    expect(rowText(orgRow)).toMatch(PAID);
++    expect(within(orgRow).getAllByRole("link").some(link=>link.getAttribute("href")==="https://billing.example.test/inv_org.pdf")).toBe(true);
++    expect(queryState.inputs.some(input=>input.teamId===456)).toBe(true);
++    expect(screen.queryByRole('link',{name:/FOREIGN-001/})).not.toBeInTheDocument();
++  });
++});
++
++describe("invoice list details, validation and failures", () => {
++  const nowSeconds = () => Math.floor(Date.now() / 1000);
++  const linkNamed = (number: string) => new RegExp(`^\\W{0,3}${number}\\W{0,3}$`);
++
++  it("test_C5_falls_back_to_first_line_item_description_PRVerify", async () => {
++    const created = nowSeconds();
++    const lineOnly = invoice("inv_line_only", "INV-LINE-ONLY", "unused");
++    stripeInvoices = [
++      { ...lineOnly, created, description: null, lines: { ...lineOnly.lines, data: [
++        { id: "line_inv_line_only_1", object: "line_item", description: "Team seats (3 members)", amount: 12500, quantity: 3 },
++        { id: "line_inv_line_only_2", object: "line_item", description: "Proration adjustment", amount: 0, quantity: 1 },
++      ] } },
++      { ...invoice("inv_own_desc", "INV-OWN-DESC", "Annual plan upgrade"), created },
++    ];
++    renderBillingView();
++    const lineRow = invoiceRowOf(await screen.findByRole("link", { name: linkNamed("INV-LINE-ONLY") }));
++    expect(rowText(lineRow)).toContain("Team seats (3 members)");
++    const ownRow = invoiceRowOf(screen.getByRole("link", { name: linkNamed("INV-OWN-DESC") }));
++    expect(rowText(ownRow)).toContain("Annual plan upgrade");
++  });
++
++  it("test_C6_formats_zero_decimal_currency_amounts_PRVerify", async () => {
++    const created = nowSeconds();
++    const amounts = (value: number) => ({ amount_due: value, amount_paid: value, total: value, subtotal: value, amount_remaining: 0 });
++    stripeInvoices = [
++      { ...invoice("inv_jpy", "INV-JPY", "Tokyo office plan"), created, currency: "jpy", ...amounts(5000) },
++      { ...invoice("inv_krw", "INV-KRW", "Seoul office plan"), created, currency: "krw", ...amounts(12000) },
++      { ...invoice("inv_usd_small", "INV-USD-SMALL", "Add-on"), created, currency: "usd", ...amounts(1999) },
++    ];
++    renderBillingView();
++    const jpy = rowText(invoiceRowOf(await screen.findByRole("link", { name: linkNamed("INV-JPY") })));
++    expect(jpy).toMatch(/5,000|5000/);
++    expect(jpy).toMatch(/¥|￥|JPY/);
++    expect(jpy, "5000 JPY is five thousand yen, not 50").not.toMatch(/(?<![\d,.])50(?:[.,]\d+)?(?![\d,.])/);
++    const krw = rowText(invoiceRowOf(screen.getByRole("link", { name: linkNamed("INV-KRW") })));
++    expect(krw).toMatch(/12,000|12000/);
++    expect(krw).toMatch(/₩|KRW/);
++    expect(krw, "12000 KRW is twelve thousand won, not 120").not.toMatch(/(?<![\d,.])120(?:[.,]\d+)?(?![\d,.])/);
++    const usd = rowText(invoiceRowOf(screen.getByRole("link", { name: linkNamed("INV-USD-SMALL") })));
++    expect(usd).toMatch(/19[.,]99/);
++  });
++
++  it("test_C7_rejects_reversed_date_range_PRVerify", async () => {
++    const wire = await learnWire();
++    const reversed: Record<string, unknown> = { teamId: 123,
++      [wire.startKey]: wire.codec.encode(WINDOW.end), [wire.endKey]: wire.codec.encode(WINDOW.start) };
++    if (wire.sizeKey) reversed[wire.sizeKey] = 10;
++    await expect(callInvoices(wire, reversed)).rejects.toMatchObject({ data: { code: "BAD_REQUEST" } });
++    expect(stripeRequests.filter(request => request.pathname === "/v1/invoices"), "no provider listing for an invalid range").toHaveLength(0);
++    // A range whose start equals its end is valid.
++    const instant = new Date(Date.UTC(2025, 0, 10, 8));
++    const same = { ...reversed, [wire.startKey]: wire.codec.encode(instant), [wire.endKey]: wire.codec.encode(instant) };
++    await expect(callInvoices(wire, same)).resolves.toBeDefined();
++  });
++
++  it("test_C8_provider_failure_is_a_generic_server_error_PRVerify", async () => {
++    const wire = await learnWire();
++    queryState.failInvoices = true;
++    let failure: any;
++    try {
++      await callLoose(wire, 123);
++    } catch (error) {
++      failure = error;
++    }
++    expect(failure, "a failing billing provider must fail the query, not return a page").toBeDefined();
++    expect(failure.data?.code).toBe("INTERNAL_SERVER_ERROR");
++    expect(stripeRequests.some(request => request.pathname === "/v1/invoices")).toBe(true);
++    const message = String(failure.message ?? "");
++    for (const fragment of ["shard eu-7", "acct_1PRIVATE", "req_9f8e7d", PROVIDER_FAILURE_TEXT])
++      expect(message, "the provider's own error text must not reach the caller").not.toContain(fragment);
++    queryState.failInvoices = false;
++    expect(numbersOf(await callLoose(wire, 123))).toEqual(["INV-001", "INV-002"]);
++  });
++
++  it("test_C9_shows_load_error_with_retry_PRVerify", async () => {
++    const user = userEvent.setup();
++    stripeInvoices = [{ ...invoice("inv_retry", "INV-RETRY", "Team plan"), created: nowSeconds() }];
++    queryState.failInvoices = true;
++    renderBillingView();
++    const FAILED = /could\s*n[o’']?t|can(?:no|[’'])t|unable|fail|error|went wrong/i;
++    const EMPTY = /\bno\b(?:\s+\w+){0,3}\s+invoices?\b|no results|no data|no records|nothing.+(?:invoice|range)/i;
++    const errorMessages = () => [...document.body.querySelectorAll("*")].filter(element => {
++      const text = element.textContent ?? "";
++      return text.length < 200 && /invoice/i.test(text) && FAILED.test(text);
++    });
++    await waitFor(() => {
++      expect(queryState.responses.some((reply: any) => reply.error), "the invoice request must have failed").toBe(true);
++      expect(queryState.pending.size).toBe(0);
++      expect(errorMessages().length, "an error message about loading invoices must be shown").toBeGreaterThan(0);
++    });
++    expect(invoiceLinkNames()).toEqual([]);
++    expect(screen.queryAllByText(EMPTY), "a failed load must not show the empty-state message").toHaveLength(0);
++    const retry = screen.queryAllByRole("button").find(button => /try again|retry|reload|refresh/i.test(
++      [button.textContent, button.getAttribute("aria-label"), button.getAttribute("title")].filter(Boolean).join(" ")));
++    expect(retry, "a retry control must be shown with the error").toBeDefined();
++    queryState.failInvoices = false;
++    await user.click(retry!);
++    const link = await screen.findByRole("link", { name: linkNamed("INV-RETRY") });
++    expect(link).toHaveAttribute("href", "https://billing.example.test/inv_retry");
++    expect(errorMessages(), "the error message goes away once invoices load").toHaveLength(0);
++  });
++});
+diff --git a/packages/features/ee/billing/service/billingProvider/StripeBillingService.prverify.test.ts b/packages/features/ee/billing/service/billingProvider/StripeBillingService.prverify.test.ts
+new file mode 100644
+index 0000000..2e5b09a
+--- /dev/null
++++ b/packages/features/ee/billing/service/billingProvider/StripeBillingService.prverify.test.ts
+@@ -0,0 +1,67 @@
++import type Stripe from "stripe";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++import { StripeBillingService } from "./StripeBillingService";
++
++describe("StripeBillingService PR verification", () => {
++  let stripeBillingService: StripeBillingService;
++  let stripeMock: Partial<Stripe>;
++
++  beforeEach(() => {
++    stripeMock = {
++      subscriptions: {
++        cancel: vi.fn(),
++        retrieve: vi.fn(),
++        update: vi.fn(),
++      } as Partial<Stripe.SubscriptionsResource>,
++      checkout: { sessions: { retrieve: vi.fn() } } as Partial<Stripe.CheckoutResource>,
++    };
++    stripeBillingService = new StripeBillingService(stripeMock as Stripe);
++  });
++
++  // P2P from packages/features/ee/billing/service/billingProvider/StripeBillingService.test.ts:26
++  it("should cancel a subscription_PRVerify", async () => {
++    const subscriptionId = "sub_123";
++    await stripeBillingService.handleSubscriptionCancel(subscriptionId);
++    expect(stripeMock.subscriptions.cancel).toHaveBeenCalledWith(subscriptionId);
++  });
++
++  // P2P from packages/features/ee/billing/service/billingProvider/StripeBillingService.test.ts:32
++  it("should update a subscription_PRVerify", async () => {
++    const args = {
++      subscriptionId: "sub_123",
++      subscriptionItemId: "item_123",
++      membershipCount: 5,
++    };
++    stripeMock.subscriptions.retrieve.mockResolvedValue({
++      items: {
++        data: [{ id: "item_123", quantity: 3 }],
++      },
++    });
++    await stripeBillingService.handleSubscriptionUpdate(args);
++    expect(stripeMock.subscriptions.retrieve).toHaveBeenCalledWith(args.subscriptionId);
++    expect(stripeMock.subscriptions.update).toHaveBeenCalledWith(args.subscriptionId, {
++      items: [{ quantity: args.membershipCount, id: args.subscriptionItemId }],
++    });
++
++    await stripeBillingService.handleSubscriptionUpdate({
++      ...args,
++      prorationBehavior: "none",
++    });
++    expect(stripeMock.subscriptions.update).toHaveBeenCalledWith(args.subscriptionId, {
++      items: [{ quantity: args.membershipCount, id: args.subscriptionItemId }],
++      proration_behavior: "none",
++    });
++  });
++
++  // P2P from packages/features/ee/billing/service/billingProvider/StripeBillingService.test.ts:75
++  it("should return true if checkout session is paid_PRVerify", async () => {
++    const paymentId = "pay_123";
++    stripeMock.checkout.sessions.retrieve.mockResolvedValue({
++      payment_status: "paid",
++    });
++    const result = await stripeBillingService.checkoutSessionIsPaid(paymentId);
++    expect(result).toBe(true);
++    expect(stripeMock.checkout.sessions.retrieve).toHaveBeenCalledWith(paymentId);
++  });
++});

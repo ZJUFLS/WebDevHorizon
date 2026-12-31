@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-104",
+  "ordinal": 104,
+  "instance_id": "spree_spree_v5.6.1_t12",
+  "source_task_key": "t-bc98982402fa9e550155",
+  "repository": "spree/spree",
+  "upstream_url": "https://github.com/spree/spree",
+  "upstream_license": "BSD-3-Clause",
+  "base_commit": "705e515ac881d071f45c768359380bd0ea5d23bd",
+  "release_tag": "v5.6.1",
+  "release_date": "2026-07-28",
+  "release_url": "https://github.com/spree/spree/releases/tag/v5.6.1",
+  "pr_urls": [
+    "https://github.com/spree/spree/pull/14364"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Data & content",
+  "behavior_categories": "ACESU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": true,
+  "request_words": 376,
+  "reference_patch_files_nontest": 10,
+  "reference_patch_lines_nontest": 223,
+  "target_check_count": 8,
+  "regression_check_count": 3,
+  "log_parser": "rspec",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

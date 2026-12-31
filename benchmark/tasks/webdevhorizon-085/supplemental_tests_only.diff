@@ -1,0 +1,1176 @@
+diff --git a/app/actions/definitions/documents.PRVerify.test.tsx b/app/actions/definitions/documents.PRVerify.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/app/actions/definitions/documents.PRVerify.test.tsx
+@@ -0,0 +1,617 @@
++import * as React from "react";
++import { MobXProviderContext } from "mobx-react";
++import { runInAction } from "mobx";
++import {
++  act,
++  fireEvent,
++  render,
++  screen,
++  waitFor,
++} from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { ThemeProvider } from "styled-components";
++import theme from "@shared/styles/theme";
++import stores from "~/stores";
++import { ActionContextProvider } from "~/hooks/useActionContext";
++import { client } from "~/utils/ApiClient";
++import {
++  FileOperationFormat,
++  FileOperationState,
++  FileOperationType,
++} from "@shared/types";
++import FileOperationListItem from "~/scenes/Settings/components/FileOperationListItem";
++import { downloadDocument } from "./documents";
++
++let mockPdfExportEnabled = true;
++const mockToasts: { kind: string; args: unknown[] }[] = [];
++
++jest.mock("sonner", () => {
++  const record =
++    (kind: string) =>
++    (...args: unknown[]) => {
++      mockToasts.push({ kind, args });
++      return `toast-${mockToasts.length}`;
++    };
++  const toast = Object.assign(record("default"), {
++    success: record("success"),
++    error: record("error"),
++    info: record("info"),
++    message: record("message"),
++    warning: record("warning"),
++    loading: record("loading"),
++    dismiss: jest.fn(),
++  });
++  return { toast, Toaster: () => null };
++});
++
++// Only the PDF flag is overridden; every other env value stays real.
++jest.mock("~/env", () => {
++  const actual = jest.requireActual("~/env").default;
++  return {
++    __esModule: true,
++    default: new Proxy(actual, {
++      get: (target, prop) =>
++        prop === "PDF_EXPORT_ENABLED" ? mockPdfExportEnabled : target[prop],
++    }),
++  };
++});
++
++// Translation keys in this codebase are the English strings themselves.
++jest.mock("react-i18next", () => {
++  const React = require("react");
++  const interpolate = (text: string, values?: Record<string, unknown>) =>
++    Object.entries(values ?? {}).reduce(
++      (result, [name, value]) =>
++        result.replace(new RegExp(`{{\\s*${name}\\s*}}`, "g"), String(value)),
++      text
++    );
++  const translate = (key: string, options?: Record<string, unknown>) =>
++    interpolate(
++      typeof options?.defaultValue === "string" ? options.defaultValue : key,
++      options
++    );
++  return {
++    initReactI18next: { type: "3rdParty", init: () => undefined },
++    useTranslation: () => ({
++      t: translate,
++      i18n: { language: "en_US", changeLanguage: jest.fn() },
++    }),
++    Trans: ({ defaults, i18nKey, values, children }: any) =>
++      React.createElement(
++        "span",
++        null,
++        children ?? interpolate(String(defaults ?? i18nKey ?? ""), values)
++      ),
++  };
++});
++
++// jsdom does not implement ResizeObserver, which UI primitives rely on.
++if (typeof (global as any).ResizeObserver === "undefined") {
++  (global as any).ResizeObserver = class {
++    observe() {}
++    unobserve() {}
++    disconnect() {}
++  };
++}
++
++const Wrapper = ({ children }: { children?: React.ReactNode }) => (
++  <MobXProviderContext.Provider value={stores}>
++    <ThemeProvider theme={theme}>
++      <MemoryRouter>
++        <ActionContextProvider>{children}</ActionContextProvider>
++      </MemoryRouter>
++    </ThemeProvider>
++  </MobXProviderContext.Provider>
++);
++
++const renderNode = (node: React.ReactNode) =>
++  render(<>{node}</>, { wrapper: Wrapper });
++
++let sequence = 0;
++
++/**
++ * Builds a signed-in user, a team policy and a document (optionally with a
++ * child document) in the real application stores, then runs the real
++ * "Download document" action. The modal the action opens is captured.
++ */
++const openDownloadFlow = ({
++  hasChildren = true,
++  canCreateExport = true,
++}: { hasChildren?: boolean; canCreateExport?: boolean } = {}) => {
++  sequence += 1;
++  const teamId = "team-id";
++  const userId = "user-id";
++  const documentId = `document-${sequence}`;
++  const childId = `child-document-${sequence}`;
++  const collectionId = `collection-${sequence}`;
++
++  runInAction(() => {
++    stores.auth.add({ id: teamId, name: "Team" } as any);
++    stores.users.add({
++      id: userId,
++      name: "Tester",
++      email: "tester@example.com",
++      notificationSettings: {},
++    } as any);
++    stores.auth.currentTeamId = teamId;
++    stores.auth.currentUserId = userId;
++  });
++  stores.policies.add({
++    id: teamId,
++    abilities: { createExport: canCreateExport },
++  } as any);
++  stores.policies.add({ id: documentId, abilities: { download: true } } as any);
++
++  const children = hasChildren
++    ? [
++        {
++          id: childId,
++          title: "Child handbook",
++          type: "document",
++          url: `/doc/${childId}`,
++          children: [],
++        },
++      ]
++    : [];
++  const collection = stores.collections.add({
++    id: collectionId,
++    name: "Handbooks",
++    sort: { field: "index", direction: "asc" },
++    documents: [
++      {
++        id: documentId,
++        title: "Product handbook",
++        type: "document",
++        url: `/doc/${documentId}`,
++        children,
++      },
++    ],
++  } as any);
++  collection.store = stores.collections;
++  const document = stores.documents.add({
++    id: documentId,
++    title: "Product handbook",
++    collectionId,
++  } as any);
++  // Legacy Babel class-field initialization shadows the Relation getter in
++  // the Jest runtime, so bind the real in-memory collection explicitly.
++  document.store = stores.documents;
++  document.collection = collection;
++  if (hasChildren) {
++    const child = stores.documents.add({
++      id: childId,
++      title: "Child handbook",
++      parentDocumentId: documentId,
++      collectionId,
++    } as any);
++    child.store = stores.documents;
++    child.collection = collection;
++  }
++  expect(document.children.map((node) => node.id)).toEqual(
++    children.map((node) => node.id)
++  );
++  expect(document.childDocuments.length).toBe(children.length);
++
++  const openModal = jest
++    .spyOn(stores.dialogs, "openModal")
++    .mockImplementation(() => undefined);
++  openModal.mockClear();
++  const exportRequest = jest
++    .spyOn(client, "post")
++    .mockResolvedValue({ data: { fileOperation: { id: "export-operation" } } } as any);
++  exportRequest.mockClear();
++
++  void (downloadDocument as any).perform({
++    activeDocumentId: documentId,
++    currentUserId: userId,
++    currentTeamId: teamId,
++    isContextMenu: false,
++    isCommandBar: false,
++    isButton: false,
++    stores,
++    t: (key: string) => key,
++  });
++
++  return {
++    documentId,
++    exportRequest,
++    modal: openModal.mock.calls[0]?.[0] as
++      | { title?: string; content?: React.ReactNode }
++      | undefined,
++  };
++};
++
++const exportCalls = () =>
++  (client.post as jest.Mock).mock.calls.filter(([path]) =>
++    /documents\.export$/.test(String(path))
++  );
++
++const isOn = (element: Element) => {
++  const input = element as HTMLInputElement;
++  if (typeof input.checked === "boolean" && input.tagName === "INPUT") {
++    return input.checked;
++  }
++  return (
++    element.getAttribute("aria-checked") === "true" ||
++    element.getAttribute("data-state") === "checked"
++  );
++};
++
++const CHILD_LABEL = /child|nested|sub-?documents?|descendant/i;
++
++const childToggleByName = (): HTMLElement | null =>
++  screen
++    .queryAllByRole("checkbox", { name: CHILD_LABEL })
++    .concat(screen.queryAllByRole("switch", { name: CHILD_LABEL }))[0] ?? null;
++
++// The control that toggles inclusion of child documents. If its label uses
++// other wording, accept it when it is the only toggle in the dialog.
++const findChildToggle = (): HTMLElement | null => {
++  const toggles = [
++    ...screen.queryAllByRole("checkbox"),
++    ...screen.queryAllByRole("switch"),
++  ];
++  return childToggleByName() ?? (toggles.length === 1 ? toggles[0] : null);
++};
++
++// Picks a format by its visible name. Radio inputs are the base codebase's
++// pattern (ExportDialog); a select or a plain clickable label also works.
++const selectFormat = (name: RegExp) => {
++  const radio = screen.queryAllByRole("radio", { name })[0];
++  if (radio) {
++    fireEvent.click(radio);
++    return radio;
++  }
++  const select = screen.queryAllByRole("combobox")[0] as
++    | HTMLSelectElement
++    | undefined;
++  const option = Array.from(select?.options ?? []).find((o) =>
++    name.test(o.textContent ?? "")
++  );
++  if (select && option) {
++    fireEvent.change(select, { target: { value: option.value } });
++    return select;
++  }
++  const label = screen.queryAllByText(name)[0];
++  expect(label).toBeTruthy();
++  fireEvent.click(label);
++  return label;
++};
++
++const hasFormat = (name: RegExp) =>
++  screen.queryAllByRole("radio", { name }).length > 0 ||
++  screen.queryAllByText(name).length > 0;
++
++const confirmDownload = () => {
++  const buttons = screen.queryAllByRole("button") as HTMLButtonElement[];
++  const submit =
++    buttons.find((button) => button.type === "submit") ??
++    buttons.find((button) =>
++      /download|export|confirm|continue|start|ok/i.test(button.textContent ?? "")
++    );
++  expect(submit).toBeTruthy();
++  fireEvent.click(submit as HTMLButtonElement);
++};
++
++const ensureChildrenIncluded = () => {
++  const toggle = findChildToggle();
++  expect(toggle).not.toBeNull();
++  if (!isOn(toggle as HTMLElement)) {
++    fireEvent.click(toggle as HTMLElement);
++  }
++  expect(isOn(findChildToggle() as HTMLElement)).toBe(true);
++};
++
++const nodeText = (node: unknown): string => {
++  if (node === null || node === undefined || typeof node === "boolean") {
++    return "";
++  }
++  if (typeof node === "string" || typeof node === "number") {
++    return String(node);
++  }
++  if (typeof node === "function") {
++    return "";
++  }
++  const view = renderNode(node as React.ReactNode);
++  const text = view.container.textContent ?? "";
++  view.unmount();
++  return text;
++};
++
++/** Text of the first non-error, non-loading toast, plus all such toast text. */
++const reportedToast = () => {
++  const shown = mockToasts.filter(
++    ({ kind }) => kind !== "error" && kind !== "loading"
++  );
++  const first = shown[0];
++  const description = (first?.args[1] as { description?: unknown } | undefined)
++    ?.description;
++  return {
++    count: shown.length,
++    message: first ? nodeText(first.args[0]) : "",
++    all: shown
++      .map(({ args }) => {
++        const options = args[1] as { description?: unknown } | undefined;
++        return `${nodeText(args[0])} ${nodeText(options?.description)}`;
++      })
++      .join(" "),
++    description: nodeText(description),
++  };
++};
++
++/** Visible text of every toast shown so far, of any kind. */
++const allToastText = (kinds?: string[]) =>
++  mockToasts
++    .filter(({ kind }) => !kinds || kinds.includes(kind))
++    .map(({ args }) => {
++      const options = args[1] as { description?: unknown } | undefined;
++      return `${nodeText(args[0])} ${nodeText(options?.description)}`;
++    })
++    .join(" ");
++
++/** Lower-cased label of the dialog's confirm button ("export" or "download"). */
++const confirmLabel = () => {
++  const labelled = (screen.queryAllByRole("button") as HTMLButtonElement[])
++    .map((button) => (button.textContent ?? "").trim())
++    .filter((text) => /^(export|download)$/i.test(text));
++  expect(labelled).toHaveLength(1);
++  return labelled[0].toLowerCase();
++};
++
++// Lets the dialog finish handling a submitted request.
++const settle = () =>
++  act(async () => {
++    await new Promise((resolve) => setTimeout(resolve, 50));
++  });
++
++describe("document download flow", () => {
++  beforeEach(() => {
++    jest.restoreAllMocks();
++    jest.clearAllMocks();
++    mockToasts.length = 0;
++    mockPdfExportEnabled = true;
++  });
++
++  it("test_C1_opens_conditional_format_and_children_dialog_PRVerify", async () => {
++    const childFlow = openDownloadFlow({ hasChildren: true });
++
++    expect(childFlow.modal?.title).toEqual("Download document");
++    expect(childFlow.modal?.content).toBeTruthy();
++    const childView = renderNode(childFlow.modal?.content);
++
++    expect(hasFormat(/markdown/i)).toBe(true);
++    expect(hasFormat(/html/i)).toBe(true);
++    expect(hasFormat(/\bpdf\b/i)).toBe(true);
++
++    const htmlChoice = selectFormat(/html/i);
++    if (htmlChoice.tagName === "INPUT") {
++      expect(isOn(htmlChoice)).toBe(true);
++    }
++
++    const childToggle = findChildToggle();
++    expect(childToggle).not.toBeNull();
++    const previousValue = isOn(childToggle as HTMLElement);
++    fireEvent.click(childToggle as HTMLElement);
++    expect(isOn(findChildToggle() as HTMLElement)).toBe(!previousValue);
++
++    // Submit the chosen HTML format with child documents included.
++    ensureChildrenIncluded();
++    confirmDownload();
++    await waitFor(() => expect(exportCalls().length).toBeGreaterThan(0));
++    const [, body, options] = exportCalls()[0];
++    expect(body).toEqual(
++      expect.objectContaining({
++        id: childFlow.documentId,
++        includeChildDocuments: true,
++      })
++    );
++    expect(options).toEqual(
++      expect.objectContaining({
++        headers: expect.objectContaining({ accept: "text/html" }),
++      })
++    );
++    childView.unmount();
++
++    mockPdfExportEnabled = false;
++    const noPdfFlow = openDownloadFlow({ hasChildren: true });
++    expect(noPdfFlow.modal?.content).toBeTruthy();
++    const noPdfView = renderNode(noPdfFlow.modal?.content);
++
++    expect(hasFormat(/markdown/i)).toBe(true);
++    expect(hasFormat(/html/i)).toBe(true);
++    expect(screen.queryAllByText(/\bpdf\b/i)).toHaveLength(0);
++    expect(screen.queryAllByRole("radio", { name: /\bpdf\b/i })).toHaveLength(0);
++    noPdfView.unmount();
++
++    mockPdfExportEnabled = true;
++    const noChildrenFlow = openDownloadFlow({ hasChildren: false });
++    expect(noChildrenFlow.modal?.content).toBeTruthy();
++    renderNode(noChildrenFlow.modal?.content);
++
++    expect(childToggleByName()).toBeNull();
++    // No checkbox or switch of any name is offered when there are no children.
++    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
++    expect(screen.queryAllByRole("switch")).toHaveLength(0);
++  });
++
++  it("test_C2_reports_settings_and_email_background_export_guidance_PRVerify", async () => {
++    const settingsFlow = openDownloadFlow({
++      hasChildren: true,
++      canCreateExport: true,
++    });
++    expect(settingsFlow.modal?.content).toBeTruthy();
++    const settingsView = renderNode(settingsFlow.modal?.content);
++
++    selectFormat(/markdown/i);
++    ensureChildrenIncluded();
++    confirmDownload();
++
++    await waitFor(() => expect(exportCalls().length).toBeGreaterThan(0));
++    const [, settingsBody, settingsOptions] = exportCalls()[0];
++    expect(settingsBody).toEqual(
++      expect.objectContaining({
++        id: settingsFlow.documentId,
++        includeChildDocuments: true,
++      })
++    );
++    expect(settingsOptions).toEqual(
++      expect.objectContaining({
++        headers: expect.objectContaining({
++          accept: expect.stringMatching(/markdown|html/),
++        }),
++      })
++    );
++    await waitFor(() => expect(reportedToast().count).toBeGreaterThan(0));
++    const settingsToast = reportedToast();
++    expect(settingsToast.message).toContain("Export started");
++    expect(settingsToast.all).toMatch(/Settings\s*(?:>|›|→|»)\s*Export/);
++    settingsView.unmount();
++
++    // The Settings > Export row for a document export shows the document's
++    // title. The operation carries the document reference as the API would
++    // return it (documentId, and a nested document summary), no collection.
++    const rowView = renderNode(
++      <FileOperationListItem
++        fileOperation={
++          {
++            id: "operation",
++            documentId: settingsFlow.documentId,
++            document: { id: settingsFlow.documentId, title: "Product handbook" },
++            collectionId: null,
++            name: "Product handbook",
++            type: FileOperationType.Export,
++            state: FileOperationState.Expired,
++            format: FileOperationFormat.HTMLZip,
++            user: { id: "user-id", name: "Tester" },
++            createdAt: "2026-01-01T00:00:00Z",
++          } as any
++        }
++      />
++    );
++    expect(rowView.container.textContent).toContain("Product handbook");
++    expect(rowView.container.textContent).not.toContain("All collections");
++    rowView.unmount();
++
++    mockToasts.length = 0;
++    const emailFlow = openDownloadFlow({
++      hasChildren: true,
++      canCreateExport: false,
++    });
++    expect(emailFlow.modal?.content).toBeTruthy();
++    renderNode(emailFlow.modal?.content);
++
++    selectFormat(/markdown/i);
++    ensureChildrenIncluded();
++    confirmDownload();
++
++    await waitFor(() => expect(exportCalls().length).toBeGreaterThan(0));
++    const [, emailBody, emailOptions] = exportCalls()[0];
++    expect(emailBody).toEqual(
++      expect.objectContaining({
++        id: emailFlow.documentId,
++        includeChildDocuments: true,
++      })
++    );
++    expect(emailOptions).toEqual(
++      expect.objectContaining({
++        headers: expect.objectContaining({
++          accept: expect.stringMatching(/markdown|html/),
++        }),
++      })
++    );
++    await waitFor(() => expect(reportedToast().count).toBeGreaterThan(0));
++    const emailToast = reportedToast();
++    expect(emailToast.message).toContain("Export started");
++    expect(emailToast.all).toMatch(/e-?mail/i);
++  });
++
++  it("test_C8_confirm_button_says_export_only_when_children_are_included_PRVerify", async () => {
++    const flow = openDownloadFlow({ hasChildren: true });
++    expect(flow.modal?.content).toBeTruthy();
++    const view = renderNode(flow.modal?.content);
++
++    selectFormat(/markdown/i);
++    ensureChildrenIncluded();
++    expect(confirmLabel()).toEqual("export");
++
++    fireEvent.click(findChildToggle() as HTMLElement);
++    expect(isOn(findChildToggle() as HTMLElement)).toBe(false);
++    expect(confirmLabel()).toEqual("download");
++
++    confirmDownload();
++    await waitFor(() => expect(exportCalls().length).toBeGreaterThan(0));
++    const [, body, options] = exportCalls()[0];
++    expect(body).toEqual(expect.objectContaining({ id: flow.documentId }));
++    expect((body as { includeChildDocuments?: unknown }).includeChildDocuments).not.toBe(true);
++    expect(options).toEqual(
++      expect.objectContaining({
++        headers: expect.objectContaining({
++          accept: expect.stringMatching(/markdown/),
++        }),
++      })
++    );
++    await settle();
++    expect(allToastText()).not.toContain("Export started");
++    view.unmount();
++
++    const noChildrenFlow = openDownloadFlow({ hasChildren: false });
++    expect(noChildrenFlow.modal?.content).toBeTruthy();
++    renderNode(noChildrenFlow.modal?.content);
++    expect(confirmLabel()).toEqual("download");
++  });
++
++  it("test_C9_pdf_downloads_alone_and_failed_requests_report_errors_PRVerify", async () => {
++    const pdfFlow = openDownloadFlow({ hasChildren: true });
++    expect(pdfFlow.modal?.content).toBeTruthy();
++    const pdfView = renderNode(pdfFlow.modal?.content);
++
++    selectFormat(/markdown/i);
++    ensureChildrenIncluded();
++    selectFormat(/\bpdf\b/i);
++
++    // While PDF is selected the child document option is hidden or disabled.
++    const pdfToggle = findChildToggle() as HTMLInputElement | null;
++    if (pdfToggle) {
++      expect(
++        pdfToggle.disabled === true ||
++          pdfToggle.getAttribute("aria-disabled") === "true"
++      ).toBe(true);
++    }
++    expect(confirmLabel()).toEqual("download");
++
++    confirmDownload();
++    await waitFor(() => expect(exportCalls().length).toBeGreaterThan(0));
++    const [, pdfBody, pdfOptions] = exportCalls()[0];
++    expect(pdfBody).toEqual(expect.objectContaining({ id: pdfFlow.documentId }));
++    expect((pdfBody as { includeChildDocuments?: unknown }).includeChildDocuments).not.toBe(true);
++    expect(pdfOptions).toEqual(
++      expect.objectContaining({
++        headers: expect.objectContaining({ accept: "application/pdf" }),
++      })
++    );
++    await settle();
++    expect(allToastText()).not.toContain("Export started");
++    pdfView.unmount();
++
++    mockToasts.length = 0;
++    const failingFlow = openDownloadFlow({ hasChildren: true });
++    expect(failingFlow.modal?.content).toBeTruthy();
++    failingFlow.exportRequest.mockRejectedValue(
++      new Error("Export limit reached for this workspace")
++    );
++    renderNode(failingFlow.modal?.content);
++
++    selectFormat(/markdown/i);
++    ensureChildrenIncluded();
++    confirmDownload();
++
++    await waitFor(() => expect(exportCalls().length).toBeGreaterThan(0));
++    await waitFor(() =>
++      expect(allToastText(["error"])).toContain(
++        "Export limit reached for this workspace"
++      )
++    );
++    await settle();
++    expect(allToastText()).not.toContain("Export started");
++  });
++});
+diff --git a/server/routes/api/documents/documents.export.PRVerify.test.ts b/server/routes/api/documents/documents.export.PRVerify.test.ts
+new file mode 100644
+--- /dev/null
++++ b/server/routes/api/documents/documents.export.PRVerify.test.ts
+@@ -0,0 +1,549 @@
++import JSZip from "jszip";
++import { TeamPreference } from "@shared/types";
++import { FileOperation, Team } from "@server/models";
++import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
++import {
++  globalEventQueue,
++  processorEventQueue,
++  taskQueue,
++} from "@server/queues";
++import processors from "@server/queues/processors";
++import tasks from "@server/queues/tasks";
++import FileStorage from "@server/storage/files";
++import {
++  buildCollection,
++  buildDocument,
++  buildUser, buildAdmin, buildViewer,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++const parseResponse = async (response: Response) => {
++  const text = await response.text();
++
++  try {
++    return JSON.parse(text);
++  } catch (_err) {
++    return { raw: text };
++  }
++};
++
++/**
++ * Stand-in for the background worker. While enabled, events about file
++ * operations are handed to every registered event processor that handles
++ * them, and every task those processors schedule is run, exactly as the
++ * worker service dispatches them. Email delivery is not exercised.
++ */
++let runBackgroundJobs = false;
++const pendingJobs = new Set<Promise<unknown>>();
++
++const track = (work: () => unknown) => {
++  const job: Promise<unknown> = Promise.resolve()
++    .then(work)
++    .catch(() => undefined)
++    .finally(() => {
++      pendingJobs.delete(job);
++    });
++  pendingJobs.add(job);
++};
++
++beforeAll(() => {
++  (globalEventQueue() as any).process((job: { data: any }) => {
++    const event = job.data;
++    if (!runBackgroundJobs || !String(event?.name).startsWith("fileOperations.")) {
++      return;
++    }
++    track(async () => {
++      for (const name of Object.keys(processors)) {
++        const Processor = (processors as Record<string, any>)[name];
++        if (name === "WebsocketsProcessor" || !Processor) {
++          continue;
++        }
++        if (
++          Processor.applicableEvents?.includes(event.name) ||
++          Processor.applicableEvents?.includes("*")
++        ) {
++          await processorEventQueue().add({ event, name });
++        }
++      }
++    });
++  });
++  (processorEventQueue() as any).process((job: { data: any }) => {
++    const { event, name } = job.data;
++    if (!runBackgroundJobs) {
++      return;
++    }
++    const Processor = (processors as Record<string, any>)[name];
++    track(() => new Processor().perform(event));
++  });
++  (taskQueue() as any).process((job: { data: any }) => {
++    const { name, props } = job.data ?? {};
++    if (!runBackgroundJobs || name === "EmailTask") {
++      return;
++    }
++    const Task = (tasks as Record<string, any>)[name];
++    track(() => new Task().perform(props));
++  });
++});
++
++const settleBackgroundJobs = async () => {
++  for (let attempt = 0; attempt < 100; attempt++) {
++    await new Promise((resolve) => setTimeout(resolve, 20));
++    if (pendingJobs.size === 0) {
++      return;
++    }
++    await Promise.all(Array.from(pendingJobs));
++  }
++};
++
++const apiAs =
++  (token: string) =>
++  async (
++    path: string,
++    body: Record<string, unknown> = {},
++    headers?: Record<string, string>
++  ) => {
++    const response = await server.post(`/api/${path}`, {
++      body: { token, ...body },
++      ...(headers ? { headers } : {}),
++    });
++    return {
++      status: response.status,
++      body: await parseResponse(response as unknown as Response),
++    };
++  };
++
++const isSuccess = (status: number) => status >= 200 && status < 300;
++
++const listedExports = async (adminToken: string) => {
++  const res = await apiAs(adminToken)("fileOperations.list", {
++    type: "export",
++  });
++  expect(res.status).toEqual(200);
++  return (Array.isArray(res.body?.data) ? res.body.data : []) as {
++    id: string;
++    name?: string;
++    documentId?: string | null;
++  }[];
++};
++
++describe("#documents.export", () => {
++  it("test_C2_lists_background_export_under_document_title_PRVerify", async () => {
++    const user = await buildAdmin();
++    const document = await buildDocument({
++      title: "Product handbook",
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    const exportResponse = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++        includeChildDocuments: true,
++      },
++      headers: {
++        accept: "text/markdown",
++      },
++    });
++
++    const exportBody = await parseResponse(exportResponse as unknown as Response);
++
++    expect(exportResponse.status).toBeGreaterThanOrEqual(200);
++    expect(exportResponse.status).toBeLessThan(300);
++    expect(exportBody?.data?.fileOperation?.name).toEqual("Product handbook");
++
++    const listResponse = await server.post("/api/fileOperations.list", {
++      body: {
++        token: user.getJwtToken(), type: "export",
++      },
++    });
++    const listBody = await parseResponse(listResponse as unknown as Response);
++    const listedOperations = Array.isArray(listBody?.data)
++      ? listBody.data
++      : [];
++
++    expect(listResponse.status).toBeGreaterThanOrEqual(200);
++    expect(listResponse.status).toBeLessThan(300);
++    expect(
++      listedOperations.some(
++        (operation: { name?: string }) => operation.name === "Product handbook"
++      )
++    ).toBe(true);
++  });
++
++  it("test_C3_creates_operations_for_supported_formats_and_errors_without_one_PRVerify", async () => {
++    const user = await buildUser();
++    const document = await buildDocument({
++      title: "API export handbook",
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    for (const accept of ["text/markdown", "text/html"]) {
++      const response = await server.post("/api/documents.export", {
++        body: {
++          token: user.getJwtToken(),
++          id: document.id,
++          includeChildDocuments: true,
++        },
++        headers: { accept },
++      });
++      const body = await parseResponse(response as unknown as Response);
++
++      expect(response.status).toBeGreaterThanOrEqual(200);
++      expect(response.status).toBeLessThan(300);
++      expect(body?.data?.fileOperation).toEqual(expect.any(Object));
++      expect(body?.data?.fileOperation?.id).toEqual(expect.any(String));
++      expect(body?.data?.content).toBeUndefined();
++    }
++
++    const unsupportedResponse = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++        includeChildDocuments: true,
++      },
++      headers: {
++        accept: "application/json",
++      },
++    });
++    const unsupportedBody = await parseResponse(
++      unsupportedResponse as unknown as Response
++    );
++
++    expect(
++      unsupportedResponse.status < 200 || unsupportedResponse.status >= 300
++    ).toBe(true);
++    expect(typeof unsupportedBody?.message).toEqual("string");
++  });
++
++  it("test_C4_background_export_describes_document_operation_PRVerify", async () => {
++    const admin = await buildAdmin();
++    const api = apiAs(admin.getJwtToken());
++    const document = await buildDocument({
++      title: "Operations handbook",
++      userId: admin.id,
++      teamId: admin.teamId,
++    });
++
++    const expectedFormats: Record<string, string> = {
++      "text/markdown": "outline-markdown",
++      "text/html": "html",
++    };
++
++    for (const [accept, format] of Object.entries(expectedFormats)) {
++      const res = await api(
++        "documents.export",
++        { id: document.id, includeChildDocuments: true },
++        { accept }
++      );
++      expect(isSuccess(res.status)).toBe(true);
++      const operation = res.body?.data?.fileOperation;
++      expect(operation).toEqual(
++        expect.objectContaining({
++          id: expect.any(String),
++          type: "export",
++          state: "creating",
++          format,
++          name: "Operations handbook",
++          documentId: document.id,
++        })
++      );
++
++      const info = await api("fileOperations.info", { id: operation.id });
++      expect(info.status).toEqual(200);
++      expect(info.body?.data).toEqual(
++        expect.objectContaining({
++          id: operation.id,
++          type: "export",
++          format,
++          name: "Operations handbook",
++          documentId: document.id,
++        })
++      );
++
++      const listed = await listedExports(admin.getJwtToken());
++      expect(listed.find((item) => item.id === operation.id)).toEqual(
++        expect.objectContaining({
++          documentId: document.id,
++          name: "Operations handbook",
++        })
++      );
++    }
++  });
++
++  it("test_C5_completed_background_export_archives_published_subtree_PRVerify", async () => {
++    const admin = await buildAdmin();
++    const token = admin.getJwtToken();
++    const api = apiAs(token);
++
++    const collectionRes = await api("collections.create", {
++      name: "Handbooks",
++    });
++    expect(collectionRes.status).toEqual(200);
++    const collectionId = collectionRes.body.data.id;
++
++    const createDocument = async (
++      title: string,
++      text: string,
++      extra: Record<string, unknown> = {}
++    ) => {
++      const res = await api("documents.create", {
++        collectionId,
++        title,
++        text,
++        publish: true,
++        ...extra,
++      });
++      expect(res.status).toEqual(200);
++      return res.body.data as { id: string };
++    };
++
++    const root = await createDocument("Product handbook", "Root handbook body");
++    const child = await createDocument("Child handbook", "Child handbook body", {
++      parentDocumentId: root.id,
++    });
++    await createDocument("Grandchild notes", "Grandchild notes body", {
++      parentDocumentId: child.id,
++    });
++    await createDocument("Second child", "Second child body", {
++      parentDocumentId: root.id,
++    });
++    await createDocument("Draft child", "Draft child body", {
++      parentDocumentId: root.id,
++      publish: false,
++    });
++    const archived = await createDocument(
++      "Archived child",
++      "Archived child body",
++      { parentDocumentId: root.id }
++    );
++    const archiveRes = await api("documents.archive", { id: archived.id });
++    expect(archiveRes.status).toEqual(200);
++    await createDocument("Sibling handbook", "Sibling handbook body");
++
++    runBackgroundJobs = true;
++    try {
++      for (const [accept, extension] of [
++        ["text/markdown", "md"],
++        ["text/html", "html"],
++      ]) {
++        const res = await api(
++          "documents.export",
++          { id: root.id, includeChildDocuments: true },
++          { accept }
++        );
++        expect(isSuccess(res.status)).toBe(true);
++        const operationId = res.body?.data?.fileOperation?.id;
++        expect(operationId).toEqual(expect.any(String));
++
++        let info: any;
++        for (let attempt = 0; attempt < 20; attempt++) {
++          await settleBackgroundJobs();
++          info = (await api("fileOperations.info", { id: operationId })).body
++            ?.data;
++          if (info?.state === "complete" || info?.state === "error") {
++            break;
++          }
++        }
++
++        expect(info?.state).toEqual("complete");
++        expect(Number(info?.size)).toBeGreaterThan(0);
++        expect(info?.documentId).toEqual(root.id);
++
++        const stored = await FileOperation.findByPk(operationId);
++        expect(stored?.key).toEqual(expect.any(String));
++        const zip = await JSZip.loadAsync(
++          await FileStorage.getFileBuffer(stored!.key)
++        );
++        const files = Object.values(zip.files)
++          .filter((entry) => !entry.dir)
++          .map((entry) => entry.name)
++          .sort();
++
++        expect(files).toEqual(
++          [
++            `Product handbook.${extension}`,
++            `Product handbook/Child handbook.${extension}`,
++            `Product handbook/Child handbook/Grandchild notes.${extension}`,
++            `Product handbook/Second child.${extension}`,
++          ].sort()
++        );
++
++        const read = (name: string) => zip.file(name)!.async("string");
++        expect(await read(`Product handbook.${extension}`)).toContain(
++          "Root handbook body"
++        );
++        expect(
++          await read(`Product handbook/Child handbook.${extension}`)
++        ).toContain("Child handbook body");
++        expect(
++          await read(
++            `Product handbook/Child handbook/Grandchild notes.${extension}`
++          )
++        ).toContain("Grandchild notes body");
++        if (extension === "html") {
++          expect(await read(`Product handbook.${extension}`)).toMatch(/<\w+/);
++        }
++      }
++    } finally {
++      runBackgroundJobs = false;
++      await settleBackgroundJobs();
++    }
++  });
++
++  it("test_C6_requires_download_permission_for_every_export_PRVerify", async () => {
++    const admin = await buildAdmin();
++    const team = await Team.findByPk(admin.teamId, { rejectOnEmpty: true });
++    team.setPreference(TeamPreference.ViewersCanExport, false);
++    await team.save();
++
++    const viewer = await buildViewer({ teamId: admin.teamId });
++    const document = await buildDocument({
++      title: "Restricted handbook",
++      userId: admin.id,
++      teamId: admin.teamId,
++    });
++    const asViewer = apiAs(viewer.getJwtToken());
++
++    const readable = await asViewer("documents.info", { id: document.id });
++    expect(readable.status).toEqual(200);
++
++    const inline = await asViewer("documents.export", { id: document.id });
++    expect(inline.status).toEqual(403);
++
++    const inlineMarkdown = await asViewer(
++      "documents.export",
++      { id: document.id },
++      { accept: "text/markdown" }
++    );
++    expect(inlineMarkdown.status).toEqual(403);
++
++    for (const accept of ["text/markdown", "text/html"]) {
++      const background = await asViewer(
++        "documents.export",
++        { id: document.id, includeChildDocuments: true },
++        { accept }
++      );
++      expect(background.status).toEqual(403);
++    }
++
++    const afterDenied = await listedExports(admin.getJwtToken());
++    expect(
++      afterDenied.filter(
++        (item) =>
++          item.documentId === document.id ||
++          item.name === "Restricted handbook"
++      )
++    ).toHaveLength(0);
++
++    team.setPreference(TeamPreference.ViewersCanExport, true);
++    await team.save();
++
++    const allowed = await asViewer(
++      "documents.export",
++      { id: document.id, includeChildDocuments: true },
++      { accept: "text/markdown" }
++    );
++    expect(isSuccess(allowed.status)).toBe(true);
++    expect(allowed.body?.data?.fileOperation?.documentId).toEqual(document.id);
++  });
++
++  it("test_C7_rejects_invalid_background_exports_without_creating_operations_PRVerify", async () => {
++    const admin = await buildAdmin();
++    const api = apiAs(admin.getJwtToken());
++    const document = await buildDocument({
++      title: "Invalid export handbook",
++      userId: admin.id,
++      teamId: admin.teamId,
++    });
++
++    for (const accept of ["application/pdf", "application/json", "text/plain"]) {
++      const res = await api(
++        "documents.export",
++        { id: document.id, includeChildDocuments: true },
++        { accept }
++      );
++      expect(isSuccess(res.status)).toBe(false);
++      expect(res.status).toBeGreaterThanOrEqual(400);
++      expect(typeof res.body?.message).toEqual("string");
++    }
++
++    for (const value of ["yes", 1]) {
++      const res = await api(
++        "documents.export",
++        { id: document.id, includeChildDocuments: value },
++        { accept: "text/markdown" }
++      );
++      expect(res.status).toEqual(400);
++    }
++
++    const listed = await listedExports(admin.getJwtToken());
++    expect(
++      listed.filter(
++        (item) =>
++          item.documentId === document.id ||
++          item.name === "Invalid export handbook"
++      )
++    ).toHaveLength(0);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:49
++  it("should return published document_PRVerify", async () => {
++    const user = await buildUser();
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const res = await server.post("/api/documents.info", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.id).toEqual(document.id);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:531
++  it("should return document text with accept=text/markdown_PRVerify", async () => {
++    const user = await buildUser();
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const res = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++      },
++      headers: {
++        accept: "text/markdown",
++      },
++    });
++    const body = await res.text();
++    expect(body).toEqual(DocumentHelper.toMarkdown(document));
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:568
++  it("should not return published document in collection not a member of_PRVerify", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      permission: null,
++      teamId: user.teamId,
++    });
++    const document = await buildDocument({
++      collectionId: collection.id,
++    });
++    const res = await server.post("/api/documents.export", {
++      body: {
++        token: user.getJwtToken(),
++        id: document.id,
++      },
++    });
++    expect(res.status).toEqual(403);
++  });
++});

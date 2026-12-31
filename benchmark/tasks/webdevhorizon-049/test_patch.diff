@@ -1,0 +1,512 @@
+diff --git a/e2e/src/specs/server/api/oauth-insecure-requests.e2e-spec.ts b/e2e/src/specs/server/api/oauth-insecure-requests.e2e-spec.ts
+new file mode 100644
+index 0000000..5bbc1e5
+--- /dev/null
++++ b/e2e/src/specs/server/api/oauth-insecure-requests.e2e-spec.ts
+@@ -0,0 +1,110 @@
++import { createServer } from 'node:http';
++import type { AddressInfo } from 'node:net';
++import { defaults } from '../../../../../server/src/config';
++import { OAuthTokenEndpointAuthMethod } from '../../../../../server/src/enum';
++import { LoggingRepository } from '../../../../../server/src/repositories/logging.repository';
++import { OAuthRepository } from '../../../../../server/src/repositories/oauth.repository';
++import type { OAuthConfig } from '../../../../../server/src/repositories/oauth.repository';
++import { describe, expect, it } from 'vitest';
++
++describe('OAuth insecure request settings', () => {
++
++  it('test_C1_defaults_to_secure_and_allows_admin_toggle_PRVerify', async () => {
++    const discoveryServer = await startDiscoveryServer();
++    const repository = new OAuthRepository(LoggingRepository.create());
++
++    try {
++      expect((defaults.oauth as unknown as Record<string, unknown>).allowInsecureRequests).toBe(false);
++      await expect(repository.getLogoutEndpoint(makeOAuthConfig(discoveryServer.issuer, false))).rejects.toThrow();
++      await expect(repository.getLogoutEndpoint(makeOAuthConfig(discoveryServer.issuer, true))).resolves.toBeUndefined();
++    } finally {
++      await discoveryServer.close();
++    }
++  });
++
++  it('should preserve explicitly enabled insecure discovery_PRVerify', async () => {
++    const discoveryServer = await startDiscoveryServer();
++    const repository = new OAuthRepository(LoggingRepository.create());
++
++    try {
++      await expect(repository.getLogoutEndpoint(makeOAuthConfig(discoveryServer.issuer, true))).resolves.toBeUndefined();
++    } finally {
++      await discoveryServer.close();
++    }
++  });
++
++  it('test_C5_rejects_insecure_discovery_before_any_request_PRVerify', async () => {
++    let requests = 0;
++    const discoveryServer = await startDiscoveryServer(() => {
++      requests++;
++    });
++    const repository = new OAuthRepository(LoggingRepository.create());
++
++    try {
++      await expect(repository.getLogoutEndpoint(makeOAuthConfig(discoveryServer.issuer, false))).rejects.toThrow();
++      expect(requests).toBe(0);
++      await expect(repository.getLogoutEndpoint(makeOAuthConfig(discoveryServer.issuer, true))).resolves.toBeUndefined();
++      expect(requests).toBeGreaterThan(0);
++    } finally {
++      await discoveryServer.close();
++    }
++  });
++
++  it('test_C6_uppercase_http_issuer_is_still_insecure_PRVerify', async () => {
++    const discoveryServer = await startDiscoveryServer();
++    const repository = new OAuthRepository(LoggingRepository.create());
++
++    try {
++      const issuer = discoveryServer.issuer.replace('http://', 'HTTP://');
++      await expect(repository.getLogoutEndpoint(makeOAuthConfig(issuer, false))).rejects.toThrow();
++    } finally {
++      await discoveryServer.close();
++    }
++  });
++
++  it('test_C7_https_issuer_discovers_while_the_option_is_off_PRVerify', async () => {
++    const repository = new OAuthRepository(LoggingRepository.create());
++    const secure = repository.getLogoutEndpoint(makeOAuthConfig('https://127.0.0.1:1', false));
++    const insecure = repository.getLogoutEndpoint(makeOAuthConfig('http://127.0.0.1:1', false));
++    await expect(secure).rejects.toThrow(/ECONNREFUSED|fetch failed|certificate/i);
++    await expect(insecure).rejects.toThrow(/insecure connection is not allowed/i);
++  });
++});
++
++const makeOAuthConfig = (issuerUrl: string, allowInsecureRequests: boolean) =>
++  ({
++    issuerUrl,
++    clientId: 'immich',
++    clientSecret: 'secret',
++    mobileOverrideEnabled: false,
++    mobileRedirectUri: '',
++    profileSigningAlgorithm: 'none',
++    scope: 'openid profile email',
++    signingAlgorithm: 'RS256',
++    tokenEndpointAuthMethod: OAuthTokenEndpointAuthMethod.ClientSecretPost,
++    timeout: 2_000,
++    allowInsecureRequests,
++  }) as OAuthConfig;
++
++const startDiscoveryServer = async (onRequest?: () => void) => {
++  let issuer = '';
++  const server = createServer((_request, response) => {
++    onRequest?.();
++    response.writeHead(200, { 'content-type': 'application/json' });
++    response.end(
++      JSON.stringify({
++        issuer,
++        authorization_endpoint: `${issuer}/authorize`,
++        token_endpoint: `${issuer}/token`,
++        end_session_endpoint: undefined,
++      }),
++    );
++  });
++  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
++  issuer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++
++  return {
++    issuer,
++    close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
++  };
++};
+diff --git a/e2e/src/specs/server/api/oauth.e2e-spec.ts b/e2e/src/specs/server/api/oauth.e2e-spec.ts
+index a0ae1dc..e412743 100644
+--- a/e2e/src/specs/server/api/oauth.e2e-spec.ts
++++ b/e2e/src/specs/server/api/oauth.e2e-spec.ts
+@@ -76,6 +76,7 @@ const setupOAuth = async (token: string, dto: Partial<SystemConfigOAuthDto>) =>
+     ...defaults.oauth,
+     buttonText: 'Login with Immich',
+     issuerUrl: `${authServer.internal}/.well-known/openid-configuration`,
++    allowInsecureRequests: true,
+     ...dto,
+   };
+   await updateConfig({ systemConfigDto: { ...defaults, oauth: merged } }, options);
+@@ -399,4 +400,23 @@ describe(`/oauth`, () => {
+       });
+     });
+   });
++
++  describe('allowInsecureRequests: false', () => {
++    beforeAll(async () => {
++      await setupOAuth(admin.accessToken, {
++        enabled: true,
++        clientId: OAuthClient.DEFAULT,
++        clientSecret: OAuthClient.DEFAULT,
++        allowInsecureRequests: false,
++      });
++    });
++
++    it('should reject OAuth discovery over HTTP', async () => {
++      const { status, body } = await request(app)
++        .post('/oauth/authorize')
++        .send({ redirectUri: 'http://127.0.0.1:2285/auth/login' });
++      expect(status).toBe(500);
++      expect(body).toMatchObject({ statusCode: 500 });
++    });
++  });
+ });
+diff --git a/server/src/controllers/oauth-settings-http.prverify.spec.ts b/server/src/controllers/oauth-settings-http.prverify.spec.ts
+new file mode 100644
+index 0000000..208a8e9
+--- /dev/null
++++ b/server/src/controllers/oauth-settings-http.prverify.spec.ts
+@@ -0,0 +1,89 @@
++import { Kysely } from 'kysely';
++import { createServer } from 'node:http';
++import { writeFileSync } from 'node:fs';
++import type { AddressInfo } from 'node:net';
++import { defaults } from 'src/config';
++import { OAuthController } from 'src/controllers/oauth.controller';
++import { SystemConfigController } from 'src/controllers/system-config.controller';
++import { ConfigRepository } from 'src/repositories/config.repository';
++import { DatabaseRepository } from 'src/repositories/database.repository';
++import { LoggingRepository } from 'src/repositories/logging.repository';
++import { OAuthRepository } from 'src/repositories/oauth.repository';
++import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository';
++import { DB } from 'src/schema';
++import { AuthService } from 'src/services/auth.service';
++import { StorageTemplateService } from 'src/services/storage-template.service';
++import { SystemConfigService } from 'src/services/system-config.service';
++import { getKyselyConfig } from 'src/utils/database';
++import request from 'supertest';
++import { controllerSetup, mockBaseService, newTestService } from 'test/utils';
++
++it('test_C3_admin_http_saves_oauth_setting_and_authorize_enforces_it_PRVerify', async () => {
++  const database = new Kysely<DB>(getKyselyConfig({ connectionType: 'url', url: process.env.DB_URL!.replace('@database:', '@127.0.0.1:') }));
++  const logger = LoggingRepository.create();
++  const config = new ConfigRepository();
++  let issuer = '';
++  let discoveries = 0;
++  const discovery = createServer((_req, res) => {
++    discoveries++;
++    res.writeHead(200, { 'content-type': 'application/json' });
++    res.end(JSON.stringify({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, response_types_supported: ['code'], subject_types_supported: ['public'], id_token_signing_alg_values_supported: ['RS256'], code_challenge_methods_supported: ['S256'] }));
++  });
++  let admin: Awaited<ReturnType<typeof controllerSetup>> | undefined;
++  let oauth: Awaited<ReturnType<typeof controllerSetup>> | undefined;
++  try {
++    await new DatabaseRepository(database, logger, config).runMigrations();
++    const metadata = new SystemMetadataRepository(database);
++    await metadata.delete('system-config');
++    const { sut: settings } = newTestService(SystemConfigService, { systemMetadata: metadata });
++    const { sut: auth } = newTestService(AuthService, { systemMetadata: metadata, oauth: new OAuthRepository(logger) });
++    // Authentication is the boundary: all route validation, settings storage,
++    // authorization service and provider discovery below remain production.
++    admin = await controllerSetup(SystemConfigController, [{ provide: SystemConfigService, useValue: settings }, { provide: StorageTemplateService, useValue: mockBaseService(StorageTemplateService) }]);
++    admin.authenticate.mockResolvedValue({ user: { id: 'admin', isAdmin: true } });
++    oauth = await controllerSetup(OAuthController, [{ provide: AuthService, useValue: auth }]);
++    await new Promise<void>((resolve) => discovery.listen(0, '127.0.0.1', resolve));
++    issuer = `http://127.0.0.1:${(discovery.address() as AddressInfo).port}`;
++    const initial = await request(admin.getHttpServer()).get('/system-config/defaults');
++    expect(initial.status).toBe(200);
++    writeFileSync('/logs/verifier/oauth-ui-http-defaults.json', JSON.stringify(initial.body));
++    expect(initial.body.oauth.allowInsecureRequests).toBe(false);
++    const dto = JSON.parse(JSON.stringify(defaults));
++    dto.oauth = { ...dto.oauth, enabled: true, issuerUrl: issuer, clientId: 'immich', clientSecret: 'secret', mobileRedirectUri: 'https://example.com' };
++    dto.server.externalDomain = 'https://example.com';
++    dto.notifications.smtp.from = 'noreply@example.com';
++    dto.notifications.smtp.transport.host = 'localhost';
++    for (const enabled of [false, true, false]) {
++      dto.oauth.allowInsecureRequests = enabled;
++      const saved = await request(admin.getHttpServer()).put('/system-config').send(dto);
++      expect(saved.status).toBe(200);
++      expect(saved.body.oauth.allowInsecureRequests).toBe(enabled);
++      const reloaded = await request(admin.getHttpServer()).get('/system-config');
++      expect(reloaded.status).toBe(200);
++      expect(reloaded.body.oauth.allowInsecureRequests).toBe(enabled);
++      const stored = await metadata.get('system-config');
++      // Persistence of true must survive the HTTP request/response boundary;
++      // false may legitimately be stored as an omitted default override.
++      if (enabled) expect(stored?.oauth?.allowInsecureRequests).toBe(true);
++      const response = await request(oauth.getHttpServer()).post('/oauth/authorize').send({ redirectUri: 'https://example.com/auth/login' });
++      if (enabled) {
++        expect(response.status).toBeGreaterThanOrEqual(200);
++        expect(response.status).toBeLessThan(300);
++        const url = new URL(response.body.url);
++        expect(url.origin).toBe(issuer);
++        expect(url.pathname).toBe('/authorize');
++        expect(url.searchParams.get('client_id')).toBe('immich');
++        expect(discoveries).toBeGreaterThan(0);
++      } else {
++        expect(response.status).toBeGreaterThanOrEqual(500);
++        expect(response.status).toBeLessThan(600);
++      }
++    }
++
++  } finally {
++    await admin?.close();
++    await oauth?.close();
++    await new Promise<void>((resolve) => discovery.close(() => resolve()));
++    await database.destroy();
++  }
++}, 180_000);
+diff --git a/server/src/services/system-config.service.spec.ts b/server/src/services/system-config.service.spec.ts
+index a9d2e35..248d554 100644
+--- a/server/src/services/system-config.service.spec.ts
++++ b/server/src/services/system-config.service.spec.ts
+@@ -1,4 +1,5 @@
+ import { BadRequestException } from '@nestjs/common';
++import { Kysely, sql } from 'kysely';
+ import { defaults, SystemConfig } from 'src/config';
+ import {
+   AudioCodec,
+@@ -16,6 +17,7 @@ import {
+ } from 'src/enum';
+ import { SystemConfigService } from 'src/services/system-config.service';
+ import { DeepPartial } from 'src/types';
++import { getKyselyConfig } from 'src/utils/database';
+ import { mockEnvData } from 'test/repositories/config.repository.mock';
+ import { newTestService, ServiceMocks } from 'test/utils';
+ 
+@@ -145,6 +147,7 @@ const updatedConfig = Object.freeze<SystemConfig>({
+     profileSigningAlgorithm: 'none',
+     tokenEndpointAuthMethod: OAuthTokenEndpointAuthMethod.ClientSecretPost,
+     timeout: 30_000,
++    allowInsecureRequests: false,
+     storageLabelClaim: 'preferred_username',
+     storageQuotaClaim: 'immich_quota',
+     roleClaim: 'immich_role',
+@@ -225,6 +228,136 @@ const updatedConfig = Object.freeze<SystemConfig>({
+   },
+ });
+ 
++describe('OAuth insecure request migration', () => {
++  it('test_C2_upgrade_enables_insecure_requests_for_existing_http_issuer_PRVerify', async () => {
++    // Start from the pinned base release's actual schema/migration ledger.
++    // Upgrade through the production runner, without naming a new migration.
++    const { FileMigrationProvider, Migrator } = await import('kysely');
++    const { readdir } = await import('node:fs/promises');
++    const { join, dirname } = await import('node:path');
++    const { fileURLToPath } = await import('node:url');
++    const { randomUUID } = await import('node:crypto');
++    const { DatabaseRepository } = await import('src/repositories/database.repository');
++    const { ConfigRepository } = await import('src/repositories/config.repository');
++    const { LoggingRepository } = await import('src/repositories/logging.repository');
++    const url = new URL((process.env.DB_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/immich').replace('@database:', '@127.0.0.1:'));
++    url.pathname = '/postgres';
++    const admin = new Kysely<any>(getKyselyConfig({ connectionType: 'url', url: url.toString() }));
++    const name = `prverify_oauth_${randomUUID().replaceAll('-', '')}`;
++    let database: Kysely<any> | undefined;
++    let created = false;
++    try {
++      await sql`CREATE DATABASE ${sql.id(name)}`.execute(admin);
++      created = true;
++      url.pathname = `/${name}`;
++      database = new Kysely<any>(getKyselyConfig({ connectionType: 'url', url: url.toString() }));
++      const migrator = new Migrator({
++        db: database,
++        migrationLockTableName: 'kysely_migrations_lock',
++        migrationTableName: 'kysely_migrations',
++        provider: new FileMigrationProvider({
++          fs: { readdir }, path: { join },
++          migrationFolder: join(dirname(fileURLToPath(import.meta.url)), '../schema/migrations'),
++        }),
++      });
++      const initialized = await migrator.migrateTo('1776263790468-DropDeviceIdAndDeviceAssetId');
++      if (initialized.error) throw initialized.error;
++      await database.insertInto('system_metadata').values({
++        key: 'system-config', value: { oauth: { enabled: true, issuerUrl: 'http://legacy-oauth.example/.well-known/openid-configuration' } },
++      }).onConflict((conflict) => conflict.column('key').doUpdateSet({
++        value: { oauth: { enabled: true, issuerUrl: 'http://legacy-oauth.example/.well-known/openid-configuration' } },
++      })).execute();
++      await new DatabaseRepository(database, LoggingRepository.create(), new ConfigRepository()).runMigrations();
++      const migrated = await database.selectFrom('system_metadata').select('value').where('key', '=', 'system-config').executeTakeFirstOrThrow();
++      const value = typeof migrated.value === 'string' ? JSON.parse(migrated.value) : migrated.value;
++      expect(value.oauth.allowInsecureRequests).toBe(true);
++    } finally {
++      await database?.destroy();
++      if (created) await sql`DROP DATABASE ${sql.id(name)}`.execute(admin);
++      await admin.destroy();
++    }
++  }, 180_000);
++
++  it('test_C9_upgrade_enables_insecure_requests_for_uppercase_http_issuer_PRVerify', async () => {
++    const { FileMigrationProvider, Migrator } = await import('kysely');
++    const { readdir } = await import('node:fs/promises');
++    const { join, dirname } = await import('node:path');
++    const { fileURLToPath } = await import('node:url');
++    const { randomUUID } = await import('node:crypto');
++    const { DatabaseRepository } = await import('src/repositories/database.repository');
++    const { ConfigRepository } = await import('src/repositories/config.repository');
++    const { LoggingRepository } = await import('src/repositories/logging.repository');
++    const url = new URL((process.env.DB_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/immich').replace('@database:', '@127.0.0.1:'));
++    url.pathname = '/postgres';
++    const admin = new Kysely<any>(getKyselyConfig({ connectionType: 'url', url: url.toString() }));
++    const name = `prverify_oauth_${randomUUID().replaceAll('-', '')}`;
++    let database: Kysely<any> | undefined;
++    let created = false;
++    try {
++      await sql`CREATE DATABASE ${sql.id(name)}`.execute(admin);
++      created = true;
++      url.pathname = `/${name}`;
++      database = new Kysely<any>(getKyselyConfig({ connectionType: 'url', url: url.toString() }));
++      const migrator = new Migrator({
++        db: database,
++        migrationLockTableName: 'kysely_migrations_lock',
++        migrationTableName: 'kysely_migrations',
++        provider: new FileMigrationProvider({
++          fs: { readdir }, path: { join },
++          migrationFolder: join(dirname(fileURLToPath(import.meta.url)), '../schema/migrations'),
++        }),
++      });
++      const initialized = await migrator.migrateTo('1776263790468-DropDeviceIdAndDeviceAssetId');
++      if (initialized.error) throw initialized.error;
++      const stored = { oauth: { enabled: true, issuerUrl: 'HTTP://LEGACY-OAUTH.EXAMPLE/.well-known/openid-configuration' } };
++      await database.insertInto('system_metadata').values({ key: 'system-config', value: stored })
++        .onConflict((conflict) => conflict.column('key').doUpdateSet({ value: stored })).execute();
++      await new DatabaseRepository(database, LoggingRepository.create(), new ConfigRepository()).runMigrations();
++      const migrated = await database.selectFrom('system_metadata').select('value').where('key', '=', 'system-config').executeTakeFirstOrThrow();
++      const value = typeof migrated.value === 'string' ? JSON.parse(migrated.value) : migrated.value;
++      expect(value.oauth.allowInsecureRequests).toBe(true);
++    } finally {
++      await database?.destroy();
++      if (created) await sql`DROP DATABASE ${sql.id(name)}`.execute(admin);
++      await admin.destroy();
++    }
++  }, 180_000);
++});
++
++
++describe('OAuth insecure request config rules', () => {
++  it('test_C8_https_and_empty_issuers_keep_insecure_requests_off_PRVerify', async () => {
++    const { getConfig, clearConfigCache } = await import('src/utils/config');
++    const { SystemMetadataKey } = await import('src/enum');
++    const { LoggingRepository } = await import('src/repositories/logging.repository');
++    const repos = {
++      configRepo: { getEnv: () => ({ configFile: undefined }) },
++      logger: LoggingRepository.create(),
++      metadataRepo: {
++        async get(key: string) {
++          expect(key).toBe(SystemMetadataKey.SystemConfig);
++          return stored;
++        },
++      },
++    };
++    let stored: unknown = { oauth: { issuerUrl: 'https://idp.example.com', allowInsecureRequests: true } };
++    clearConfigCache();
++    const secure = await getConfig(repos as never, { withCache: false });
++    expect(secure.oauth.allowInsecureRequests).toBe(false);
++
++    stored = { oauth: { issuerUrl: '', allowInsecureRequests: true } };
++    clearConfigCache();
++    const empty = await getConfig(repos as never, { withCache: false });
++    expect(empty.oauth.allowInsecureRequests).toBe(false);
++
++    stored = { oauth: { issuerUrl: 'HTTP://legacy-oauth.example', allowInsecureRequests: true } };
++    clearConfigCache();
++    const plainHttp = await getConfig(repos as never, { withCache: false });
++    expect(plainHttp.oauth.allowInsecureRequests).toBe(true);
++    clearConfigCache();
++  });
++});
++
+ describe(SystemConfigService.name, () => {
+   let sut: SystemConfigService;
+   let mocks: ServiceMocks;
+diff --git a/web/src/lib/components/admin-settings/AuthSettings.prverify.spec.ts b/web/src/lib/components/admin-settings/AuthSettings.prverify.spec.ts
+new file mode 100644
+index 0000000..bf44bc2
+--- /dev/null
++++ b/web/src/lib/components/admin-settings/AuthSettings.prverify.spec.ts
+@@ -0,0 +1,68 @@
++import { readFileSync, writeFileSync } from 'node:fs';
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
++import { addMessages, init, locale } from 'svelte-i18n';
++import { afterEach, expect, it, vi } from 'vitest';
++import AuthSettings from './AuthSettings.prverify.svelte';
++import { systemConfigManager } from '$lib/managers/system-config-manager.svelte';
++import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
++
++const http = vi.hoisted(() => ({ current: undefined as any, defaults: undefined as any, writes: [] as any[] }));
++vi.mock('@immich/sdk', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@immich/sdk')>()),
++  getConfig: vi.fn(async () => JSON.parse(JSON.stringify(http.current))),
++  getConfigDefaults: vi.fn(async () => JSON.parse(JSON.stringify(http.defaults))),
++  getServerFeatures: vi.fn(async () => ({ configFile: false })),
++  updateConfig: vi.fn(async ({ systemConfigDto }) => {
++    http.current = JSON.parse(JSON.stringify(systemConfigDto));
++    http.writes.push(JSON.parse(JSON.stringify(systemConfigDto)));
++    return JSON.parse(JSON.stringify(http.current));
++  }),
++}));
++// Real page context provider runs; only SvelteKit routing is a host boundary.
++vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/admin/system-settings'), data: {}, params: {}, route: { id: null }, state: {} } }));
++vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
++afterEach(cleanup);
++
++it('test_C4_admin_oauth_ui_defaults_off_and_saves_both_toggle_values_PRVerify', async () => {
++  // This is an actual Nest GET /system-config/defaults response from the preceding server leg.
++  http.defaults = JSON.parse(readFileSync('/logs/verifier/oauth-ui-http-defaults.json', 'utf8'));
++  http.current = JSON.parse(JSON.stringify(http.defaults));
++  http.writes.length = 0;
++  expect(http.current.oauth.allowInsecureRequests).toBe(false);
++  // Open OAuth settings without modifying the new security flag.
++  http.current.oauth.enabled = true;
++  http.current.passwordLogin.enabled = true;
++  addMessages('en', JSON.parse(readFileSync('../i18n/en.json', 'utf8')));
++  await init({ fallbackLocale: 'en', initialLocale: 'en' });
++  await locale.set('en');
++  await featureFlagsManager.init();
++  await systemConfigManager.init();
++  const mountSettings = async () => {
++    render(AuthSettings);
++    const oauthSection = screen.getByRole('button', { name: /^OAuth\b/i });
++    if (oauthSection.getAttribute('aria-expanded') !== 'true') await fireEvent.click(oauthSection);
++    await waitFor(() => expect(oauthSection).toHaveAttribute('aria-expanded', 'true'));
++    return await screen.findByRole('switch', { name: /allow insecure requests/i });
++  };
++  let toggle = await mountSettings();
++  expect(toggle).not.toBeChecked();
++  for (const enabled of [true, false]) {
++    await fireEvent.click(toggle);
++    if (enabled) expect(toggle).toBeChecked(); else expect(toggle).not.toBeChecked();
++    await fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
++    await waitFor(() => expect(http.writes.length).toBe(enabled ? 1 : 2));
++    expect(http.writes.at(-1).oauth.allowInsecureRequests).toBe(enabled);
++    cleanup();
++    await systemConfigManager.init();
++    expect(systemConfigManager.value.oauth.allowInsecureRequests).toBe(enabled);
++    toggle = await mountSettings();
++    if (enabled) expect(toggle).toBeChecked(); else expect(toggle).not.toBeChecked();
++  }
++  writeFileSync('/logs/verifier/oauth-ui-settings-evidence.json', JSON.stringify({
++    defaultValue: http.defaults.oauth.allowInsecureRequests,
++    savedValues: http.writes.map((config) => config.oauth.allowInsecureRequests),
++    reloadedValue: systemConfigManager.value.oauth.allowInsecureRequests,
++    component: 'production AuthSettings and settings controls',
++    boundary: 'SDK transport mocked; default payload and server persistence independently verified by C3 actual HTTP',
++  }));
++});
+diff --git a/web/src/lib/components/admin-settings/AuthSettings.prverify.svelte b/web/src/lib/components/admin-settings/AuthSettings.prverify.svelte
+new file mode 100644
+index 0000000..6e55566
+--- /dev/null
++++ b/web/src/lib/components/admin-settings/AuthSettings.prverify.svelte
+@@ -0,0 +1,7 @@
++<script lang="ts">
++  import AccordionState from '$lib/components/shared-components/settings/setting-accordion-state.svelte';
++  import AuthSettings from './AuthSettings.svelte';
++</script>
++<AccordionState queryParam="open">
++  <AuthSettings />
++</AccordionState>
+diff --git a/web/vitest.prverify.config.ts b/web/vitest.prverify.config.ts
+new file mode 100644
+index 0000000..3522399
+--- /dev/null
++++ b/web/vitest.prverify.config.ts
+@@ -0,0 +1,9 @@
++import base from './vite.config';
++import { fileURLToPath } from 'node:url';
++import { mergeConfig } from 'vite';
++
++// Consume the real candidate SDK source; its workspace package exports an unbuilt build/index.js.
++// No SDK behavior or production settings component is replaced here.
++export default mergeConfig(base, {
++  resolve: { alias: [{ find: /^@immich\/sdk$/, replacement: fileURLToPath(new URL('../open-api/typescript-sdk/src/index.ts', import.meta.url)) }] },
++});

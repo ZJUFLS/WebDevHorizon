@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_real_markdown_heading_renders_record_link_chip_PRVerify",
+    "test_C2_real_markdown_nested_heading_record_link_chip_navigates_to_record_PRVerify",
+    "test_H1_all_heading_levels_inline_formatting_and_multiple_references",
+    "test_H2_code_spans_and_code_blocks_preserve_raw_record_references",
+    "test_H3_markdown_link_label_renders_plain_display_name_without_nested_anchors",
+    "test_H4_uuid_validation_custom_object_names_and_empty_display_name",
+    "test_H5_unlinked_or_unknown_object_renders_plain_text_fallback",
+    "test_H6_server_persist_normalizes_and_grounds_assistant_record_references",
+    "test_H7_server_preserves_code_contexts_and_user_messages_when_persisting",
+    "test_H8_server_chat_history_reconciles_multi_turn_record_references"
+  ],
+  "instance_id": "t-8ca0340122149a580020",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_P1_paragraph_record_reference_remains_clickable_PRVerify",
+    "should group reasoning and tool steps into ThinkingStepsDisplay_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/twenty-front/src/modules/ai/components/__tests__/LazyMarkdownRenderer.spec.tsx",
+    "packages/twenty-front/src/modules/ai/components/__tests__/AiChatAssistantMessageRenderer.PRVerify.spec.tsx"
+  ]
+}

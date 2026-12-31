@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "TestWorkoutDistanceAndSlopePRVerify/test_C1_calculates_and_exposes_total_2d_distance_PRVerify",
+    "TestWorkoutDetailsDistanceDisplayPRVerify/test_C2_displays_2d_distance_only_above_ten_percent_difference_PRVerify",
+    "TestWorkoutDistanceAndSlopePRVerify/test_C3_uses_horizontal_distance_for_smoothed_slope_grades_PRVerify",
+    "TestWorkoutDistanceAndSlopePRVerify/test_H1_exposes_per_point_and_multisegment_2d_distance_json_PRVerify",
+    "TestWorkoutDistanceAndSlopePRVerify/test_H2_climb_and_descent_detection_uses_horizontal_2d_distance_PRVerify",
+    "TestWorkoutDistanceAndSlopePRVerify/test_H3_breakdown_statistics_track_cumulative_2d_distance_PRVerify",
+    "TestWorkoutDistanceAndSlopePRVerify/test_H4_locked_workout_refresh_preserves_locked_2d_distance_PRVerify",
+    "TestWorkoutDetailsDistanceDisplayPRVerify/test_H5_api_workout_and_breakdown_expose_2d_distances_PRVerify",
+    "TestWorkoutDetailsDistanceDisplayPRVerify/test_H6_manual_workout_sets_2d_distance_and_gps_update_preserves_2d_distance_PRVerify",
+    "TestWorkoutDetailsDistanceDisplayPRVerify/test_H7_shared_view_preferred_units_and_zero_2d_edge_cases_PRVerify",
+    "TestWorkoutDistanceAndSlopePRVerify/test_H8_route_segments_store_and_expose_2d_distance_PRVerify"
+  ],
+  "instance_id": "t-8d43a31b07f2eaef1b26",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "TestGorm_Connect_PRVerify",
+    "TestWorkoutType_String_PRVerify",
+    "TestWorkoutType_IsDistance_PRVerify"
+  ],
+  "scoped_test_files": [
+    "pkg/database/workouts_prverify_test.go",
+    "pkg/app/workout_details_prverify_test.go"
+  ]
+}

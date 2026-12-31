@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-042",
+  "ordinal": 42,
+  "instance_id": "ever-co_ever-teams_v0.129.55_t5",
+  "source_task_key": "t-fac1951c5a8451d17db6",
+  "repository": "ever-co/ever-teams",
+  "upstream_url": "https://github.com/ever-co/ever-teams",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "691821179d1c879d07f9327ce12cf96207a2d20e",
+  "release_tag": "v0.129.55",
+  "release_date": "2026-03-02",
+  "release_url": "https://github.com/ever-co/ever-teams/releases/tag/v0.129.55",
+  "pr_urls": [
+    "https://github.com/ever-co/ever-teams/pull/4248"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Interface & visualization",
+  "behavior_categories": "CELU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 726,
+  "reference_patch_files_nontest": 57,
+  "reference_patch_lines_nontest": 2812,
+  "target_check_count": 19,
+  "regression_check_count": 1,
+  "log_parser": "jest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

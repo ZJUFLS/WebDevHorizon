@@ -1,0 +1,1331 @@
+diff --git a/app/menus/DocumentMenu.PRVerify.test.tsx b/app/menus/DocumentMenu.PRVerify.test.tsx
+new file mode 100644
+index 0000000..c090526
+--- /dev/null
++++ b/app/menus/DocumentMenu.PRVerify.test.tsx
+@@ -0,0 +1,786 @@
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { createMemoryHistory, MemoryHistory } from "history";
++import { Route, Router } from "react-router-dom";
++import { ThemeProvider } from "styled-components";
++import { light as theme } from "@shared/styles/theme";
++import DocumentMenu from "./DocumentMenu";
++import Collection from "~/models/Collection";
++import Document from "~/models/Document";
++import DocumentNew from "~/scenes/DocumentNew";
++import { matchCollectionSlug } from "~/utils/routeHelpers";
++
++jest.mock("sonner", () => ({
++  toast: {
++    error: jest.fn(),
++    success: jest.fn(),
++  },
++}));
++
++jest.mock("~/hooks/useCurrentUser", () => ({
++  __esModule: true,
++  default: jest.fn(),
++}));
++
++jest.mock("~/hooks/useMobile", () => ({
++  __esModule: true,
++  default: jest.fn(() => false),
++}));
++
++jest.mock("~/hooks/useStores", () => ({
++  __esModule: true,
++  default: jest.fn(),
++}));
++
++jest.mock("react-merge-refs", () => ({
++  mergeRefs:
++    (refs: React.Ref<any>[]) =>
++    (value: any): void => {
++      refs.forEach((ref) => {
++        if (typeof ref === "function") {
++          ref(value);
++        } else if (ref) {
++          (ref as React.MutableRefObject<any>).current = value;
++        }
++      });
++    },
++}));
++
++const useCurrentUser = require("~/hooks/useCurrentUser").default as jest.Mock;
++const useStores = require("~/hooks/useStores").default as jest.Mock;
++
++const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
++
++const installBrowserMocks = () => {
++  Object.defineProperty(window, "matchMedia", {
++    configurable: true,
++    value: jest.fn((query: string) => ({
++      matches: false,
++      media: query,
++      addListener: jest.fn(),
++      removeListener: jest.fn(),
++      addEventListener: jest.fn(),
++      removeEventListener: jest.fn(),
++      dispatchEvent: jest.fn(),
++    })),
++  });
++
++  Object.defineProperty(window, "ResizeObserver", {
++    configurable: true,
++    value: class {
++      observe() {}
++      unobserve() {}
++      disconnect() {}
++    },
++  });
++
++  HTMLElement.prototype.scrollIntoView = jest.fn();
++  HTMLElement.prototype.hasPointerCapture = jest.fn(() => false);
++  HTMLElement.prototype.setPointerCapture = jest.fn();
++  HTMLElement.prototype.releasePointerCapture = jest.fn();
++
++  if (!window.PointerEvent) {
++    Object.defineProperty(window, "PointerEvent", {
++      configurable: true,
++      value: MouseEvent,
++    });
++  }
++};
++
++const text = (element: Element) =>
++  element.textContent?.replace(/\s+/g, " ").trim() ?? "";
++
++const queryByRole = (
++  root: ParentNode,
++  role: string,
++  label: string
++): HTMLElement | undefined => {
++  const selector =
++    role === "button" ? 'button,[role="button"]' : `[role="${role}"]`;
++
++  return Array.from(root.querySelectorAll(selector)).find(
++    (element) => (element.getAttribute("aria-label") ?? text(element)) === label
++  ) as HTMLElement | undefined;
++};
++
++const getByRole = (root: ParentNode, role: string, label: string) => {
++  const match = queryByRole(root, role, label);
++  if (!match) {
++    throw new Error(`Unable to find ${role} named ${label}`);
++  }
++  return match;
++};
++
++const findByRole = async (root: ParentNode, role: string, label: string) => {
++  for (let attempt = 0; attempt < 25; attempt += 1) {
++    const match = queryByRole(root, role, label);
++    if (match) {
++      return match;
++    }
++    await act(async () => {
++      await new Promise((resolve) => setTimeout(resolve, 20));
++    });
++  }
++  return getByRole(root, role, label);
++};
++
++const pointerEvent = (type: string) => {
++  const event = new window.PointerEvent(type, {
++    bubbles: true,
++    cancelable: true,
++    button: 0,
++    buttons: 1,
++    ctrlKey: false,
++  }) as MouseEvent & { pointerId: number; pointerType: string };
++
++  Object.defineProperty(event, "pointerId", { value: 1 });
++  Object.defineProperty(event, "pointerType", { value: "mouse" });
++  return event;
++};
++
++const userEvent = {
++  async click(element: HTMLElement) {
++    await act(async () => {
++      element.dispatchEvent(pointerEvent("pointerdown"));
++      element.dispatchEvent(pointerEvent("pointermove"));
++      element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
++      element.dispatchEvent(pointerEvent("pointerup"));
++      element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
++      element.dispatchEvent(
++        new MouseEvent("click", { bubbles: true, cancelable: true })
++      );
++    });
++    await flush();
++  },
++  async openSubmenu(element: HTMLElement) {
++    element.focus();
++    await act(async () => {
++      element.dispatchEvent(
++        new MouseEvent("mouseenter", { bubbles: true, cancelable: true })
++      );
++      element.dispatchEvent(pointerEvent("pointermove"));
++      element.dispatchEvent(
++        new KeyboardEvent("keydown", {
++          bubbles: true,
++          cancelable: true,
++          key: "ArrowRight",
++        })
++      );
++      element.dispatchEvent(
++        new KeyboardEvent("keyup", {
++          bubbles: true,
++          cancelable: true,
++          key: "ArrowRight",
++        })
++      );
++    });
++    await flush();
++  },
++};
++
++type CreateStoresOptions = {
++  canCreate: boolean;
++  canStar?: boolean;
++  parentDocumentId?: string;
++  collectionSortField?: "index" | "title";
++  canCreateInCollection?: boolean;
++  canCreateChildOnParent?: boolean;
++  canCreateChildOnActive?: boolean;
++};
++
++const collectionId = "1c922644-40d8-41fe-98f9-df2b67239d45";
++const activeDocumentId = "current-document";
++const nestedParentDocumentId = "parent-document";
++
++const createStores = ({
++  canCreate,
++  canStar = false,
++  parentDocumentId,
++  collectionSortField = "index",
++  canCreateInCollection = canCreate,
++  canCreateChildOnParent = canCreate,
++  canCreateChildOnActive = canCreate,
++}: CreateStoresOptions) => {
++  // The root store the models and hooks read from. Collections and documents
++  // are real models, so anything they derive from `store.rootStore` works.
++  const stores: any = {};
++  const getStoreForModelName = (modelName: string) =>
++    ({
++      Collection: stores.collections,
++      Document: stores.documents,
++      User: stores.users,
++    })[modelName];
++
++  const first = { id: "first-document", title: "Alpha", children: [] };
++  const last = { id: "last-document", title: "Omega", children: [] };
++  const firstChild = { id: "first-child-document", title: "Child A", children: [] };
++  const lastChild = { id: "last-child-document", title: "Child Z", children: [] };
++  const parentNode = {
++    id: parentDocumentId ?? "parent-document",
++    title: "Parent",
++    children: [] as any[],
++  };
++  parentNode.children = [
++    firstChild,
++    { id: activeDocumentId, title: "Current", children: [] },
++    lastChild,
++  ];
++  const collection = new Collection(
++    {
++      id: collectionId,
++      name: "Product Docs",
++      sort: { field: collectionSortField, direction: "asc" },
++    },
++    { rootStore: stores } as any
++  );
++  collection.documents = (parentDocumentId
++    ? [first, last, parentNode]
++    : [first, { id: activeDocumentId, title: "Current", children: [] }, last]) as any;
++  // Exercise the real sorted-tree getter rather than shadowing a MobX getter
++  // with a plain property on an object that bypasses the constructor.
++  if (collectionSortField === "index") {
++    expect(collection.sortedDocuments?.map((node) => node.id)).toEqual(
++      parentDocumentId
++        ? [first.id, last.id, parentNode.id]
++        : [first.id, activeDocumentId, last.id]
++    );
++  }
++
++  const abilities = jest.fn((id: string) => {
++    if (id === "team-id") {
++      return { createDocument: canCreate };
++    }
++    if (id === activeDocumentId) {
++      return {
++        createChildDocument: canCreateChildOnActive,
++        delete: false,
++        download: false,
++        listRevisions: false,
++        listViews: false,
++        move: false,
++        pin: false,
++        pinToHome: false,
++        publish: false,
++        star: canStar,
++        subscribe: false,
++        unpublish: false,
++        unsubscribe: false,
++        update: false,
++      };
++    }
++    if (parentDocumentId && id === parentDocumentId) {
++      return { createChildDocument: canCreateChildOnParent };
++    }
++    if (id === collectionId) {
++      return {
++        createDocument: canCreateInCollection,
++        updateDocument: false,
++      };
++    }
++    return {};
++  });
++
++  Object.assign(stores, {
++    auth: {
++      user: {
++        id: "user-id",
++        separateEditMode: false,
++        isAdmin: false,
++        getPreference: jest.fn(() => false),
++      },
++      team: {
++        id: "team-id",
++        getPreference: jest.fn(() => false),
++      },
++    },
++    collections: {
++      rootStore: stores,
++      fetch: jest.fn(async (id: string) => ({
++        id,
++        path: `/collection/${id}`,
++      })),
++      get: jest.fn((id: string) => (id === collectionId ? collection : undefined)),
++      navigationNodes: [],
++      orderedData: [],
++    },
++    dialogs: {
++      openModal: jest.fn(),
++      closeAllModals: jest.fn(),
++    },
++    documents: {
++      rootStore: stores,
++      create: jest.fn(async () => ({
++        id: "created-document-id",
++        path: "/doc/created-document",
++      })),
++      get: jest.fn((id: string) =>
++        id === activeDocumentId
++          ? document
++          : id === parentDocumentId
++            ? parentDocument
++            : undefined
++      ),
++      getCollectionForDocument: jest.fn(() => collection),
++      importFileTypesString: ".md",
++      orderedData: [],
++      templates: [],
++      deleted: [],
++    },
++    groupMemberships: {
++      getByDocumentId: jest.fn(),
++    },
++    notifications: {
++      filter: jest.fn(() => []),
++    },
++    pins: {
++      fetchOne: jest.fn(async () => undefined),
++      orderedData: [],
++    },
++    policies: {
++      get: jest.fn((id: string) => {
++        const policyAbilities = abilities(id);
++        return Object.keys(policyAbilities).length
++          ? { id, abilities: policyAbilities }
++          : undefined;
++      }),
++      abilities,
++    },
++    shares: {
++      getByDocumentId: jest.fn(),
++    },
++    stars: {
++      orderedData: [],
++    },
++    subscriptions: {
++      fetchOne: jest.fn(async () => undefined),
++      getByCollectionId: jest.fn(),
++      getByDocumentId: jest.fn(),
++    },
++    ui: {
++      activeCollectionId: collectionId,
++      activeDocumentId,
++      activeModels: new Map(),
++      getActiveModels: jest.fn(() => []),
++      isModelActive: jest.fn(() => false),
++      toggleComments: jest.fn(),
++    },
++    userMemberships: {
++      getByDocumentId: jest.fn(),
++      orderedData: [],
++      delete: jest.fn(async () => undefined),
++    },
++    getStoreForModelName,
++  });
++  collection.store = stores.collections;
++
++  const document: any = new Document(
++    {
++      id: activeDocumentId,
++      urlId: "current-document",
++      url: "/doc/current-document",
++      title: "Current document",
++      collectionId,
++      parentDocumentId,
++      template: false,
++      publishedAt: "2026-01-01T00:00:00.000Z",
++      fullWidth: false,
++      insightsEnabled: false,
++    },
++    stores.documents
++  );
++  const parentDocument: any = parentDocumentId
++    ? new Document(
++        {
++          id: parentDocumentId,
++          urlId: "parent-document",
++          title: "Parent document",
++          collectionId,
++          template: false,
++          publishedAt: "2026-01-01T00:00:00.000Z",
++        },
++        stores.documents
++      )
++    : undefined;
++
++  // The models redeclare `store` as a class field, which resets it after the
++  // constructor, so it is assigned once they exist.
++  document.store = stores.documents;
++  if (parentDocument) {
++    parentDocument.store = stores.documents;
++  }
++  // The same transform shadows the `@Relation` accessors (document.collection,
++  // document.parentDocument) with undefined own properties. Removing them
++  // restores the accessors the app runs with, which read from the stores.
++  for (const model of [document, parentDocument]) {
++    if (model) {
++      delete model.collection;
++      delete model.parentDocument;
++    }
++  }
++
++  return stores;
++};
++
++const renderMenu = async (stores: ReturnType<typeof createStores>) => {
++  const container = document.createElement("div");
++  const history = createMemoryHistory({ initialEntries: ["/doc/current-document"] });
++  document.body.appendChild(container);
++  useStores.mockReturnValue(stores);
++  useCurrentUser.mockReturnValue(stores.auth.user);
++
++  await act(async () => {
++    ReactDOM.render(
++      <Router history={history}>
++        <ThemeProvider theme={theme}>
++          <DocumentMenu document={stores.documents.get(activeDocumentId) as any} />
++          {/* The app's own routes that create a document */}
++          <Route exact path="/doc/new" component={DocumentNew} />
++          <Route
++            exact
++            path={`/collection/${matchCollectionSlug}/new`}
++            component={DocumentNew}
++          />
++        </ThemeProvider>
++      </Router>,
++      container
++    );
++  });
++  await flush();
++
++  return { container, history };
++};
++
++const openNewDocumentSubmenu = async () => {
++  await userEvent.click(getByRole(document.body, "button", "Document options"));
++  const submenuTrigger = await findByRole(
++    document.body,
++    "menuitem",
++    "New document"
++  );
++  await userEvent.openSubmenu(submenuTrigger);
++  return submenuTrigger;
++};
++
++// The request does not state the labels of the three options of the New
++// document submenu, so they are located as the options that open from it and
++// are told apart by what they create.
++const findSubmenuItems = async (): Promise<HTMLElement[]> => {
++  const trigger = await findByRole(document.body, "menuitem", "New document");
++  const triggerMenu = trigger.closest('[role="menu"]');
++
++  for (let attempt = 0; attempt < 25; attempt += 1) {
++    const items = Array.from(
++      document.body.querySelectorAll('[role="menuitem"]')
++    ).filter(
++      (element) =>
++        element !== trigger && element.closest('[role="menu"]') !== triggerMenu
++    ) as HTMLElement[];
++    if (items.length) {
++      return items;
++    }
++    await act(async () => {
++      await new Promise((resolve) => setTimeout(resolve, 20));
++    });
++  }
++  throw new Error("The New document item has no submenu options");
++};
++
++type CreatePayload = {
++  collectionId?: string | null;
++  parentDocumentId?: string | null;
++  publish?: boolean;
++  index?: number | string;
++};
++
++// The body of the documents.create request the app sends: the store merges
++// its two arguments into one POST payload.
++const createPayloadAt = (
++  stores: ReturnType<typeof createStores>,
++  callIndex: number
++): CreatePayload => {
++  const call = (stores.documents.create as jest.Mock<any, any[]>).mock.calls[
++    callIndex
++  ];
++  return { ...call[0], ...call[1] };
++};
++
++const waitForCreateCall = async (
++  stores: ReturnType<typeof createStores>,
++  callCount: number
++) => {
++  const create = stores.documents.create as jest.Mock<any, any[]>;
++  for (let attempt = 0; attempt < 50; attempt += 1) {
++    if (create.mock.calls.length >= callCount) {
++      return;
++    }
++    await act(async () => {
++      await new Promise((resolve) => setTimeout(resolve, 20));
++    });
++  }
++  throw new Error("No document was created after choosing the option");
++};
++
++// Opens New document, chooses the option at `optionIndex` of its submenu and
++// returns the payload of the document creation request that follows, and the
++// path the user lands on.
++const createFromOption = async (
++  rendered: { history: MemoryHistory },
++  stores: ReturnType<typeof createStores>,
++  optionIndex: number
++) => {
++  const callIndex = (stores.documents.create as jest.Mock<any, any[]>).mock
++    .calls.length;
++  await openNewDocumentSubmenu();
++  const items = await findSubmenuItems();
++  expect(items).toHaveLength(3);
++  await userEvent.click(items[optionIndex]);
++  await waitForCreateCall(stores, callIndex + 1);
++  return {
++    payload: createPayloadAt(stores, callIndex),
++    pathname: rendered.history.location.pathname,
++  };
++};
++
++// Chooses each of the three options once. The option that nests is the one
++// that creates inside the current document; the other two create next to it,
++// before it at the current position and after it at the next one.
++const createFromEachOption = async (
++  rendered: { history: MemoryHistory },
++  stores: ReturnType<typeof createStores>
++) => {
++  const results = [];
++  for (let optionIndex = 0; optionIndex < 3; optionIndex += 1) {
++    results.push(await createFromOption(rendered, stores, optionIndex));
++  }
++  const siblings = results.filter(
++    (result) => result.payload.parentDocumentId !== activeDocumentId
++  );
++  return {
++    nested: results.filter(
++      (result) => result.payload.parentDocumentId === activeDocumentId
++    ),
++    before: siblings.filter((result) => Number(result.payload.index) === 1),
++    after: siblings.filter((result) => Number(result.payload.index) === 2),
++  };
++};
++
++describe("document menu new document placement", () => {
++  let container: HTMLDivElement | undefined;
++
++  beforeAll(installBrowserMocks);
++
++  afterEach(() => {
++    if (container) {
++      ReactDOM.unmountComponentAtNode(container);
++      container = undefined;
++    }
++    document.body.innerHTML = "";
++    jest.clearAllMocks();
++  });
++
++  it("test_C1_new_document_submenu_routes_before_after_and_nested_PRVerify", async () => {
++    const stores = createStores({ canCreate: true });
++    const rendered = await renderMenu(stores);
++    container = rendered.container;
++
++    const { before, after, nested } = await createFromEachOption(
++      rendered,
++      stores
++    );
++
++    expect(before).toHaveLength(1);
++    expect(after).toHaveLength(1);
++    expect(nested).toHaveLength(1);
++    expect(before[0].payload.collectionId).toBe(collectionId);
++    expect(after[0].payload.collectionId).toBe(collectionId);
++    expect(nested[0].payload.parentDocumentId).toBe(activeDocumentId);
++  });
++
++  it("test_C3_document_new_passes_before_index_to_documents_create_PRVerify", async () => {
++    const stores = createStores({ canCreate: true });
++    const rendered = await renderMenu(stores);
++    container = rendered.container;
++
++    const { before } = await createFromEachOption(rendered, stores);
++
++    expect(before).toHaveLength(1);
++    const { payload, pathname } = before[0];
++    expect(payload.collectionId).toBe(collectionId);
++    expect(payload.parentDocumentId ?? undefined).toBeUndefined();
++    expect(payload.publish).toBe(true);
++    expect(Number(payload.index)).toBe(1);
++    expect(pathname).toBe("/doc/created-document");
++  });
++
++  it("test_C4_document_new_preserves_after_index_two_PRVerify", async () => {
++    const stores = createStores({ canCreate: true });
++    const rendered = await renderMenu(stores);
++    container = rendered.container;
++
++    const { after } = await createFromEachOption(rendered, stores);
++
++    expect(after).toHaveLength(1);
++    const { payload } = after[0];
++    expect(payload.collectionId).toBe(collectionId);
++    expect(payload.publish).toBe(true);
++    expect(Number(payload.index)).toBe(2);
++  });
++
++  it("test_C7_nested_current_before_preserves_parent_and_sibling_index_PRVerify", async () => {
++    const stores = createStores({
++      canCreate: true,
++      parentDocumentId: nestedParentDocumentId,
++    });
++    const rendered = await renderMenu(stores);
++    container = rendered.container;
++
++    const { before } = await createFromEachOption(rendered, stores);
++
++    expect(before).toHaveLength(1);
++    const { payload } = before[0];
++    expect(payload.parentDocumentId).toBe(nestedParentDocumentId);
++    // The server derives the collection from the parent, so it may be omitted.
++    if (payload.collectionId) {
++      expect(payload.collectionId).toBe(collectionId);
++    }
++    expect(Number(payload.index)).toBe(1);
++  });
++
++  it("test_C8_nested_current_after_preserves_parent_and_sibling_index_PRVerify", async () => {
++    const stores = createStores({
++      canCreate: true,
++      parentDocumentId: nestedParentDocumentId,
++    });
++    const rendered = await renderMenu(stores);
++    container = rendered.container;
++
++    const { after } = await createFromEachOption(rendered, stores);
++
++    expect(after).toHaveLength(1);
++    const { payload } = after[0];
++    expect(payload.parentDocumentId).toBe(nestedParentDocumentId);
++    // The server derives the collection from the parent, so it may be omitted.
++    if (payload.collectionId) {
++      expect(payload.collectionId).toBe(collectionId);
++    }
++    expect(Number(payload.index)).toBe(2);
++  });
++
++  it("test_P2_no_create_permission_hides_new_document_submenu_but_keeps_star_action_PRVerify", async () => {
++    const rendered = await renderMenu(
++      createStores({ canCreate: false, canStar: true })
++    );
++    container = rendered.container;
++
++    await userEvent.click(getByRole(document.body, "button", "Document options"));
++    expect(queryByRole(document.body, "menuitem", "New document")).toBeUndefined();
++    expect(await findByRole(document.body, "menuitem", "Star")).toBeTruthy();
++  });
++
++  it("test_C9_hides_before_and_after_in_alphabetically_sorted_collection_PRVerify", async () => {
++    const stores = createStores({
++      canCreate: true,
++      collectionSortField: "title",
++    });
++    const rendered = await renderMenu(stores);
++    container = rendered.container;
++
++    await openNewDocumentSubmenu();
++    const items = await findSubmenuItems();
++    expect(items).toHaveLength(1);
++
++    const callIndex = (stores.documents.create as jest.Mock<any, any[]>).mock
++      .calls.length;
++    await userEvent.click(items[0]);
++    await waitForCreateCall(stores, callIndex + 1);
++    const payload = createPayloadAt(stores, callIndex);
++    expect(payload.parentDocumentId).toBe(activeDocumentId);
++  });
++
++  it("test_C10_enforces_parent_vs_active_permissions_in_submenu_PRVerify", async () => {
++    // Case 1: Nested document where active document allows creating children,
++    // but parent document does NOT allow creating sibling children.
++    const nestedOnlyStores = createStores({
++      canCreate: true,
++      parentDocumentId: nestedParentDocumentId,
++      canCreateChildOnParent: false,
++      canCreateChildOnActive: true,
++    });
++    const renderedNestedOnly = await renderMenu(nestedOnlyStores);
++    container = renderedNestedOnly.container;
++
++    await openNewDocumentSubmenu();
++    const nestedOnlyItems = await findSubmenuItems();
++    expect(nestedOnlyItems).toHaveLength(1);
++    await userEvent.click(nestedOnlyItems[0]);
++    await waitForCreateCall(nestedOnlyStores, 1);
++    expect(createPayloadAt(nestedOnlyStores, 0).parentDocumentId).toBe(
++      activeDocumentId
++    );
++
++    ReactDOM.unmountComponentAtNode(container);
++    container = undefined;
++    document.body.innerHTML = "";
++
++    // Case 2: Nested document where parent document allows creating sibling
++    // children, but active document does NOT allow creating nested children.
++    const siblingsOnlyStores = createStores({
++      canCreate: true,
++      parentDocumentId: nestedParentDocumentId,
++      canCreateChildOnParent: true,
++      canCreateChildOnActive: false,
++    });
++    const renderedSiblingsOnly = await renderMenu(siblingsOnlyStores);
++    container = renderedSiblingsOnly.container;
++
++    await openNewDocumentSubmenu();
++    const siblingItems = await findSubmenuItems();
++    expect(siblingItems).toHaveLength(2);
++
++    const siblingPayloads: CreatePayload[] = [];
++    for (let i = 0; i < 2; i += 1) {
++      if (i > 0) {
++        await openNewDocumentSubmenu();
++      }
++      const currentItems = await findSubmenuItems();
++      expect(currentItems).toHaveLength(2);
++      const callIndex = (
++        siblingsOnlyStores.documents.create as jest.Mock<any, any[]>
++      ).mock.calls.length;
++      await userEvent.click(currentItems[i]);
++      await waitForCreateCall(siblingsOnlyStores, callIndex + 1);
++      siblingPayloads.push(createPayloadAt(siblingsOnlyStores, callIndex));
++    }
++
++    expect(
++      siblingPayloads.every(
++        (payload) => payload.parentDocumentId === nestedParentDocumentId
++      )
++    ).toBe(true);
++    expect(
++      siblingPayloads.map((payload) => Number(payload.index)).sort((a, b) => a - b)
++    ).toEqual([1, 2]);
++
++    ReactDOM.unmountComponentAtNode(container);
++    container = undefined;
++    document.body.innerHTML = "";
++
++    // Case 3: Top-level document where collection does NOT permit createDocument
++    // and active document does NOT permit createChildDocument -> submenu hidden.
++    const noContainerPermissionStores = createStores({
++      canCreate: true,
++      canStar: true,
++      canCreateInCollection: false,
++      canCreateChildOnActive: false,
++    });
++    const renderedNoSubmenu = await renderMenu(noContainerPermissionStores);
++    container = renderedNoSubmenu.container;
++
++    await userEvent.click(getByRole(document.body, "button", "Document options"));
++    expect(
++      queryByRole(document.body, "menuitem", "New document")
++    ).toBeUndefined();
++    expect(await findByRole(document.body, "menuitem", "Star")).toBeTruthy();
++  });
++});
+diff --git a/app/scenes/DocumentNew.PRVerify.test.tsx b/app/scenes/DocumentNew.PRVerify.test.tsx
+new file mode 100644
+index 0000000..cf5f95f
+--- /dev/null
++++ b/app/scenes/DocumentNew.PRVerify.test.tsx
+@@ -0,0 +1,211 @@
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { createMemoryHistory, MemoryHistory } from "history";
++import { Route, Router } from "react-router-dom";
++import { ThemeProvider } from "styled-components";
++import { light as theme } from "@shared/styles/theme";
++import { UserPreference } from "@shared/types";
++import DocumentNew from "./DocumentNew";
++
++jest.mock("sonner", () => ({
++  toast: {
++    error: jest.fn(),
++  },
++}));
++
++jest.mock("react-i18next", () => ({
++  useTranslation: () => ({
++    t: (key: string) => key,
++  }),
++}));
++
++jest.mock("~/hooks/useCurrentUser", () => ({
++  __esModule: true,
++  default: jest.fn(),
++}));
++
++jest.mock("~/hooks/useStores", () => ({
++  __esModule: true,
++  default: jest.fn(),
++}));
++
++const useCurrentUser = require("~/hooks/useCurrentUser").default as jest.Mock;
++const useStores = require("~/hooks/useStores").default as jest.Mock;
++
++const collectionId = "1c922644-40d8-41fe-98f9-df2b67239d45";
++const parentDocumentId = "8d75d3ac-a9c7-4024-acdf-7eaa59f138e1";
++
++const waitForCreate = async (create: jest.Mock) => {
++  for (let attempt = 0; attempt < 25; attempt += 1) {
++    if (create.mock.calls.length) {
++      return;
++    }
++    await act(async () => {
++      await new Promise((resolve) => setTimeout(resolve, 20));
++    });
++  }
++  expect(create).toHaveBeenCalled();
++};
++
++const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
++
++type RenderedDocumentNew = {
++  container: HTMLDivElement;
++  create: jest.Mock;
++  fetch: jest.Mock;
++  history: MemoryHistory;
++};
++
++const renderDocumentNew = async (
++  search: string
++): Promise<RenderedDocumentNew> => {
++  const container = document.createElement("div");
++  const history = createMemoryHistory({ initialEntries: [`/doc/new${search}`] });
++  const fetch = jest.fn(async (id: string) => ({
++    id,
++    path: `/collection/${id}`,
++  }));
++  const create = jest.fn(async () => ({
++    id: "created-document-id",
++    path: "/doc/created-document",
++  }));
++  const addDocument = jest.fn();
++
++  document.body.appendChild(container);
++  useCurrentUser.mockReturnValue({
++    separateEditMode: false,
++    getPreference: jest.fn((preference: UserPreference) =>
++      preference === UserPreference.FullWidthDocuments ? false : undefined
++    ),
++  });
++  useStores.mockReturnValue({
++    collections: {
++      fetch,
++    },
++    documents: {
++      create,
++      get: jest.fn((id: string) =>
++        id === parentDocumentId
++          ? {
++              id,
++              fullWidth: true,
++            }
++          : undefined
++      ),
++    },
++    groupMemberships: {
++      getByDocumentId: jest.fn(() => ({ addDocument })),
++    },
++    userMemberships: {
++      getByDocumentId: jest.fn(() => ({ addDocument })),
++    },
++  });
++
++  await act(async () => {
++    ReactDOM.render(
++      <Router history={history}>
++        <ThemeProvider theme={theme}>
++          <Route path="/doc/new">
++            <DocumentNew />
++          </Route>
++        </ThemeProvider>
++      </Router>,
++      container
++    );
++  });
++  await waitForCreate(create);
++  await act(async () => {
++    await flush();
++  });
++
++  return { container, create, fetch, history };
++};
++
++describe("DocumentNew query placement parameters", () => {
++  let container: HTMLDivElement | undefined;
++
++  afterEach(() => {
++    if (container) {
++      ReactDOM.unmountComponentAtNode(container);
++      container = undefined;
++    }
++    document.body.innerHTML = "";
++    jest.clearAllMocks();
++  });
++
++  it("test_C5_document_new_passes_nested_parent_document_id_PRVerify", async () => {
++    const rendered = await renderDocumentNew(
++      `?parentDocumentId=${parentDocumentId}`
++    );
++    container = rendered.container;
++
++    expect(rendered.fetch).not.toHaveBeenCalled();
++    expect(rendered.create).toHaveBeenCalledWith(
++      expect.objectContaining({
++        collectionId: undefined,
++        parentDocumentId,
++        fullWidth: true,
++      }),
++      expect.objectContaining({ publish: true })
++    );
++  });
++
++  it("test_C11_document_new_sanitizes_invalid_and_negative_index_query_PRVerify", async () => {
++    const assertSanitizedIndex = (indexValue: unknown) => {
++      if (indexValue !== undefined) {
++        expect(typeof indexValue).toBe("number");
++        expect(Number.isNaN(indexValue)).toBe(false);
++        expect(Number.isInteger(indexValue)).toBe(true);
++        expect(indexValue as number).toBeGreaterThanOrEqual(0);
++      }
++    };
++
++    // Valid non-negative integer index must be forwarded as a number
++    const validRendered = await renderDocumentNew(
++      `?collectionId=${collectionId}&index=3`
++    );
++    container = validRendered.container;
++    const validOptions = validRendered.create.mock.calls[0]?.[1] ?? {};
++    expect(validOptions.index).toBe(3);
++
++    ReactDOM.unmountComponentAtNode(container);
++    container = undefined;
++    document.body.innerHTML = "";
++    jest.clearAllMocks();
++
++    // Non-numeric index query param
++    const invalidRendered = await renderDocumentNew(
++      `?collectionId=${collectionId}&index=abc`
++    );
++    container = invalidRendered.container;
++    const invalidOptions = invalidRendered.create.mock.calls[0]?.[1] ?? {};
++    assertSanitizedIndex(invalidOptions.index);
++
++    ReactDOM.unmountComponentAtNode(container);
++    container = undefined;
++    document.body.innerHTML = "";
++    jest.clearAllMocks();
++
++    // Negative index query param
++    const negativeRendered = await renderDocumentNew(
++      `?collectionId=${collectionId}&index=-5`
++    );
++    container = negativeRendered.container;
++    const negativeOptions = negativeRendered.create.mock.calls[0]?.[1] ?? {};
++    assertSanitizedIndex(negativeOptions.index);
++
++    ReactDOM.unmountComponentAtNode(container);
++    container = undefined;
++    document.body.innerHTML = "";
++    jest.clearAllMocks();
++
++    // Non-integer index query param
++    const floatRendered = await renderDocumentNew(
++      `?collectionId=${collectionId}&index=1.5`
++    );
++    container = floatRendered.container;
++    const floatOptions = floatRendered.create.mock.calls[0]?.[1] ?? {};
++    assertSanitizedIndex(floatOptions.index);
++  });
++});
+diff --git a/server/routes/api/documents/documents.PRVerify.test.ts b/server/routes/api/documents/documents.PRVerify.test.ts
+new file mode 100644
+index 0000000..1346d8d
+--- /dev/null
++++ b/server/routes/api/documents/documents.PRVerify.test.ts
+@@ -0,0 +1,316 @@
++import {
++  buildCollection,
++  buildDocument,
++  buildUser,
++} from "@server/test/factories";
++import Collection from "@server/models/Collection";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++beforeEach(async () => {
++  await buildDocument();
++});
++
++const getRootIds = (body: unknown): string[] => {
++  if (!body || typeof body !== "object") {
++    return [];
++  }
++  const data = (body as { data?: unknown }).data;
++  if (!Array.isArray(data)) {
++    return [];
++  }
++  return data
++    .map((node) =>
++      node && typeof node === "object" && typeof (node as { id?: unknown }).id === "string"
++        ? (node as { id: string }).id
++        : undefined
++    )
++    .filter((id): id is string => typeof id === "string");
++};
++
++const getChildIds = async (
++  collectionId: string,
++  parentDocumentId: string
++): Promise<string[]> => {
++  const collection = await Collection.findByPk(collectionId, {
++    includeDocumentStructure: true,
++  });
++  const findNode = (nodes: any[]): any | undefined => {
++    for (const node of nodes) {
++      if (node.id === parentDocumentId) {
++        return node;
++      }
++      const childMatch = findNode(node.children ?? []);
++      if (childMatch) {
++        return childMatch;
++      }
++    }
++    return undefined;
++  };
++  const parentNode = findNode(collection?.documentStructure ?? []);
++
++  return (parentNode?.children ?? [])
++    .map((node: { id?: unknown }) =>
++      typeof node.id === "string" ? node.id : undefined
++    )
++    .filter((id: string | undefined): id is string => !!id);
++};
++
++const getCreatedId = (body: unknown): string | undefined => {
++  if (!body || typeof body !== "object") {
++    return undefined;
++  }
++  const data = (body as { data?: unknown }).data;
++  if (!data || typeof data !== "object") {
++    return undefined;
++  }
++  const id = (data as { id?: unknown }).id;
++  return typeof id === "string" ? id : undefined;
++};
++
++describe("#documents.create placement", () => {
++  it("test_C2_api_create_inserts_published_document_at_requested_index_PRVerify", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    await buildDocument({
++      title: "Existing first document",
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    await buildDocument({
++      title: "Existing second document",
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    const initialResponse = await server.post("/api/collections.documents", {
++      body: {
++        token: user.getJwtToken(),
++        id: collection.id,
++      },
++    });
++    const initialBody = await initialResponse.json();
++    expect(initialResponse.status).toEqual(200);
++    const initialIds = getRootIds(initialBody);
++    expect(initialIds.length).toBeGreaterThanOrEqual(2);
++    if (initialResponse.status !== 200 || initialIds.length < 2) {
++      return;
++    }
++
++    const createResponse = await server.post("/api/documents.create", {
++      body: {
++        token: user.getJwtToken(),
++        title: "Inserted document",
++        collectionId: collection.id,
++        publish: true,
++        index: 1,
++      },
++    });
++    const createBody = await createResponse.json();
++    expect(createResponse.status).toEqual(200);
++    const createdId = getCreatedId(createBody);
++    expect(typeof createdId).toBe("string");
++    if (createResponse.status !== 200 || !createdId) {
++      return;
++    }
++
++    const finalResponse = await server.post("/api/collections.documents", {
++      body: {
++        token: user.getJwtToken(),
++        id: collection.id,
++      },
++    });
++    const finalBody = await finalResponse.json();
++    expect(finalResponse.status).toEqual(200);
++    const finalIds = getRootIds(finalBody);
++    if (finalResponse.status !== 200) {
++      return;
++    }
++
++    expect(finalIds).toEqual([
++      initialIds[0],
++      createdId,
++      ...initialIds.slice(1),
++    ]);
++  });
++
++  it("test_C6_api_create_inserts_published_child_document_at_requested_parent_index_PRVerify", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const parent = await buildDocument({
++      title: "Parent document",
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    await buildDocument({
++      title: "Existing first child",
++      collectionId: collection.id,
++      parentDocumentId: parent.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    await buildDocument({
++      title: "Existing second child",
++      collectionId: collection.id,
++      parentDocumentId: parent.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    const initialIds = await getChildIds(collection.id, parent.id);
++    expect(initialIds.length).toBeGreaterThanOrEqual(2);
++    if (initialIds.length < 2) {
++      return;
++    }
++
++    const createResponse = await server.post("/api/documents.create", {
++      body: {
++        token: user.getJwtToken(),
++        title: "Inserted child document",
++        parentDocumentId: parent.id,
++        publish: true,
++        index: 1,
++      },
++    });
++    const createBody = await createResponse.json();
++    expect(createResponse.status).toEqual(200);
++    const createdId = getCreatedId(createBody);
++    expect(typeof createdId).toBe("string");
++    if (createResponse.status !== 200 || !createdId) {
++      return;
++    }
++
++    const finalIds = await getChildIds(collection.id, parent.id);
++    expect(finalIds).toEqual([
++      initialIds[0],
++      createdId,
++      ...initialIds.slice(1),
++    ]);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:42
++  it("should fail if both id and shareId are absent_PRVerify", async () => {
++    const res = await server.post("/api/documents.info", {
++      body: {},
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(400);
++    expect(body.message).toEqual("one of id or shareId is required");
++  });
++
++  it("test_C12_api_create_validates_clamps_index_and_ignores_index_for_drafts_PRVerify", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    await buildDocument({
++      title: "First doc",
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    await buildDocument({
++      title: "Second doc",
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    const initialResponse = await server.post("/api/collections.documents", {
++      body: {
++        token: user.getJwtToken(),
++        id: collection.id,
++      },
++    });
++    const initialBody = await initialResponse.json();
++    expect(initialResponse.status).toEqual(200);
++    const initialIds = getRootIds(initialBody);
++    expect(initialIds).toHaveLength(2);
++
++    // 1. Negative index must be rejected with HTTP 400
++    const negResponse = await server.post("/api/documents.create", {
++      body: {
++        token: user.getJwtToken(),
++        title: "Negative index doc",
++        collectionId: collection.id,
++        publish: true,
++        index: -1,
++      },
++    });
++    expect(negResponse.status).toEqual(400);
++
++    // 2. Non-integer index must be rejected with HTTP 400
++    const floatResponse = await server.post("/api/documents.create", {
++      body: {
++        token: user.getJwtToken(),
++        title: "Float index doc",
++        collectionId: collection.id,
++        publish: true,
++        index: 1.5,
++      },
++    });
++    expect(floatResponse.status).toEqual(400);
++
++    // 3. Out-of-bounds index (999) clamps/appends cleanly to the end without sparse entries
++    const clampedResponse = await server.post("/api/documents.create", {
++      body: {
++        token: user.getJwtToken(),
++        title: "Appended doc",
++        collectionId: collection.id,
++        publish: true,
++        index: 999,
++      },
++    });
++    const clampedBody = await clampedResponse.json();
++    expect(clampedResponse.status).toEqual(200);
++    const clampedId = getCreatedId(clampedBody);
++    expect(typeof clampedId).toBe("string");
++
++    const afterClampCollection = await Collection.findByPk(collection.id, {
++      includeDocumentStructure: true,
++    });
++    const structureAfterClamp = afterClampCollection?.documentStructure ?? [];
++    expect(structureAfterClamp).toHaveLength(3);
++    expect(structureAfterClamp.every((node) => node && typeof node.id === "string")).toBe(true);
++    expect(structureAfterClamp.map((node) => node.id)).toEqual([
++      ...initialIds,
++      clampedId,
++    ]);
++
++    // 4. Draft (publish: false) with index must NOT be inserted into collection.documentStructure
++    const draftResponse = await server.post("/api/documents.create", {
++      body: {
++        token: user.getJwtToken(),
++        title: "Draft with index",
++        collectionId: collection.id,
++        publish: false,
++        index: 1,
++      },
++    });
++    const draftBody = await draftResponse.json();
++    expect(draftResponse.status).toEqual(200);
++    const draftId = getCreatedId(draftBody);
++    expect(typeof draftId).toBe("string");
++
++    const afterDraftCollection = await Collection.findByPk(collection.id, {
++      includeDocumentStructure: true,
++    });
++    const structureAfterDraft = afterDraftCollection?.documentStructure ?? [];
++    expect(structureAfterDraft.map((node) => node.id)).toEqual([
++      ...initialIds,
++      clampedId,
++    ]);
++    expect(structureAfterDraft.some((node) => node.id === draftId)).toBe(false);
++  });
++});

@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "test_C1_limits_all_api_surfaces_from_the_shared_store_PRVerify",
+    "test_C2_limits_the_remaining_authentication_flows_PRVerify",
+    "test_C3_fails_open_when_the_shared_store_is_unavailable_PRVerify",
+    "test_C4_dangerous_bypass_disables_rate_limiting_PRVerify",
+    "test_C2_limits_forgot_password_by_email_and_ip_PRVerify",
+    "test_C3_limits_organisation_link_requests_PRVerify",
+    "test_C3_limits_document_two_factor_email_requests_PRVerify",
+    "test_C5_a_refused_signup_creates_no_account_PRVerify",
+    "test_C5_a_refused_password_reset_leaves_the_token_usable_PRVerify",
+    "test_C5_a_refused_verification_leaves_the_account_unverified_PRVerify",
+    "test_C6_an_exhausted_identity_reports_its_own_budget_PRVerify",
+    "test_C6_an_exhausted_client_reports_its_own_budget_PRVerify",
+    "test_C6_one_exhausted_identity_does_not_block_another_PRVerify",
+    "test_C6_concurrent_attempts_share_one_identity_budget_PRVerify",
+    "test_C4_bypass_still_enforces_credentials_PRVerify",
+    "test_C4_bypass_still_validates_input_PRVerify",
+    "test_C4_bypass_still_requires_authentication_PRVerify",
+    "test_C7_rate_limited_signin_waits_for_retry_after_PRVerify",
+    "test_C8_rate_limited_signin_without_retry_after_does_not_lock_PRVerify"
+  ],
+  "instance_id": "t-ae9310213751be46cf35",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "verifyEmbeddingPresignToken: should reject an invalid token_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/api/rate-limiting.PRVerify.spec.ts"
+  ]
+}

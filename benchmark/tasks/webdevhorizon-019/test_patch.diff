@@ -1,0 +1,1876 @@
+diff --git a/packages/app-tests/e2e/envelope-editor-v2/envelope-overlapping-fields.spec.ts b/packages/app-tests/e2e/envelope-editor-v2/envelope-overlapping-fields.spec.ts
+new file mode 100644
+index 0000000..abbe8d5
+--- /dev/null
++++ b/packages/app-tests/e2e/envelope-editor-v2/envelope-overlapping-fields.spec.ts
+@@ -0,0 +1,1870 @@
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { FIELD_META_DEFAULT_VALUES } from '@documenso/lib/types/field-meta';
++import { prefixedId } from '@documenso/lib/universal/id';
++import { mapSecondaryIdToDocumentId } from '@documenso/lib/utils/envelope';
++import { prisma } from '@documenso/prisma';
++import { seedDraftDocument } from '@documenso/prisma/seed/documents';
++import { seedTemplate } from '@documenso/prisma/seed/templates';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { expect, type Locator, type Page, test } from '@playwright/test';
++import { DocumentDataType, DocumentStatus, FieldType, RecipientRole } from '@prisma/client';
++
++import { apiSignin } from '../fixtures/authentication';
++import {
++  clickAddMyselfButton,
++  clickEnvelopeEditorStep,
++  getRecipientEmailInputs,
++  openDocumentEnvelopeEditor,
++} from '../fixtures/envelope-editor';
++import { expectToastTextToBeVisible } from '../fixtures/generic';
++
++const WARNING_TEXT = 'Overlapping fields detected';
++
++const seedDraftWithOverlappingFields = async () => {
++  const { user: owner, team } = await seedUser();
++  const { user: signer } = await seedUser();
++
++  // seedDocuments() returns void, so re-querying by a shared title lets a later
++  // test grab an earlier test's envelope (no per-test DB cleanup). Use the
++  // exported seedDraftDocument() which RETURNS the created envelope, and give
++  // every call a unique title so lookups stay scoped to this test's own data.
++  const envelope = await seedDraftDocument(owner, team.id, [signer], {
++    key: `overlap-${Date.now()}`,
++    internalVersion: 2,
++    createDocumentOptions: {
++      title: `Overlapping fields test envelope ${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
++      // v2 editor is required, otherwise the edit route redirects to legacy_editor.
++      internalVersion: 2,
++    },
++  });
++
++  const envelopeItem = envelope.envelopeItems[0];
++
++  const recipient = await prisma.recipient.findFirstOrThrow({
++    where: { envelopeId: envelope.id, email: signer.email },
++  });
++
++  await prisma.field.createMany({
++    data: [
++      {
++        type: 'SIGNATURE',
++        page: 1,
++        positionX: 20,
++        positionY: 20,
++        width: 20,
++        height: 12,
++        customText: '',
++        inserted: false,
++        // send-document.ts runs ZFieldAndMetaSchema.safeParse over every field
++        // during envelope.distribute; a null fieldMeta fails (Expected object,
++        // received null) and blocks sending. The editor always writes a typed
++        // fieldMeta, so seed one explicitly for both SIGNATURE fields.
++        fieldMeta: { type: 'signature', fontSize: 18 },
++        envelopeId: envelope.id,
++        envelopeItemId: envelopeItem.id,
++        recipientId: recipient.id,
++      },
++      {
++        type: 'SIGNATURE',
++        page: 1,
++        positionX: 22,
++        positionY: 21,
++        width: 20,
++        height: 12,
++        customText: '',
++        inserted: false,
++        // send-document.ts runs ZFieldAndMetaSchema.safeParse over every field
++        // during envelope.distribute; a null fieldMeta fails (Expected object,
++        // received null) and blocks sending. The editor always writes a typed
++        // fieldMeta, so seed one explicitly for both SIGNATURE fields.
++        fieldMeta: { type: 'signature', fontSize: 18 },
++        envelopeId: envelope.id,
++        envelopeItemId: envelopeItem.id,
++        recipientId: recipient.id,
++      },
++    ],
++  });
++
++  // seedDraftDocument() auto-creates a NAME field per recipient WITHOUT a
++  // fieldMeta (documents.ts creates the field with only position/size, no
++  // fieldMeta). envelope.distribute runs ZFieldAndMetaSchema.safeParse over
++  // every field and throws INVALID_REQUEST ("Expected object, received null")
++  // for any null fieldMeta, so sending would still be blocked even with the
++  // two SIGNATURE fields fixed above. Backfill a typed fieldMeta on the
++  // auto-created NAME field. NOTE: a Prisma where filter on `fieldMeta: null`
++  // is rejected (Argument fieldMeta must not be null), so filter on the
++  // FieldType enum instead — only the NAME field has a null fieldMeta here.
++  await prisma.field.updateMany({
++    where: {
++      envelopeId: envelope.id,
++      type: 'NAME',
++    },
++    data: {
++      fieldMeta: { type: 'name', fontSize: 12 },
++    },
++  });
++
++  return { envelope, owner, team };
++};
++
++const openEnvelopeEditor = async (page: Page) => {
++  const { envelope, owner, team } = await seedDraftWithOverlappingFields();
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents/${envelope.id}/edit?step=addFields`,
++  });
++
++  return envelope;
++};
++
++// Test-owned observer at the browser Canvas API boundary. It delegates every
++// call unchanged: no Konva imports, private node names, or product test hooks.
++const installCanvasObserver = async (page: Page) => {
++  await page.addInitScript({ content: String.raw`(() => {
++    const states = new Map();
++    const state = (ctx) => {
++      if (!states.has(ctx)) states.set(ctx, { points: [], closed: false, paints: [] });
++      return states.get(ctx);
++    };
++    // Path2D objects keep untransformed points; they are transformed when painted.
++    const pathStates = new WeakMap();
++    const pathState = (path) => {
++      if (!pathStates.has(path)) pathStates.set(path, { points: [], closed: false });
++      return pathStates.get(path);
++    };
++    const point = (ctx, x, y) => {
++      const m = ctx.getTransform();
++      state(ctx).points.push({ x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f });
++    };
++    const rectangle = (ctx, x, y, w, h) => {
++      for (const [px, py] of [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]) point(ctx, px, py);
++      state(ctx).closed = true;
++    };
++    const record = (ctx, kind, path) => {
++      const s = path ? pathState(path) : state(ctx);
++      const m = ctx.getTransform();
++      const target = path ? state(ctx) : s;
++      const pts = path ? s.points.map((p) => ({ x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f })) : s.points;
++      if (!pts.length || ctx.globalAlpha <= 0 || !ctx.canvas.isConnected) return;
++      const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
++      const x = Math.min(...xs), y = Math.min(...ys);
++      target.paints.push({ kind, x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y,
++        dash: ctx.getLineDash(), closed: s.closed });
++    };
++    // Path2D construction is observed the same way as context path calls.
++    const pathPoint = (path, x, y) => pathState(path).points.push({ x, y });
++    for (const [name, observe] of Object.entries({
++      closePath: (p) => { pathState(p).closed = true; },
++      moveTo: (p, a) => pathPoint(p, a[0], a[1]),
++      lineTo: (p, a) => pathPoint(p, a[0], a[1]),
++      rect: (p, a) => { for (const [px, py] of [[a[0], a[1]], [a[0] + a[2], a[1]], [a[0] + a[2], a[1] + a[3]], [a[0], a[1] + a[3]]]) pathPoint(p, px, py); pathState(p).closed = true; },
++      roundRect: (p, a) => { for (const [px, py] of [[a[0], a[1]], [a[0] + a[2], a[1]], [a[0] + a[2], a[1] + a[3]], [a[0], a[1] + a[3]]]) pathPoint(p, px, py); pathState(p).closed = true; },
++      arc: (p, a) => { for (const k of [0, 1, 2, 3]) pathPoint(p, a[0] + a[2] * Math.cos(k * Math.PI / 2), a[1] + a[2] * Math.sin(k * Math.PI / 2)); },
++    })) {
++      const original = window.Path2D && window.Path2D.prototype[name];
++      if (!original) continue;
++      window.Path2D.prototype[name] = function (...args) {
++        const result = Reflect.apply(original, this, args);
++        observe(this, args);
++        return result;
++      };
++    }
++    const proto = CanvasRenderingContext2D.prototype;
++    // Explicit Canvas APIs are observed, not application functions or source text.
++    const wrap = (name, observe) => {
++      const original = proto[name];
++      if (!original) return;
++      proto[name] = function (...args) {
++        const result = Reflect.apply(original, this, args);
++        observe(this, args);
++        return result;
++      };
++    };
++    wrap('beginPath', (ctx) => { state(ctx).points = []; state(ctx).closed = false; });
++    wrap('closePath', (ctx) => { state(ctx).closed = true; });
++    wrap('moveTo', (ctx, a) => point(ctx, a[0], a[1]));
++    wrap('lineTo', (ctx, a) => point(ctx, a[0], a[1]));
++    wrap('rect', (ctx, a) => rectangle(ctx, a[0], a[1], a[2], a[3]));
++    wrap('roundRect', (ctx, a) => rectangle(ctx, a[0], a[1], a[2], a[3]));
++    wrap('quadraticCurveTo', (ctx, a) => { point(ctx, a[0], a[1]); point(ctx, a[2], a[3]); });
++    wrap('bezierCurveTo', (ctx, a) => { for (let i = 0; i < 6; i += 2) point(ctx, a[i], a[i + 1]); });
++    wrap('arc', (ctx, a) => {
++      const tau = Math.PI * 2, start = a[3], end = a[4], anti = Boolean(a[5]);
++      const norm = (angle) => ((angle % tau) + tau) % tau;
++      const sweep = Math.abs(end - start) >= tau ? tau : norm(anti ? start - end : end - start);
++      for (const angle of [start, end, 0, Math.PI / 2, Math.PI, Math.PI * 1.5]) {
++        if (angle === start || angle === end || norm(anti ? start - angle : angle - start) <= sweep) {
++          point(ctx, a[0] + a[2] * Math.cos(angle), a[1] + a[2] * Math.sin(angle));
++        }
++      }
++    });
++    const pathArg = (a) => (window.Path2D && a[0] instanceof window.Path2D ? a[0] : undefined);
++    wrap('fill', (ctx, a) => record(ctx, 'fill', pathArg(a)));
++    wrap('stroke', (ctx, a) => record(ctx, 'stroke', pathArg(a)));
++    // fillRect/strokeRect paint a closed rectangle without touching the current path.
++    for (const [name, kind] of [['fillRect', 'fill'], ['strokeRect', 'stroke']]) {
++      wrap(name, (ctx, a) => {
++        const s = state(ctx), saved = { points: s.points, closed: s.closed };
++        s.points = []; rectangle(ctx, a[0], a[1], a[2], a[3]); record(ctx, kind);
++        s.points = saved.points; s.closed = saved.closed;
++      });
++    }
++    wrap('clearRect', (ctx, a) => {
++      const m = ctx.getTransform();
++      const left = m.a * a[0] + m.e, top = m.d * a[1] + m.f;
++      if (Math.abs(m.b) < 0.001 && Math.abs(m.c) < 0.001 && left <= 0 && top <= 0 &&
++          left + m.a * a[2] >= ctx.canvas.width && top + m.d * a[3] >= ctx.canvas.height) {
++        state(ctx).paints = [];
++      }
++    });
++    window.__overlapCanvasRead = () =>
++      Array.from(states).filter(([ctx]) => ctx.canvas.isConnected).map(([ctx, s]) => {
++        const c = ctx.canvas, r = c.getBoundingClientRect(), css = getComputedStyle(c);
++        return { canvasWidth: c.width, canvasHeight: c.height,
++          visible: css.display !== 'none' && css.visibility !== 'hidden' && Number(css.opacity) > 0,
++          rect: { x: r.x, y: r.y, width: r.width, height: r.height },
++          paints: s.paints.map((p) => ({ ...p, x: p.x / c.width * r.width,
++            y: p.y / c.height * r.height, width: p.width / c.width * r.width,
++            height: p.height / c.height * r.height })) };
++      });
++  })();` });
++};
++
++type PaintBounds = { kind: 'fill' | 'stroke'; x: number; y: number; width: number; height: number; dash: number[]; closed: boolean };
++type CanvasFrame = { visible: boolean; rect: { x: number; y: number; width: number; height: number }; paints: PaintBounds[] };
++const readCanvasFrames = (page: Page): Promise<CanvasFrame[]> => page.evaluate(() =>
++  (window as unknown as { __overlapCanvasRead: () => CanvasFrame[] }).__overlapCanvasRead());
++const nearBounds = (a: PaintBounds, b: Pick<PaintBounds, 'x' | 'y' | 'width' | 'height'>, tolerance = 3) =>
++  ['x', 'y', 'width', 'height'].every((k) => Math.abs(a[k as 'x'] - b[k as 'x']) <= tolerance);
++const findBodies = (frame: CanvasFrame, positions: { x: number; y: number; width: number; height: number }[]) =>
++  positions.map((expected) => frame.paints.find((paint) => paint.kind === 'fill' && paint.closed && nearBounds(paint, expected)));
++const isDashedOutline = (paint: PaintBounds, body: PaintBounds) =>
++  paint.kind === 'stroke' && paint.closed && nearBounds(paint, body) &&
++  paint.dash.length >= 2 && paint.dash.some((length, i) => i % 2 === 0 && length > 0) &&
++  paint.dash.some((length, i) => i % 2 === 1 && length > 0) &&
++  paint.dash.reduce((a, b) => a + b, 0) < 2 * (body.width + body.height);
++// The outline may be painted on any visible canvas stacked over the page the body is on
++// (same on-screen rectangle), e.g. a separate layer, not only the canvas that paints the body.
++const sameSurface = (a: CanvasFrame, b: CanvasFrame) =>
++  ['x', 'y', 'width', 'height'].every((k) => Math.abs(a.rect[k as 'x'] - b.rect[k as 'x']) <= 2);
++const hasDashedOutline = (frames: CanvasFrame[], frame: CanvasFrame, body: PaintBounds) =>
++  frames.some((other) => other.visible && sameSurface(other, frame) && other.paints.some((paint) => isDashedOutline(paint, body)));
++
++const expectBodiesAndOutlines = async (page: Page, positions: { x: number; y: number; width: number; height: number }[]) => {
++  let match: { frame: CanvasFrame; bodies: PaintBounds[] } | undefined;
++  await expect.poll(async () => {
++    const frames = await readCanvasFrames(page);
++    for (const frame of frames) {
++      if (!frame.visible || frame.rect.width < 300 || frame.rect.height < 300) continue;
++      const bodies = findBodies(frame, positions);
++      if (bodies.every((b) => b !== undefined) && bodies[0] !== bodies[1] &&
++          bodies.every((b) => hasDashedOutline(frames, frame, b!))) {
++        match = { frame, bodies: bodies as PaintBounds[] }; return true;
++      }
++    }
++    return false;
++  }, { timeout: 10_000, message: 'Each fixture field must have its own real dashed Canvas stroke at its current filled bounds' }).toBe(true);
++  return match!;
++};
++
++test('test_C1_editor_shows_overlapping_fields_warning_PRVerify', async ({ page }) => {
++  await openEnvelopeEditor(page);
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 10_000 });
++});
++
++test('test_C2_dashed_warning_highlight_follows_moved_field_PRVerify', async ({ page }, testInfo) => {
++  await installCanvasObserver(page);
++  await openEnvelopeEditor(page);
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 10_000 });
++
++  // Identify the two seeded field BODIES independently of warning strokes.
++  // Coordinates derive from the existing 20/20/20/12 and 22/21/20/12 fixtures.
++  let initial: { frame: CanvasFrame; bodies: PaintBounds[] } | undefined;
++  await expect.poll(async () => {
++    for (const frame of await readCanvasFrames(page)) {
++      if (!frame.visible || frame.rect.width < 300 || frame.rect.height < 300) continue;
++      const expected = [[20, 20], [22, 21]].map(([x, y]) => ({
++        x: frame.rect.width * x / 100, y: frame.rect.height * y / 100,
++        width: frame.rect.width * 0.2, height: frame.rect.height * 0.12,
++      }));
++      const bodies = findBodies(frame, expected);
++      if (bodies.every((b) => b !== undefined) && bodies[0] !== bodies[1]) {
++        initial = { frame, bodies: bodies as PaintBounds[] }; return true;
++      }
++    }
++    return false;
++  }, { timeout: 10_000, message: 'Locate both seeded field bodies independently from highlights' }).toBe(true);
++  const first = initial!;
++  const positions = first.bodies.map(({ x, y, width, height }) => ({ x, y, width, height }));
++  const before = await expectBodiesAndOutlines(page, positions);
++  await testInfo.attach('overlap-before.json', { body: JSON.stringify(before), contentType: 'application/json' });
++  await testInfo.attach('overlap-before.png', { body: await page.screenshot(), contentType: 'image/png' });
++
++  // The second field's bottom-right interior is outside the first field.
++  const target = before.bodies[1], rect = before.frame.rect;
++  const start = { x: rect.x + target.x + target.width - 5, y: rect.y + target.y + target.height - 10 };
++  await page.mouse.move(start.x, start.y);
++  await page.mouse.down();
++  await page.mouse.move(start.x + 12, start.y, { steps: 6 });
++  await page.mouse.up();
++  // Deselect before asserting so selection/transformer borders cannot count.
++  await page.mouse.click(rect.x + rect.width * 0.05, rect.y + rect.height * 0.05);
++  positions[1].x += 12;
++  const moved = await expectBodiesAndOutlines(page, positions);
++  expect(moved.bodies[1].x - before.bodies[1].x).toBeGreaterThan(6);
++  await testInfo.attach('overlap-moved.json', { body: JSON.stringify(moved), contentType: 'application/json' });
++
++  const current = moved.bodies[1], currentRect = moved.frame.rect;
++  await page.mouse.click(currentRect.x + current.x + current.width - 5, currentRect.y + current.y + current.height - 10);
++  // A visible bottom-right resize handle is provided by the existing editor.
++  // No Konva node/private helper is invoked to perform the gesture.
++  await page.waitForTimeout(150);
++  const corner = { x: currentRect.x + current.x + current.width, y: currentRect.y + current.y + current.height };
++  await page.mouse.move(corner.x, corner.y);
++  await page.mouse.down();
++  await page.mouse.move(corner.x + 14, corner.y + 10, { steps: 6 });
++  await page.mouse.up();
++  await page.mouse.click(currentRect.x + currentRect.width * 0.05, currentRect.y + currentRect.height * 0.05);
++  positions[1].width += 14;
++  positions[1].height += 10;
++  const resized = await expectBodiesAndOutlines(page, positions);
++  expect(resized.bodies[1].width - moved.bodies[1].width).toBeGreaterThan(7);
++  expect(resized.bodies[1].height - moved.bodies[1].height).toBeGreaterThan(4);
++  await testInfo.attach('overlap-resized.json', { body: JSON.stringify(resized), contentType: 'application/json' });
++  await testInfo.attach('overlap-resized.png', { body: await page.screenshot(), contentType: 'image/png' });
++});
++
++test('test_C3_distribute_dialog_warns_without_blocking_send_PRVerify', async ({ page }) => {
++  await openEnvelopeEditor(page);
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 10_000 });
++
++  const distributeTrigger = page.getByRole('button', { name: /send|distribute/i }).first();
++  const triggerCount = await distributeTrigger.count();
++  expect(triggerCount, 'the envelope editor should expose its send/distribute action').toBeGreaterThan(0);
++
++  if (triggerCount === 0) {
++    return;
++  }
++
++  await distributeTrigger.click();
++
++  const dialog = page.getByRole('dialog');
++  await expect(dialog).toBeVisible();
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toBeVisible();
++
++  const sendButton = dialog.getByRole('button', { name: /send|distribute/i }).last();
++  const sendButtonCount = await sendButton.count();
++  expect(sendButtonCount, 'the warning dialog should retain a send action').toBeGreaterThan(0);
++
++  if (sendButtonCount === 0) {
++    return;
++  }
++
++  await expect(sendButton).toBeEnabled();
++  await sendButton.click();
++  await expect(dialog).not.toBeVisible({ timeout: 15_000 });
++});
++
++// ---------------------------------------------------------------------------
++// Hardened requirements: significance rule, location list, review action, and
++// clearing the warning once an overlap is resolved.
++// ---------------------------------------------------------------------------
++
++type TSeedField = {
++  type: FieldType;
++  x: number;
++  y: number;
++  width: number;
++  height: number;
++  // Index into the document titles passed to seedEnvelopeWithDocuments (default 0).
++  doc?: number;
++};
++
++const seedEnvelopeWithDocuments = async (documentTitles: string[], fields: TSeedField[]) => {
++  const { user: owner, team } = await seedUser();
++  const { user: signer } = await seedUser();
++  const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
++
++  const envelope = await seedDraftDocument(owner, team.id, [signer], {
++    key: `overlap-hardened-${suffix}`,
++    internalVersion: 2,
++    createDocumentOptions: {
++      title: `Overlap hardened envelope ${suffix}`,
++      internalVersion: 2,
++    },
++  });
++
++  const firstItem = envelope.envelopeItems[0];
++  await prisma.envelopeItem.update({ where: { id: firstItem.id }, data: { title: documentTitles[0] } });
++
++  const itemIds = [firstItem.id];
++
++  for (let i = 1; i < documentTitles.length; i++) {
++    const documentData = await prisma.documentData.create({
++      data: {
++        type: DocumentDataType.BYTES_64,
++        data: firstItem.documentData.data,
++        initialData: firstItem.documentData.initialData,
++      },
++    });
++
++    const item = await prisma.envelopeItem.create({
++      data: {
++        id: prefixedId('envelope_item'),
++        title: documentTitles[i],
++        order: i + 1,
++        documentDataId: documentData.id,
++        envelopeId: envelope.id,
++      },
++    });
++
++    itemIds.push(item.id);
++  }
++
++  const recipient = await prisma.recipient.findFirstOrThrow({
++    where: { envelopeId: envelope.id, email: signer.email },
++  });
++
++  // The seeded NAME field (1%,1%,1x1) has no fieldMeta; sending validates fieldMeta.
++  await prisma.field.updateMany({
++    where: { envelopeId: envelope.id, type: 'NAME' },
++    data: { fieldMeta: { type: 'name', fontSize: 12 } },
++  });
++
++  await prisma.field.createMany({
++    data: fields.map((field) => ({
++      type: field.type,
++      page: 1,
++      positionX: field.x,
++      positionY: field.y,
++      width: field.width,
++      height: field.height,
++      customText: '',
++      inserted: false,
++      fieldMeta: FIELD_META_DEFAULT_VALUES[field.type],
++      envelopeId: envelope.id,
++      envelopeItemId: itemIds[field.doc ?? 0],
++      recipientId: recipient.id,
++    })),
++  });
++
++  return { envelope, owner, team };
++};
++
++const openSeededEditor = async (page: Page, documentTitles: string[], fields: TSeedField[]) => {
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(documentTitles, fields);
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents/${envelope.id}/edit?step=addFields`,
++  });
++
++  return envelope;
++};
++
++type TPercentRect = { x: number; y: number; width: number; height: number };
++
++const toFrameBounds = (frame: CanvasFrame, rect: TPercentRect) => ({
++  x: (frame.rect.width * rect.x) / 100,
++  y: (frame.rect.height * rect.y) / 100,
++  width: (frame.rect.width * rect.width) / 100,
++  height: (frame.rect.height * rect.height) / 100,
++});
++
++/**
++ * Finds a visible page canvas on which every given field body is painted, and reports for
++ * each body whether it currently has its own dashed outline.
++ */
++const readOutlines = async (page: Page, rects: TPercentRect[]) => {
++  const frames = await readCanvasFrames(page);
++
++  for (const frame of frames) {
++    if (!frame.visible || frame.rect.width < 300 || frame.rect.height < 300) continue;
++
++    const bodies = findBodies(
++      frame,
++      rects.map((rect) => toFrameBounds(frame, rect)),
++    );
++
++    if (bodies.every((body) => body !== undefined)) {
++      return {
++        frame,
++        bodies: bodies as PaintBounds[],
++        outlined: bodies.map((body) => hasDashedOutline(frames, frame, body!)),
++      };
++    }
++  }
++
++  return null;
++};
++
++const openDistributeDialog = async (page: Page) => {
++  const distributeTrigger = page.getByRole('button', { name: /send|distribute/i }).first();
++  await distributeTrigger.click();
++
++  const dialog = page.getByRole('dialog');
++  await expect(dialog).toBeVisible();
++
++  return dialog;
++};
++
++const locationItems = (scope: Page | Locator) => scope.getByRole('listitem').filter({ hasText: /page\s*\d+/i });
++
++const SIGNATURE = FieldType.SIGNATURE;
++
++test('test_C4_significance_uses_forty_percent_of_smaller_field_PRVerify', async ({ page }) => {
++  test.setTimeout(150_000);
++  await installCanvasObserver(page);
++
++  // 42% of the smaller field shared -> significant.
++  const pairAt42 = [
++    { x: 10, y: 10, width: 20, height: 10 },
++    { x: 10, y: 15.8, width: 20, height: 10 },
++  ];
++  // 38% shared -> not significant.
++  const pairAt38 = [
++    { x: 40, y: 10, width: 20, height: 10 },
++    { x: 40, y: 16.2, width: 20, height: 10 },
++  ];
++  // Edges touch, no shared area -> not significant.
++  const touching = [
++    { x: 70, y: 10, width: 10, height: 10 },
++    { x: 80, y: 10, width: 10, height: 10 },
++  ];
++  // A small field completely inside a large one: 100% of the smaller field -> significant.
++  const smallInsideLarge = [
++    { x: 10, y: 40, width: 40, height: 30 },
++    { x: 12, y: 42, width: 8, height: 5 },
++  ];
++  // Same rectangle, but the other copy is in the second document -> not an overlap.
++  const otherDocument = { x: 60, y: 40, width: 20, height: 10 };
++
++  await openSeededEditor(
++    page,
++    ['Threshold first.pdf', 'Threshold second.pdf'],
++    [
++      ...[...pairAt42, ...pairAt38, ...touching, ...smallInsideLarge, otherDocument].map((rect) => ({
++        type: SIGNATURE,
++        ...rect,
++      })),
++      { type: SIGNATURE, ...otherDocument, doc: 1 },
++    ],
++  );
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 15_000 });
++
++  const flagged = [...pairAt42, ...smallInsideLarge];
++  const notFlagged = [...pairAt38, ...touching, otherDocument];
++
++  await expect
++    .poll(
++      async () => {
++        const result = await readOutlines(page, [...flagged, ...notFlagged]);
++
++        if (!result) return 'field bodies not found';
++
++        return result.outlined.map((outlined) => (outlined ? 'dashed' : 'plain')).join(',');
++      },
++      {
++        timeout: 15_000,
++        message: 'Only fields sharing at least 40% of the smaller field (same page, same document) are outlined',
++      },
++    )
++    .toBe([...flagged.map(() => 'dashed'), ...notFlagged.map(() => 'plain')].join(','));
++
++  // A second envelope where nothing reaches 40%: no warning in the editor or in the send dialog.
++  await openSeededEditor(
++    page,
++    ['Below first.pdf', 'Below second.pdf'],
++    [
++      ...[...pairAt38, ...touching, otherDocument].map((rect) => ({ type: SIGNATURE, ...rect })),
++      { type: SIGNATURE, ...otherDocument, doc: 1 },
++    ],
++  );
++
++  await expect
++    .poll(async () => ((await readOutlines(page, [...pairAt38, ...touching, otherDocument])) ? 'ready' : 'waiting'), {
++      timeout: 15_000,
++      message: 'The fields of the second envelope are painted',
++    })
++    .toBe('ready');
++  await page.waitForTimeout(2_000);
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++
++  const dialog = await openDistributeDialog(page);
++  await expect(dialog.getByRole('button', { name: /send|distribute/i }).last()).toBeVisible();
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++});
++
++test('test_C5_warning_lists_each_affected_document_page_PRVerify', async ({ page }) => {
++  test.setTimeout(120_000);
++
++  await openSeededEditor(
++    page,
++    ['Alpha agreement.pdf', 'Beta appendix.pdf', 'Gamma notes.pdf'],
++    [
++      // Beta: two fields overlap; a third only grazes them (below 40%). Seeded first on purpose.
++      { type: SIGNATURE, x: 30, y: 50, width: 20, height: 10, doc: 1 },
++      { type: SIGNATURE, x: 31, y: 51, width: 20, height: 10, doc: 1 },
++      { type: SIGNATURE, x: 45, y: 55, width: 20, height: 10, doc: 1 },
++      // Alpha: A-B and B-C overlap significantly, A-C only by 28%. Three fields, two pairs.
++      { type: SIGNATURE, x: 10, y: 10, width: 20, height: 10 },
++      { type: SIGNATURE, x: 12, y: 12, width: 20, height: 10 },
++      { type: SIGNATURE, x: 16, y: 16, width: 20, height: 10 },
++      { type: SIGNATURE, x: 60, y: 60, width: 10, height: 5 },
++      // Gamma: nothing overlaps.
++      { type: SIGNATURE, x: 10, y: 10, width: 20, height: 10, doc: 2 },
++      { type: SIGNATURE, x: 50, y: 50, width: 20, height: 10, doc: 2 },
++    ],
++  );
++
++  const expectLocations = async (scope: Page | Locator) => {
++    const items = locationItems(scope);
++
++    await expect(items).toHaveCount(2, { timeout: 15_000 });
++    await expect(items.nth(0)).toContainText('Alpha agreement.pdf');
++    await expect(items.nth(0)).toContainText(/page\s*1\b/i);
++    await expect(items.nth(0)).toContainText(/\b3 fields\b/i);
++    await expect(items.nth(1)).toContainText('Beta appendix.pdf');
++    await expect(items.nth(1)).toContainText(/page\s*1\b/i);
++    await expect(items.nth(1)).toContainText(/\b2 fields\b/i);
++    await expect(items.filter({ hasText: 'Gamma notes.pdf' })).toHaveCount(0);
++  };
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 15_000 });
++  await expectLocations(page);
++
++  const dialog = await openDistributeDialog(page);
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toBeVisible();
++  await expectLocations(dialog);
++});
++
++test('test_C6_review_button_cycles_through_overlapping_fields_PRVerify', async ({ page }) => {
++  test.setTimeout(120_000);
++  await installCanvasObserver(page);
++
++  const firstDocument = [
++    { type: FieldType.TEXT, x: 22, y: 22, width: 20, height: 10 },
++    { type: SIGNATURE, x: 20, y: 20, width: 20, height: 10 },
++    { type: FieldType.NUMBER, x: 60, y: 70, width: 15, height: 6 },
++  ];
++  const secondDocument = [
++    { type: FieldType.DATE, x: 52, y: 62, width: 20, height: 8, doc: 1 },
++    { type: FieldType.EMAIL, x: 50, y: 60, width: 20, height: 8, doc: 1 },
++  ];
++
++  await openSeededEditor(page, ['Review first.pdf', 'Review second.pdf'], [...firstDocument, ...secondDocument]);
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 15_000 });
++
++  const reviewButton = page.getByRole('button', { name: 'Review overlapping fields', exact: true });
++  await expect(reviewButton).toBeVisible();
++
++  const showsDocument = async (rects: TPercentRect[]) =>
++    expect
++      .poll(async () => ((await readOutlines(page, rects)) ? 'shown' : 'not shown'), {
++        timeout: 15_000,
++        message: 'The editor shows the document that contains the selected overlapping field',
++      })
++      .toBe('shown');
++
++  await showsDocument(firstDocument.slice(0, 2));
++
++  // Document order, then top-to-bottom: Signature (y 20), Text (y 22), Email (y 60), Date (y 62), then wrap.
++  const expectedSequence = ['Signature Settings', 'Text Settings', 'Email Settings', 'Date Settings', 'Signature Settings'];
++
++  for (const [index, heading] of expectedSequence.entries()) {
++    await reviewButton.click();
++    await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible({ timeout: 10_000 });
++
++    if (index === 2) {
++      await showsDocument(secondDocument);
++    }
++
++    if (index === 4) {
++      await showsDocument(firstDocument.slice(0, 2));
++    }
++  }
++
++  await expect(page.getByRole('heading', { name: 'Number Settings', exact: true })).toHaveCount(0);
++});
++
++test('test_C7_resolving_overlap_clears_warning_highlight_and_dialog_PRVerify', async ({ page }) => {
++  test.setTimeout(150_000);
++  await installCanvasObserver(page);
++
++  const fields = [
++    { type: SIGNATURE, x: 20, y: 20, width: 20, height: 12 },
++    { type: SIGNATURE, x: 22, y: 21, width: 20, height: 12 },
++  ];
++
++  const envelope = await openSeededEditor(page, ['Resolve overlap.pdf'], fields);
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 15_000 });
++
++  await expect
++    .poll(async () => (await readOutlines(page, fields))?.outlined.join(','), { timeout: 15_000 })
++    .toBe('true,true');
++
++  const before = (await readOutlines(page, fields))!;
++  const target = before.bodies[1];
++  const rect = before.frame.rect;
++  const dx = rect.width * 0.4;
++
++  // Drag the second field from a point outside the first field to 40% of the page further right.
++  const start = { x: rect.x + target.x + target.width - 5, y: rect.y + target.y + target.height - 4 };
++  await page.mouse.move(start.x, start.y);
++  await page.mouse.down();
++  await page.mouse.move(start.x + dx, start.y, { steps: 12 });
++  await page.mouse.up();
++  await page.mouse.click(rect.x + rect.width * 0.05, rect.y + rect.height * 0.05);
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0, { timeout: 10_000 });
++
++  const moved = [fields[0], { ...fields[1], x: fields[1].x + 40 }];
++  await expect
++    .poll(async () => (await readOutlines(page, moved))?.outlined.join(','), {
++      timeout: 10_000,
++      message: 'Neither field keeps a dashed warning outline once they no longer overlap',
++    })
++    .toBe('false,false');
++
++  // Wait for the editor to save the new position before sending.
++  await expect
++    .poll(
++      async () => {
++        const saved = await prisma.field.findMany({
++          where: { envelopeId: envelope.id, type: 'SIGNATURE' },
++          orderBy: { positionX: 'desc' },
++        });
++
++        return Number(saved[0]?.positionX ?? 0);
++      },
++      { timeout: 20_000 },
++    )
++    .toBeGreaterThan(50);
++
++  const dialog = await openDistributeDialog(page);
++  const sendButton = dialog.getByRole('button', { name: /send|distribute/i }).last();
++  await expect(sendButton).toBeEnabled();
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++
++  await sendButton.click();
++  await expect
++    .poll(
++      async () => (await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status,
++      { timeout: 20_000 },
++    )
++    .toBe(DocumentStatus.PENDING);
++});
++
++// P2P from packages/app-tests/e2e/admin/organisations/update-organisation-member-role.spec.ts:354
++test('[ADMIN]: error handling for invalid organisation_PRVerify', async ({ page }) => {
++  // Create an admin user
++  const { user: adminUser } = await seedUser({
++    isAdmin: true,
++  });
++
++  // Sign in as admin and try to access non-existent organisation
++  await apiSignin({
++    page,
++    email: adminUser.email,
++    redirectPath: `/admin/organisations/non-existent-org-id`,
++  });
++
++  // Should show 404 error
++  await expect(page.getByRole('heading', { name: 'Organisation not found' })).toBeVisible({
++    timeout: 10_000,
++  });
++});
++
++/**
++ * Place a field on the PDF canvas in the envelope editor.
++ */
++// Helper copied from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:37
++const placeFieldOnPdf = async (root: Page, fieldName: 'Signature' | 'Text', position: { x: number; y: number }) => {
++  await root.getByRole('button', { name: fieldName, exact: true }).click();
++
++  const canvas = root.locator('.konva-container canvas').first();
++  await expect(canvas).toBeVisible();
++  await canvas.click({ position });
++};
++
++// P2P from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:168
++test('send document via email_PRVerify', async ({ page }) => {
++  const surface = await openDocumentEnvelopeEditor(page);
++
++  // Add the current user as a recipient via the UI.
++  await clickAddMyselfButton(surface.root);
++  await expect(getRecipientEmailInputs(surface.root).first()).toHaveValue(surface.userEmail);
++
++  // Navigate to the add fields step and place a signature field.
++  await clickEnvelopeEditorStep(surface.root, 'addFields');
++  await expect(surface.root.getByText('Selected Recipient')).toBeVisible();
++  await expect(surface.root.locator('.konva-container canvas').first()).toBeVisible();
++
++  await placeFieldOnPdf(surface.root, 'Signature', { x: 120, y: 140 });
++  await expect(surface.root.getByText('1 Field')).toBeVisible();
++
++  // Navigate back to the recipients step so the sidebar actions are available.
++  await clickEnvelopeEditorStep(surface.root, 'upload');
++
++  // Click the "Send Document" sidebar action.
++  await page.locator('button[title="Send Envelope"]').click();
++
++  // The distribute dialog should appear.
++  await expect(page.getByRole('heading', { name: 'Send Document' })).toBeVisible();
++
++  // Click Send.
++  await page.getByRole('button', { name: 'Send' }).click();
++
++  // Assert toast appears.
++  await expectToastTextToBeVisible(page, 'Envelope distributed');
++
++  // Assert the document status was changed in the database.
++  const updatedEnvelope = await prisma.envelope.findUniqueOrThrow({
++    where: { id: surface.envelopeId },
++  });
++
++  expect(updatedEnvelope.status).toBe(DocumentStatus.PENDING);
++});
++
++// P2P from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:206
++test('send document shows validation when signers lack signature fields_PRVerify', async ({ page }) => {
++  const surface = await openDocumentEnvelopeEditor(page);
++
++  // Add the current user as a SIGNER recipient via the UI — but do NOT place any fields.
++  await clickAddMyselfButton(surface.root);
++  await expect(getRecipientEmailInputs(surface.root).first()).toHaveValue(surface.userEmail);
++
++  // Click the "Send Document" sidebar action without placing signature fields.
++  await page.locator('button[title="Send Envelope"]').click();
++
++  // The distribute dialog should appear.
++  await expect(page.getByRole('heading', { name: 'Send Document' })).toBeVisible();
++
++  // The validation warning should be shown instead of the send form.
++  await expect(page.getByText('The following signers are missing signature fields')).toBeVisible();
++
++  // The "Send" button should not be visible since we're in validation mode.
++  await expect(page.getByRole('button', { name: 'Send', exact: true })).not.toBeVisible();
++
++  // Close the dialog.
++  await page.getByRole('button', { name: 'Close' }).click();
++
++  // The dialog should be closed.
++  await expect(page.getByText('The following signers are missing signature fields')).not.toBeVisible();
++});
++
++// ---------------------------------------------------------------------------
++// Round 5 fullstack invariants: server overlap summary, send-time audit
++// snapshot + UI activity/logs visibility, and live pre-send synchronization.
++// ---------------------------------------------------------------------------
++
++const V2_API_BASE_URL = `${NEXT_PUBLIC_WEBAPP_URL()}/api/v2-beta`;
++
++type TApiOverlapLocation = {
++  envelopeItemId: string;
++  envelopeItemTitle: string;
++  page: number;
++  fieldCount: number;
++  fieldIds: number[];
++};
++
++const apiJson = async (path: string, token: string, init?: { method?: string; body?: unknown }) => {
++  const response = await fetch(`${V2_API_BASE_URL}${path}`, {
++    method: init?.method ?? 'GET',
++    headers: {
++      Authorization: `Bearer ${token}`,
++      ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
++    },
++    ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
++  });
++
++  const text = await response.text();
++  let json: Record<string, unknown> | null = null;
++  try {
++    json = text ? (JSON.parse(text) as Record<string, unknown>) : null;
++  } catch {
++    json = null;
++  }
++
++  return { response, json, text };
++};
++
++const createOwnerToken = async (userId: number, teamId: number, label: string) => {
++  const { token } = await createApiToken({
++    userId,
++    teamId,
++    tokenName: `overlap-${label}-${Date.now()}`,
++    expiresIn: null,
++  });
++
++  return token;
++};
++
++test('test_C8_api_overlapping_fields_tracks_mutations_and_permissions_PRVerify', async () => {
++  test.setTimeout(90_000);
++
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(
++    ['Contract A.pdf', 'Appendix B.pdf'],
++    [
++      // Doc 0: two fields at the exact same position (tests ID ascending tie-break),
++      // plus a third overlapping field slightly below, plus one isolated field.
++      { type: SIGNATURE, x: 20, y: 20, width: 20, height: 10, doc: 0 },
++      { type: SIGNATURE, x: 20, y: 20, width: 20, height: 10, doc: 0 },
++      { type: SIGNATURE, x: 22, y: 22, width: 20, height: 10, doc: 0 },
++      { type: SIGNATURE, x: 70, y: 70, width: 10, height: 5, doc: 0 },
++      // Doc 1: 38% overlap and touching edges only -> not significant.
++      { type: SIGNATURE, x: 10, y: 10, width: 20, height: 10, doc: 1 },
++      { type: SIGNATURE, x: 10, y: 16.2, width: 20, height: 10, doc: 1 },
++      { type: SIGNATURE, x: 50, y: 10, width: 10, height: 10, doc: 1 },
++      { type: SIGNATURE, x: 60, y: 10, width: 10, height: 10, doc: 1 },
++    ],
++  );
++
++  const items = await prisma.envelopeItem.findMany({
++    where: { envelopeId: envelope.id },
++    orderBy: { order: 'asc' },
++  });
++  const doc0Fields = await prisma.field.findMany({
++    where: { envelopeId: envelope.id, envelopeItemId: items[0].id, type: SIGNATURE },
++    orderBy: { id: 'asc' },
++  });
++  const [tiedField1, tiedField2, lowerField] = doc0Fields;
++  const signer = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: envelope.id } });
++
++  const ownerToken = await createOwnerToken(owner.id, team.id, 'c8-owner');
++
++  // 1. Initial GET returns server-computed overlappingFields with exact tie-break order.
++  const initialGet = await apiJson(`/envelope/${envelope.id}`, ownerToken);
++  expect(initialGet.response.ok, `GET envelope failed: ${initialGet.text}`).toBe(true);
++  expect(initialGet.json?.overlappingFields).toEqual([
++    {
++      envelopeItemId: items[0].id,
++      envelopeItemTitle: 'Contract A.pdf',
++      page: 1,
++      fieldCount: 3,
++      fieldIds: [tiedField1.id, tiedField2.id, lowerField.id],
++    },
++  ]);
++
++  // 2. Unauthorized user from another team cannot read the envelope or its overlap summary.
++  const { user: outsider, team: outsiderTeam } = await seedUser();
++  const outsiderToken = await createOwnerToken(outsider.id, outsiderTeam.id, 'c8-outsider');
++  const unauthorizedGet = await apiJson(`/envelope/${envelope.id}`, outsiderToken);
++  expect(unauthorizedGet.response.ok).toBe(false);
++  expect(unauthorizedGet.json?.overlappingFields).toBeUndefined();
++
++  // 3. Create overlapping fields on doc 1, then rename & swap document order via V2 API.
++  const createRes = await apiJson('/envelope/field/create-many', ownerToken, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        {
++          recipientId: signer.id,
++          envelopeItemId: items[1].id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: 20,
++          positionY: 50,
++          width: 20,
++          height: 10,
++        },
++        {
++          recipientId: signer.id,
++          envelopeItemId: items[1].id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: 20,
++          positionY: 52,
++          width: 20,
++          height: 10,
++        },
++      ],
++    },
++  });
++  expect(createRes.response.ok, `create-many failed: ${createRes.text}`).toBe(true);
++  const createdFields = (createRes.json?.data as Array<{ id: number }>) ?? [];
++  expect(createdFields).toHaveLength(2);
++
++  const reorderRes = await apiJson('/envelope/item/update-many', ownerToken, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        { envelopeItemId: items[1].id, title: 'Reordered First.pdf', order: 1 },
++        { envelopeItemId: items[0].id, title: 'Reordered Second.pdf', order: 2 },
++      ],
++    },
++  });
++  expect(reorderRes.response.ok, `item/update-many failed: ${reorderRes.text}`).toBe(true);
++
++  const afterReorder = await apiJson(`/envelope/${envelope.id}`, ownerToken);
++  expect(afterReorder.response.ok).toBe(true);
++  expect(afterReorder.json?.overlappingFields).toEqual([
++    {
++      envelopeItemId: items[1].id,
++      envelopeItemTitle: 'Reordered First.pdf',
++      page: 1,
++      fieldCount: 2,
++      fieldIds: [createdFields[0].id, createdFields[1].id],
++    },
++    {
++      envelopeItemId: items[0].id,
++      envelopeItemTitle: 'Reordered Second.pdf',
++      page: 1,
++      fieldCount: 3,
++      fieldIds: [tiedField1.id, tiedField2.id, lowerField.id],
++    },
++  ]);
++
++  // 4. Delete overlapping fields on both documents via V2 API -> overlappingFields becomes [].
++  for (const fieldId of [tiedField1.id, tiedField2.id, createdFields[0].id]) {
++    const deleteFieldRes = await apiJson('/envelope/field/delete', ownerToken, {
++      method: 'POST',
++      body: { fieldId },
++    });
++    expect(deleteFieldRes.response.ok, `field/delete (${fieldId}) failed: ${deleteFieldRes.text}`).toBe(true);
++  }
++
++  const afterClear = await apiJson(`/envelope/${envelope.id}`, ownerToken);
++  expect(afterClear.response.ok).toBe(true);
++  expect(afterClear.json?.overlappingFields).toEqual([]);
++
++  // 5. Deleting a recipient whose field creates an overlap immediately clears overlappingFields.
++  const secondRecipient = await prisma.recipient.create({
++    data: {
++      envelopeId: envelope.id,
++      email: `second-${Date.now()}@test.documenso.com`,
++      name: 'Second Signer',
++      token: prefixedId('token'),
++      role: RecipientRole.SIGNER,
++    },
++  });
++
++  const crossRecipientOverlap = await apiJson('/envelope/field/create-many', ownerToken, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        {
++          recipientId: secondRecipient.id,
++          envelopeItemId: items[0].id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: 22,
++          positionY: 22,
++          width: 20,
++          height: 10,
++        },
++      ],
++    },
++  });
++  expect(crossRecipientOverlap.response.ok).toBe(true);
++  const beforeRecipientDelete = await apiJson(`/envelope/${envelope.id}`, ownerToken);
++  expect((beforeRecipientDelete.json?.overlappingFields as TApiOverlapLocation[])).toHaveLength(1);
++
++  const deleteRecipientRes = await apiJson('/envelope/recipient/delete', ownerToken, {
++    method: 'POST',
++    body: { recipientId: secondRecipient.id },
++  });
++  expect(deleteRecipientRes.response.ok, `recipient/delete failed: ${deleteRecipientRes.text}`).toBe(true);
++
++  const afterRecipientDelete = await apiJson(`/envelope/${envelope.id}`, ownerToken);
++  expect(afterRecipientDelete.json?.overlappingFields).toEqual([]);
++
++  // 6. Templates also expose server-computed overlappingFields.
++  const template = await seedTemplate({
++    title: `Overlap template ${Date.now()}`,
++    userId: owner.id,
++    teamId: team.id,
++    internalVersion: 2,
++  });
++  const templateFull = await prisma.envelope.findUniqueOrThrow({
++    where: { id: template.id },
++    include: { envelopeItems: { orderBy: { order: 'asc' } }, recipients: true },
++  });
++  const tplFieldsRes = await apiJson('/envelope/field/create-many', ownerToken, {
++    method: 'POST',
++    body: {
++      envelopeId: template.id,
++      data: [
++        {
++          recipientId: templateFull.recipients[0].id,
++          envelopeItemId: templateFull.envelopeItems[0].id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: 30,
++          positionY: 30,
++          width: 20,
++          height: 10,
++        },
++        {
++          recipientId: templateFull.recipients[0].id,
++          envelopeItemId: templateFull.envelopeItems[0].id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: 31,
++          positionY: 31,
++          width: 20,
++          height: 10,
++        },
++      ],
++    },
++  });
++  expect(tplFieldsRes.response.ok, `template create-many failed: ${tplFieldsRes.text}`).toBe(true);
++  const tplFields = (tplFieldsRes.json?.data as Array<{ id: number }>) ?? [];
++
++  const templateGet = await apiJson(`/envelope/${template.id}`, ownerToken);
++  expect(templateGet.response.ok).toBe(true);
++  expect(templateGet.json?.overlappingFields).toEqual([
++    {
++      envelopeItemId: templateFull.envelopeItems[0].id,
++      envelopeItemTitle: templateFull.envelopeItems[0].title,
++      page: 1,
++      fieldCount: 2,
++      fieldIds: [tplFields[0].id, tplFields[1].id],
++    },
++  ]);
++});
++
++test('test_C9_distribute_api_and_concurrent_send_audit_snapshot_PRVerify', async () => {
++  test.setTimeout(90_000);
++
++  // Angle 1: envelope/distribute returns overlappingFields, persists send-time DOCUMENT_SENT snapshot,
++  // and keeps the snapshot immutable even after post-send field edits clear live overlaps.
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(
++    ['Main.pdf', 'Schedule.pdf'],
++    [
++      { type: SIGNATURE, x: 20, y: 20, width: 20, height: 12, doc: 0 },
++      { type: SIGNATURE, x: 22, y: 21, width: 20, height: 12, doc: 0 },
++    ],
++  );
++  const items = await prisma.envelopeItem.findMany({
++    where: { envelopeId: envelope.id },
++    orderBy: { order: 'asc' },
++  });
++  const sigFields = await prisma.field.findMany({
++    where: { envelopeId: envelope.id, type: SIGNATURE },
++    orderBy: [{ positionY: 'asc' }, { positionX: 'asc' }, { id: 'asc' }],
++  });
++  const expectedSnapshot: TApiOverlapLocation[] = [
++    {
++      envelopeItemId: items[0].id,
++      envelopeItemTitle: 'Main.pdf',
++      page: 1,
++      fieldCount: 2,
++      fieldIds: [sigFields[0].id, sigFields[1].id],
++    },
++  ];
++
++  const token = await createOwnerToken(owner.id, team.id, 'c9-main');
++  const distRes = await apiJson('/envelope/distribute', token, {
++    method: 'POST',
++    body: { envelopeId: envelope.id },
++  });
++  expect(distRes.response.ok, `envelope/distribute failed: ${distRes.text}`).toBe(true);
++  expect(distRes.json?.overlappingFields).toEqual(expectedSnapshot);
++
++  const auditRes = await apiJson(`/envelope/${envelope.id}/audit-log`, token);
++  expect(auditRes.response.ok).toBe(true);
++  const auditLogs = (auditRes.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? [];
++  const sentLogs = auditLogs.filter((log) => log.type === 'DOCUMENT_SENT');
++  expect(sentLogs).toHaveLength(1);
++  expect(sentLogs[0].data.overlappingFields).toEqual(expectedSnapshot);
++
++  // Remove the overlapping field AFTER sending -> live GET is now clean, but DOCUMENT_SENT snapshot is immutable.
++  const postSendDelete = await apiJson('/envelope/field/delete', token, {
++    method: 'POST',
++    body: { fieldId: sigFields[1].id },
++  });
++  expect(postSendDelete.response.ok, `post-send field/delete failed: ${postSendDelete.text}`).toBe(true);
++
++  const getAfterMove = await apiJson(`/envelope/${envelope.id}`, token);
++  expect(getAfterMove.json?.overlappingFields).toEqual([]);
++
++  const auditAfterMove = await apiJson(`/envelope/${envelope.id}/audit-log`, token);
++  const sentAfterMove = ((auditAfterMove.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).filter(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(sentAfterMove).toHaveLength(1);
++  expect(sentAfterMove[0].data.overlappingFields).toEqual(expectedSnapshot);
++
++  // Angle 2: document/distribute (alternate API entrypoint) also records DOCUMENT_SENT.data.overlappingFields,
++  // and a clean document (only 38% overlap) records [].
++  const docRouteSeed = await seedEnvelopeWithDocuments(
++    ['Legacy route.pdf'],
++    [
++      { type: SIGNATURE, x: 15, y: 15, width: 20, height: 10 },
++      { type: SIGNATURE, x: 16, y: 16, width: 20, height: 10 },
++    ],
++  );
++  const docRouteToken = await createOwnerToken(docRouteSeed.owner.id, docRouteSeed.team.id, 'c9-doc-route');
++  const docRouteFields = await prisma.field.findMany({
++    where: { envelopeId: docRouteSeed.envelope.id, type: SIGNATURE },
++    orderBy: [{ positionY: 'asc' }, { positionX: 'asc' }, { id: 'asc' }],
++  });
++  const docDistRes = await apiJson('/document/distribute', docRouteToken, {
++    method: 'POST',
++    body: { documentId: mapSecondaryIdToDocumentId(docRouteSeed.envelope.secondaryId) },
++  });
++  expect(docDistRes.response.ok, `document/distribute failed: ${docDistRes.text}`).toBe(true);
++
++  const docRouteAudit = await apiJson(`/envelope/${docRouteSeed.envelope.id}/audit-log`, docRouteToken);
++  const docRouteSent = ((docRouteAudit.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).filter(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(docRouteSent).toHaveLength(1);
++  expect(docRouteSent[0].data.overlappingFields).toEqual([
++    {
++      envelopeItemId: docRouteSeed.envelope.envelopeItems[0].id,
++      envelopeItemTitle: 'Legacy route.pdf',
++      page: 1,
++      fieldCount: 2,
++      fieldIds: [docRouteFields[0].id, docRouteFields[1].id],
++    },
++  ]);
++
++  const cleanSeed = await seedEnvelopeWithDocuments(
++    ['Clean.pdf'],
++    [
++      { type: SIGNATURE, x: 10, y: 10, width: 20, height: 10 },
++      { type: SIGNATURE, x: 10, y: 16.2, width: 20, height: 10 }, // 38% overlap -> not significant
++    ],
++  );
++  const cleanToken = await createOwnerToken(cleanSeed.owner.id, cleanSeed.team.id, 'c9-clean');
++  const cleanDistRes = await apiJson('/envelope/distribute', cleanToken, {
++    method: 'POST',
++    body: { envelopeId: cleanSeed.envelope.id },
++  });
++  expect(cleanDistRes.response.ok).toBe(true);
++  expect(cleanDistRes.json?.overlappingFields).toEqual([]);
++
++  const cleanAudit = await apiJson(`/envelope/${cleanSeed.envelope.id}/audit-log`, cleanToken);
++  const cleanSent = ((cleanAudit.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).filter(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(cleanSent).toHaveLength(1);
++  expect(cleanSent[0].data.overlappingFields).toEqual([]);
++
++  // Angle 3: Concurrent distribute calls record strictly ONE DOCUMENT_SENT audit log with exact snapshot.
++  const raceSeed = await seedEnvelopeWithDocuments(
++    ['Concurrent.pdf'],
++    [
++      { type: SIGNATURE, x: 25, y: 25, width: 20, height: 10 },
++      { type: SIGNATURE, x: 26, y: 26, width: 20, height: 10 },
++    ],
++  );
++  const raceToken = await createOwnerToken(raceSeed.owner.id, raceSeed.team.id, 'c9-race');
++  const raceFields = await prisma.field.findMany({
++    where: { envelopeId: raceSeed.envelope.id, type: SIGNATURE },
++    orderBy: [{ positionY: 'asc' }, { positionX: 'asc' }, { id: 'asc' }],
++  });
++
++  const [race1, race2] = await Promise.all([
++    apiJson('/envelope/distribute', raceToken, { method: 'POST', body: { envelopeId: raceSeed.envelope.id } }),
++    apiJson('/envelope/distribute', raceToken, { method: 'POST', body: { envelopeId: raceSeed.envelope.id } }),
++  ]);
++  expect(race1.response.ok || race2.response.ok).toBe(true);
++
++  const raceDbLogs = await prisma.documentAuditLog.findMany({
++    where: { envelopeId: raceSeed.envelope.id, type: 'DOCUMENT_SENT' },
++  });
++  expect(raceDbLogs).toHaveLength(1);
++
++  const raceAudit = await apiJson(`/envelope/${raceSeed.envelope.id}/audit-log`, raceToken);
++  const raceSent = ((raceAudit.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).filter(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(raceSent).toHaveLength(1);
++  expect(raceSent[0].data.overlappingFields).toEqual([
++    {
++      envelopeItemId: raceSeed.envelope.envelopeItems[0].id,
++      envelopeItemTitle: 'Concurrent.pdf',
++      page: 1,
++      fieldCount: 2,
++      fieldIds: [raceFields[0].id, raceFields[1].id],
++    },
++  ]);
++
++  // Allow local background email-job retries to settle so server stdout does not interleave with Playwright's summary line.
++  await new Promise((resolve) => setTimeout(resolve, 1_500));
++});
++
++test('test_C10_audit_log_and_activity_views_reflect_sent_overlap_state_PRVerify', async ({ page }) => {
++  test.setTimeout(120_000);
++
++  // Angle 1: UI editor send of overlapping document -> audit API + Recent Activity + Audit Logs table.
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(
++    ['Audit overlap.pdf'],
++    [
++      { type: SIGNATURE, x: 20, y: 20, width: 20, height: 12 },
++      { type: SIGNATURE, x: 22, y: 21, width: 20, height: 12 },
++    ],
++  );
++  const token = await createOwnerToken(owner.id, team.id, 'c10-owner');
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents/${envelope.id}/edit?step=addFields`,
++  });
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 10_000 });
++  const dialog = await openDistributeDialog(page);
++  const sendButton = dialog.getByRole('button', { name: /send|distribute/i }).last();
++  await expect(sendButton).toBeEnabled({ timeout: 10_000 });
++  await sendButton.click();
++
++  await expect
++    .poll(async () => (await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status, {
++      timeout: 20_000,
++    })
++    .toBe(DocumentStatus.PENDING);
++
++  // Verify backend audit log recorded the overlap snapshot (also ensures fast fail on base).
++  const auditRes = await apiJson(`/envelope/${envelope.id}/audit-log`, token);
++  const sentEntry = ((auditRes.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).find(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(sentEntry?.data.overlappingFields).toHaveLength(1);
++
++  // Document detail page Recent Activity view shows the overlapping-fields note.
++  await page.goto(`/t/${team.url}/documents/${envelope.id}`);
++  await expect(page.getByText(/with overlapping fields/i)).toBeVisible({ timeout: 10_000 });
++
++  // Audit logs page table also shows the overlapping-fields note.
++  await page.goto(`/t/${team.url}/documents/${envelope.id}/logs`);
++  await expect(page.getByText(/with overlapping fields/i)).toBeVisible({ timeout: 10_000 });
++
++  // Angle 2: Clean document (no significant overlaps) sent -> neither view shows "with overlapping fields".
++  const cleanEnvelope = await seedDraftDocument(owner, team.id, [`clean-signer-${Date.now()}@test.documenso.com`], {
++    key: `overlap-c10-clean-${Date.now()}`,
++    internalVersion: 2,
++    createDocumentOptions: {
++      title: `Audit clean envelope ${Date.now()}`,
++      internalVersion: 2,
++    },
++  });
++  const cleanRecipient = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: cleanEnvelope.id } });
++  await prisma.field.updateMany({
++    where: { envelopeId: cleanEnvelope.id, type: 'NAME' },
++    data: { fieldMeta: { type: 'name', fontSize: 12 } },
++  });
++  await prisma.field.createMany({
++    data: [
++      {
++        type: SIGNATURE,
++        page: 1,
++        positionX: 20,
++        positionY: 20,
++        width: 20,
++        height: 10,
++        customText: '',
++        inserted: false,
++        fieldMeta: FIELD_META_DEFAULT_VALUES[SIGNATURE],
++        envelopeId: cleanEnvelope.id,
++        envelopeItemId: cleanEnvelope.envelopeItems[0].id,
++        recipientId: cleanRecipient.id,
++      },
++      {
++        type: SIGNATURE,
++        page: 1,
++        positionX: 60,
++        positionY: 60,
++        width: 20,
++        height: 10,
++        customText: '',
++        inserted: false,
++        fieldMeta: FIELD_META_DEFAULT_VALUES[SIGNATURE],
++        envelopeId: cleanEnvelope.id,
++        envelopeItemId: cleanEnvelope.envelopeItems[0].id,
++        recipientId: cleanRecipient.id,
++      },
++    ],
++  });
++
++  const cleanDist = await apiJson('/envelope/distribute', token, {
++    method: 'POST',
++    body: { envelopeId: cleanEnvelope.id },
++  });
++  expect(cleanDist.response.ok).toBe(true);
++
++  await page.goto(`/t/${team.url}/documents/${cleanEnvelope.id}`);
++  await expect(page.getByText(/sent the document/i).first()).toBeVisible({ timeout: 10_000 });
++  await expect(page.getByText(/with overlapping fields/i)).toHaveCount(0);
++
++  await page.goto(`/t/${team.url}/documents/${cleanEnvelope.id}/logs`);
++  await expect(page.getByText(/sent the document/i).first()).toBeVisible({ timeout: 10_000 });
++  await expect(page.getByText(/with overlapping fields/i)).toHaveCount(0);
++});
++
++test('test_C11_distribute_dialog_syncs_unsaved_and_external_changes_PRVerify', async ({ page }) => {
++  test.setTimeout(180_000);
++  await installCanvasObserver(page);
++
++  const field1: TPercentRect = { x: 20, y: 20, width: 20, height: 12 };
++  const field2Overlap: TPercentRect = { x: 22, y: 21, width: 20, height: 12 };
++  const field2Clear: TPercentRect = { x: 65, y: 20, width: 20, height: 12 };
++
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(
++    ['Initial doc.pdf'],
++    [{ type: SIGNATURE, ...field1 }],
++  );
++  const item = envelope.envelopeItems[0];
++  const signer = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: envelope.id } });
++  const token = await createOwnerToken(owner.id, team.id, 'c11-owner');
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents/${envelope.id}/edit?step=addFields`,
++  });
++
++  await expect
++    .poll(async () => ((await readOutlines(page, [field1])) ? 'ready' : 'waiting'), {
++      timeout: 15_000,
++    })
++    .toBe('ready');
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++
++  // Angle 1: External server-side field creation + document rename while editor is open untouched.
++  const createExternal = await apiJson('/envelope/field/create-many', token, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        {
++          recipientId: signer.id,
++          envelopeItemId: item.id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: field2Overlap.x,
++          positionY: field2Overlap.y,
++          width: field2Overlap.width,
++          height: field2Overlap.height,
++        },
++      ],
++    },
++  });
++  expect(createExternal.response.ok, `external create-many failed: ${createExternal.text}`).toBe(true);
++  const externalFieldId = ((createExternal.json?.data as Array<{ id: number }>) ?? [])[0].id;
++
++  const renameExternal = await apiJson('/envelope/item/update-many', token, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [{ envelopeItemId: item.id, title: 'Synced externally.pdf', order: 1 }],
++    },
++  });
++  expect(renameExternal.response.ok).toBe(true);
++
++  // Opening Send dialog must refresh from server and show the new overlap & renamed title.
++  const dialog1 = await openDistributeDialog(page);
++  await expect(dialog1.getByRole('button', { name: /send|distribute/i }).last()).toBeEnabled({ timeout: 10_000 });
++  await expect(dialog1.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 6_000 });
++  const dialog1Items = locationItems(dialog1);
++  await expect(dialog1Items).toHaveCount(1);
++  await expect(dialog1Items.first()).toContainText('Synced externally.pdf');
++  await expect(dialog1Items.first()).toContainText(/page\s*1\b/i);
++  await expect(dialog1Items.first()).toContainText(/\b2 fields\b/i);
++
++  // Closing the dialog without sending propagates the synced state back to the editor & canvas.
++  await dialog1.getByRole('button', { name: 'Cancel', exact: true }).click();
++  await expect(dialog1).not.toBeVisible();
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 10_000 });
++  await expect(locationItems(page).first()).toContainText('Synced externally.pdf');
++  await expect
++    .poll(async () => (await readOutlines(page, [field1, field2Overlap]))?.outlined.join(','), {
++      timeout: 15_000,
++    })
++    .toBe('true,true');
++
++  // Reloading the editor preserves the persisted overlap warning, renamed title, and highlights.
++  await page.reload();
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 15_000 });
++  await expect(locationItems(page).first()).toContainText('Synced externally.pdf');
++  await expect
++    .poll(async () => (await readOutlines(page, [field1, field2Overlap]))?.outlined.join(','), {
++      timeout: 15_000,
++    })
++    .toBe('true,true');
++
++  // Angle 2: External server-side resolution while editor is open -> dialog and editor both clear.
++  const deleteExternalOverlap = await apiJson('/envelope/field/delete', token, {
++    method: 'POST',
++    body: { fieldId: externalFieldId },
++  });
++  expect(deleteExternalOverlap.response.ok, `external field/delete failed: ${deleteExternalOverlap.text}`).toBe(true);
++
++  const createExternalClear = await apiJson('/envelope/field/create-many', token, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        {
++          recipientId: signer.id,
++          envelopeItemId: item.id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: field2Clear.x,
++          positionY: field2Clear.y,
++          width: field2Clear.width,
++          height: field2Clear.height,
++        },
++      ],
++    },
++  });
++  expect(createExternalClear.response.ok, `external create-many clear failed: ${createExternalClear.text}`).toBe(true);
++
++  const dialog2 = await openDistributeDialog(page);
++  await expect(dialog2.getByRole('button', { name: /send|distribute/i }).last()).toBeEnabled({ timeout: 10_000 });
++  await expect(dialog2.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++
++  await dialog2.getByRole('button', { name: 'Cancel', exact: true }).click();
++  await expect(dialog2).not.toBeVisible();
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0, { timeout: 10_000 });
++  await expect
++    .poll(async () => (await readOutlines(page, [field1, field2Clear]))?.outlined.join(','), {
++      timeout: 15_000,
++    })
++    .toBe('false,false');
++
++  // Angle 3: Drag field2Clear back onto field1 and IMMEDIATELY click Send before autosave finishes.
++  const beforeDrag = (await readOutlines(page, [field1, field2Clear]))!;
++  const dragBody = beforeDrag.bodies[1];
++  const rect = beforeDrag.frame.rect;
++  const start = {
++    x: rect.x + dragBody.x + dragBody.width / 2,
++    y: rect.y + dragBody.y + dragBody.height / 2,
++  };
++  await page.mouse.move(start.x, start.y);
++  await page.mouse.down();
++  await page.mouse.move(start.x - rect.width * 0.43, start.y, { steps: 10 });
++  await page.mouse.up();
++
++  // Open Send dialog immediately (without waiting for the 2s autosave debounce).
++  const dialog3 = await openDistributeDialog(page);
++  const sendButton3 = dialog3.getByRole('button', { name: /send|distribute/i }).last();
++  await expect(sendButton3).toBeEnabled({ timeout: 15_000 });
++  await expect(dialog3.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 5_000 });
++  const dialog3Items = locationItems(dialog3);
++  await expect(dialog3Items).toHaveCount(1);
++  await expect(dialog3Items.first()).toContainText('Synced externally.pdf');
++  await expect(dialog3Items.first()).toContainText(/\b2 fields\b/i);
++
++  await sendButton3.click();
++  await expect(dialog3).not.toBeVisible({ timeout: 15_000 });
++  await expect
++    .poll(async () => (await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status, {
++      timeout: 20_000,
++    })
++    .toBe(DocumentStatus.PENDING);
++
++  // Confirm the unsaved drag was flushed before send and captured on the DOCUMENT_SENT audit log.
++  const finalAudit = await apiJson(`/envelope/${envelope.id}/audit-log`, token);
++  const finalSent = ((finalAudit.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).find(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(finalSent?.data.overlappingFields).toEqual([
++    expect.objectContaining({
++      envelopeItemId: item.id,
++      envelopeItemTitle: 'Synced externally.pdf',
++      page: 1,
++      fieldCount: 2,
++    }),
++  ]);
++
++  // Verify the redirected document detail page displays the overlapping-fields send record (also lets async email logs settle).
++  await expect(page.getByText(/with overlapping fields/i)).toBeVisible({ timeout: 10_000 });
++  await page.waitForTimeout(1_000);
++});
++
++// P2P from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:275
++test('duplicate document_PRVerify', async ({ page }) => {
++  const surface = await openDocumentEnvelopeEditor(page);
++
++  // Click the "Duplicate Document" sidebar action.
++  await page.locator('button[title="Duplicate Envelope"]').click();
++
++  // The duplicate dialog should appear.
++  await expect(page.getByRole('heading', { name: 'Duplicate Document' })).toBeVisible();
++
++  // Click "Duplicate".
++  await page.getByRole('button', { name: 'Duplicate' }).click();
++
++  // Assert toast appears.
++  await expectToastTextToBeVisible(page, 'Document Duplicated');
++
++  // The page should have navigated to the new document's edit page.
++  await expect(page).toHaveURL(/\/documents\/.*\/edit/);
++
++  // Verify a new envelope was created in the database.
++  const envelopes = await prisma.envelope.findMany({
++    where: {
++      userId: surface.userId,
++      teamId: surface.teamId,
++      type: 'DOCUMENT',
++    },
++  });
++
++  // Should have original + duplicate.
++  expect(envelopes.length).toBeGreaterThanOrEqual(2);
++});
++
++// P2P from packages/app-tests/e2e/envelope-editor-v2/envelope-actions.spec.ts:395
++test('download PDF dialog shows envelope items_PRVerify', async ({ page }) => {
++  await openDocumentEnvelopeEditor(page);
++
++  // Click the "Download PDF" sidebar action.
++  await page.locator('button[title="Download PDF"]').click();
++
++  // The download dialog should appear.
++  await expect(page.getByRole('heading', { name: 'Download Files' })).toBeVisible();
++  await expect(page.getByText('Select the files you would like to download.')).toBeVisible();
++
++  // At least one envelope item with an "Original" download button should be listed.
++  await expect(page.getByRole('button', { name: 'Original' }).first()).toBeVisible();
++});
++
++// ---------------------------------------------------------------------------
++// R5b: the open send/distribute dialog must track server-side changes without
++// being closed or reopened.
++// ---------------------------------------------------------------------------
++
++test('test_C12_dialog_warns_about_overlap_created_while_open_PRVerify', async ({ page }) => {
++  test.setTimeout(180_000);
++
++  const field1: TPercentRect = { x: 20, y: 20, width: 20, height: 12 };
++  const field2Overlap: TPercentRect = { x: 22, y: 21, width: 20, height: 12 };
++
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(
++    ['Live created.pdf'],
++    [{ type: SIGNATURE, ...field1 }],
++  );
++  const item = envelope.envelopeItems[0];
++  const signer = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: envelope.id } });
++  const token = await createOwnerToken(owner.id, team.id, 'c12-owner');
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents/${envelope.id}/edit?step=addFields`,
++  });
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0, { timeout: 20_000 });
++
++  const dialog = await openDistributeDialog(page);
++  const sendButton = dialog.getByRole('button', { name: /send|distribute/i }).last();
++  await expect(sendButton).toBeEnabled({ timeout: 15_000 });
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++  await expect(locationItems(dialog)).toHaveCount(0);
++
++  // Another tab/API creates a significantly overlapping field while the dialog stays open.
++  const createExternal = await apiJson('/envelope/field/create-many', token, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        {
++          recipientId: signer.id,
++          envelopeItemId: item.id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: field2Overlap.x,
++          positionY: field2Overlap.y,
++          width: field2Overlap.width,
++          height: field2Overlap.height,
++        },
++      ],
++    },
++  });
++  expect(createExternal.response.ok, `external create-many failed: ${createExternal.text}`).toBe(true);
++
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 10_000 });
++
++  const items = locationItems(dialog);
++  await expect(items).toHaveCount(1);
++  await expect(items.first()).toContainText('Live created.pdf');
++  await expect(items.first()).toContainText(/page\s*1\b/i);
++  await expect(items.first()).toContainText(/\b2 fields\b/i);
++
++  // The warning never blocks sending.
++  await expect(sendButton).toBeEnabled();
++});
++
++test('test_C13_dialog_clears_when_overlap_resolved_while_open_PRVerify', async ({ page }) => {
++  test.setTimeout(180_000);
++  await installCanvasObserver(page);
++
++  const field1: TPercentRect = { x: 20, y: 20, width: 20, height: 12 };
++  const field2Overlap: TPercentRect = { x: 22, y: 21, width: 20, height: 12 };
++  const field3Clear: TPercentRect = { x: 65, y: 20, width: 20, height: 12 };
++
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(
++    ['Live resolve.pdf'],
++    [
++      { type: SIGNATURE, ...field1 },
++      { type: SIGNATURE, ...field2Overlap },
++    ],
++  );
++  const item = envelope.envelopeItems[0];
++  const signer = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: envelope.id } });
++  const token = await createOwnerToken(owner.id, team.id, 'c13-owner');
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents/${envelope.id}/edit?step=addFields`,
++  });
++
++  await expect(page.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 20_000 });
++
++  const dialog = await openDistributeDialog(page);
++  const sendButton = dialog.getByRole('button', { name: /send|distribute/i }).last();
++  await expect(sendButton).toBeEnabled({ timeout: 15_000 });
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toBeVisible();
++  await expect(locationItems(dialog)).toHaveCount(1);
++  await expect(locationItems(dialog).first()).toContainText(/\b2 fields\b/i);
++
++  // Resolve the overlap elsewhere while the dialog stays open.
++  const sigFields = await prisma.field.findMany({
++    where: { envelopeId: envelope.id, type: SIGNATURE },
++    orderBy: { positionX: 'desc' },
++  });
++
++  const deleteExternal = await apiJson('/envelope/field/delete', token, {
++    method: 'POST',
++    body: { fieldId: sigFields[0].id },
++  });
++  expect(deleteExternal.response.ok, `external field/delete failed: ${deleteExternal.text}`).toBe(true);
++
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0, { timeout: 10_000 });
++  await expect(locationItems(dialog)).toHaveCount(0);
++
++  // Adding a non-overlapping field elsewhere must not resurrect the warning.
++  const createClear = await apiJson('/envelope/field/create-many', token, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        {
++          recipientId: signer.id,
++          envelopeItemId: item.id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: field3Clear.x,
++          positionY: field3Clear.y,
++          width: field3Clear.width,
++          height: field3Clear.height,
++        },
++      ],
++    },
++  });
++  expect(createClear.response.ok, `external create-many clear failed: ${createClear.text}`).toBe(true);
++
++  await page.waitForTimeout(3_000);
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++
++  // Sending from the already open dialog succeeds and records a clean snapshot.
++  await sendButton.click();
++  await expect(dialog).not.toBeVisible({ timeout: 20_000 });
++  await expect
++    .poll(async () => (await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status, {
++      timeout: 20_000,
++    })
++    .toBe(DocumentStatus.PENDING);
++
++  const auditRes = await apiJson(`/envelope/${envelope.id}/audit-log`, token);
++  expect(auditRes.response.ok).toBe(true);
++  const sentLogs = ((auditRes.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).filter(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(sentLogs).toHaveLength(1);
++  expect(sentLogs[0].data.overlappingFields).toEqual([]);
++});
++
++test('test_C14_sending_from_open_dialog_records_live_overlap_PRVerify', async ({ page }) => {
++  test.setTimeout(180_000);
++
++  const field1: TPercentRect = { x: 20, y: 20, width: 20, height: 12 };
++  const field2Overlap: TPercentRect = { x: 22, y: 21, width: 20, height: 12 };
++
++  const { envelope, owner, team } = await seedEnvelopeWithDocuments(
++    ['Live send.pdf'],
++    [{ type: SIGNATURE, ...field1 }],
++  );
++  const item = envelope.envelopeItems[0];
++  const signer = await prisma.recipient.findFirstOrThrow({ where: { envelopeId: envelope.id } });
++  const token = await createOwnerToken(owner.id, team.id, 'c14-owner');
++
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents/${envelope.id}/edit?step=addFields`,
++  });
++
++  const dialog = await openDistributeDialog(page);
++  const sendButton = dialog.getByRole('button', { name: /send|distribute/i }).last();
++  await expect(sendButton).toBeEnabled({ timeout: 15_000 });
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toHaveCount(0);
++
++  const createExternal = await apiJson('/envelope/field/create-many', token, {
++    method: 'POST',
++    body: {
++      envelopeId: envelope.id,
++      data: [
++        {
++          recipientId: signer.id,
++          envelopeItemId: item.id,
++          type: SIGNATURE,
++          page: 1,
++          positionX: field2Overlap.x,
++          positionY: field2Overlap.y,
++          width: field2Overlap.width,
++          height: field2Overlap.height,
++        },
++      ],
++    },
++  });
++  expect(createExternal.response.ok, `external create-many failed: ${createExternal.text}`).toBe(true);
++
++  await expect(dialog.getByText(WARNING_TEXT, { exact: true })).toBeVisible({ timeout: 10_000 });
++  await expect(locationItems(dialog).first()).toContainText(/\b2 fields\b/i);
++
++  const sigFields = await prisma.field.findMany({
++    where: { envelopeId: envelope.id, type: SIGNATURE },
++    orderBy: [{ positionY: 'asc' }, { positionX: 'asc' }, { id: 'asc' }],
++  });
++  expect(sigFields).toHaveLength(2);
++
++  await sendButton.click();
++  await expect(dialog).not.toBeVisible({ timeout: 20_000 });
++  await expect
++    .poll(async () => (await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status, {
++      timeout: 20_000,
++    })
++    .toBe(DocumentStatus.PENDING);
++
++  const auditRes = await apiJson(`/envelope/${envelope.id}/audit-log`, token);
++  expect(auditRes.response.ok).toBe(true);
++  const sentLogs = ((auditRes.json?.data as Array<{ type: string; data: Record<string, unknown> }>) ?? []).filter(
++    (log) => log.type === 'DOCUMENT_SENT',
++  );
++  expect(sentLogs).toHaveLength(1);
++  expect(sentLogs[0].data.overlappingFields).toEqual([
++    {
++      envelopeItemId: item.id,
++      envelopeItemTitle: 'Live send.pdf',
++      page: 1,
++      fieldCount: 2,
++      fieldIds: [sigFields[0].id, sigFields[1].id],
++    },
++  ]);
++});

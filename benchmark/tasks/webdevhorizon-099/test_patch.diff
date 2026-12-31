@@ -1,0 +1,949 @@
+diff --git a/tests/tasks/test_check_custom_domain.py b/tests/tasks/test_check_custom_domain.py
+index e0b8cc95..303aa710 100644
+--- a/tests/tasks/test_check_custom_domain.py
++++ b/tests/tasks/test_check_custom_domain.py
+@@ -1,10 +1,71 @@
+ import arrow
++from unittest.mock import patch
+ 
++from app.mail_sender import mail_sender
+ from app.models import CustomDomain
+-from tasks.check_custom_domains import check_all_custom_domains
++from tasks.check_custom_domains import (
++    check_all_custom_domains,
++    check_single_custom_domain,
++)
+ from tests.utils import create_new_user, random_string
+ 
+ 
++@mail_sender.store_emails_test_decorator
++def test_check_single_custom_domain_increments_failed_checks(flask_client):
++    user = create_new_user()
++    custom_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=random_string(),
++        verified=True,
++        nb_failed_checks=0,
++        commit=True,
++    )
++    with patch("tasks.check_custom_domains.get_mx_domains", return_value=[]), patch(
++        "tasks.check_custom_domains.is_mx_equivalent", return_value=False
++    ):
++        check_single_custom_domain(custom_domain)
++    assert custom_domain.nb_failed_checks == 1
++    assert custom_domain.verified is True
++
++
++@mail_sender.store_emails_test_decorator
++def test_check_single_custom_domain_deactivates_after_threshold(flask_client):
++    user = create_new_user()
++    custom_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=random_string(),
++        verified=True,
++        nb_failed_checks=2,
++        commit=True,
++    )
++    with patch("tasks.check_custom_domains.get_mx_domains", return_value=[]), patch(
++        "tasks.check_custom_domains.is_mx_equivalent", return_value=False
++    ):
++        check_single_custom_domain(custom_domain)
++    assert custom_domain.verified is False
++    assert custom_domain.dkim_verified is False
++    assert custom_domain.dmarc_verified is False
++    assert custom_domain.spf_verified is False
++    assert custom_domain.nb_failed_checks == 0
++
++
++def test_check_single_custom_domain_resets_on_success(flask_client):
++    user = create_new_user()
++    custom_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=random_string(),
++        verified=True,
++        nb_failed_checks=2,
++        commit=True,
++    )
++    with patch("tasks.check_custom_domains.get_mx_domains", return_value=[]), patch(
++        "tasks.check_custom_domains.is_mx_equivalent", return_value=True
++    ):
++        check_single_custom_domain(custom_domain)
++    assert custom_domain.nb_failed_checks == 0
++    assert custom_domain.verified is True
++
++
+ def test_check_custom_domain_deletes_old_domains():
+     user = create_new_user()
+     now = arrow.utcnow()
+diff --git a/tests/test_custom_domain_enforcement_prverify.py b/tests/test_custom_domain_enforcement_prverify.py
+new file mode 100644
+index 00000000..2c24df57
+--- /dev/null
++++ b/tests/test_custom_domain_enforcement_prverify.py
+@@ -0,0 +1,781 @@
++import arrow
++import re
++from email.message import EmailMessage
++from unittest.mock import patch
++
++from aiosmtpd.smtp import Envelope
++from flask import url_for
++
++import email_handler
++from app.alias_suffix import signer
++from app.config import EMAIL_DOMAIN
++from app.custom_domain_validation import CustomDomainValidation
++from app.db import Session
++from app.dns_utils import InMemoryDNSClient
++from app.email import headers
++from app.mail_sender import mail_sender
++from app.models import Alias, AutoCreateRule, Contact, CustomDomain
++from app.utils import random_string, random_word
++from tasks.check_custom_domains import (
++    check_all_custom_domains,
++    check_single_custom_domain,
++)
++from tests.utils import (
++    create_new_user,
++    load_eml_file,
++    login,
++    random_domain,
++    random_email,
++)
++
++
++def _plain_text(message):
++    chunks = []
++    for part in message.walk():
++        if part.get_content_type() != "text/plain":
++            continue
++        payload = part.get_payload(decode=True)
++        if payload is None:
++            payload = part.get_payload()
++        if isinstance(payload, bytes):
++            payload = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
++        if isinstance(payload, str):
++            chunks.append(payload)
++    return "\n".join(chunks)
++
++
++def _notification_contract(notification_text, domain):
++    temporary_deactivation = re.search(
++        r"\btemporar\w*\b[^.!?]{0,100}\b(?:deactivat|disabl|suspend|inactiv)\w*\b"
++        r"|\b(?:deactivat|disabl|suspend|inactiv)\w*\b[^.!?]{0,100}\buntil\b",
++        notification_text,
++    )
++    mx_repair = "mx" in notification_text and re.search(
++        r"\b(?:update|correct|fix|repair)\w*\b", notification_text
++    )
++    dns_recheck = "dns" in notification_text and re.search(
++        r"\b(?:re[ -]?run|recheck|repeat)\w*\b"
++        r"|\bcheck\w*\b[^.!?]{0,80}\bagain\b",
++        notification_text,
++    )
++    reactivation = re.search(
++        r"\bre[ -]?activat\w*\b|\bre[ -]?enabl\w*\b"
++        r"|\benabl\w*\b[^.!?]{0,40}\bagain\b"
++        r"|\brestor\w*\b[^.!?]{0,40}\b(?:access|it|domain|service)\b",
++        notification_text,
++    )
++    return all(
++        [
++            domain.casefold() in notification_text,
++            temporary_deactivation,
++            mx_repair,
++            dns_recheck,
++            reactivation,
++        ]
++    )
++
++
++def test_C1_deactivates_and_notifies_after_three_mx_failures_PRVerify(flask_client):
++    user = login(flask_client)
++    custom_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        dkim_verified=True,
++        dmarc_verified=True,
++        spf_verified=True,
++        nb_failed_checks=0,
++        commit=True,
++    )
++
++    mail_sender.purge_stored_emails()
++    mail_sender.store_emails_instead_of_sending()
++    try:
++        with patch("tasks.check_custom_domains.get_mx_domains", return_value=[]), patch(
++            "tasks.check_custom_domains.is_mx_equivalent", return_value=False
++        ):
++            for expected_failures in (1, 2):
++                check_single_custom_domain(custom_domain)
++                assert custom_domain.nb_failed_checks == expected_failures
++                assert custom_domain.verified is True
++                assert custom_domain.dkim_verified is True
++                assert custom_domain.dmarc_verified is True
++                assert custom_domain.spf_verified is True
++                assert len(mail_sender.get_stored_emails()) == 0
++            check_single_custom_domain(custom_domain)
++        sent_requests = list(mail_sender.get_stored_emails())
++    finally:
++        mail_sender.purge_stored_emails()
++        mail_sender.store_emails_instead_of_sending(False)
++
++    assert custom_domain.verified is False
++    assert custom_domain.dkim_verified is False
++    assert custom_domain.dmarc_verified is False
++    assert custom_domain.spf_verified is False
++    assert custom_domain.nb_failed_checks == 0
++
++    response = flask_client.get("/api/custom_domains")
++    assert response.status_code == 200
++    payload = response.get_json(silent=True)
++    assert isinstance(payload, dict)
++    domains = payload.get("custom_domains", [])
++    assert isinstance(domains, list)
++    matching_domain = next(
++        (
++            domain
++            for domain in domains
++            if isinstance(domain, dict) and domain.get("id") == custom_domain.id
++        ),
++        None,
++    )
++    assert isinstance(matching_domain, dict)
++    assert matching_domain.get("is_verified") is False
++
++    owner_notifications = []
++    for request in sent_requests:
++        if request.envelope_to != user.email:
++            continue
++        subject = str(request.msg.get("Subject", ""))
++        plaintext = _plain_text(request.msg)
++        owner_notifications.append(
++            re.sub(r"\s+", " ", f"{subject}\n{plaintext}".casefold()).strip()
++        )
++
++    assert owner_notifications
++    assert any(
++        _notification_contract(notification_text, custom_domain.domain)
++        for notification_text in owner_notifications
++    )
++
++
++@mail_sender.store_emails_test_decorator
++def test_C2_refuses_inbound_alias_mail_PRVerify(flask_client):
++    user = create_new_user()
++    domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        commit=True,
++    )
++    alias = Alias.create(
++        user_id=user.id,
++        email=f"{random_string()}@{domain.domain}",
++        mailbox_id=user.default_mailbox_id,
++        custom_domain_id=domain.id,
++        commit=True,
++    )
++    msg = load_eml_file("dmarc_allow.eml", {"alias_email": alias.email})
++    envelope = Envelope()
++    envelope.mail_from = "sender@external.com"
++    envelope.rcpt_tos = [alias.email]
++
++    result = email_handler.handle(envelope, msg)
++
++    assert isinstance(result, str)
++    assert result.startswith("5")
++    assert len(mail_sender.get_stored_emails()) == 0
++
++
++@mail_sender.store_emails_test_decorator
++def test_C2_refuses_alias_replies_PRVerify(flask_client):
++    user = create_new_user()
++    domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        commit=True,
++    )
++    alias = Alias.create(
++        user_id=user.id,
++        email=f"{random_string()}@{domain.domain}",
++        mailbox_id=user.default_mailbox_id,
++        custom_domain_id=domain.id,
++        commit=True,
++    )
++    contact = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email="sender@external.com",
++        reply_email=f"{random_string()}@{EMAIL_DOMAIN}",
++        commit=True,
++    )
++    msg = load_eml_file(
++        "dmarc_reply_check.eml",
++        {
++            "alias_email": alias.email,
++            "contact_email": contact.reply_email,
++            "dmarc_result": "DMARC_POLICY_ALLOW",
++        },
++    )
++    envelope = Envelope()
++    envelope.mail_from = alias.email
++    envelope.rcpt_tos = [contact.reply_email]
++
++    result = email_handler.handle(envelope, msg)
++
++    assert isinstance(result, str)
++    assert result.startswith("5")
++    assert len(mail_sender.get_stored_emails()) == 0
++
++
++@mail_sender.store_emails_test_decorator
++def test_C3_blocks_catchall_alias_auto_creation_on_unverified_domain_PRVerify(flask_client):
++    user = create_new_user()
++    user.lifetime = True
++    Session.commit()
++
++    # Catch-all enabled on an ownership-verified but MX-unverified custom domain
++    catchall_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        catch_all=True,
++        commit=True,
++    )
++    target_catchall = f"newcatchall@{catchall_domain.domain}"
++    msg = load_eml_file("dmarc_allow.eml", {"alias_email": target_catchall})
++    envelope = Envelope()
++    envelope.mail_from = "sender@external.com"
++    envelope.rcpt_tos = [target_catchall]
++
++    result = email_handler.handle(envelope, msg)
++
++    assert isinstance(result, str)
++    assert result.startswith("5")
++    assert Alias.get_by(email=target_catchall) is None
++    assert len(mail_sender.get_stored_emails()) == 0
++
++    # Auto-create regex rule on an ownership-verified but MX-unverified custom domain
++    rule_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        catch_all=False,
++        commit=True,
++    )
++    AutoCreateRule.create(
++        custom_domain_id=rule_domain.id,
++        order=0,
++        regex="auto-.*",
++        commit=True,
++    )
++    target_rule = f"auto-new@{rule_domain.domain}"
++    msg_rule = load_eml_file("dmarc_allow.eml", {"alias_email": target_rule})
++    envelope_rule = Envelope()
++    envelope_rule.mail_from = "sender@external.com"
++    envelope_rule.rcpt_tos = [target_rule]
++
++    result_rule = email_handler.handle(envelope_rule, msg_rule)
++
++    assert isinstance(result_rule, str)
++    assert result_rule.startswith("5")
++    assert Alias.get_by(email=target_rule) is None
++    assert len(mail_sender.get_stored_emails()) == 0
++
++
++def test_C4_rejects_api_custom_alias_creation_on_unverified_domain_PRVerify(flask_client):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    unverified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        commit=True,
++    )
++    unverified_suffix = f"@{unverified_domain.domain}"
++    signed_unverified = signer.sign(unverified_suffix).decode()
++
++    # v3 must reject unverified custom domain with HTTP 400 and persist no alias
++    prefix_v3 = f"unverv3{random_string(6)}"
++    resp_v3 = flask_client.post(
++        "/api/v3/alias/custom/new",
++        json={
++            "alias_prefix": prefix_v3,
++            "signed_suffix": signed_unverified,
++            "mailbox_ids": [user.default_mailbox_id],
++        },
++    )
++    assert resp_v3.status_code == 400
++    assert Alias.get_by(email=f"{prefix_v3}{unverified_suffix}") is None
++
++    # v2 must also reject unverified custom domain with HTTP 400 and persist no alias
++    prefix_v2 = f"unverv2{random_string(6)}"
++    resp_v2 = flask_client.post(
++        "/api/v2/alias/custom/new",
++        json={
++            "alias_prefix": prefix_v2,
++            "signed_suffix": signed_unverified,
++        },
++    )
++    assert resp_v2.status_code == 400
++    assert Alias.get_by(email=f"{prefix_v2}{unverified_suffix}") is None
++
++    # Verified custom domain must still succeed
++    verified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        ownership_verified=True,
++        commit=True,
++    )
++    verified_suffix = f"@{verified_domain.domain}"
++    signed_verified = signer.sign(verified_suffix).decode()
++    prefix_ok = f"verok{random_string(6)}"
++    resp_ok = flask_client.post(
++        "/api/v3/alias/custom/new",
++        json={
++            "alias_prefix": prefix_ok,
++            "signed_suffix": signed_verified,
++            "mailbox_ids": [user.default_mailbox_id],
++        },
++    )
++    assert resp_ok.status_code == 201
++    assert Alias.get_by(email=f"{prefix_ok}{verified_suffix}") is not None
++
++    # Built-in SimpleLogin domain must remain unaffected
++    sl_suffix = f".{random_word()}@{EMAIL_DOMAIN}"
++    signed_sl = signer.sign(sl_suffix).decode()
++    prefix_sl = f"slok{random_string(6)}"
++    resp_sl = flask_client.post(
++        "/api/v3/alias/custom/new",
++        json={
++            "alias_prefix": prefix_sl,
++            "signed_suffix": signed_sl,
++            "mailbox_ids": [user.default_mailbox_id],
++        },
++    )
++    assert resp_sl.status_code == 201
++    assert Alias.get_by(email=f"{prefix_sl}{sl_suffix}") is not None
++
++
++@mail_sender.store_emails_test_decorator
++def test_C5_reactivation_after_mx_fix_restores_mail_delivery_PRVerify(flask_client):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    custom_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        ownership_verified=True,
++        dkim_verified=True,
++        dmarc_verified=True,
++        spf_verified=True,
++        nb_failed_checks=0,
++        commit=True,
++    )
++    alias = Alias.create(
++        user_id=user.id,
++        email=f"{random_string()}@{custom_domain.domain}",
++        mailbox_id=user.default_mailbox_id,
++        custom_domain_id=custom_domain.id,
++        commit=True,
++    )
++    contact = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email=random_email(),
++        reply_email=f"{random_string(10)}@{EMAIL_DOMAIN}",
++        commit=True,
++    )
++    sl_alias = Alias.create_new_random(user)
++    Session.commit()
++
++    # 1. Fail 3 consecutive MX checks -> domain deactivated
++    with patch("tasks.check_custom_domains.get_mx_domains", return_value=[]), patch(
++        "tasks.check_custom_domains.is_mx_equivalent", return_value=False
++    ):
++        for _ in range(3):
++            check_single_custom_domain(custom_domain)
++    assert custom_domain.verified is False
++    assert custom_domain.nb_failed_checks == 0
++    mail_sender.purge_stored_emails()
++
++    # Built-in SL alias remains unaffected while custom domain is deactivated
++    sl_msg = EmailMessage()
++    sl_msg[headers.TO] = sl_alias.email
++    sl_msg[headers.SUBJECT] = "sl-check"
++    sl_env = Envelope()
++    sl_env.mail_from = "external@other.com"
++    sl_env.rcpt_tos = [sl_alias.email]
++    sl_res = email_handler.handle(sl_env, sl_msg)
++    assert sl_res.startswith("2")
++    assert len(mail_sender.get_stored_emails()) == 1
++    mail_sender.purge_stored_emails()
++
++    # 2. Simulate non-zero failed checks before manual DNS MX re-validation
++    custom_domain.nb_failed_checks = 2
++    Session.commit()
++
++    dns_client = InMemoryDNSClient()
++    validator = CustomDomainValidation(EMAIL_DOMAIN, dns_client)
++    expected_mx = validator.get_expected_mx_records(custom_domain)
++    dns_client.set_mx_records(
++        custom_domain.domain,
++        {prio: expected_mx[prio].allowed for prio in expected_mx},
++    )
++    validation_res = validator.validate_mx_records(custom_domain)
++    assert validation_res.success is True
++    assert custom_domain.verified is True
++    assert custom_domain.nb_failed_checks == 0
++
++    # 3. Inbound mail to custom domain alias succeeds again (2xx + 1 forwarded mail)
++    inbound_msg = EmailMessage()
++    inbound_msg[headers.TO] = alias.email
++    inbound_msg[headers.SUBJECT] = "after-reactivation"
++    inbound_env = Envelope()
++    inbound_env.mail_from = "sender@external.com"
++    inbound_env.rcpt_tos = [alias.email]
++    inbound_res = email_handler.handle(inbound_env, inbound_msg)
++    assert inbound_res.startswith("2")
++    assert len(mail_sender.get_stored_emails()) == 1
++    mail_sender.purge_stored_emails()
++
++    # 4. Outbound reply from owner's mailbox through reactivated custom domain alias succeeds
++    reply_msg = EmailMessage()
++    reply_msg[headers.TO] = contact.reply_email
++    reply_msg[headers.SUBJECT] = "reply-after-reactivation"
++    reply_env = Envelope()
++    reply_env.mail_from = user.default_mailbox.email
++    reply_env.rcpt_tos = [contact.reply_email]
++    reply_res = email_handler.handle(reply_env, reply_msg)
++    assert reply_res.startswith("2")
++    assert len(mail_sender.get_stored_emails()) == 1
++    mail_sender.purge_stored_emails()
++
++    # 5. Creating a new custom alias via API succeeds after reactivation
++    reactivated_suffix = f"@{custom_domain.domain}"
++    signed_suffix = signer.sign(reactivated_suffix).decode()
++    new_prefix = f"react{random_string(6)}"
++    resp = flask_client.post(
++        "/api/v3/alias/custom/new",
++        json={
++            "alias_prefix": new_prefix,
++            "signed_suffix": signed_suffix,
++            "mailbox_ids": [user.default_mailbox_id],
++        },
++    )
++    assert resp.status_code == 201
++    assert Alias.get_by(email=f"{new_prefix}{reactivated_suffix}") is not None
++
++
++def _reverify_mx(custom_domain):
++    dns_client = InMemoryDNSClient()
++    validator = CustomDomainValidation(EMAIL_DOMAIN, dns_client)
++    expected_mx = validator.get_expected_mx_records(custom_domain)
++    dns_client.set_mx_records(
++        custom_domain.domain,
++        {prio: expected_mx[prio].allowed for prio in expected_mx},
++    )
++    validation_res = validator.validate_mx_records(custom_domain)
++    assert validation_res.success is True
++    assert custom_domain.verified is True
++
++
++def test_C6_dashboard_form_refuses_alias_on_unverified_domain_PRVerify(flask_client):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    unverified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        commit=True,
++    )
++    unverified_suffix = f"@{unverified_domain.domain}"
++    prefix_unverified = f"dashunv{random_string(6)}"
++    resp = flask_client.post(
++        "/dashboard/custom_alias",
++        data={
++            "prefix": prefix_unverified,
++            "signed-alias-suffix": signer.sign(unverified_suffix).decode(),
++            "mailboxes": [user.default_mailbox_id],
++        },
++        follow_redirects=True,
++    )
++    assert resp.status_code == 200
++    assert Alias.get_by(email=f"{prefix_unverified}{unverified_suffix}") is None
++
++    # A verified custom domain keeps working through the dashboard form
++    verified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        ownership_verified=True,
++        commit=True,
++    )
++    verified_suffix = f"@{verified_domain.domain}"
++    prefix_verified = f"dashok{random_string(6)}"
++    resp_ok = flask_client.post(
++        "/dashboard/custom_alias",
++        data={
++            "prefix": prefix_verified,
++            "signed-alias-suffix": signer.sign(verified_suffix).decode(),
++            "mailboxes": [user.default_mailbox_id],
++        },
++        follow_redirects=True,
++    )
++    assert resp_ok.status_code == 200
++    assert Alias.get_by(email=f"{prefix_verified}{verified_suffix}") is not None
++
++
++def test_C7_alias_options_hide_unverified_custom_domains_PRVerify(flask_client):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    unverified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        commit=True,
++    )
++    verified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        ownership_verified=True,
++        commit=True,
++    )
++
++    resp_v5 = flask_client.get("/api/v5/alias/options")
++    assert resp_v5.status_code == 200
++    suffixes_v5 = resp_v5.get_json()["suffixes"]
++    assert not any(
++        s["suffix"].endswith(f"@{unverified_domain.domain}") for s in suffixes_v5
++    )
++    assert any(s["suffix"].endswith(f"@{verified_domain.domain}") for s in suffixes_v5)
++    assert any(not s["is_custom"] for s in suffixes_v5)
++
++    resp_v4 = flask_client.get("/api/v4/alias/options")
++    assert resp_v4.status_code == 200
++    suffixes_v4 = [entry[0] for entry in resp_v4.get_json()["suffixes"]]
++    assert not any(s.endswith(f"@{unverified_domain.domain}") for s in suffixes_v4)
++    assert any(s.endswith(f"@{verified_domain.domain}") for s in suffixes_v4)
++
++    # Once its MX records are verified again, the domain is offered again
++    _reverify_mx(unverified_domain)
++    resp_again = flask_client.get("/api/v5/alias/options")
++    assert resp_again.status_code == 200
++    assert any(
++        s["suffix"].endswith(f"@{unverified_domain.domain}")
++        for s in resp_again.get_json()["suffixes"]
++    )
++
++
++def test_C8_setting_domains_hide_unverified_custom_domains_PRVerify(flask_client):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    unverified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        commit=True,
++    )
++    verified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        ownership_verified=True,
++        commit=True,
++    )
++
++    resp_v1 = flask_client.get("/api/setting/domains")
++    assert resp_v1.status_code == 200
++    domains_v1 = [entry[1] for entry in resp_v1.get_json()]
++    assert unverified_domain.domain not in domains_v1
++    assert verified_domain.domain in domains_v1
++
++    resp_v2 = flask_client.get("/api/v2/setting/domains")
++    assert resp_v2.status_code == 200
++    domains_v2 = [entry["domain"] for entry in resp_v2.get_json()]
++    assert unverified_domain.domain not in domains_v2
++    assert verified_domain.domain in domains_v2
++
++
++def test_C9_random_alias_avoids_unverified_default_domain_PRVerify(flask_client):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    custom_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        ownership_verified=True,
++        commit=True,
++    )
++    resp_set = flask_client.patch(
++        "/api/setting", json={"random_alias_default_domain": custom_domain.domain}
++    )
++    assert resp_set.status_code == 200
++    assert resp_set.get_json()["random_alias_default_domain"] == custom_domain.domain
++
++    # The default domain becomes unverified (e.g. deactivated by the MX checks)
++    custom_domain.verified = False
++    Session.commit()
++
++    resp_setting = flask_client.get("/api/setting")
++    assert resp_setting.status_code == 200
++    fallback_domain = resp_setting.get_json()["random_alias_default_domain"]
++    assert fallback_domain != custom_domain.domain
++
++    resp_random = flask_client.post("/api/alias/random/new")
++    assert resp_random.status_code == 201
++    random_alias = resp_random.get_json()["alias"]
++    assert not random_alias.endswith(f"@{custom_domain.domain}")
++    assert random_alias.endswith(f"@{fallback_domain}")
++    assert Alias.get_by(email=random_alias) is not None
++
++    # Reactivation restores the owner's choice
++    _reverify_mx(custom_domain)
++    resp_setting_again = flask_client.get("/api/setting")
++    assert resp_setting_again.status_code == 200
++    assert (
++        resp_setting_again.get_json()["random_alias_default_domain"]
++        == custom_domain.domain
++    )
++    resp_random_again = flask_client.post("/api/alias/random/new")
++    assert resp_random_again.status_code == 201
++    assert resp_random_again.get_json()["alias"].endswith(f"@{custom_domain.domain}")
++
++
++def test_C10_one_click_alias_avoids_unverified_custom_domain_PRVerify(flask_client):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    unverified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        commit=True,
++    )
++
++    resp = flask_client.post("/api/alias/random/new?hostname=www.shopsite.com")
++    assert resp.status_code == 201
++    one_click_alias = resp.get_json()["alias"]
++    assert not one_click_alias.endswith(f"@{unverified_domain.domain}")
++    assert Alias.get_by(email=f"shopsite@{unverified_domain.domain}") is None
++    assert not any(
++        alias.email.endswith(f"@{unverified_domain.domain}")
++        for alias in Alias.filter_by(user_id=user.id).all()
++    )
++
++
++# P2P from tests/tasks/test_check_custom_domain.py:8
++def test_check_custom_domain_deletes_old_domains_PRVerify():
++    user = create_new_user()
++    now = arrow.utcnow()
++    cd_to_delete = CustomDomain.create(
++        user_id=user.id,
++        domain=random_string(),
++        verified=False,
++        created_at=now.shift(months=-3),
++    ).id
++    cd_to_keep = CustomDomain.create(
++        user_id=user.id,
++        domain=random_string(),
++        verified=True,
++        created_at=now.shift(months=-3),
++    ).id
++    check_all_custom_domains()
++    assert CustomDomain.get(cd_to_delete) is None
++    assert CustomDomain.get(cd_to_keep) is not None
++
++
++# P2P from tests/api/test_setting.py:45
++def test_update_settings_random_alias_default_domain_PRVerify(flask_client):
++    user = login(flask_client)
++    custom_domain = CustomDomain.create(
++        domain=random_domain(), verified=True, user_id=user.id, flush=True
++    )
++    assert user.default_random_alias_domain() == "sl.lan"
++
++    r = flask_client.patch(
++        "/api/setting", json={"random_alias_default_domain": "invalid"}
++    )
++    assert r.status_code == 400
++
++    r = flask_client.patch(
++        "/api/setting", json={"random_alias_default_domain": "d1.lan"}
++    )
++    assert r.status_code == 200
++    assert user.default_random_alias_domain() == "d1.lan"
++
++    r = flask_client.patch(
++        "/api/setting", json={"random_alias_default_domain": custom_domain.domain}
++    )
++    assert r.status_code == 200
++    assert user.default_random_alias_domain() == custom_domain.domain
++
++
++# P2P from tests/api/test_new_random_alias.py:68
++def test_without_hostname_PRVerify(flask_client):
++    login(flask_client)
++
++    r = flask_client.post(
++        url_for("api.new_random_alias"),
++    )
++
++    assert r.status_code == 201
++    assert r.json["alias"].endswith(EMAIL_DOMAIN)
++
++def test_C11_dashboard_shows_deactivated_domain_and_hides_it_from_alias_creation_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    user.lifetime = True
++    Session.commit()
++
++    unverified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        ownership_verified=True,
++        commit=True,
++    )
++    verified_domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=True,
++        ownership_verified=True,
++        commit=True,
++    )
++
++    resp = flask_client.get("/dashboard/custom_domain")
++    assert resp.status_code == 200
++    page = resp.get_data(as_text=True)
++    # The deactivated domain is visible as such on the dashboard, with what is paused and how to fix it.
++    assert "Domain deactivated" in page
++    assert "Mail to aliases on this domain is paused" in page
++    assert "re-run the DNS check" in page
++    assert (
++        "Some custom domains are deactivated: mail to their aliases is paused until the MX records are fixed"
++        in page
++    )
++    # The verified domain is still shown as ready.
++    assert "Domain ready" in page
++
++    resp_alias = flask_client.get("/dashboard/custom_alias")
++    assert resp_alias.status_code == 200
++    alias_page = resp_alias.get_data(as_text=True)
++    # The dashboard tells the owner that domains under DNS review are not offered here,
++    # and the unverified domain is not among the suffixes that can be chosen.
++    assert "Custom domains under DNS review are not offered here" in alias_page
++    assert unverified_domain.domain in alias_page
++    assert f"@{unverified_domain.domain}" not in alias_page
++    assert f"@{verified_domain.domain}" in alias_page
+diff --git a/tests/test_email_handler.py b/tests/test_email_handler.py
+index 2280de3e..4117d2b1 100644
+--- a/tests/test_email_handler.py
++++ b/tests/test_email_handler.py
+@@ -17,6 +17,7 @@ from app.email_utils import generate_verp_email, get_noreply_email
+ from app.mail_sender import mail_sender
+ from app.models import (
+     Alias,
++    CustomDomain,
+     IgnoredEmail,
+     EmailLog,
+     Notification,
+@@ -138,6 +139,72 @@ def test_preserve_5xx_with_no_header(flask_client):
+     assert status.E512 == result
+ 
+ 
++@mail_sender.store_emails_test_decorator
++def test_reply_rejected_for_unverified_custom_domain(flask_client):
++    user = create_new_user()
++    domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        commit=True,
++    )
++    alias = Alias.create(
++        user_id=user.id,
++        email=f"{random_string()}@{domain.domain}",
++        mailbox_id=user.default_mailbox_id,
++        custom_domain_id=domain.id,
++        commit=True,
++    )
++    contact = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email="sender@external.com",
++        reply_email=f"{random_string()}@{EMAIL_DOMAIN}",
++        commit=True,
++    )
++    msg = load_eml_file(
++        "dmarc_reply_check.eml",
++        {
++            "alias_email": alias.email,
++            "contact_email": contact.reply_email,
++            "dmarc_result": "DMARC_POLICY_ALLOW",
++        },
++    )
++    envelope = Envelope()
++    envelope.mail_from = alias.email
++    envelope.rcpt_tos = [contact.reply_email]
++    result = email_handler.handle(envelope, msg)
++    assert isinstance(result, str)
++    assert result.startswith("5")
++    assert len(mail_sender.get_stored_emails()) == 0
++
++
++@mail_sender.store_emails_test_decorator
++def test_forward_rejected_for_unverified_custom_domain(flask_client):
++    user = create_new_user()
++    domain = CustomDomain.create(
++        user_id=user.id,
++        domain=f"{random_string()}.example.com",
++        verified=False,
++        commit=True,
++    )
++    alias = Alias.create(
++        user_id=user.id,
++        email=f"{random_string()}@{domain.domain}",
++        mailbox_id=user.default_mailbox_id,
++        custom_domain_id=domain.id,
++        commit=True,
++    )
++    msg = load_eml_file("dmarc_allow.eml", {"alias_email": alias.email})
++    envelope = Envelope()
++    envelope.mail_from = "sender@external.com"
++    envelope.rcpt_tos = [alias.email]
++    result = email_handler.handle(envelope, msg)
++    assert isinstance(result, str)
++    assert result.startswith("5")
++    assert len(mail_sender.get_stored_emails()) == 0
++
++
+ def generate_dmarc_result() -> List:
+     return ["DMARC_POLICY_QUARANTINE", "DMARC_POLICY_REJECT", "DMARC_POLICY_SOFTFAIL"]
+ 

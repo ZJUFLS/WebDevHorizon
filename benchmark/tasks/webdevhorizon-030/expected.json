@@ -1,0 +1,20 @@
+{
+  "fail_to_pass": [
+    "test_C1_team_email_recipient_actions_PRVerify",
+    "test_C2_own_address_takes_precedence_over_team_email_PRVerify",
+    "test_C3_row_actions_menu_offers_team_email_recipient_action_PRVerify",
+    "test_C4_document_page_shows_team_email_recipient_action_PRVerify",
+    "test_C5_hide_received_team_email_document_for_the_team_PRVerify",
+    "test_C6_team_email_applies_only_to_the_team_being_viewed_PRVerify"
+  ],
+  "instance_id": "t-516ac2cd621141901fed",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "should reject unauthenticated requests_PRVerify",
+    "[TEAMS]: ensure recipient can see document regardless of visibility_PRVerify",
+    "[TEAMS]: users cannot see documents from other teams_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/teams/team-email-recipient-documents.spec.ts"
+  ]
+}

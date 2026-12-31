@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_orders_shared_by_recency_then_same_domain_PRVerify",
+    "test_C2_omits_unrelated_different_domain_users_PRVerify",
+    "test_C4_defaults_to_three_and_rejects_shorter_queries_PRVerify",
+    "test_C4_publishes_operator_configured_minimum_PRVerify",
+    "test_C5_sharing_modal_uses_configured_minimum_PRVerify",
+    "test_C6_document_scope_orders_collaborators_then_domain_by_similarity_PRVerify",
+    "test_C7_excludes_self_and_matches_email_case_insensitively_PRVerify",
+    "test_C8_normalizes_full_email_and_rejects_blank_or_padded_queries_PRVerify",
+    "test_C9_hides_inactive_users_from_name_and_email_search_PRVerify"
+  ],
+  "instance_id": "t-cf67ef0e15ce6269e1bf",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_C3_short_full_email_bypasses_proximity_filter_PRVerify",
+    "test_C3_existing_full_email_matching_behavior_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/backend/core/tests/test_api_users_proximity_prverify.py",
+    "src/frontend/apps/impress/src/features/docs/doc-share/components/__tests__/DocShareModal.spec.tsx"
+  ]
+}

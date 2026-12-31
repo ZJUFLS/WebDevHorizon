@@ -1,0 +1,722 @@
+diff --git a/e2e/src/specs/server/api/album-map-markers.e2e-spec.ts b/e2e/src/specs/server/api/album-map-markers.e2e-spec.ts
+new file mode 100644
+index 0000000..69f7b63
+--- /dev/null
++++ b/e2e/src/specs/server/api/album-map-markers.e2e-spec.ts
+@@ -0,0 +1,598 @@
++import { AlbumUserRole, AssetOrder, AssetTypeEnum, LoginResponseDto, Permission, SharedLinkType } from '@immich/sdk';
++import { Socket } from 'socket.io-client';
++import { createUserDto, uuidDto } from 'src/fixtures';
++import { app, utils } from 'src/utils';
++import request from 'supertest';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++
++// The request does not name the route of the album map-marker endpoint. It is looked up in the OpenAPI
++// document the running server publishes (GET /api/spec.json): the endpoint is the GET operation with one
++// path parameter whose 200 response is an array of objects with `lat` and `lon` (the existing
++// MapMarkerResponseDto shape), other than the pre-existing GET /map/markers. If the server's document
++// does not list one, a few conventional album sub-routes are probed instead.
++type Auth = { accessToken: string } | { key: string } | { slug: string } | { apiKey: string } | undefined;
++
++const fallbackSuffixes = ['/map-markers', '/markers', '/map/markers', '/map', '/locations'];
++let markersPathTemplate: string | undefined;
++let routeSource = 'spec.json';
++
++const follow = (spec: any, node: any): any => {
++  let current = node;
++  while (current?.$ref) {
++    current = String(current.$ref)
++      .replace(/^#\//, '')
++      .split('/')
++      .reduce((value: any, key: string) => value?.[key], spec);
++  }
++  return current;
++};
++
++const findPathInSpec = async (): Promise<string | undefined> => {
++  const { status, body: spec } = await request(app).get('/spec.json');
++  if (status !== 200 || !spec?.paths) {
++    return;
++  }
++
++  const matches: string[] = [];
++  for (const [path, operations] of Object.entries<any>(spec.paths)) {
++    const operation = operations?.get;
++    if (!operation || path === '/map/markers' || (path.match(/\{[^}]+\}/g) ?? []).length !== 1) {
++      continue;
++    }
++    const schema = follow(spec, operation.responses?.['200']?.content?.['application/json']?.schema);
++    const item = follow(spec, schema?.items);
++    if (schema?.type === 'array' && item?.properties?.lat && item?.properties?.lon) {
++      matches.push(path);
++    }
++  }
++
++  return matches.find((path) => path.startsWith('/albums/')) ?? matches[0];
++};
++
++const markersPath = async (albumId: string, accessToken: string) => {
++  markersPathTemplate ??= await findPathInSpec();
++  if (!markersPathTemplate) {
++    for (const suffix of fallbackSuffixes) {
++      const { status } = await request(app)
++        .get(`/albums/${albumId}${suffix}`)
++        .set('Authorization', `Bearer ${accessToken}`);
++      if (status !== 404) {
++        markersPathTemplate = `/albums/{id}${suffix}`;
++        routeSource = 'probed';
++        break;
++      }
++    }
++  }
++
++  console.log(`album map markers route: ${markersPathTemplate} (${routeSource})`);
++  return (markersPathTemplate ?? `/albums/{id}${fallbackSuffixes[0]}`).replace(/\{[^}]+\}/, albumId);
++};
++
++const getMarkers = async (
++  albumId: string,
++  ownerToken: string,
++  auth: Auth,
++  queryParams?: Record<string, string | number | boolean>,
++) => {
++  const req = request(app).get(await markersPath(albumId, ownerToken));
++  if (auth && 'accessToken' in auth) {
++    req.set('Authorization', `Bearer ${auth.accessToken}`);
++  } else if (auth && 'apiKey' in auth) {
++    req.set('x-api-key', auth.apiKey);
++  }
++  const query: Record<string, string | number | boolean> = { ...queryParams };
++  if (auth && 'key' in auth) {
++    query.key = auth.key;
++  } else if (auth && 'slug' in auth) {
++    query.slug = auth.slug;
++  }
++  if (Object.keys(query).length > 0) {
++    req.query(query);
++  }
++  return req;
++};
++
++type Place = {
++  assetId: string;
++  latitude: number | null;
++  longitude: number | null;
++  city: string | null;
++  state: string | null;
++  country: string | null;
++};
++
++// Writes location columns of asset_exif and makes every capture-date column agree with fileCreatedAt.
++const setLocations = async (places: Place[]) => {
++  const database = await utils.connectDatabase();
++  for (const place of places) {
++    await database.query(
++      `UPDATE asset_exif SET latitude = $2, longitude = $3, city = $4, state = $5, country = $6,
++         "dateTimeOriginal" = (SELECT "fileCreatedAt" FROM asset WHERE id = $1)
++       WHERE "assetId" = $1`,
++      [place.assetId, place.latitude, place.longitude, place.city, place.state, place.country],
++    );
++    await database.query(`UPDATE asset SET "localDateTime" = "fileCreatedAt" WHERE id = $1`, [place.assetId]);
++  }
++};
++
++const setAssetAttributes = async (
++  assetId: string,
++  attrs: { visibility?: string; isFavorite?: boolean; type?: string },
++) => {
++  const database = await utils.connectDatabase();
++  if (attrs.visibility !== undefined) {
++    await database.query(`UPDATE asset SET visibility = $2 WHERE id = $1`, [assetId, attrs.visibility]);
++  }
++  if (attrs.isFavorite !== undefined) {
++    await database.query(`UPDATE asset SET "isFavorite" = $2 WHERE id = $1`, [assetId, attrs.isFavorite]);
++  }
++  if (attrs.type !== undefined) {
++    await database.query(`UPDATE asset SET type = $2 WHERE id = $1`, [assetId, attrs.type]);
++  }
++};
++
++// Uploads an asset and waits until its metadata extraction has finished, so that the background job cannot
++// overwrite the location columns written by setLocations() afterwards.
++const createExtractedAsset = async (accessToken: string, dto: Parameters<typeof utils.createAsset>[1]) => {
++  const asset = await utils.createAsset(accessToken, dto);
++  await utils.waitForWebsocketEvent({ event: 'assetUpload', id: asset.id });
++  return asset;
++};
++
++describe('GET /albums/:id/map-markers', () => {
++  let admin: LoginResponseDto;
++  let websocket: Socket;
++
++  beforeAll(async () => {
++    await utils.resetDatabase();
++    admin = await utils.adminSetup({ onboarding: false });
++    websocket = await utils.connectWebsocket(admin.accessToken);
++  });
++
++  afterAll(async () => {
++    utils.disconnectWebsocket(websocket);
++    await utils.disconnectDatabase();
++  });
++
++  it('test_C1_returns_album_location_marker_fields_PRVerify', async () => {
++    const [paris, london, unnamed] = await Promise.all([
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-03-03T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2023-02-02T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2022-01-01T00:00:00.000Z' }),
++    ]);
++    const album = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Album marker fields',
++      assetIds: [paris.id, london.id, unnamed.id],
++    });
++    await setLocations([
++      { assetId: paris.id, latitude: 48.8566, longitude: 2.3522, city: 'Paris', state: 'Île-de-France', country: 'France' },
++      { assetId: london.id, latitude: 51.5074, longitude: -0.1278, city: 'London', state: 'England', country: 'United Kingdom' },
++      { assetId: unnamed.id, latitude: 40.7128, longitude: -74.006, city: null, state: null, country: null },
++    ]);
++
++    const { status, body } = await getMarkers(album.id, admin.accessToken, admin);
++
++    expect(status).toBe(200);
++    expect(body).toEqual([
++      { id: paris.id, lat: 48.8566, lon: 2.3522, city: 'Paris', state: 'Île-de-France', country: 'France' },
++      { id: london.id, lat: 51.5074, lon: -0.1278, city: 'London', state: 'England', country: 'United Kingdom' },
++      { id: unnamed.id, lat: 40.7128, lon: -74.006, city: null, state: null, country: null },
++    ]);
++  });
++
++  it('test_C3_returns_filtered_sorted_album_markers_and_hides_shared_link_exif_PRVerify', async () => {
++    const [newest, older, missingCoordinate, deleted] = await Promise.all([
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-04-04T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2023-03-03T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2025-05-05T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2026-06-06T00:00:00.000Z' }),
++    ]);
++    const album = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Album map markers',
++      assetIds: [newest.id, older.id, missingCoordinate.id, deleted.id],
++    });
++    await setLocations([
++      { assetId: newest.id, latitude: 48.8566, longitude: 2.3522, city: 'Paris', state: 'Ile-de-France', country: 'France' },
++      { assetId: older.id, latitude: 51.5074, longitude: -0.1278, city: 'London', state: 'England', country: 'United Kingdom' },
++      { assetId: missingCoordinate.id, latitude: 40.7128, longitude: null, city: 'New York', state: 'New York', country: 'United States' },
++      { assetId: deleted.id, latitude: 35.6762, longitude: 139.6503, city: 'Tokyo', state: 'Tokyo', country: 'Japan' },
++    ]);
++    await utils.deleteAssets(admin.accessToken, [deleted.id]);
++
++    const visible = await getMarkers(album.id, admin.accessToken, admin);
++
++    expect(visible.status).toBe(200);
++    expect(visible.body).toEqual([
++      { id: newest.id, lat: 48.8566, lon: 2.3522, city: 'Paris', state: 'Ile-de-France', country: 'France' },
++      { id: older.id, lat: 51.5074, lon: -0.1278, city: 'London', state: 'England', country: 'United Kingdom' },
++    ]);
++
++    const sharedLink = await utils.createSharedLink(admin.accessToken, {
++      type: SharedLinkType.Album,
++      albumId: album.id,
++      showMetadata: false,
++    });
++    const hidden = await getMarkers(album.id, admin.accessToken, { key: sharedLink.key });
++
++    expect(hidden.status).toBe(200);
++    expect(hidden.body).toEqual([]);
++  });
++
++  it('test_C2_hides_album_location_markers_for_hidden_exif_shared_link_PRVerify', async () => {
++    const asset = await createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-01-01T00:00:00.000Z' });
++    const album = await utils.createAlbum(admin.accessToken, { albumName: 'EXIF policy', assetIds: [asset.id] });
++    await setLocations([
++      { assetId: asset.id, latitude: 0, longitude: 0, city: null, state: null, country: null },
++    ]);
++    const visibleLink = await utils.createSharedLink(admin.accessToken, {
++      type: SharedLinkType.Album,
++      albumId: album.id,
++      showMetadata: true,
++    });
++    const visible = await getMarkers(album.id, admin.accessToken, { key: visibleLink.key });
++    expect(visible.status).toBe(200);
++    expect(visible.body).toHaveLength(1);
++    expect(visible.body[0]).toMatchObject({ id: asset.id, lat: 0, lon: 0 });
++    const hiddenLink = await utils.createSharedLink(admin.accessToken, {
++      type: SharedLinkType.Album,
++      albumId: album.id,
++      showMetadata: false,
++    });
++    const hidden = await getMarkers(album.id, admin.accessToken, { key: hiddenLink.key });
++    expect(hidden.status).toBe(200);
++    expect(hidden.body).toEqual([]);
++    const anonymous = await getMarkers(album.id, admin.accessToken, undefined);
++    expect(anonymous.status).toBe(401);
++  });
++
++  it('test_H1_filters_by_visibility_favorite_type_and_capture_time_range', async () => {
++    const [timelineFavImage, archivedVideo, timelineNonFavAudio, hiddenAsset, lockedAsset, otherAlbumAsset] =
++      await Promise.all([
++        createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-06-15T12:00:00.000Z' }),
++        createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-03-10T08:00:00.000Z' }),
++        createExtractedAsset(admin.accessToken, { fileCreatedAt: '2023-11-20T00:00:00.000Z' }),
++        createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-07-01T00:00:00.000Z' }),
++        createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-08-01T00:00:00.000Z' }),
++        createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-05-01T00:00:00.000Z' }),
++      ]);
++
++    const album = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Attribute and time filters',
++      assetIds: [timelineFavImage.id, archivedVideo.id, timelineNonFavAudio.id, hiddenAsset.id, lockedAsset.id],
++    });
++    await utils.createAlbum(admin.accessToken, {
++      albumName: 'Other album',
++      assetIds: [otherAlbumAsset.id],
++    });
++
++    await setLocations([
++      { assetId: timelineFavImage.id, latitude: 34.0522, longitude: -118.2437, city: 'Los Angeles', state: 'California', country: 'United States' },
++      { assetId: archivedVideo.id, latitude: 37.7749, longitude: -122.4194, city: 'San Francisco', state: 'California', country: 'United States' },
++      { assetId: timelineNonFavAudio.id, latitude: 47.6062, longitude: -122.3321, city: 'Seattle', state: 'Washington', country: 'United States' },
++      { assetId: hiddenAsset.id, latitude: 41.8781, longitude: -87.6298, city: 'Chicago', state: 'Illinois', country: 'United States' },
++      { assetId: lockedAsset.id, latitude: 25.7617, longitude: -80.1918, city: 'Miami', state: 'Florida', country: 'United States' },
++      { assetId: otherAlbumAsset.id, latitude: 39.7392, longitude: -104.9903, city: 'Denver', state: 'Colorado', country: 'United States' },
++    ]);
++
++    await setAssetAttributes(timelineFavImage.id, { visibility: 'timeline', isFavorite: true, type: AssetTypeEnum.Image });
++    await setAssetAttributes(archivedVideo.id, { visibility: 'archive', isFavorite: true, type: AssetTypeEnum.Video });
++    await setAssetAttributes(timelineNonFavAudio.id, { visibility: 'timeline', isFavorite: false, type: AssetTypeEnum.Audio });
++    await setAssetAttributes(hiddenAsset.id, { visibility: 'hidden', isFavorite: true, type: AssetTypeEnum.Image });
++    await setAssetAttributes(lockedAsset.id, { visibility: 'locked', isFavorite: true, type: AssetTypeEnum.Image });
++
++    // Default includes timeline + archive, excludes hidden, locked, and other album assets
++    const allEligible = await getMarkers(album.id, admin.accessToken, admin);
++    expect(allEligible.status).toBe(200);
++    expect(allEligible.body.map((m: any) => m.id)).toEqual([
++      timelineFavImage.id,
++      archivedVideo.id,
++      timelineNonFavAudio.id,
++    ]);
++
++    // isArchived=true returns only archived assets
++    const onlyArchived = await getMarkers(album.id, admin.accessToken, admin, { isArchived: 'true' });
++    expect(onlyArchived.status).toBe(200);
++    expect(onlyArchived.body.map((m: any) => m.id)).toEqual([archivedVideo.id]);
++
++    // isArchived=false returns only timeline assets
++    const onlyTimeline = await getMarkers(album.id, admin.accessToken, admin, { isArchived: 'false' });
++    expect(onlyTimeline.status).toBe(200);
++    expect(onlyTimeline.body.map((m: any) => m.id)).toEqual([timelineFavImage.id, timelineNonFavAudio.id]);
++
++    // isFavorite filters
++    const onlyFav = await getMarkers(album.id, admin.accessToken, admin, { isFavorite: 'true' });
++    expect(onlyFav.status).toBe(200);
++    expect(onlyFav.body.map((m: any) => m.id)).toEqual([timelineFavImage.id, archivedVideo.id]);
++
++    const nonFav = await getMarkers(album.id, admin.accessToken, admin, { isFavorite: 'false' });
++    expect(nonFav.status).toBe(200);
++    expect(nonFav.body.map((m: any) => m.id)).toEqual([timelineNonFavAudio.id]);
++
++    // type filter
++    const onlyVideo = await getMarkers(album.id, admin.accessToken, admin, { type: AssetTypeEnum.Video });
++    expect(onlyVideo.status).toBe(200);
++    expect(onlyVideo.body.map((m: any) => m.id)).toEqual([archivedVideo.id]);
++
++    // Inclusive capture date boundaries (exact match on both after and before)
++    const exactBoundary = await getMarkers(album.id, admin.accessToken, admin, {
++      fileCreatedAfter: '2024-03-10T08:00:00.000Z',
++      fileCreatedBefore: '2024-03-10T08:00:00.000Z',
++    });
++    expect(exactBoundary.status).toBe(200);
++    expect(exactBoundary.body.map((m: any) => m.id)).toEqual([archivedVideo.id]);
++
++    // Combined AND filters
++    const combined = await getMarkers(album.id, admin.accessToken, admin, {
++      isFavorite: 'true',
++      isArchived: 'false',
++      type: AssetTypeEnum.Image,
++      fileCreatedAfter: '2024-01-01T00:00:00.000Z',
++      fileCreatedBefore: '2024-12-31T23:59:59.999Z',
++    });
++    expect(combined.status).toBe(200);
++    expect(combined.body.map((m: any) => m.id)).toEqual([timelineFavImage.id]);
++  });
++
++  it('test_H2_filters_by_geographic_bounding_box_antimeridian_and_place_names', async () => {
++    const [suva, apia, honolulu, tokyo, paris, lyon, nullPlace] = await Promise.all([
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-07-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-06-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-05-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-04-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-03-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-02-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-01-01T00:00:00.000Z' }),
++    ]);
++
++    const album = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Geo and place filters',
++      assetIds: [suva.id, apia.id, honolulu.id, tokyo.id, paris.id, lyon.id, nullPlace.id],
++    });
++
++    await setLocations([
++      { assetId: suva.id, latitude: -18.1416, longitude: 178.4419, city: 'Suva', state: 'Central', country: 'Fiji' },
++      { assetId: apia.id, latitude: -13.8506, longitude: -171.7513, city: 'Apia', state: 'Tuamasaga', country: 'Samoa' },
++      { assetId: honolulu.id, latitude: 21.3069, longitude: -157.8583, city: 'Honolulu', state: 'Hawaii', country: 'United States' },
++      { assetId: tokyo.id, latitude: 35.6762, longitude: 139.6503, city: 'Tokyo', state: 'Tokyo', country: 'Japan' },
++      { assetId: paris.id, latitude: 48.8566, longitude: 2.3522, city: 'Paris', state: 'Ile-de-France', country: 'France' },
++      { assetId: lyon.id, latitude: 45.764, longitude: 4.8357, city: 'Lyon', state: 'Auvergne-Rhone-Alpes', country: 'France' },
++      { assetId: nullPlace.id, latitude: 48.8566, longitude: 2.3522, city: null, state: null, country: null },
++    ]);
++
++    // Standard bounding box around France (inclusive endpoints)
++    const franceBox = await getMarkers(album.id, admin.accessToken, admin, {
++      minLat: 45.764,
++      maxLat: 48.8566,
++      minLon: 2.3522,
++      maxLon: 4.8357,
++    });
++    expect(franceBox.status).toBe(200);
++    expect(franceBox.body.map((m: any) => m.id)).toEqual([paris.id, lyon.id, nullPlace.id]);
++
++    // Antimeridian-crossing bounding box (minLon > maxLon): lon >= 170 OR lon <= -170
++    const antimeridian = await getMarkers(album.id, admin.accessToken, admin, {
++      minLat: -25,
++      maxLat: 0,
++      minLon: 170,
++      maxLon: -170,
++    });
++    expect(antimeridian.status).toBe(200);
++    expect(antimeridian.body.map((m: any) => m.id)).toEqual([suva.id, apia.id]);
++
++    // One-sided longitude bounds
++    const eastOnly = await getMarkers(album.id, admin.accessToken, admin, { minLon: 139.6503 });
++    expect(eastOnly.status).toBe(200);
++    expect(eastOnly.body.map((m: any) => m.id)).toEqual([suva.id, tokyo.id]);
++
++    const westOnly = await getMarkers(album.id, admin.accessToken, admin, { maxLon: -157.8583 });
++    expect(westOnly.status).toBe(200);
++    expect(westOnly.body.map((m: any) => m.id)).toEqual([apia.id, honolulu.id]);
++
++    // Case-insensitive exact match with trimming for country, state, city; null values excluded
++    const franceOnly = await getMarkers(album.id, admin.accessToken, admin, { country: '  fRaNcE  ' });
++    expect(franceOnly.status).toBe(200);
++    expect(franceOnly.body.map((m: any) => m.id)).toEqual([paris.id, lyon.id]);
++
++    const exactParis = await getMarkers(album.id, admin.accessToken, admin, {
++      country: 'france',
++      state: '  ILE-DE-FRANCE ',
++      city: 'pArIs',
++    });
++    expect(exactParis.status).toBe(200);
++    expect(exactParis.body.map((m: any) => m.id)).toEqual([paris.id]);
++
++    // Partial substring must not match
++    const partialCountry = await getMarkers(album.id, admin.accessToken, admin, { country: 'Fran' });
++    expect(partialCountry.status).toBe(200);
++    expect(partialCountry.body).toEqual([]);
++  });
++
++  it('test_H3_supports_asc_desc_ordering_with_deterministic_id_tiebreaker', async () => {
++    const sharedTimestamp = '2024-05-05T12:00:00.000Z';
++    const [oldest, tieA, tieB, tieC, newest] = await Promise.all([
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2023-01-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: sharedTimestamp }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: sharedTimestamp }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: sharedTimestamp }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2025-01-01T00:00:00.000Z' }),
++    ]);
++
++    const album = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Ordering and tiebreaker',
++      assetIds: [oldest.id, tieA.id, tieB.id, tieC.id, newest.id],
++    });
++
++    await setLocations([
++      { assetId: oldest.id, latitude: 10, longitude: 10, city: 'CityA', state: null, country: null },
++      { assetId: tieA.id, latitude: 20, longitude: 20, city: 'CityB', state: null, country: null },
++      { assetId: tieB.id, latitude: 21, longitude: 21, city: 'CityC', state: null, country: null },
++      { assetId: tieC.id, latitude: 22, longitude: 22, city: 'CityD', state: null, country: null },
++      { assetId: newest.id, latitude: 30, longitude: 30, city: 'CityE', state: null, country: null },
++    ]);
++
++    const tieIdsAsc = [tieA.id, tieB.id, tieC.id].sort((a, b) => a.localeCompare(b));
++
++    const defaultDesc = await getMarkers(album.id, admin.accessToken, admin);
++    expect(defaultDesc.status).toBe(200);
++    expect(defaultDesc.body.map((m: any) => m.id)).toEqual([newest.id, ...tieIdsAsc, oldest.id]);
++
++    const explicitDesc = await getMarkers(album.id, admin.accessToken, admin, { order: AssetOrder.Desc });
++    expect(explicitDesc.status).toBe(200);
++    expect(explicitDesc.body.map((m: any) => m.id)).toEqual([newest.id, ...tieIdsAsc, oldest.id]);
++
++    const explicitAsc = await getMarkers(album.id, admin.accessToken, admin, { order: AssetOrder.Asc });
++    expect(explicitAsc.status).toBe(200);
++    expect(explicitAsc.body.map((m: any) => m.id)).toEqual([oldest.id, ...tieIdsAsc, newest.id]);
++  });
++
++  it('test_H4_validates_query_and_path_params_even_on_hidden_exif_shared_links', async () => {
++    const asset = await createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-02-02T00:00:00.000Z' });
++    const album = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Validation tests',
++      assetIds: [asset.id],
++    });
++    await setLocations([
++      { assetId: asset.id, latitude: 12.34, longitude: 56.78, city: 'TestCity', state: 'TestState', country: 'TestCountry' },
++    ]);
++    const hiddenLink = await utils.createSharedLink(admin.accessToken, {
++      type: SharedLinkType.Album,
++      albumId: album.id,
++      showMetadata: false,
++    });
++
++    // Invalid UUID path parameter
++    const invalidId = await getMarkers(uuidDto.invalid, admin.accessToken, admin);
++    expect(invalidId.status).toBe(400);
++
++    // Invalid query parameters for authenticated owner
++    const invalidCases: Array<Record<string, string | number>> = [
++      { isFavorite: 'yes' },
++      { isFavorite: 'TRUE' },
++      { isArchived: '1' },
++      { type: 'INVALID' },
++      { order: 'random' },
++      { fileCreatedAfter: 'not-a-date' },
++      { fileCreatedBefore: '2024-01-01' },
++      { fileCreatedAfter: '2024-05-01T00:00:00.000Z', fileCreatedBefore: '2024-04-01T00:00:00.000Z' },
++      { minLat: -91 },
++      { maxLat: 90.1 },
++      { minLat: 50, maxLat: 40 },
++      { minLat: 'abc' },
++      { minLat: '' },
++      { minLon: -180.5 },
++      { maxLon: 181 },
++      { country: '' },
++      { state: '   ' },
++      { city: '\t' },
++    ];
++
++    for (const query of invalidCases) {
++      const res = await getMarkers(album.id, admin.accessToken, admin, query);
++      expect(res.status, `Expected 400 for query ${JSON.stringify(query)}`).toBe(400);
++    }
++
++    // Invalid query parameters must still return 400 on hidden-EXIF shared links (not 200 [])
++    const hiddenInvalidRange = await getMarkers(
++      album.id,
++      admin.accessToken,
++      { key: hiddenLink.key },
++      { minLat: 60, maxLat: 10 },
++    );
++    expect(hiddenInvalidRange.status).toBe(400);
++
++    const hiddenInvalidDate = await getMarkers(
++      album.id,
++      admin.accessToken,
++      { key: hiddenLink.key },
++      { fileCreatedAfter: '2024-06-01T00:00:00.000Z', fileCreatedBefore: '2024-01-01T00:00:00.000Z' },
++    );
++    expect(hiddenInvalidDate.status).toBe(400);
++  });
++
++  it('test_H5_enforces_album_access_control_roles_api_keys_and_shared_links', async () => {
++    const [editor, viewer, outsider] = await Promise.all([
++      utils.userSetup(admin.accessToken, createUserDto.user1),
++      utils.userSetup(admin.accessToken, createUserDto.user2),
++      utils.userSetup(admin.accessToken, createUserDto.user3),
++    ]);
++
++    const [assetA, assetB] = await Promise.all([
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-09-01T00:00:00.000Z' }),
++      createExtractedAsset(admin.accessToken, { fileCreatedAt: '2024-09-02T00:00:00.000Z' }),
++    ]);
++
++    const albumA = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Access control album A',
++      albumUsers: [
++        { userId: editor.userId, role: AlbumUserRole.Editor },
++        { userId: viewer.userId, role: AlbumUserRole.Viewer },
++      ],
++      assetIds: [assetA.id],
++    });
++    const albumB = await utils.createAlbum(admin.accessToken, {
++      albumName: 'Access control album B',
++      assetIds: [assetB.id],
++    });
++
++    await setLocations([
++      { assetId: assetA.id, latitude: 52.52, longitude: 13.405, city: 'Berlin', state: 'Berlin', country: 'Germany' },
++      { assetId: assetB.id, latitude: 40.4168, longitude: -3.7038, city: 'Madrid', state: 'Madrid', country: 'Spain' },
++    ]);
++
++    // Shared editor and shared viewer are allowed (with filters)
++    const editorRes = await getMarkers(albumA.id, admin.accessToken, editor, { city: 'berlin' });
++    expect(editorRes.status).toBe(200);
++    expect(editorRes.body.map((m: any) => m.id)).toEqual([assetA.id]);
++
++    const viewerRes = await getMarkers(albumA.id, admin.accessToken, viewer, { country: 'GERMANY' });
++    expect(viewerRes.status).toBe(200);
++    expect(viewerRes.body.map((m: any) => m.id)).toEqual([assetA.id]);
++
++    // Non-member receives 400
++    const outsiderRes = await getMarkers(albumA.id, admin.accessToken, outsider);
++    expect(outsiderRes.status).toBe(400);
++
++    // Nonexistent album ID receives 400
++    const notFoundRes = await getMarkers(uuidDto.notFound, admin.accessToken, admin);
++    expect(notFoundRes.status).toBe(400);
++
++    // API key with album.read is allowed; API key without album.read receives 403
++    const readKey = await utils.createApiKey(admin.accessToken, [Permission.AlbumRead]);
++    const readKeyRes = await getMarkers(albumA.id, admin.accessToken, { apiKey: readKey.secret });
++    expect(readKeyRes.status).toBe(200);
++    expect(readKeyRes.body.map((m: any) => m.id)).toEqual([assetA.id]);
++
++    const noReadKey = await utils.createApiKey(admin.accessToken, [Permission.AssetRead]);
++    const noReadKeyRes = await getMarkers(albumA.id, admin.accessToken, { apiKey: noReadKey.secret });
++    expect(noReadKeyRes.status).toBe(403);
++
++    // Shared link via custom slug with showMetadata: true works with filters
++    const slugLink = await utils.createSharedLink(admin.accessToken, {
++      type: SharedLinkType.Album,
++      albumId: albumA.id,
++      slug: 'berlin-trip',
++      showMetadata: true,
++    });
++    const slugRes = await getMarkers(albumA.id, admin.accessToken, { slug: slugLink.slug! }, { country: 'germany' });
++    expect(slugRes.status).toBe(200);
++    expect(slugRes.body.map((m: any) => m.id)).toEqual([assetA.id]);
++
++    // Shared link for another album is denied with 400
++    const otherAlbumLink = await utils.createSharedLink(admin.accessToken, {
++      type: SharedLinkType.Album,
++      albumId: albumB.id,
++      showMetadata: true,
++    });
++    const wrongAlbumLinkRes = await getMarkers(albumA.id, admin.accessToken, { key: otherAlbumLink.key });
++    expect(wrongAlbumLinkRes.status).toBe(400);
++
++    // Individual-asset shared link is denied with 400
++    const individualLink = await utils.createSharedLink(admin.accessToken, {
++      type: SharedLinkType.Individual,
++      assetIds: [assetA.id],
++      showMetadata: true,
++    });
++    const individualLinkRes = await getMarkers(albumA.id, admin.accessToken, { key: individualLink.key });
++    expect(individualLinkRes.status).toBe(400);
++  });
++});
+diff --git a/e2e/src/utils.ts b/e2e/src/utils.ts
+index aa4c3b8..7f0a3f8 100644
+--- a/e2e/src/utils.ts
++++ b/e2e/src/utils.ts
+@@ -79,7 +79,7 @@ type WaitOptions = { event: EventType; id?: string; total?: number; timeout?: nu
+ type AdminSetupOptions = { onboarding?: boolean };
+ type FileData = { bytes?: Buffer; filename: string };
+ 
+-const dbUrl = `postgres://postgres:postgres@${playwrightDbHost}:5435/immich`;
++const dbUrl = `postgres://postgres:postgres@${playwrightDbHost}:5432/immich`;
+ export const baseUrl = playwriteBaseUrl;
+ export const shareUrl = `${baseUrl}/share`;
+ export const app = `${baseUrl}/api`;
+diff --git a/server/src/controllers/album-map-markers.controller.spec.ts b/server/src/controllers/album-map-markers.controller.spec.ts
+new file mode 100644
+index 0000000..1b4c76c
+--- /dev/null
++++ b/server/src/controllers/album-map-markers.controller.spec.ts
+@@ -0,0 +1,99 @@
++import { AlbumController } from 'src/controllers/album.controller';
++import { AlbumService } from 'src/services/album.service';
++import request from 'supertest';
++import { factory } from 'test/small.factory';
++import { ControllerContext, controllerSetup, mockBaseService } from 'test/utils';
++
++describe(`${AlbumController.name} album map marker routes`, () => {
++  let ctx: ControllerContext;
++  const service = mockBaseService(AlbumService);
++
++  beforeAll(async () => {
++    ctx = await controllerSetup(AlbumController, [{ provide: AlbumService, useValue: service }]);
++    return () => ctx.close();
++  });
++
++  beforeEach(() => {
++    service.resetAllMocks();
++    ctx.reset();
++  });
++
++  describe('GET /albums', () => {
++    // P2P from server/src/controllers/album.controller.spec.ts:27
++    it('should reject an invalid shared param_PRVerify', async () => {
++      const { status, body } = await request(ctx.getHttpServer()).get('/albums?shared=invalid');
++      expect(status).toEqual(400);
++      expect(body).toEqual(factory.responses.badRequest(['[shared] Invalid option: expected one of "true"|"false"']));
++    });
++
++    // P2P from server/src/controllers/album.controller.spec.ts:33
++    it('should reject an invalid assetId param_PRVerify', async () => {
++      const { status, body } = await request(ctx.getHttpServer()).get('/albums?assetId=invalid');
++      expect(status).toEqual(400);
++      expect(body).toEqual(factory.responses.badRequest(['[assetId] Invalid UUID']));
++    });
++  });
++
++  describe('GET /albums/:id', () => {
++    // P2P from server/src/controllers/album.controller.spec.ts:41
++    it('should be an authenticated route_PRVerify', async () => {
++      await request(ctx.getHttpServer()).get(`/albums/${factory.uuid()}`);
++      expect(ctx.authenticate).toHaveBeenCalled();
++    });
++  });
++
++  describe('GET /albums/:id/map-markers', () => {
++    it('test_H6_validates_album_map_markers_route_params_and_query_filters', async () => {
++      const albumId = factory.uuid();
++
++      // Authenticates and accepts valid query parameters
++      const valid = await request(ctx.getHttpServer())
++        .get(`/albums/${albumId}/map-markers`)
++        .query({
++          isFavorite: 'true',
++          isArchived: 'false',
++          type: 'IMAGE',
++          fileCreatedAfter: '2024-01-01T00:00:00.000Z',
++          fileCreatedBefore: '2024-12-31T23:59:59.000Z',
++          minLat: '-10.5',
++          maxLat: '45.25',
++          minLon: '170',
++          maxLon: '-170',
++          country: ' France ',
++          state: ' Ile-de-France ',
++          city: ' Paris ',
++          order: 'asc',
++        });
++      expect(valid.status).toBe(200);
++      expect(ctx.authenticate).toHaveBeenCalled();
++
++      // Rejects invalid album UUID
++      const badUuid = await request(ctx.getHttpServer()).get('/albums/not-a-uuid/map-markers');
++      expect(badUuid.status).toBe(400);
++
++      // Rejects inverted date range, inverted latitude range, invalid coordinate, and blank place filter
++      const invertedDate = await request(ctx.getHttpServer())
++        .get(`/albums/${albumId}/map-markers`)
++        .query({
++          fileCreatedAfter: '2024-06-01T00:00:00.000Z',
++          fileCreatedBefore: '2024-05-01T00:00:00.000Z',
++        });
++      expect(invertedDate.status).toBe(400);
++
++      const invertedLat = await request(ctx.getHttpServer())
++        .get(`/albums/${albumId}/map-markers`)
++        .query({ minLat: '40', maxLat: '20' });
++      expect(invertedLat.status).toBe(400);
++
++      const outOfRangeLon = await request(ctx.getHttpServer())
++        .get(`/albums/${albumId}/map-markers`)
++        .query({ maxLon: '185' });
++      expect(outOfRangeLon.status).toBe(400);
++
++      const blankCity = await request(ctx.getHttpServer())
++        .get(`/albums/${albumId}/map-markers`)
++        .query({ city: '   ' });
++      expect(blankCity.status).toBe(400);
++    });
++  });
++});

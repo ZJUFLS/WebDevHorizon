@@ -1,0 +1,29 @@
+{
+  "fail_to_pass": [
+    "test_C1_hides_exam_links_but_keeps_course_links_PRVerify",
+    "test_C2_exam_participations_api_forbids_teaching_assistant_PRVerify",
+    "test_C3_programming_exam_links_are_hidden_from_teaching_assistant_PRVerify",
+    "test_H1_non_programming_exam_exercise_group_and_editor_restrictions",
+    "test_H2_exam_management_routes_require_instructor_for_scores_and_participations",
+    "test_H3_programming_exam_links_hidden_for_editor",
+    "test_H4_participation_view_guards_exam_access_and_errors",
+    "test_H5_quiz_exam_links_hidden_for_tutor_and_editor_via_route_and_exercise_group",
+    "test_H6_exercise_scores_view_guards_exam_access_and_errors"
+  ],
+  "instance_id": "t-df480e6e81e46991a384",
+  "log_parser": "composite_jest_gradle_v1",
+  "pass_to_pass": [
+    "test_P2P_component_can_render_PRVerify",
+    "test_P2P_programming_course_links_remain_visible_to_teaching_assistant_PRVerify",
+    "test_P2P_programming_exam_links_remain_visible_to_instructor_PRVerify",
+    "test_P2P_quiz_participation_access_matrix_remains_safe_PRVerify",
+    "test_P2P_course_participations_api_allows_teaching_assistant_PRVerify",
+    "test_P2P_exam_participations_api_allows_instructor_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/main/webapp/app/exercise/exercise-detail-common-actions/non-programming-exercise-detail-common-actions.component.access.spec.ts",
+    "src/main/webapp/app/programming/manage/detail/programming-exercise-detail.component.access.prverify.spec.ts",
+    "src/main/webapp/app/quiz/manage/manage-buttons/quiz-exercise-manage-buttons.component.access.prverify.spec.ts",
+    "src/test/java/de/tum/cit/aet/artemis/exercise/participation/ParticipationIntegrationTest.java"
+  ]
+}

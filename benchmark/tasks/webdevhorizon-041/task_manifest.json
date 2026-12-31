@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-041",
+  "ordinal": 41,
+  "instance_id": "ever-co_ever-teams_v0.129.55_t3",
+  "source_task_key": "t-6d198a5550a35745a461",
+  "repository": "ever-co/ever-teams",
+  "upstream_url": "https://github.com/ever-co/ever-teams",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "ec7e24824f780b96df3828ffac076ef7b1019fb0",
+  "release_tag": "v0.129.55",
+  "release_date": "2026-03-02",
+  "release_url": "https://github.com/ever-co/ever-teams/releases/tag/v0.129.55",
+  "pr_urls": [
+    "https://github.com/ever-co/ever-teams/pull/4244"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Search & navigation",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": true,
+  "request_words": 551,
+  "reference_patch_files_nontest": 31,
+  "reference_patch_lines_nontest": 2305,
+  "target_check_count": 15,
+  "regression_check_count": 2,
+  "log_parser": "jest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

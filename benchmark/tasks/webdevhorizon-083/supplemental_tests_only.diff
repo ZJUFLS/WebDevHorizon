@@ -1,0 +1,1034 @@
+diff --git a/app/scenes/Document/components/References.PRVerify.test.tsx b/app/scenes/Document/components/References.PRVerify.test.tsx
+new file mode 100644
+index 0000000..9f6a6ff
+--- /dev/null
++++ b/app/scenes/Document/components/References.PRVerify.test.tsx
+@@ -0,0 +1,515 @@
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { createMemoryHistory } from "history";
++import { Router, Route } from "react-router-dom";
++import { ThemeProvider } from "styled-components";
++import { ShareContext } from "@shared/hooks/useShare";
++import { light as theme } from "@shared/styles/theme";
++import type { NavigationNode } from "@shared/types";
++import type Document from "~/models/Document";
++import useCurrentUser from "~/hooks/useCurrentUser";
++import useStores from "~/hooks/useStores";
++import References from "./References";
++import DocumentScene from "./Document";
++import DocumentsStore from "~/stores/DocumentsStore";
++import { client } from "~/utils/ApiClient";
++let documentsStore: DocumentsStore;
++
++jest.mock("~/hooks/useCurrentUser", () => ({
++  __esModule: true,
++  default: jest.fn(),
++}));
++
++jest.mock("~/hooks/useStores", () => ({
++  __esModule: true,
++  default: jest.fn(),
++}));
++
++// Keep the production parent and References; isolate only surrounding UI.
++jest.mock("~/components/withStores", () => ({ __esModule: true, default: (Component: any) => Component }));
++jest.mock("./Editor", () => {
++  const React = require("react");
++  return { __esModule: true, default: React.forwardRef(({ children }: any, _ref: any) => <div>{children}</div>) };
++});
++jest.mock("./Header", () => () => null);
++jest.mock("./Notices", () => () => null);
++jest.mock("./Contents", () => () => null);
++jest.mock("./RevisionViewer", () => () => null);
++jest.mock("~/scenes/DocumentMove", () => () => null);
++jest.mock("~/scenes/DocumentPublish", () => () => null);
++jest.mock("~/components/PageTitle", () => () => null);
++jest.mock("~/components/RegisterKeyDown", () => () => null);
++jest.mock("~/components/MeasuredContainer", () => ({ MeasuredContainer: ({ children }: any) => <div>{children}</div> }));
++
++const mockedUseCurrentUser = useCurrentUser as jest.Mock;
++const mockedUseStores = useStores as jest.Mock;
++
++const child: NavigationNode = {
++  id: "child-document-id",
++  title: "Child document",
++  url: "/doc/child-document",
++  children: [],
++};
++
++const insideBacklink: NavigationNode = {
++  id: "inside-backlink-id",
++  title: "Inside tree backlink",
++  url: "/doc/inside-tree-backlink",
++  children: [],
++};
++
++const outsideBacklink: NavigationNode = {
++  id: "outside-backlink-id",
++  title: "Outside tree backlink",
++  url: "/doc/outside-tree-backlink",
++  children: [],
++};
++
++const currentNode: NavigationNode = {
++  id: "current-document-id",
++  title: "Shared document",
++  url: "/doc/shared-document",
++  children: [child],
++};
++
++const sharedTree: NavigationNode = {
++  id: "shared-root-id",
++  title: "Shared root",
++  url: "/doc/shared-root",
++  children: [currentNode, insideBacklink],
++};
++
++const currentDocument = {
++  id: currentNode.id,
++  urlId: "shared-doc-urlid",
++  collectionId: "collection-id",
++  title: "Shared document",
++  titleWithDefault: "Shared document",
++  data: undefined,
++  isDirty: () => false,
++  children: [child],
++  get backlinks() { return documentsStore.getBacklinkedDocuments(currentNode.id); },
++  backlinkIds: [insideBacklink.id],
++} as unknown as Document;
++
++const text = (element: Element) =>
++  element.textContent?.replace(/\s+/g, " ").trim() ?? "";
++
++const getByText = <T extends Element>(root: ParentNode, selector: string, label: string) => {
++  const element = Array.from(root.querySelectorAll<T>(selector)).find(
++    (candidate) => text(candidate) === label
++  );
++  if (!element) {
++    throw new Error(`Unable to find ${selector} with text ${label}`);
++  }
++  return element;
++};
++
++const findByText = <T extends Element>(root: ParentNode, selector: string, label: string) =>
++  Array.from(root.querySelectorAll<T>(selector)).find(
++    (candidate) => text(candidate) === label
++  );
++
++const visible = (element?: Element) => {
++  if (!element) return false;
++  for (let node: Element | null = element; node; node = node.parentElement) {
++    const style = window.getComputedStyle(node);
++    if (style.display === "none" || style.visibility === "hidden" || node.hasAttribute("hidden")) return false;
++  }
++  return true;
++};
++
++describe("public share document references", () => {
++  let container: HTMLDivElement;
++
++  beforeAll(() => {
++    Object.defineProperty(window, "matchMedia", {
++      configurable: true,
++      value: jest.fn((query: string) => ({
++        matches: false,
++        media: query,
++        addListener: jest.fn(),
++        removeListener: jest.fn(),
++        addEventListener: jest.fn(),
++        removeEventListener: jest.fn(),
++        dispatchEvent: jest.fn(),
++      })),
++    });
++  });
++
++  beforeEach(() => {
++    container = document.createElement("div");
++    document.body.appendChild(container);
++    mockedUseCurrentUser.mockReturnValue(undefined);
++    const root: any = {
++      documentMemberships: { getByDocumentId: jest.fn(() => undefined) },
++      userMemberships: { getByDocumentId: jest.fn(() => undefined) },
++      groupMemberships: { getByDocumentId: jest.fn(() => undefined) },
++      collections: { get: jest.fn(() => undefined) },
++      policies: { add: jest.fn(), get: jest.fn() },
++      auth: { user: undefined, team: undefined },
++      ui: { activeDocumentId: currentNode.id },
++    };
++    documentsStore = new DocumentsStore(root);
++    root.documents = documentsStore;
++    documentsStore.data.set(currentNode.id, currentDocument);
++    jest.spyOn(documentsStore, "prefetchDocument").mockResolvedValue(undefined as any);
++    jest.spyOn(client, "post").mockImplementation(async (path: string, body: any) => {
++      expect(path.replace(/^\//, "")).toBe("documents.list");
++      expect(body.shareId).toBe("public-share-id");
++      expect(body.backlinkDocumentId).toBe(currentNode.id);
++      return {
++        data: [{ ...insideBacklink, urlId: "inside-tree-backlink", collectionId: "collection-id" }],
++        policies: [], pagination: { offset: 0, limit: 25 },
++      } as any;
++    });
++    mockedUseStores.mockReturnValue(root);
++  });
++
++  afterEach(() => {
++    ReactDOM.unmountComponentAtNode(container);
++    document.body.innerHTML = "";
++    jest.restoreAllMocks();
++    jest.clearAllMocks();
++  });
++
++  it("test_C2_public_share_footer_tabs_filter_tree_backlinks_PRVerify", async () => {
++    const history = createMemoryHistory({
++      initialEntries: ["/s/public-share-id/doc/shared-document"],
++    });
++
++    // Exercise the real public parent selection before the existing atomic
++    // footer assertions. The editor stand-in renders the parent's real children.
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <Route path="/s/:shareId/doc/:documentSlug">
++            <ThemeProvider theme={theme}>
++              <ShareContext.Provider value={{ shareId: "public-share-id", sharedTree }}>
++                <DocumentScene
++                  {...mockedUseStores()}
++                  document={currentDocument}
++                  shareId="public-share-id"
++                  readOnly={true}
++                  abilities={{}}
++                  tocPosition={false}
++                />
++              </ShareContext.Provider>
++            </ThemeProvider>
++          </Route>
++        </Router>,
++        container
++      );
++    });
++    expect(getByText(container, "button, a, [role=tab]", "Documents")).toBeTruthy();
++    expect(getByText(container, "button, a, [role=tab]", "Backlinks")).toBeTruthy();
++    await act(async () => { ReactDOM.unmountComponentAtNode(container); });
++
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <ThemeProvider theme={theme}>
++            <ShareContext.Provider
++              value={{ shareId: "public-share-id", sharedTree }}
++            >
++              <References document={currentDocument} />
++            </ShareContext.Provider>
++          </ThemeProvider>
++        </Router>,
++        container
++      );
++    });
++
++    const documentsTab = getByText<HTMLButtonElement>(
++      container,
++      "button, a, [role=tab]",
++      "Documents"
++    );
++    const backlinksTab = getByText<HTMLButtonElement>(
++      container,
++      "button, a, [role=tab]",
++      "Backlinks"
++    );
++    const childLink = getByText<HTMLAnchorElement>(
++      container,
++      "a",
++      child.title
++    );
++    const findLink = (title: string) => Array.from(container.querySelectorAll("a")).find((item) => text(item) === title);
++    expect(documentsTab).toBeTruthy();
++    expect(backlinksTab).toBeTruthy();
++    expect(visible(childLink)).toBe(true);
++    expect(visible(findLink(insideBacklink.title))).toBe(false);
++    expect(container.textContent).not.toContain(outsideBacklink.title);
++
++    await act(async () => {
++      backlinksTab.dispatchEvent(
++        new MouseEvent("click", { bubbles: true, cancelable: true })
++      );
++    });
++
++    const insideLink = getByText<HTMLAnchorElement>(container, "a", insideBacklink.title);
++    expect(visible(findLink(child.title))).toBe(false);
++    expect(visible(insideLink)).toBe(true);
++    expect(insideLink.getAttribute("href")).toMatch(/^\/s\/public-share-id\/doc\//);
++    expect(container.textContent).not.toContain(outsideBacklink.title);
++  });
++
++  it("uses button tabs with accessible role and aria-selected without hash navigation or extra fetchBacklinks calls", async () => {
++    const fetchBacklinksSpy = jest.spyOn(documentsStore, "fetchBacklinks");
++    const history = createMemoryHistory({
++      initialEntries: ["/s/public-share-id/doc/shared-document"],
++    });
++
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <ThemeProvider theme={theme}>
++            <ShareContext.Provider
++              value={{ shareId: "public-share-id", sharedTree }}
++            >
++              <References document={currentDocument} />
++            </ShareContext.Provider>
++          </ThemeProvider>
++        </Router>,
++        container
++      );
++    });
++
++    expect(fetchBacklinksSpy).not.toHaveBeenCalled();
++    expect(client.post).not.toHaveBeenCalled();
++
++    const documentsTab = getByText<HTMLButtonElement>(container, "button[role=tab]", "Documents");
++    const backlinksTab = getByText<HTMLButtonElement>(container, "button[role=tab]", "Backlinks");
++    expect(documentsTab.getAttribute("type")).toBe("button");
++    expect(backlinksTab.getAttribute("type")).toBe("button");
++    expect(documentsTab.getAttribute("aria-selected")).toBe("true");
++    expect(backlinksTab.getAttribute("aria-selected")).toBe("false");
++
++    await act(async () => {
++      backlinksTab.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
++    });
++
++    expect(history.location.hash).toBe("");
++    expect(documentsTab.getAttribute("aria-selected")).toBe("false");
++    expect(backlinksTab.getAttribute("aria-selected")).toBe("true");
++
++    const backlinkAnchor = getByText<HTMLAnchorElement>(container, "a", insideBacklink.title);
++    expect(backlinkAnchor.getAttribute("href")).toBe(
++      `/s/public-share-id${insideBacklink.url}#d-${currentDocument.urlId}`
++    );
++
++    await act(async () => {
++      documentsTab.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
++    });
++
++    expect(documentsTab.getAttribute("aria-selected")).toBe("true");
++    expect(backlinksTab.getAttribute("aria-selected")).toBe("false");
++    expect(visible(getByText<HTMLAnchorElement>(container, "a", child.title))).toBe(true);
++    expect(visible(getByText<HTMLAnchorElement>(container, "a", insideBacklink.title))).toBe(false);
++  });
++
++  it("renders backlinks in sharedTree order while deduplicating and excluding self and out-of-tree IDs", async () => {
++    const firstBacklink: NavigationNode = {
++      id: "first-backlink-id",
++      title: "First Tree Backlink",
++      url: "/doc/first-tree-backlink",
++      children: [],
++    };
++    const secondBacklink: NavigationNode = {
++      id: "second-backlink-id",
++      title: "Second Tree Backlink",
++      url: "/doc/second-tree-backlink",
++      children: [],
++    };
++    const leafNode: NavigationNode = {
++      id: "leaf-doc-id",
++      title: "Leaf Shared Doc",
++      url: "/doc/leaf-shared-doc",
++      children: [],
++    };
++    const orderedTree: NavigationNode = {
++      id: "tree-root-id",
++      title: "Tree Root",
++      url: "/doc/tree-root",
++      children: [firstBacklink, leafNode, secondBacklink],
++    };
++    const leafDocument = {
++      id: leafNode.id,
++      urlId: "leafUrl123",
++      collectionId: "collection-id",
++      title: "Leaf Shared Doc",
++      titleWithDefault: "Leaf Shared Doc",
++      data: undefined,
++      isDirty: () => false,
++      children: [],
++      get backlinks() { return []; },
++      // Reverse order, duplicate, self ID, and outside ID
++      backlinkIds: [secondBacklink.id, leafNode.id, outsideBacklink.id, firstBacklink.id, secondBacklink.id],
++    } as unknown as Document;
++
++    const history = createMemoryHistory({
++      initialEntries: ["/s/public-share-id/doc/leaf-shared-doc"],
++    });
++
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <ThemeProvider theme={theme}>
++            <ShareContext.Provider
++              value={{ shareId: "public-share-id", sharedTree: orderedTree }}
++            >
++              <References document={leafDocument} />
++            </ShareContext.Provider>
++          </ThemeProvider>
++        </Router>,
++        container
++      );
++    });
++
++    // Leaf doc has only backlinks: no Documents tab, Backlinks tab selected & visible immediately
++    expect(findByText(container, "button, a, [role=tab]", "Documents")).toBeUndefined();
++    const backlinksTab = getByText<HTMLButtonElement>(container, "button[role=tab]", "Backlinks");
++    expect(backlinksTab.getAttribute("aria-selected")).toBe("true");
++
++    const renderedLinks = Array.from(container.querySelectorAll<HTMLAnchorElement>("a"));
++    expect(renderedLinks.map((a) => text(a))).toEqual([
++      firstBacklink.title,
++      secondBacklink.title,
++    ]);
++    expect(renderedLinks.every((a) => visible(a))).toBe(true);
++    expect(renderedLinks[0].getAttribute("href")).toBe(
++      `/s/public-share-id${firstBacklink.url}#d-${leafDocument.urlId}`
++    );
++    expect(renderedLinks[1].getAttribute("href")).toBe(
++      `/s/public-share-id${secondBacklink.url}#d-${leafDocument.urlId}`
++    );
++    expect(container.textContent).not.toContain(leafNode.title);
++    expect(container.textContent).not.toContain(outsideBacklink.title);
++  });
++
++  it("handles children-only, empty/no-sharedTree states, and resets tab selection when document changes", async () => {
++    const secondChild: NavigationNode = {
++      id: "second-child-id",
++      title: "Second Child",
++      url: "/doc/second-child",
++      children: [],
++    };
++    const nextNode: NavigationNode = {
++      id: "next-doc-id",
++      title: "Next Shared Doc",
++      url: "/doc/next-shared-doc",
++      children: [secondChild],
++    };
++    const multiDocTree: NavigationNode = {
++      id: "multi-root-id",
++      title: "Multi Root",
++      url: "/doc/multi-root",
++      children: [currentNode, nextNode, insideBacklink],
++    };
++    const nextDocumentWithBoth = {
++      id: nextNode.id,
++      urlId: "nextUrl456",
++      collectionId: "collection-id",
++      title: "Next Shared Doc",
++      titleWithDefault: "Next Shared Doc",
++      data: undefined,
++      isDirty: () => false,
++      children: [secondChild],
++      get backlinks() { return []; },
++      backlinkIds: [insideBacklink.id],
++    } as unknown as Document;
++
++    const childrenOnlyDocument = {
++      ...nextDocumentWithBoth,
++      id: nextNode.id,
++      backlinkIds: [],
++    } as unknown as Document;
++
++    const history = createMemoryHistory({
++      initialEntries: ["/s/public-share-id/doc/shared-document"],
++    });
++
++    // 1. Start on currentDocument (both children & backlinks), switch to Backlinks tab
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <ThemeProvider theme={theme}>
++            <ShareContext.Provider
++              value={{ shareId: "public-share-id", sharedTree: multiDocTree }}
++            >
++              <References document={currentDocument} />
++            </ShareContext.Provider>
++          </ThemeProvider>
++        </Router>,
++        container
++      );
++    });
++
++    const backlinksTab = getByText<HTMLButtonElement>(container, "button[role=tab]", "Backlinks");
++    await act(async () => {
++      backlinksTab.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
++    });
++    expect(backlinksTab.getAttribute("aria-selected")).toBe("true");
++
++    // 2. Navigate to nextDocumentWithBoth -> tab must reset back to Documents
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <ThemeProvider theme={theme}>
++            <ShareContext.Provider
++              value={{ shareId: "public-share-id", sharedTree: multiDocTree }}
++            >
++              <References document={nextDocumentWithBoth} />
++            </ShareContext.Provider>
++          </ThemeProvider>
++        </Router>,
++        container
++      );
++    });
++
++    const nextDocumentsTab = getByText<HTMLButtonElement>(container, "button[role=tab]", "Documents");
++    const nextBacklinksTab = getByText<HTMLButtonElement>(container, "button[role=tab]", "Backlinks");
++    expect(nextDocumentsTab.getAttribute("aria-selected")).toBe("true");
++    expect(nextBacklinksTab.getAttribute("aria-selected")).toBe("false");
++    expect(visible(getByText<HTMLAnchorElement>(container, "a", secondChild.title))).toBe(true);
++
++    // 3. Children-only document -> only Documents tab renders
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <ThemeProvider theme={theme}>
++            <ShareContext.Provider
++              value={{ shareId: "public-share-id", sharedTree: multiDocTree }}
++            >
++              <References document={childrenOnlyDocument} />
++            </ShareContext.Provider>
++          </ThemeProvider>
++        </Router>,
++        container
++      );
++    });
++
++    expect(getByText<HTMLButtonElement>(container, "button[role=tab]", "Documents")).toBeTruthy();
++    expect(findByText(container, "button, a, [role=tab]", "Backlinks")).toBeUndefined();
++
++    // 4. Missing sharedTree in a public share -> renders nothing (does not leak document.children or backlinks)
++    await act(async () => {
++      ReactDOM.render(
++        <Router history={history}>
++          <ThemeProvider theme={theme}>
++            <ShareContext.Provider
++              value={{ shareId: "public-share-id", sharedTree: undefined }}
++            >
++              <References document={currentDocument} />
++            </ShareContext.Provider>
++          </ThemeProvider>
++        </Router>,
++        container
++      );
++    });
++
++    expect(container.innerHTML).toBe("");
++  });
++});
+diff --git a/server/routes/api/documents/documents.backlinks.test.ts b/server/routes/api/documents/documents.backlinks.test.ts
+new file mode 100644
+index 0000000..eec2c8e
+--- /dev/null
++++ b/server/routes/api/documents/documents.backlinks.test.ts
+@@ -0,0 +1,507 @@
++import { Document, Relationship } from "@server/models";
++import { RelationshipType } from "@server/models/Relationship";
++import {
++  buildShare,
++  buildCollection,
++  buildUser,
++  buildDocument,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++describe("#documents.info public share backlinks", () => {
++  it("test_C1_returns_only_shared_tree_backlinks_with_children_PRVerify", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const document = await buildDocument({
++      title: "Shared document",
++      userId: user.id,
++      teamId: user.teamId,
++      collectionId: collection.id,
++    });
++    const childDocument = await buildDocument({
++      title: "Child backlink inside shared tree",
++      parentDocumentId: document.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const outsideDocument = await buildDocument({
++      title: "Backlink outside shared tree",
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    await Relationship.create({
++      documentId: document.id,
++      reverseDocumentId: childDocument.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: document.id,
++      reverseDocumentId: outsideDocument.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++
++    const share = await buildShare({
++      documentId: document.id,
++      teamId: document.teamId,
++      userId: user.id,
++      includeChildDocuments: true,
++    });
++    const res = await server.post("/api/documents.info", {
++      body: {
++        shareId: share.id,
++        id: document.id,
++        apiVersion: 2,
++      },
++    });
++    const body = await res.json();
++    const returnedDocument = body?.data?.document;
++    const shareRes = await server.post("/api/shares.info", {
++      body: {
++        id: share.id,
++      },
++    });
++    const shareBody = await shareRes.json();
++    const returnedChildren = shareBody?.data?.sharedTree?.children;
++
++    expect(res.status).toEqual(200);
++    expect(Array.isArray(returnedChildren)).toBe(true);
++    expect((returnedChildren ?? []).map((node: { id: string }) => node.id)).toContain(
++      childDocument.id
++    );
++    // Backlinks may be included in document info or loaded through the
++    // existing public document-list API. Both must enforce the share boundary.
++    let backlinkIds = returnedDocument?.backlinkIds;
++    if (!Array.isArray(backlinkIds)) {
++      const listRes = await server.post("/api/documents.list", {
++        body: { shareId: share.id, backlinkDocumentId: document.id },
++      });
++      expect(listRes.status).toBe(200);
++      const listBody = await listRes.json();
++      expect(Array.isArray(listBody.data)).toBe(true);
++      backlinkIds = listBody.data.map((item: { id: string }) => item.id);
++    }
++    expect(backlinkIds).toEqual([childDocument.id]);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:144
++  it("should return document from shareId without token_PRVerify", async () => {
++    const user = await buildUser();
++    const document = await buildDocument({ userId: user.id });
++    const share = await buildShare({
++      documentId: document.id,
++      teamId: document.teamId,
++      userId: user.id,
++    });
++    const res = await server.post("/api/documents.info", {
++      body: {
++        shareId: share.id,
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.id).toEqual(document.id);
++    expect(body.data.createdBy).toEqual(undefined);
++    expect(body.data.updatedBy).toEqual(undefined);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:220
++  it("should return document associated with shareId_PRVerify", async () => {
++    const user = await buildUser();
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const share = await buildShare({
++      documentId: document.id,
++      teamId: document.teamId,
++      userId: user.id,
++      includeChildDocuments: true,
++    });
++    const res = await server.post("/api/documents.info", {
++      body: {
++        shareId: share.id,
++        id: document.id,
++        apiVersion: 2,
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.document.id).toEqual(document.id);
++    expect(body.data.document.createdBy).toEqual(undefined);
++    expect(body.data.document.updatedBy).toEqual(undefined);
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:246
++  it("should return document available in shareId_PRVerify", async () => {
++    const user = await buildUser();
++    const document = await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const childDocument = await buildDocument({
++      parentDocumentId: document.id,
++      collectionId: document.collectionId,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const share = await buildShare({
++      documentId: document.id,
++      teamId: document.teamId,
++      userId: user.id,
++      includeChildDocuments: true,
++    });
++    const res = await server.post("/api/documents.info", {
++      body: {
++        shareId: share.id,
++        id: childDocument.id,
++        apiVersion: 2,
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.document.id).toEqual(childDocument.id);
++    expect(body.data.document.createdBy).toEqual(undefined);
++    expect(body.data.document.updatedBy).toEqual(undefined);
++  });
++
++  it("returns backlinkIds on shares.info and documents.info v1/v2 for nested shared tree and omits it for non-share requests", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const rootDocument = await buildDocument({
++      title: "Shared root document",
++      userId: user.id,
++      teamId: user.teamId,
++      collectionId: collection.id,
++    });
++    const childDocument = await buildDocument({
++      title: "Shared child document",
++      parentDocumentId: rootDocument.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const grandchildDocument = await buildDocument({
++      title: "Shared grandchild document",
++      parentDocumentId: childDocument.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const outsideDocument = await buildDocument({
++      title: "Private outside document",
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: grandchildDocument.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: outsideDocument.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: childDocument.id,
++      reverseDocumentId: rootDocument.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++
++    const share = await buildShare({
++      documentId: rootDocument.id,
++      teamId: rootDocument.teamId,
++      userId: user.id,
++      includeChildDocuments: true,
++    });
++
++    const shareRes = await server.post("/api/shares.info", {
++      body: { id: share.id },
++    });
++    const shareBody = await shareRes.json();
++    expect(shareRes.status).toEqual(200);
++    expect(shareBody.data.document.backlinkIds).toEqual([grandchildDocument.id]);
++
++    const v1Res = await server.post("/api/documents.info", {
++      body: { shareId: share.id, id: childDocument.id },
++    });
++    const v1Body = await v1Res.json();
++    expect(v1Res.status).toEqual(200);
++    expect(v1Body.data.backlinkIds).toEqual([rootDocument.id]);
++
++    const v2Res = await server.post("/api/documents.info", {
++      body: { shareId: share.id, id: rootDocument.id, apiVersion: 2 },
++    });
++    const v2Body = await v2Res.json();
++    expect(v2Res.status).toEqual(200);
++    expect(v2Body.data.document.backlinkIds).toEqual([grandchildDocument.id]);
++
++    const authRes = await server.post("/api/documents.info", {
++      body: { token: user.getJwtToken(), id: rootDocument.id },
++    });
++    const authBody = await authRes.json();
++    expect(authRes.status).toEqual(200);
++    expect(authBody.data.backlinkIds).toBeUndefined();
++  });
++
++  it("returns empty backlinkIds when includeChildDocuments is false", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const document = await buildDocument({
++      title: "Standalone shared document",
++      userId: user.id,
++      teamId: user.teamId,
++      collectionId: collection.id,
++    });
++    const childDocument = await buildDocument({
++      title: "Unshared child document",
++      parentDocumentId: document.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    await Relationship.create({
++      documentId: document.id,
++      reverseDocumentId: childDocument.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: document.id,
++      reverseDocumentId: document.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++
++    const share = await buildShare({
++      documentId: document.id,
++      teamId: document.teamId,
++      userId: user.id,
++      includeChildDocuments: false,
++    });
++
++    const docRes = await server.post("/api/documents.info", {
++      body: { shareId: share.id, id: document.id, apiVersion: 2 },
++    });
++    const docBody = await docRes.json();
++    expect(docRes.status).toEqual(200);
++    expect(docBody.data.document.backlinkIds).toEqual([]);
++
++    const shareRes = await server.post("/api/shares.info", {
++      body: { id: share.id },
++    });
++    const shareBody = await shareRes.json();
++    expect(shareRes.status).toEqual(200);
++    expect(shareBody.data.document.backlinkIds).toEqual([]);
++  });
++
++  it("excludes self-links, non-backlink relationships, duplicates, and inactive documents from backlinkIds", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const rootDocument = await buildDocument({
++      title: "Target shared document",
++      userId: user.id,
++      teamId: user.teamId,
++      collectionId: collection.id,
++    });
++    const activeChild = await buildDocument({
++      title: "Active linking child",
++      parentDocumentId: rootDocument.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const similarChild = await buildDocument({
++      title: "Similar relationship child",
++      parentDocumentId: rootDocument.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const archivedChild = await buildDocument({
++      title: "Archived child backlink",
++      parentDocumentId: rootDocument.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const deletedChild = await buildDocument({
++      title: "Deleted child backlink",
++      parentDocumentId: rootDocument.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const draftChild = await buildDocument({
++      title: "Draft child backlink",
++      parentDocumentId: rootDocument.id,
++      collectionId: collection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    // Simulate stale structure entries while marking these linking documents inactive
++    await Document.update(
++      { archivedAt: new Date() },
++      { where: { id: archivedChild.id }, hooks: false }
++    );
++    await Document.update(
++      { deletedAt: new Date() },
++      { where: { id: deletedChild.id }, hooks: false }
++    );
++    await Document.update(
++      { publishedAt: null },
++      { where: { id: draftChild.id }, hooks: false }
++    );
++
++    // Duplicate backlink from activeChild
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: activeChild.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: activeChild.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    // Self-link
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: rootDocument.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    // Non-backlink relationship
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: similarChild.id,
++      type: RelationshipType.Similar,
++      userId: user.id,
++    });
++    // Backlinks from archived, deleted, and draft documents
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: archivedChild.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: deletedChild.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: rootDocument.id,
++      reverseDocumentId: draftChild.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++
++    const share = await buildShare({
++      documentId: rootDocument.id,
++      teamId: rootDocument.teamId,
++      userId: user.id,
++      includeChildDocuments: true,
++    });
++
++    const res = await server.post("/api/documents.info", {
++      body: { shareId: share.id, id: rootDocument.id, apiVersion: 2 },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.document.backlinkIds).toEqual([activeChild.id]);
++
++    const raw = JSON.stringify(body);
++    expect(raw).not.toContain(archivedChild.id);
++    expect(raw).not.toContain(deletedChild.id);
++    expect(raw).not.toContain(draftChild.id);
++    expect(raw).not.toContain(similarChild.id);
++  });
++
++  it("scopes backlinkIds to the shared collection for collection shares", async () => {
++    const user = await buildUser();
++    const sharedCollection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const privateCollection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const targetDoc = await buildDocument({
++      title: "Shared collection target",
++      collectionId: sharedCollection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const siblingInCollection = await buildDocument({
++      title: "Sibling in shared collection",
++      collectionId: sharedCollection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++    const privateDoc = await buildDocument({
++      title: "Private collection doc",
++      collectionId: privateCollection.id,
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    await Relationship.create({
++      documentId: targetDoc.id,
++      reverseDocumentId: siblingInCollection.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++    await Relationship.create({
++      documentId: targetDoc.id,
++      reverseDocumentId: privateDoc.id,
++      type: RelationshipType.Backlink,
++      userId: user.id,
++    });
++
++    const share = await buildShare({
++      collectionId: sharedCollection.id,
++      teamId: user.teamId,
++      userId: user.id,
++      includeChildDocuments: true,
++    });
++
++    const res = await server.post("/api/documents.info", {
++      body: { shareId: share.id, id: targetDoc.id, apiVersion: 2 },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.document.backlinkIds).toEqual([siblingInCollection.id]);
++    expect(JSON.stringify(body)).not.toContain(privateDoc.id);
++  });
++});

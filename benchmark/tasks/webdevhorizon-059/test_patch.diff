@@ -1,0 +1,642 @@
+diff --git a/pkg/app/self_handlers_test.go b/pkg/app/self_handlers_test.go
+new file mode 100644
+index 0000000..7f8e5ef
+--- /dev/null
++++ b/pkg/app/self_handlers_test.go
+@@ -0,0 +1,636 @@
++package app
++
++import (
++	"encoding/json"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"regexp"
++	"strings"
++	"testing"
++
++	"github.com/fsouza/slognil"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	"github.com/labstack/echo/v4"
++	session "github.com/spazzymoto/echo-scs-session"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/net/html"
++	"gorm.io/gorm"
++)
++
++func TestApp_NewApp_PRVerify(t *testing.T) {
++	a := defaultApp(t)
++	require.NotNil(t, a.rawLogger)
++	require.NotNil(t, a.logger)
++	require.IsType(t, slognil.Handler{}, a.logger.Handler())
++	require.Equal(t, "test", a.Version.RefName)
++}
++
++func TestApp_NewLogger_PRVerify(t *testing.T) {
++	l := newLogger(false)
++	require.IsType(t, slognil.Handler{}, l.Handler())
++
++	l = newLogger(true)
++	require.IsType(t, &slog.JSONHandler{}, l.Handler())
++}
++
++func prvAttr(n *html.Node, key string) (string, bool) {
++	for _, a := range n.Attr {
++		if a.Key == key {
++			return a.Val, true
++		}
++	}
++
++	return "", false
++}
++
++func prvFind(root *html.Node, match func(*html.Node) bool) *html.Node {
++	if root.Type == html.ElementNode && match(root) {
++		return root
++	}
++
++	for c := root.FirstChild; c != nil; c = c.NextSibling {
++		if f := prvFind(c, match); f != nil {
++			return f
++		}
++	}
++
++	return nil
++}
++
++func prvText(n *html.Node) string {
++	if n.Type == html.TextNode {
++		return n.Data
++	}
++
++	s := ""
++	for c := n.FirstChild; c != nil; c = c.NextSibling {
++		s += prvText(c)
++	}
++
++	return s
++}
++
++func prvParse(t *testing.T, body string) *html.Node {
++	t.Helper()
++
++	doc, err := html.Parse(strings.NewReader(body))
++	require.NoError(t, err)
++
++	return doc
++}
++
++// prvCall runs a handler for the given user the way the base route tests do.
++func prvCall(t *testing.T, a *App, req *http.Request, u *database.User, h echo.HandlerFunc) *httptest.ResponseRecorder {
++	t.Helper()
++
++	req.Header.Set("Accept-Language", "en")
++	rec := httptest.NewRecorder()
++	c := contextValue{a.echo.NewContext(req, rec)}
++	a.setContext(c)
++	c.Set("user_info", u)
++
++	require.NoError(t, session.LoadAndSave(a.sessionManager)(h)(c))
++
++	return rec
++}
++
++// prvClick works out what a browser (with htmx loaded) sends when the user
++// clicks the button, using the HTML5 parse tree of the rendered page.
++func prvClick(t *testing.T, doc, btn *html.Node, pageURL string) (method, target string, htmx bool) {
++	t.Helper()
++
++	// htmx: a click inside an element carrying hx-post sends that POST.
++	for n := btn; n != nil && n.Type == html.ElementNode; n = n.Parent {
++		if v, ok := prvAttr(n, "hx-post"); ok {
++			return http.MethodPost, v, true
++		}
++	}
++
++	// Native submission: only a submit button with a form owner submits.
++	typ, _ := prvAttr(btn, "type")
++	require.Contains(t, []string{"", "submit"}, strings.ToLower(typ),
++		"the reset button is neither an htmx control nor a submit button, clicking it does nothing")
++
++	var form *html.Node
++
++	if id, ok := prvAttr(btn, "form"); ok {
++		form = prvFind(doc, func(n *html.Node) bool {
++			v, _ := prvAttr(n, "id")
++			return n.Data == "form" && v == id
++		})
++	} else {
++		for n := btn.Parent; n != nil; n = n.Parent {
++			if n.Type == html.ElementNode && n.Data == "form" {
++				form = n
++
++				break
++			}
++		}
++	}
++
++	require.NotNil(t, form, "the reset button has no form to submit")
++
++	method, ok := prvAttr(btn, "formmethod")
++	if !ok {
++		method, _ = prvAttr(form, "method")
++	}
++
++	target, ok = prvAttr(btn, "formaction")
++	if !ok {
++		target, ok = prvAttr(form, "action")
++	}
++
++	if !ok || target == "" {
++		target = pageURL
++	}
++
++	return strings.ToUpper(method), target, false
++}
++
++func prvResetButton(t *testing.T, doc *html.Node) *html.Node {
++	t.Helper()
++
++	return prvFind(doc, func(n *html.Node) bool {
++		title, _ := prvAttr(n, "title")
++		return n.Data == "button" && title == "Generate a new API key"
++	})
++}
++
++func prvAPIKeyValue(t *testing.T, doc *html.Node) string {
++	t.Helper()
++
++	input := prvFind(doc, func(n *html.Node) bool {
++		id, _ := prvAttr(n, "id")
++		return n.Data == "input" && id == "api_key"
++	})
++	require.NotNil(t, input, "the profile page should show the API key field")
++	shown, _ := prvAttr(input, "value")
++
++	return shown
++}
++
++var prvKeyShape = regexp.MustCompile(`^[A-Za-z0-9]{32}$`)
++
++func prvOtherUser(t *testing.T, db *gorm.DB) *database.User {
++	t.Helper()
++
++	other := &database.User{
++		UserData: database.UserData{
++			Username: "other-user",
++			Name:     "other-name",
++			Active:   true,
++			Admin:    true,
++		},
++		UserSecrets: database.UserSecrets{
++			Password: "other-password",
++			Salt:     "othersalt",
++			APIKey:   "otherkeyotherkeyotherkeyother00",
++		},
++	}
++	other.Profile.APIActive = true
++	other.Profile.Language = "nl"
++	other.Profile.Theme = "dark"
++	require.NoError(t, other.Save(db))
++	require.NoError(t, other.Profile.Save(db))
++
++	return other
++}
++
++func prvWhoami(t *testing.T, tsURL, key, how string) (int, []byte) {
++	t.Helper()
++
++	target := tsURL + "/api/v1/whoami"
++	if how == "query" {
++		target += "?api-key=" + url.QueryEscape(key)
++	}
++
++	req, err := http.NewRequest(http.MethodGet, target, nil)
++	require.NoError(t, err)
++
++	if how == "bearer" {
++		req.Header.Set("Authorization", "Bearer "+key)
++	}
++
++	res, err := http.DefaultClient.Do(req)
++	require.NoError(t, err)
++
++	defer res.Body.Close()
++
++	body, err := io.ReadAll(res.Body)
++	require.NoError(t, err)
++
++	return res.StatusCode, body
++}
++
++func prvAssertWhoamiOK(t *testing.T, tsURL, key, username string) {
++	t.Helper()
++
++	for _, how := range []string{"bearer", "query"} {
++		code, body := prvWhoami(t, tsURL, key, how)
++		assert.Equal(t, http.StatusOK, code, how)
++		assert.Contains(t, string(body), username)
++		assert.NotContains(t, string(body), key)
++		assert.NotContains(t, strings.ToLower(string(body)), "password")
++
++		var resp struct {
++			Results struct {
++				Username string `json:"username"`
++			} `json:"results"`
++		}
++		require.NoError(t, json.Unmarshal(body, &resp))
++		assert.Equal(t, username, resp.Results.Username)
++	}
++}
++
++func prvAssertWhoamiRejected(t *testing.T, tsURL, key string) {
++	t.Helper()
++
++	for _, how := range []string{"bearer", "query"} {
++		code, _ := prvWhoami(t, tsURL, key, how)
++		assert.Equal(t, http.StatusUnauthorized, code, how)
++	}
++}
++
++// prvPostReset posts the reset route the way a click does and returns the recorder.
++func prvPostReset(t *testing.T, a *App, u *database.User, htmx bool, body string) *httptest.ResponseRecorder {
++	t.Helper()
++
++	resetURL := a.echo.Reverse("user-profile-reset-api-key")
++	req := httptest.NewRequest(http.MethodPost, resetURL, strings.NewReader(body))
++
++	if body != "" {
++		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
++	}
++
++	if htmx {
++		req.Header.Set("HX-Request", "true")
++	}
++
++	return prvCall(t, a, req, u, a.userProfileResetAPIKeyHandler)
++}
++
++func prvReturnedToProfile(t *testing.T, a *App, rec *httptest.ResponseRecorder, htmx bool) {
++	t.Helper()
++
++	profileURL := a.echo.Reverse("user-profile")
++	redirected := rec.Code >= http.StatusMultipleChoices && rec.Header().Get("Location") == profileURL
++
++	if htmx {
++		redirected = redirected || rec.Header().Get("HX-Redirect") == profileURL
++	}
++
++	assert.True(t, redirected, "the user should be returned to the profile page, got %d location %q hx %q",
++		rec.Code, rec.Header().Get("Location"), rec.Header().Get("HX-Redirect"))
++}
++
++func prvFollowProfile(t *testing.T, a *App, reset *httptest.ResponseRecorder, u *database.User) *httptest.ResponseRecorder {
++	t.Helper()
++
++	profileURL := a.echo.Reverse("user-profile")
++	profileRequest := httptest.NewRequest(http.MethodGet, profileURL, nil)
++
++	for _, cookie := range reset.Result().Cookies() {
++		profileRequest.AddCookie(cookie)
++	}
++
++	return prvCall(t, a, profileRequest, u, a.userProfileHandler)
++}
++
++// prvClickReset renders the profile, clicks the generate button, and returns the response.
++func prvClickReset(t *testing.T, a *App, u *database.User) *httptest.ResponseRecorder {
++	t.Helper()
++
++	profileURL := a.echo.Reverse("user-profile")
++	page := prvCall(t, a, httptest.NewRequest(http.MethodGet, profileURL, nil), u, a.userProfileHandler)
++	require.Equal(t, http.StatusOK, page.Code)
++
++	doc := prvParse(t, page.Body.String())
++	btn := prvResetButton(t, doc)
++	require.NotNil(t, btn, "the profile page should offer the generate-a-new-key control")
++
++	method, target, htmx := prvClick(t, doc, btn, profileURL)
++	targetURL, err := url.Parse(target)
++	require.NoError(t, err)
++	require.Equal(t, http.MethodPost, method)
++	require.Equal(t, a.echo.Reverse("user-profile-reset-api-key"), targetURL.Path)
++
++	req := httptest.NewRequest(http.MethodPost, target, nil)
++	if htmx {
++		req.Header.Set("HX-Request", "true")
++	}
++
++	rec := prvCall(t, a, req, u, a.userProfileResetAPIKeyHandler)
++	prvReturnedToProfile(t, a, rec, htmx)
++
++	return rec
++}
++
++func Test_C1_ResetAPIKeyFlow_PRVerify(t *testing.T) {
++	t.Run("test_C1_resets_api_key_and_returns_to_profile_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		e := a.echo
++		u := defaultAPIUser(a.db)
++		oldAPIKey := u.APIKey
++
++		profileURL := e.Reverse("user-profile")
++		resetURL := e.Reverse("user-profile-reset-api-key")
++
++		// The profile page shows the reset button.
++		initial := prvCall(t, a, httptest.NewRequest(http.MethodGet, profileURL, nil), u, a.userProfileHandler)
++		require.Equal(t, http.StatusOK, initial.Code)
++
++		doc := prvParse(t, initial.Body.String())
++		btn := prvResetButton(t, doc)
++		require.NotNil(t, btn, "the profile page should have a button to generate a new API key")
++
++		// Clicking it must send a POST to the reset-API-key route.
++		method, target, htmx := prvClick(t, doc, btn, profileURL)
++		targetURL, err := url.Parse(target)
++		require.NoError(t, err)
++		require.Equal(t, http.MethodPost, method)
++		require.Equal(t, resetURL, targetURL.Path, "clicking the button should request the reset-API-key route")
++
++		resetRequest := httptest.NewRequest(http.MethodPost, target, nil)
++		if htmx {
++			resetRequest.Header.Set("HX-Request", "true")
++		}
++
++		reset := prvCall(t, a, resetRequest, u, a.userProfileResetAPIKeyHandler)
++		assert.True(t, reset.Code >= http.StatusOK && reset.Code < http.StatusBadRequest)
++		prvReturnedToProfile(t, a, reset, htmx)
++
++		// The new key is persisted.
++		stored, err := database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		require.NotEmpty(t, stored.APIKey)
++		assert.NotEqual(t, oldAPIKey, stored.APIKey)
++
++		profile := prvFollowProfile(t, a, reset, stored)
++		assert.Equal(t, http.StatusOK, profile.Code)
++
++		profileDoc := prvParse(t, profile.Body.String())
++		shown := prvAPIKeyValue(t, profileDoc)
++		assert.NotEmpty(t, shown)
++		assert.NotEqual(t, oldAPIKey, shown)
++		assert.Equal(t, stored.APIKey, shown, "the profile page should show the updated key")
++
++		notice := prvFind(profileDoc, func(n *html.Node) bool {
++			role, _ := prvAttr(n, "role")
++			class, _ := prvAttr(n, "class")
++
++			return role == "alert" && strings.Contains(" "+class+" ", " notice ")
++		})
++		if assert.NotNil(t, notice, "the profile page should show a confirmation notice") {
++			assert.NotEmpty(t, strings.TrimSpace(prvText(notice)))
++		}
++		// The notice text comes from the existing handler (translation.API_key_updated, translations/en.yaml:95).
++		assert.Contains(t, profile.Body.String(), "API key updated")
++	})
++
++	t.Run("test_C2_new_key_authenticates_and_old_key_is_rejected_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		u := defaultAPIUser(a.db)
++		oldKey := u.APIKey
++		oldPassword := u.Password
++		oldSalt := u.Salt
++		oldName := u.Name
++		oldActive := u.Active
++		oldAdmin := u.Admin
++		oldTheme := u.Profile.Theme
++		oldLang := u.Profile.Language
++		apiActive := u.Profile.APIActive
++
++		other := prvOtherUser(t, a.db)
++		otherKey := other.APIKey
++
++		ts := httptest.NewServer(a.echo)
++		t.Cleanup(ts.Close)
++
++		prvAssertWhoamiOK(t, ts.URL, oldKey, u.Username)
++
++		profileURL := a.echo.Reverse("user-profile")
++		page := prvCall(t, a, httptest.NewRequest(http.MethodGet, profileURL, nil), u, a.userProfileHandler)
++		require.Equal(t, http.StatusOK, page.Code)
++		doc := prvParse(t, page.Body.String())
++		btn := prvResetButton(t, doc)
++		require.NotNil(t, btn, "the profile page should offer the generate-a-new-key control")
++		method, target, htmx := prvClick(t, doc, btn, profileURL)
++		targetURL, err := url.Parse(target)
++		require.NoError(t, err)
++		require.Equal(t, http.MethodPost, method)
++		require.Equal(t, a.echo.Reverse("user-profile-reset-api-key"), targetURL.Path)
++
++		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader("username=other-user&user_id=2&api_key=not-a-real-key"))
++		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
++		if htmx {
++			req.Header.Set("HX-Request", "true")
++		}
++		reset := prvCall(t, a, req, u, a.userProfileResetAPIKeyHandler)
++		prvReturnedToProfile(t, a, reset, htmx)
++
++		stored, err := database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		require.Regexp(t, prvKeyShape, stored.APIKey)
++		assert.NotEqual(t, oldKey, stored.APIKey)
++		assert.Equal(t, oldPassword, stored.Password)
++		assert.Equal(t, oldSalt, stored.Salt)
++		assert.Equal(t, oldName, stored.Name)
++		assert.Equal(t, oldActive, stored.Active)
++		assert.Equal(t, oldAdmin, stored.Admin)
++		assert.Equal(t, apiActive, stored.Profile.APIActive)
++		assert.Equal(t, oldTheme, stored.Profile.Theme)
++		assert.Equal(t, oldLang, stored.Profile.Language)
++
++		still, err := database.GetUser(a.db, other.Username)
++		require.NoError(t, err)
++		assert.Equal(t, otherKey, still.APIKey, "another user's key must stay unchanged")
++
++		prvAssertWhoamiRejected(t, ts.URL, oldKey)
++		prvAssertWhoamiOK(t, ts.URL, stored.APIKey, u.Username)
++		prvAssertWhoamiOK(t, ts.URL, otherKey, other.Username)
++
++		profile := prvFollowProfile(t, a, reset, stored)
++		require.Equal(t, http.StatusOK, profile.Code)
++		assert.Equal(t, stored.APIKey, prvAPIKeyValue(t, prvParse(t, profile.Body.String())))
++		assert.Contains(t, profile.Body.String(), "API key updated")
++	})
++
++	t.Run("test_C3_second_reset_invalidates_the_previous_new_key_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		u := defaultAPIUser(a.db)
++		original := u.APIKey
++
++		ts := httptest.NewServer(a.echo)
++		t.Cleanup(ts.Close)
++
++		first := prvClickReset(t, a, u)
++		_ = first
++
++		mid, err := database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		require.NotEqual(t, original, mid.APIKey)
++		require.Regexp(t, prvKeyShape, mid.APIKey)
++
++		second := prvClickReset(t, a, mid)
++
++		final, err := database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		require.Regexp(t, prvKeyShape, final.APIKey)
++		assert.NotEqual(t, original, final.APIKey)
++		assert.NotEqual(t, mid.APIKey, final.APIKey)
++		assert.True(t, final.Profile.APIActive)
++
++		prvAssertWhoamiRejected(t, ts.URL, original)
++		prvAssertWhoamiRejected(t, ts.URL, mid.APIKey)
++		prvAssertWhoamiOK(t, ts.URL, final.APIKey, u.Username)
++
++		profile := prvFollowProfile(t, a, second, final)
++		require.Equal(t, http.StatusOK, profile.Code)
++		assert.Equal(t, final.APIKey, prvAPIKeyValue(t, prvParse(t, profile.Body.String())))
++		assert.Contains(t, profile.Body.String(), "API key updated")
++	})
++
++	t.Run("test_C4_anonymous_reset_creates_nothing_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++
++		var before int64
++		require.NoError(t, a.db.Model(&database.User{}).Count(&before).Error)
++
++		anon := &database.User{}
++		reset := prvPostReset(t, a, anon, false, "name=Ghost&api_key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
++		prvReturnedToProfile(t, a, reset, false)
++		assert.NotContains(t, reset.Body.String(), "API key updated")
++
++		var after int64
++		require.NoError(t, a.db.Model(&database.User{}).Count(&after).Error)
++		assert.Equal(t, before, after, "a reset with no signed-in user must not create a user")
++
++		var keyed int64
++		require.NoError(t, a.db.Model(&database.User{}).Where("api_key <> ''").Count(&keyed).Error)
++		assert.Equal(t, before, keyed, "a reset with no signed-in user must not write an API key")
++
++		profile := prvFollowProfile(t, a, reset, anon)
++		assert.NotContains(t, profile.Body.String(), "API key updated")
++		assert.Nil(t, prvFind(prvParse(t, profile.Body.String()), func(n *html.Node) bool {
++			role, _ := prvAttr(n, "role")
++			class, _ := prvAttr(n, "class")
++
++			return role == "alert" && strings.Contains(" "+class+" ", " alert ")
++		}), "a reset with no signed-in user must not record an error notice")
++	})
++
++	t.Run("test_C5_disabled_api_access_does_not_rotate_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		u := defaultAPIUser(a.db)
++		u.Profile.APIActive = false
++		require.NoError(t, u.Profile.Save(a.db))
++		oldKey := u.APIKey
++
++		profileURL := a.echo.Reverse("user-profile")
++		page := prvCall(t, a, httptest.NewRequest(http.MethodGet, profileURL, nil), u, a.userProfileHandler)
++		require.Equal(t, http.StatusOK, page.Code)
++		assert.Nil(t, prvResetButton(t, prvParse(t, page.Body.String())),
++			"the generate-a-new-key control must be hidden while API access is off")
++
++		ts := httptest.NewServer(a.echo)
++		t.Cleanup(ts.Close)
++		prvAssertWhoamiRejected(t, ts.URL, oldKey)
++
++		reset := prvPostReset(t, a, u, true, "")
++		prvReturnedToProfile(t, a, reset, true)
++
++		stored, err := database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		assert.Equal(t, oldKey, stored.APIKey, "a direct reset must not rotate a disabled key")
++		assert.False(t, stored.Profile.APIActive)
++
++		profile := prvFollowProfile(t, a, reset, stored)
++		assert.NotContains(t, profile.Body.String(), "API key updated")
++		assert.Nil(t, prvResetButton(t, prvParse(t, profile.Body.String())))
++		prvAssertWhoamiRejected(t, ts.URL, oldKey)
++	})
++
++	t.Run("test_C6_profile_update_keeps_the_current_key_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		u := defaultAPIUser(a.db)
++		oldKey := u.APIKey
++
++		form := url.Values{}
++		form.Set("name", "Renamed Person")
++		form.Set("api_active", "true")
++		form.Set("theme", "dark")
++		form.Set("language", "en")
++		form.Set("timezone", "Europe/Amsterdam")
++
++		req := httptest.NewRequest(http.MethodPost, a.echo.Reverse("user-profile-update"), strings.NewReader(form.Encode()))
++		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
++
++		updated := prvCall(t, a, req, u, a.userProfileUpdateHandler)
++		require.Equal(t, http.StatusFound, updated.Code)
++		assert.Equal(t, a.echo.Reverse("user-profile"), updated.Header().Get("Location"))
++
++		stored, err := database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		assert.Equal(t, oldKey, stored.APIKey, "saving the profile must not rotate the API key")
++		assert.True(t, stored.Profile.APIActive)
++		assert.Equal(t, "dark", stored.Profile.Theme)
++
++		// Turning API access off is also a profile save, and still must not rotate.
++		off := url.Values{}
++		off.Set("theme", "light")
++		offReq := httptest.NewRequest(http.MethodPost, a.echo.Reverse("user-profile-update"), strings.NewReader(off.Encode()))
++		offReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
++
++		turnedOff := prvCall(t, a, offReq, stored, a.userProfileUpdateHandler)
++		require.Equal(t, http.StatusFound, turnedOff.Code)
++
++		stored, err = database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		assert.Equal(t, oldKey, stored.APIKey)
++		assert.False(t, stored.Profile.APIActive)
++		assert.Equal(t, "light", stored.Profile.Theme)
++
++		// With API access now off, the control is gone and a direct reset must
++		// not rotate the key or confirm an update.
++		page := prvCall(t, a, httptest.NewRequest(http.MethodGet, a.echo.Reverse("user-profile"), nil), stored, a.userProfileHandler)
++		require.Equal(t, http.StatusOK, page.Code)
++		assert.Nil(t, prvResetButton(t, prvParse(t, page.Body.String())))
++
++		reset := prvPostReset(t, a, stored, true, "")
++		prvReturnedToProfile(t, a, reset, true)
++
++		after, err := database.GetUser(a.db, u.Username)
++		require.NoError(t, err)
++		assert.Equal(t, oldKey, after.APIKey, "turning API access off must not make a later reset rotate the key")
++		followed := prvFollowProfile(t, a, reset, after)
++		assert.NotContains(t, followed.Body.String(), "API key updated")
++	})
++}
++
++// P2P from pkg/app/routes_test.go:52
++func TestRoute_UserRender_PRVerify(t *testing.T) {
++	t.Run("should render for the user", func(t *testing.T) {
++		a := configuredApp(t)
++
++		e := a.echo
++
++		req := httptest.NewRequest(http.MethodGet, e.Reverse("dashboard"), nil)
++		rec := httptest.NewRecorder()
++
++		c := contextValue{e.NewContext(req, rec)}
++		a.setContext(c)
++		c.Set("user_info", defaultUser(a.db))
++
++		s := session.LoadAndSave(a.sessionManager)
++		h := s(a.dashboardHandler)
++
++		require.NoError(t, h(c))
++		assert.Empty(t, c.Get("errors"))
++		assert.Equal(t, http.StatusOK, rec.Code)
++		assert.Contains(t, rec.Body.String(), "Dashboard for my-name")
++	})
++}

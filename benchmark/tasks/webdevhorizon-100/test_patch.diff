@@ -1,0 +1,836 @@
+diff --git a/tests/dashboard/test_toggle_contact_csrf.py b/tests/dashboard/test_toggle_contact_csrf.py
+new file mode 100644
+index 0000000..d525ec3
+--- /dev/null
++++ b/tests/dashboard/test_toggle_contact_csrf.py
+@@ -0,0 +1,830 @@
++import json
++from html.parser import HTMLParser
++from urllib.parse import urlsplit
++
++from flask import url_for
++
++from app.db import Session
++from app.models import Alias, AliasAuditLog, ApiKey, Contact, EmailLog
++from tests.utils import create_new_user, login
++
++
++class _PageParser(HTMLParser):
++    _VOID_ELEMENTS = {
++        "area",
++        "base",
++        "br",
++        "col",
++        "embed",
++        "hr",
++        "img",
++        "input",
++        "link",
++        "meta",
++        "param",
++        "source",
++        "track",
++        "wbr",
++    }
++
++    def __init__(self):
++        super().__init__()
++        self.roots = []
++        self.stack = []
++
++    def handle_starttag(self, tag, attrs):
++        node = {
++            "tag": tag,
++            "attrs": dict(attrs),
++            "children": [],
++            "parent": self.stack[-1] if self.stack else None,
++            "text": [],
++        }
++        if self.stack:
++            self.stack[-1]["children"].append(node)
++        else:
++            self.roots.append(node)
++        if tag not in self._VOID_ELEMENTS:
++            self.stack.append(node)
++
++    def handle_startendtag(self, tag, attrs):
++        self.handle_starttag(tag, attrs)
++        if tag not in self._VOID_ELEMENTS:
++            self.handle_endtag(tag)
++
++    def handle_endtag(self, tag):
++        for index in range(len(self.stack) - 1, -1, -1):
++            if self.stack[index]["tag"] == tag:
++                del self.stack[index:]
++                return
++
++    def handle_data(self, data):
++        if self.stack:
++            self.stack[-1]["text"].append(data)
++
++
++def _parse_html(html):
++    parser = _PageParser()
++    try:
++        parser.feed(html)
++    except Exception:
++        return []
++    return parser.roots
++
++
++def _walk(nodes):
++    for node in nodes:
++        yield node
++        yield from _walk(node["children"])
++
++
++def _same_target(candidate, expected):
++    candidate_parts = urlsplit(candidate)
++    expected_parts = urlsplit(expected)
++    return (
++        candidate_parts.path == expected_parts.path
++        and candidate_parts.query == expected_parts.query
++    )
++
++
++def _find_toggle(nodes, expected_target):
++    for node in _walk(nodes):
++        attrs = node["attrs"]
++        for method in ("post", "put", "patch", "delete", "get"):
++            target = attrs.get(f"hx-{method}")
++            if target and _same_target(target, expected_target):
++                return node, method.upper(), target
++    return None
++
++
++def _nearest_form(node):
++    current = node
++    while current is not None:
++        if current["tag"] == "form":
++            return current
++        current = current.get("parent")
++    return None
++
++
++def _json_attributes(node, attribute):
++    values = []
++    lineage = []
++    current = node
++    while current is not None:
++        lineage.append(current)
++        current = current.get("parent")
++
++    for current in reversed(lineage):
++        encoded = current["attrs"].get(attribute)
++        if not encoded:
++            continue
++        try:
++            decoded = json.loads(encoded)
++        except (TypeError, ValueError):
++            continue
++        if isinstance(decoded, dict):
++            values.append(decoded)
++    return values
++
++
++def _submission_for(toggle):
++    node, method, target = toggle
++    data = {}
++    headers = {"HX-Request": "true"}
++
++    form = _nearest_form(node)
++    if form is not None:
++        for descendant in _walk(form["children"]):
++            attrs = descendant["attrs"]
++            if descendant["tag"] != "input" or not attrs.get("name"):
++                continue
++            input_type = attrs.get("type", "text").lower()
++            if input_type in ("submit", "button", "image", "reset", "file"):
++                continue
++            if input_type in ("checkbox", "radio") and "checked" not in attrs:
++                continue
++            data[attrs["name"]] = attrs.get("value", "")
++
++    for values in _json_attributes(node, "hx-vals"):
++        data.update({str(key): str(value) for key, value in values.items()})
++
++    for values in _json_attributes(node, "hx-headers"):
++        headers.update({str(key): str(value) for key, value in values.items()})
++
++    return method, target, data, headers
++
++
++def _visible_state(node):
++    visible_parts = []
++    for current in _walk([node]):
++        attrs = current["attrs"]
++        if current["tag"] == "input" and attrs.get("type", "text").lower() == "hidden":
++            continue
++        for attribute in ("aria-label", "title", "data-original-title"):
++            value = attrs.get(attribute)
++            if value:
++                visible_parts.append(value.strip())
++        visible_parts.extend(text.strip() for text in current["text"] if text.strip())
++    return " ".join(visible_parts)
++
++
++def test_C1_contacts_page_toggle_succeeds_with_csrf_and_changes_visible_state_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    alias = Alias.create_new_random(user)
++    contact = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email="sender@example.com",
++        reply_email="reply@SL",
++        commit=True,
++    )
++    EmailLog.create(
++        contact_id=contact.id,
++        user_id=user.id,
++        alias_id=alias.id,
++        commit=True,
++    )
++
++    app = flask_client.application
++    previous_csrf_setting = app.config.get("WTF_CSRF_ENABLED", True)
++    app.config["WTF_CSRF_ENABLED"] = True
++
++    try:
++        expected_target = url_for(
++            "dashboard.toggle_contact", contact_id=contact.id
++        )
++        page_response = flask_client.get(url_for("dashboard.index"))
++        assert page_response.status_code == 200
++
++        page_nodes = _parse_html(page_response.get_data(as_text=True))
++        initial_toggle = _find_toggle(page_nodes, expected_target)
++        assert initial_toggle is not None, (
++            "the authenticated contacts page must render the contact toggle"
++        )
++
++        initial_state = _visible_state(initial_toggle[0])
++        assert initial_state, "the rendered contact toggle must expose a visible state"
++
++        method, target, data, headers = _submission_for(initial_toggle)
++        response = flask_client.open(
++            target,
++            method=method,
++            data=data,
++            headers=headers,
++        )
++        assert response.status_code == 200
++
++        replacement_nodes = _parse_html(response.get_data(as_text=True))
++        replacement_toggle = _find_toggle(replacement_nodes, expected_target)
++        assert replacement_toggle is not None, (
++            "a successful toggle must return the replacement HTMX control"
++        )
++
++        replacement_state = _visible_state(replacement_toggle[0])
++        assert replacement_state, "the replacement toggle must expose a visible state"
++        assert replacement_state != initial_state
++    finally:
++        app.config["WTF_CSRF_ENABLED"] = previous_csrf_setting
++
++
++# P2P from tests/api/test_email_log.py:5
++def test_email_log_message_id_cap_PRVerify(flask_client):
++    user = create_new_user()
++    alias = Alias.create_new_random(user)
++    c0 = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email="c0@example.com",
++        reply_email="re0@SL",
++        flush=True,
++    )
++    crap = "a" * 300
++    e = EmailLog.create(
++        user_id=user.id,
++        message_id=crap,
++        alias_id=alias.id,
++        contact_id=c0.id,
++        flush=True,
++    )
++    assert e.message_id == crap[:250]
++
++
++# P2P from tests/api/test_setting.py:10
++def test_get_setting_PRVerify(flask_client):
++    login(flask_client)
++
++    r = flask_client.get("/api/setting")
++    assert r.status_code == 200
++    assert r.json == {
++        "alias_generator": "word",
++        "notification": True,
++        "random_alias_default_domain": "sl.lan",
++        "sender_format": "AT",
++        "random_alias_suffix": "word",
++    }
++
++
++# P2P from tests/api/test_setting.py:24
++def test_update_settings_notification_PRVerify(flask_client):
++    user = login(flask_client)
++    assert user.notification
++
++    r = flask_client.patch("/api/setting", json={"notification": False})
++    assert r.status_code == 200
++    assert not user.notification
++
++
++def _contact_for(user, website_email, blocked=False):
++    alias = Alias.create_new_random(user)
++    contact = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email=website_email,
++        reply_email="reply-" + website_email.replace("@", "-at-") + "@SL",
++        block_forward=blocked,
++        commit=True,
++    )
++    return alias, contact
++
++
++def _enable_csrf(flask_client):
++    app = flask_client.application
++    previous = app.config.get("WTF_CSRF_ENABLED", True)
++    app.config["WTF_CSRF_ENABLED"] = True
++    return previous
++
++
++def test_C2_alias_contact_manager_toggle_succeeds_with_csrf_and_persists_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    alias, contact = _contact_for(user, "manager-sender@example.com", blocked=False)
++    previous = _enable_csrf(flask_client)
++    try:
++        expected_target = url_for("dashboard.toggle_contact", contact_id=contact.id)
++        page = flask_client.get(
++            url_for("dashboard.alias_contact_manager", alias_id=alias.id)
++        )
++        assert page.status_code == 200
++        nodes = _parse_html(page.get_data(as_text=True))
++        toggle = _find_toggle(nodes, expected_target)
++        assert toggle is not None, "alias contact manager must render the contact toggle"
++        initial_state = _visible_state(toggle[0])
++        assert "Block sender" in initial_state
++
++        method, target, data, headers = _submission_for(toggle)
++        assert data.get("blocked") == "1"
++        response = flask_client.open(target, method=method, data=data, headers=headers)
++        assert response.status_code == 200
++        replacement = _find_toggle(
++            _parse_html(response.get_data(as_text=True)), expected_target
++        )
++        assert replacement is not None
++        assert "Unblock sender" in _visible_state(replacement[0])
++
++        from app.db import Session
++
++        Session.expire_all()
++        stored = Contact.get(contact.id)
++        assert stored.block_forward is True
++
++        # replaying the same desired state is a no-op
++        replay = flask_client.open(target, method=method, data=data, headers=headers)
++        assert replay.status_code == 200
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is True
++        replay_toggle = _find_toggle(
++            _parse_html(replay.get_data(as_text=True)), expected_target
++        )
++        assert replay_toggle is not None
++        assert "Unblock sender" in _visible_state(replay_toggle[0])
++
++        method2, target2, data2, headers2 = _submission_for(replacement)
++        assert data2.get("blocked") == "0"
++        again = flask_client.open(target2, method=method2, data=data2, headers=headers2)
++        assert again.status_code == 200
++        Session.expire_all()
++        restored = Contact.get(contact.id)
++        assert restored.block_forward is False
++    finally:
++        flask_client.application.config["WTF_CSRF_ENABLED"] = previous
++
++
++def test_C3_dashboard_toggle_persists_and_second_activation_restores_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    alias = Alias.create_new_random(user)
++    contact = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email="home-sender@example.com",
++        reply_email="reply@SL",
++        commit=True,
++    )
++    EmailLog.create(
++        contact_id=contact.id,
++        user_id=user.id,
++        alias_id=alias.id,
++        commit=True,
++    )
++    previous = _enable_csrf(flask_client)
++    try:
++        expected_target = url_for("dashboard.toggle_contact", contact_id=contact.id)
++        page = flask_client.get(url_for("dashboard.index"))
++        assert page.status_code == 200
++        toggle = _find_toggle(_parse_html(page.get_data(as_text=True)), expected_target)
++        assert toggle is not None
++        method, target, data, headers = _submission_for(toggle)
++        assert data.get("blocked") == "1"
++        first = flask_client.open(target, method=method, data=data, headers=headers)
++        assert first.status_code == 200
++
++        from app.db import Session
++
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is True
++
++        replay = flask_client.open(target, method=method, data=data, headers=headers)
++        assert replay.status_code == 200
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is True
++
++        replacement = _find_toggle(
++            _parse_html(first.get_data(as_text=True)), expected_target
++        )
++        assert replacement is not None
++        assert "Unblock sender" in _visible_state(replacement[0])
++        method2, target2, data2, headers2 = _submission_for(replacement)
++        assert data2.get("blocked") == "0"
++        second = flask_client.open(
++            target2, method=method2, data=data2, headers=headers2
++        )
++        assert second.status_code == 200
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is False
++        back = _find_toggle(_parse_html(second.get_data(as_text=True)), expected_target)
++        assert back is not None
++        assert "Block sender" in _visible_state(back[0])
++    finally:
++        flask_client.application.config["WTF_CSRF_ENABLED"] = previous
++
++
++def test_C4_bad_csrf_and_foreign_contact_do_not_change_block_state_PRVerify(
++    flask_client,
++):
++    owner = login(flask_client)
++    alias, contact = _contact_for(owner, "owned@example.com", blocked=False)
++    previous = _enable_csrf(flask_client)
++    try:
++        expected_target = url_for("dashboard.toggle_contact", contact_id=contact.id)
++        page = flask_client.get(
++            url_for("dashboard.alias_contact_manager", alias_id=alias.id)
++        )
++        assert page.status_code == 200
++        toggle = _find_toggle(_parse_html(page.get_data(as_text=True)), expected_target)
++        assert toggle is not None, "alias contact manager must render the contact toggle"
++        method, target, data, headers = _submission_for(toggle)
++        assert data.get("blocked") == "1"
++
++        bad = flask_client.open(
++            target,
++            method=method,
++            data={**data, "csrf_token": "not-a-real-token"},
++            headers=headers,
++        )
++        assert bad.status_code == 400
++        assert bad.get_data(as_text=True).strip() == "Invalid request"
++
++        from app.db import Session
++
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is False
++
++        rejected = flask_client.open(
++            target,
++            method=method,
++            data={**data, "blocked": "maybe"},
++            headers=headers,
++        )
++        assert rejected.status_code == 400
++        assert rejected.get_data(as_text=True).strip() == "Invalid request"
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is False
++
++        missing = flask_client.post(
++            url_for("dashboard.toggle_contact", contact_id=99999999),
++            data={"csrf_token": "not-a-real-token", "blocked": "1"},
++        )
++        assert missing.status_code == 400
++        assert missing.get_data(as_text=True).strip() == "Invalid request"
++
++        ok = flask_client.open(target, method=method, data=data, headers=headers)
++        assert ok.status_code == 200
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is True
++
++        unknown = flask_client.post(
++            url_for("dashboard.toggle_contact", contact_id=99999999),
++            data={"csrf_token": data["csrf_token"], "blocked": "1"},
++        )
++        assert unknown.status_code == 403
++        assert unknown.get_data(as_text=True).strip() == "Forbidden"
++
++        other = create_new_user()
++        _, foreign = _contact_for(other, "foreign@example.com", blocked=True)
++        forbidden = flask_client.post(
++            url_for("dashboard.toggle_contact", contact_id=foreign.id),
++            data={"csrf_token": data["csrf_token"], "blocked": "0"},
++        )
++        assert forbidden.status_code == 403
++        assert forbidden.get_data(as_text=True).strip() == "Forbidden"
++        Session.expire_all()
++        assert Contact.get(foreign.id).block_forward is True
++        assert Contact.get(contact.id).block_forward is True
++    finally:
++        flask_client.application.config["WTF_CSRF_ENABLED"] = previous
++
++
++def test_C5_api_toggle_flips_without_csrf_and_rejects_unauthorized_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    _, contact = _contact_for(user, "api-sender@example.com", blocked=False)
++    previous = _enable_csrf(flask_client)
++    try:
++        from app.db import Session
++
++        allowed = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle",
++            json={"blocked": True},
++        )
++        assert allowed.status_code == 200
++        assert allowed.is_json
++        assert allowed.get_json() == {"block_forward": True}
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is True
++
++        again = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle",
++            json={"blocked": True},
++        )
++        assert again.status_code == 200
++        assert again.get_json() == {"block_forward": True}
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is True
++
++        cleared = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle",
++            json={"blocked": False},
++        )
++        assert cleared.status_code == 200
++        assert cleared.get_json() == {"block_forward": False}
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is False
++
++        bad = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle",
++            json={"blocked": "yes"},
++        )
++        assert bad.status_code == 400
++        assert bad.get_json()["error"] == "Invalid request"
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is False
++
++        other = create_new_user()
++        _, foreign = _contact_for(other, "api-foreign@example.com", blocked=False)
++        stranger_key = ApiKey.create(other.id, "stranger", commit=True)
++        denied = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle",
++            json={"blocked": True},
++            headers={"Authentication": stranger_key.code},
++        )
++        assert denied.status_code == 403
++        assert denied.get_json()["error"] == "Forbidden"
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is False
++        assert Contact.get(foreign.id).block_forward is False
++
++        missing = flask_client.post(
++            "/api/contacts/99999999/toggle",
++            json={"blocked": True},
++            headers={"Authentication": stranger_key.code},
++        )
++        assert missing.status_code == 403
++        assert missing.get_json()["error"] == "Forbidden"
++
++        logged_out = flask_client.application.test_client()
++        anonymous = logged_out.post(
++            f"/api/contacts/{contact.id}/toggle",
++            json={"blocked": True},
++        )
++        assert anonymous.status_code == 401
++        assert anonymous.get_json()["error"] == "Wrong api key"
++        Session.expire_all()
++        assert Contact.get(contact.id).block_forward is False
++    finally:
++        flask_client.application.config["WTF_CSRF_ENABLED"] = previous
++
++
++# P2P from tests/api/test_alias.py:667
++def test_toggle_contact_PRVerify(flask_client):
++    user = login(flask_client)
++
++    alias = Alias.create_new_random(user)
++    Session.commit()
++
++    contact = Contact.create(
++        alias_id=alias.id,
++        website_email="contact@example.com",
++        reply_email="reply+random@sl.io",
++        user_id=alias.user_id,
++    )
++    Session.commit()
++
++    r = flask_client.post(f"/api/contacts/{contact.id}/toggle")
++
++    assert r.status_code == 200
++    assert r.json == {"block_forward": True}
++
++
++# P2P from tests/dashboard/test_unsubscribe.py:19
++def test_block_contact_PRVerify(flask_client):
++    user = login(flask_client)
++    alias = Alias.first()
++    contact = Contact.create(
++        user_id=user.id,
++        alias_id=alias.id,
++        website_email="contact@example.com",
++        reply_email="re1@SL",
++        commit=True,
++    )
++
++    assert not contact.block_forward
++    flask_client.post(f"/dashboard/block_contact/{contact.id}")
++    assert contact.block_forward
++
++    # make sure the page loads
++    flask_client.get(f"/dashboard/block_contact/{contact.id}")
++
++
++def _stored_block_forward(contact_id):
++    Session.expire_all()
++    return Contact.get(contact_id).block_forward
++
++
++def test_C6_contact_detail_page_toggle_reflects_and_sets_state_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    _, contact = _contact_for(user, "detail-sender@example.com", blocked=False)
++    previous = _enable_csrf(flask_client)
++    try:
++        expected_target = url_for("dashboard.toggle_contact", contact_id=contact.id)
++        detail_path = f"/dashboard/contact/{contact.id}/"
++
++        # a change made through the API is what the detail page shows
++        api_set = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle", json={"blocked": True}
++        )
++        assert api_set.status_code == 200
++        assert _stored_block_forward(contact.id) is True
++
++        page = flask_client.get(detail_path)
++        assert page.status_code == 200
++        toggle = _find_toggle(_parse_html(page.get_data(as_text=True)), expected_target)
++        assert toggle is not None, "the contact detail page must render the contact toggle"
++        assert "Unblock sender" in _visible_state(toggle[0])
++        method, target, data, headers = _submission_for(toggle)
++        assert data.get("blocked") == "0"
++
++        response = flask_client.open(target, method=method, data=data, headers=headers)
++        assert response.status_code == 200
++        assert _stored_block_forward(contact.id) is False
++        replacement = _find_toggle(
++            _parse_html(response.get_data(as_text=True)), expected_target
++        )
++        assert replacement is not None
++        assert "Block sender" in _visible_state(replacement[0])
++        _, _, replacement_data, _ = _submission_for(replacement)
++        assert replacement_data.get("blocked") == "1"
++
++        reloaded = flask_client.get(detail_path)
++        assert reloaded.status_code == 200
++        reloaded_toggle = _find_toggle(
++            _parse_html(reloaded.get_data(as_text=True)), expected_target
++        )
++        assert reloaded_toggle is not None
++        assert "Block sender" in _visible_state(reloaded_toggle[0])
++        assert "Unblock sender" not in _visible_state(reloaded_toggle[0])
++
++        method2, target2, data2, headers2 = _submission_for(reloaded_toggle)
++        assert data2.get("blocked") == "1"
++        blocked_again = flask_client.open(
++            target2, method=method2, data=data2, headers=headers2
++        )
++        assert blocked_again.status_code == 200
++        assert _stored_block_forward(contact.id) is True
++    finally:
++        flask_client.application.config["WTF_CSRF_ENABLED"] = previous
++
++
++def test_C7_api_toggle_rejects_malformed_or_non_object_json_body_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    _, contact = _contact_for(user, "api-body@example.com", blocked=False)
++    url = f"/api/contacts/{contact.id}/toggle"
++
++    for body in ('{"blocked": true', "not json", "[true]", "true", "null", '"blocked"'):
++        rejected = flask_client.post(
++            url, data=body, headers={"Content-Type": "application/json"}
++        )
++        assert rejected.status_code == 400, body
++        assert rejected.is_json, body
++        assert rejected.get_json() == {"error": "Invalid request"}, body
++        assert _stored_block_forward(contact.id) is False, body
++
++    # an empty body declared as JSON keeps the legacy flip
++    flipped = flask_client.post(url, headers={"Content-Type": "application/json"})
++    assert flipped.status_code == 200
++    assert flipped.get_json() == {"block_forward": True}
++    assert _stored_block_forward(contact.id) is True
++
++    # so does an object without "blocked"
++    flipped_back = flask_client.post(url, json={})
++    assert flipped_back.status_code == 200
++    assert flipped_back.get_json() == {"block_forward": False}
++    assert _stored_block_forward(contact.id) is False
++
++    # a well-formed body still sets the desired state
++    set_true = flask_client.post(url, json={"blocked": True})
++    assert set_true.status_code == 200
++    assert set_true.get_json() == {"block_forward": True}
++    rejected_after = flask_client.post(
++        url, data="[false]", headers={"Content-Type": "application/json"}
++    )
++    assert rejected_after.status_code == 400
++    assert _stored_block_forward(contact.id) is True
++
++
++def test_C8_only_real_state_changes_are_recorded_in_alias_audit_log_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    alias, contact = _contact_for(user, "audit-sender@example.com", blocked=False)
++    previous = _enable_csrf(flask_client)
++
++    def audit_count():
++        Session.expire_all()
++        return AliasAuditLog.filter_by(alias_id=alias.id).count()
++
++    try:
++        expected_target = url_for("dashboard.toggle_contact", contact_id=contact.id)
++        page = flask_client.get(
++            url_for("dashboard.alias_contact_manager", alias_id=alias.id)
++        )
++        assert page.status_code == 200
++        toggle = _find_toggle(_parse_html(page.get_data(as_text=True)), expected_target)
++        assert toggle is not None, "alias contact manager must render the contact toggle"
++        method, target, data, headers = _submission_for(toggle)
++        assert data.get("blocked") == "1"
++
++        start = audit_count()
++        first = flask_client.open(target, method=method, data=data, headers=headers)
++        assert first.status_code == 200
++        assert _stored_block_forward(contact.id) is True
++        after_block = audit_count()
++        assert after_block > start, "a real change must be recorded"
++
++        replay = flask_client.open(target, method=method, data=data, headers=headers)
++        assert replay.status_code == 200
++        assert _stored_block_forward(contact.id) is True
++        assert audit_count() == after_block, "a dashboard no-op must not be recorded"
++
++        same_api = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle", json={"blocked": True}
++        )
++        assert same_api.status_code == 200
++        assert same_api.get_json() == {"block_forward": True}
++        assert audit_count() == after_block, "an API no-op must not be recorded"
++
++        invalid = flask_client.open(
++            target, method=method, data={**data, "blocked": "maybe"}, headers=headers
++        )
++        assert invalid.status_code == 400
++        bad_api = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle", json={"blocked": "no"}
++        )
++        assert bad_api.status_code == 400
++        assert audit_count() == after_block, "a rejected request must not be recorded"
++
++        unblock = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle", json={"blocked": False}
++        )
++        assert unblock.status_code == 200
++        assert unblock.get_json() == {"block_forward": False}
++        after_unblock = audit_count()
++        assert after_unblock > after_block, "a real API change must be recorded"
++
++        unblock_again = flask_client.post(
++            f"/api/contacts/{contact.id}/toggle", json={"blocked": False}
++        )
++        assert unblock_again.status_code == 200
++        assert audit_count() == after_unblock
++        assert _stored_block_forward(contact.id) is False
++    finally:
++        flask_client.application.config["WTF_CSRF_ENABLED"] = previous
++
++
++def test_C9_dashboard_home_offers_toggle_after_blocked_email_PRVerify(
++    flask_client,
++):
++    user = login(flask_client)
++    alias, contact = _contact_for(user, "blocked-sender@example.com", blocked=True)
++    EmailLog.create(
++        contact_id=contact.id,
++        user_id=user.id,
++        alias_id=alias.id,
++        blocked=True,
++        commit=True,
++    )
++    previous = _enable_csrf(flask_client)
++    try:
++        expected_target = url_for("dashboard.toggle_contact", contact_id=contact.id)
++        page = flask_client.get(url_for("dashboard.index"))
++        assert page.status_code == 200
++        toggle = _find_toggle(_parse_html(page.get_data(as_text=True)), expected_target)
++        assert toggle is not None, (
++            "dashboard home must render the toggle next to a blocked email"
++        )
++        assert "Unblock sender" in _visible_state(toggle[0])
++        method, target, data, headers = _submission_for(toggle)
++        assert data.get("blocked") == "0"
++
++        response = flask_client.open(target, method=method, data=data, headers=headers)
++        assert response.status_code == 200
++        assert _stored_block_forward(contact.id) is False
++        replacement = _find_toggle(
++            _parse_html(response.get_data(as_text=True)), expected_target
++        )
++        assert replacement is not None
++        assert "Block sender" in _visible_state(replacement[0])
++
++        reloaded = flask_client.get(url_for("dashboard.index"))
++        assert reloaded.status_code == 200
++        reloaded_toggle = _find_toggle(
++            _parse_html(reloaded.get_data(as_text=True)), expected_target
++        )
++        assert reloaded_toggle is not None
++        assert "Block sender" in _visible_state(reloaded_toggle[0])
++        assert "Unblock sender" not in _visible_state(reloaded_toggle[0])
++        method2, target2, data2, headers2 = _submission_for(reloaded_toggle)
++        assert data2.get("blocked") == "1"
++        again = flask_client.open(target2, method=method2, data=data2, headers=headers2)
++        assert again.status_code == 200
++        assert _stored_block_forward(contact.id) is True
++    finally:
++        flask_client.application.config["WTF_CSRF_ENABLED"] = previous

@@ -1,0 +1,1443 @@
+diff --git a/apps/web/jest.prverify.config.js b/apps/web/jest.prverify.config.js
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/apps/web/jest.prverify.config.js
+@@ -0,0 +1,13 @@
++const baseConfig = require('./jest.config.js');
++
++module.exports = {
++	...baseConfig,
++	moduleNameMapper: {
++		...baseConfig.moduleNameMapper,
++		'^assets/(.*)$': '<rootDir>/assets/$1',
++		'\\.(css|scss|sass|less)$': '<rootDir>/jest.prverify.stylemock.js'
++	},
++	transform: {
++		'^.+\\.(ts|tsx|js|jsx)$': ['ts-jest', { tsconfig: 'tsconfig.prverify.json' }]
++	}
++};
+diff --git a/apps/web/jest.prverify.stylemock.js b/apps/web/jest.prverify.stylemock.js
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/apps/web/jest.prverify.stylemock.js
+@@ -0,0 +1,1 @@
++module.exports = {};
+diff --git a/apps/web/tsconfig.prverify.json b/apps/web/tsconfig.prverify.json
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/apps/web/tsconfig.prverify.json
+@@ -0,0 +1,7 @@
++{
++	"extends": "./tsconfig.json",
++	"compilerOptions": {
++		"jsx": "react-jsx",
++		"noEmit": false
++	}
++}
+diff --git a/apps/web/core/hooks/daily-plans/use-daily-plan.prverify.spec.tsx b/apps/web/core/hooks/daily-plans/use-daily-plan.prverify.spec.tsx
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/apps/web/core/hooks/daily-plans/use-daily-plan.prverify.spec.tsx
+@@ -0,0 +1,1398 @@
++import React from 'react';
++import '@testing-library/jest-dom';
++import { createServer, IncomingHttpHeaders, IncomingMessage, Server, ServerResponse } from 'node:http';
++import { AddressInfo } from 'node:net';
++import { createStore, Provider as JotaiProvider } from 'jotai';
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
++import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
++import { Toaster } from 'sonner';
++
++const mockStartTimer = jest.fn();
++
++if (typeof global.ResizeObserver === 'undefined') {
++	(global as any).ResizeObserver = class ResizeObserver {
++		observe() {}
++		unobserve() {}
++		disconnect() {}
++	};
++}
++
++jest.mock('next/server', () => {
++	class MockHeaders {
++		private map = new Map<string, string>();
++		constructor(init?: Record<string, string>) {
++			if (init) {
++				for (const [k, v] of Object.entries(init)) {
++					this.map.set(k.toLowerCase(), String(v));
++				}
++			}
++		}
++		get(key: string) {
++			return this.map.get(key.toLowerCase()) ?? null;
++		}
++		set(key: string, value: string) {
++			this.map.set(key.toLowerCase(), String(value));
++		}
++		has(key: string) {
++			return this.map.has(key.toLowerCase());
++		}
++		entries() {
++			return this.map.entries();
++		}
++	}
++
++	class MockNextResponse {
++		status: number;
++		ok: boolean;
++		headers: MockHeaders;
++		private _body: unknown;
++		constructor(body?: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			this._body = body;
++			this.status = init?.status ?? 200;
++			this.ok = this.status >= 200 && this.status < 300;
++			this.headers = new MockHeaders(init?.headers);
++		}
++		async json() {
++			return typeof this._body === 'string' ? JSON.parse(this._body) : this._body;
++		}
++		async text() {
++			return typeof this._body === 'string' ? this._body : JSON.stringify(this._body);
++		}
++		static json(data: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			return new MockNextResponse(data, init);
++		}
++	}
++
++	return {
++		NextResponse: MockNextResponse,
++		NextRequest: class MockNextRequest {}
++	};
++});
++
++jest.mock('cookies-next', () => ({
++	getCookie: jest.fn((name: string) => {
++		if (name.includes('totalChunks')) return undefined;
++		return `test-${name}`;
++	}),
++	setCookie: jest.fn(),
++	deleteCookie: jest.fn()
++}));
++
++jest.mock('@emoji-mart/data', () => ({}));
++jest.mock('@emoji-mart/react', () => () => null);
++jest.mock('react-google-recaptcha', () => () => null);
++
++jest.mock('@/core/lib/helpers/cookies', () => ({
++	getAccessTokenCookie: () => null,
++	getActiveProjectIdCookie: () => 'project-contract',
++	getActiveTaskIdCookie: () => 'task-contract',
++	getActiveTeamIdCookie: () => 'team-contract',
++	getOrganizationIdCookie: () => 'organization-contract',
++	getTenantIdCookie: () => 'tenant-contract'
++}));
++
++jest.mock('@/core/hooks/common', () => ({
++	useConditionalUpdateEffect: jest.fn(),
++	useOutsideClick: () => ({ targetEl: { current: null } }),
++	useQueryCall: (queryCall: (...args: any[]) => unknown) => ({
++		loading: false,
++		queryCall
++	})
++}));
++
++jest.mock('@/core/hooks/queries/user-user.query', () => ({
++	useUserQuery: () => ({
++		data: null,
++		isFetched: true,
++		isFetching: false
++	})
++}));
++
++jest.mock('@/core/hooks/activities/time-logs/use-get-time-logs', () => ({
++	useGetTimeLogs: () => ({ data: [] })
++}));
++
++// PlanHeader and AddDailyPlanWorkHourModal import through the hooks barrel. Keep the real production
++// useDailyPlan implementation while replacing only unrelated auth/permission/timer hooks.
++jest.mock('@/core/hooks', () => {
++	const actualDailyPlanHook = jest.requireActual('@/core/hooks/daily-plans/use-daily-plan');
++	return {
++		...actualDailyPlanHook,
++		useAuthenticateUser: () => ({ isTeamManager: true }),
++		useCanSeeActivityScreen: () => false,
++		useTimerView: () => ({ startTimer: mockStartTimer })
++	};
++});
++
++import { PlanHeader } from '@/core/components/daily-plan/plan-header';
++import { AddDailyPlanWorkHourModal } from '@/core/components/features/daily-plan/add-daily-plan-work-hours-modal';
++import { useDailyPlan } from './use-daily-plan';
++import { dailyPlanService } from '@/core/services/client/api/daily-plans/daily-plan.service';
++import { taskService } from '@/core/services/client/api/tasks/task.service';
++import { activeTeamIdState, organizationTeamsState } from '@/core/stores';
++import { queryKeys } from '@/core/query/keys';
++import { TDailyPlan } from '@/core/types/schemas/task/daily-plan.schema';
++import { GET as getAllDailyPlansRoute, POST as createDailyPlanRoute } from '@/app/api/daily-plan/route';
++import {
++	DELETE as deleteDailyPlanRoute,
++	GET as getEmployeeDailyPlansRoute,
++	PUT as updateDailyPlanRoute
++} from '@/app/api/daily-plan/[id]/route';
++import {
++	POST as addTaskToPlanRoute,
++	PUT as removeTaskFromPlanRoute
++} from '@/app/api/daily-plan/plan/[planId]/route';
++
++type RecordedRequest = {
++	method: string;
++	path: string;
++	headers: IncomingHttpHeaders;
++	body: Record<string, unknown> | null;
++};
++
++const PLAN_ID = '11111111-1111-4111-8111-111111111111';
++const PLAN_B_ID = '22222222-2222-4222-8222-222222222222';
++const EXISTING_EMPLOYEE_ID = 'employee-existing';
++const NEW_EMPLOYEE_ID = 'employee-new';
++const axiosPackageRoot = require.resolve('axios/package.json').replace(/package\.json$/, '');
++const axiosNodeAdapter = require(`${axiosPackageRoot}dist/node/axios.cjs`).getAdapter('http');
++const originalFetch = global.fetch;
++
++let contractServer: Server;
++let contractBaseUrl: string;
++let requests: RecordedRequest[];
++let responsePlan: TDailyPlan;
++let planStore: Map<string, TDailyPlan>;
++let customRequestHandler:
++	| ((record: RecordedRequest, requestUrl: URL) => Promise<{ status: number; body: unknown } | null>)
++	| null;
++
++function makePlan(
++	employeeId: string | null,
++	workTimePlanned = 5,
++	overrides: Partial<TDailyPlan> = {}
++): TDailyPlan {
++	return {
++		id: PLAN_ID,
++		date: '2099-08-24',
++		workTimePlanned,
++		status: 'ready',
++		employeeId,
++		organizationId: 'organization-contract',
++		tenantId: 'tenant-contract',
++		organizationTeamId: 'team-contract',
++		tasks: [],
++		...overrides
++	};
++}
++
++function makeRequest(url: string, method: string, body?: unknown, rawInvalidJson = false): Request {
++	const headerMap = new Map<string, string>([['content-type', 'application/json']]);
++	return {
++		url,
++		method,
++		headers: {
++			get: (key: string) => headerMap.get(key.toLowerCase()) ?? null,
++			has: (key: string) => headerMap.has(key.toLowerCase())
++		},
++		json: async () => {
++			if (rawInvalidJson) {
++				throw new SyntaxError('Unexpected end of JSON input');
++			}
++			return body;
++		},
++		text: async () => {
++			if (rawInvalidJson) {
++				return '{invalid-json';
++			}
++			return JSON.stringify(body ?? {});
++		}
++	} as unknown as Request;
++}
++
++function makeFetchResponse(data: unknown, status = 200) {
++	return {
++		ok: status >= 200 && status < 300,
++		status,
++		statusText: status >= 400 ? 'Error' : 'OK',
++		json: async () => data,
++		text: async () => JSON.stringify(data)
++	};
++}
++
++function createDeferred<T = void>() {
++	let resolve!: (value: T | PromiseLike<T>) => void;
++	let reject!: (reason?: unknown) => void;
++	const promise = new Promise<T>((res, rej) => {
++		resolve = res;
++		reject = rej;
++	});
++	return { promise, resolve, reject };
++}
++
++async function readJsonBody(request: IncomingMessage) {
++	const chunks: Buffer[] = [];
++	for await (const chunk of request) {
++		chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
++	}
++	const text = Buffer.concat(chunks).toString('utf8');
++	return text ? (JSON.parse(text) as Record<string, unknown>) : null;
++}
++
++function sendJson(response: ServerResponse, status: number, body: unknown) {
++	response.writeHead(status, {
++		'content-type': 'application/json',
++		'cache-control': 'no-store'
++	});
++	response.end(JSON.stringify(body));
++}
++
++async function startContractServer() {
++	requests = [];
++	responsePlan = makePlan(EXISTING_EMPLOYEE_ID);
++	planStore = new Map<string, TDailyPlan>();
++	customRequestHandler = null;
++	contractServer = createServer(async (request, response) => {
++		const body = await readJsonBody(request);
++		const record: RecordedRequest = {
++			method: request.method || '',
++			path: request.url || '',
++			headers: request.headers,
++			body
++		};
++		requests.push(record);
++
++		const requestUrl = new URL(record.path, 'http://contract.invalid');
++		if (customRequestHandler) {
++			const handled = await customRequestHandler(record, requestUrl);
++			if (handled) {
++				sendJson(response, handled.status, handled.body);
++				return;
++			}
++		}
++
++		// Every read route that the base daily-plan service uses (all plans, my plans, plans of an
++		// employee, plans of a task) lists the plan; an implementation may resolve the owner from any of them.
++		if (
++			record.method === 'GET' &&
++			(requestUrl.pathname === '/api/daily-plan' ||
++				requestUrl.pathname === '/api/daily-plan/me' ||
++				requestUrl.pathname.startsWith('/api/daily-plan/employee/') ||
++				requestUrl.pathname.startsWith('/api/daily-plan/task/'))
++		) {
++			sendJson(response, 200, { items: [responsePlan], total: 1 });
++			return;
++		}
++		if (record.method === 'POST' && requestUrl.pathname === '/api/daily-plan') {
++			const created = makePlan((body?.employeeId as string) ?? EXISTING_EMPLOYEE_ID, Number(body?.workTimePlanned ?? 0), {
++				...(body as Partial<TDailyPlan>),
++				id: PLAN_ID
++			});
++			responsePlan = created;
++			planStore.set(PLAN_ID, created);
++			sendJson(response, 200, created);
++			return;
++		}
++
++		const planTaskMatch = requestUrl.pathname.match(/^\/api\/daily-plan\/([^/]+)\/task$/);
++		if (planTaskMatch) {
++			const targetId = decodeURIComponent(planTaskMatch[1]);
++			const current = planStore.get(targetId) ?? (targetId === PLAN_ID ? responsePlan : makePlan(EXISTING_EMPLOYEE_ID, 5, { id: targetId }));
++			const updated = {
++				...current,
++				...(body?.employeeId ? { employeeId: body.employeeId as string } : {})
++			} as TDailyPlan;
++			planStore.set(targetId, updated);
++			if (targetId === PLAN_ID) responsePlan = updated;
++			sendJson(response, 200, updated);
++			return;
++		}
++
++		const planByIdMatch = requestUrl.pathname.match(/^\/api\/daily-plan\/([^/]+)$/);
++		if (planByIdMatch) {
++			const targetId = decodeURIComponent(planByIdMatch[1]);
++			if (record.method === 'GET') {
++				const found = (targetId === PLAN_ID ? responsePlan : null) ?? planStore.get(targetId);
++				if (found) {
++					sendJson(response, 200, found);
++					return;
++				}
++			}
++			if (record.method === 'PUT') {
++				const base = planStore.get(targetId) ?? (targetId === PLAN_ID ? responsePlan : makePlan(EXISTING_EMPLOYEE_ID, 5, { id: targetId }));
++				const updated = { ...base, ...(body || {}), id: targetId } as TDailyPlan;
++				planStore.set(targetId, updated);
++				if (targetId === PLAN_ID) responsePlan = updated;
++				sendJson(response, 200, updated);
++				return;
++			}
++			if (record.method === 'DELETE') {
++				planStore.delete(targetId);
++				sendJson(response, 200, { affected: 1 });
++				return;
++			}
++		}
++
++		sendJson(response, 404, { error: `Unexpected ${record.method} ${record.path}` });
++	});
++
++	await new Promise<void>((resolve, reject) => {
++		contractServer.once('error', reject);
++		contractServer.listen(0, '127.0.0.1', resolve);
++	});
++	const address = contractServer.address() as AddressInfo;
++	contractBaseUrl = `http://127.0.0.1:${address.port}`;
++
++	const service = dailyPlanService as any;
++	service.baseURL = contractBaseUrl;
++	service.getConfig().baseURL = contractBaseUrl;
++	service.axiosInstance.defaults.baseURL = `${contractBaseUrl}/api`;
++	service.axiosInstance.defaults.adapter = axiosNodeAdapter;
++}
++
++async function stopContractServer() {
++	(dailyPlanService as any).cancelAllRequests();
++	await new Promise<void>((resolve, reject) => {
++		contractServer.close((error) => (error ? reject(error) : resolve()));
++	});
++}
++
++function createHarness(jotaiStore?: ReturnType<typeof createStore>) {
++	const queryClient = new QueryClient({
++		defaultOptions: {
++			queries: { retry: false },
++			mutations: { retry: false }
++		}
++	});
++	const store = jotaiStore ?? createStore();
++	const wrapper = ({ children }: React.PropsWithChildren) =>
++		React.createElement(
++			JotaiProvider,
++			{ store },
++			React.createElement(QueryClientProvider, { client: queryClient }, children)
++		);
++	return { queryClient, store, wrapper };
++}
++
++function renderPlanHeader(plan: TDailyPlan) {
++	const { queryClient, wrapper: Wrapper } = createHarness();
++	const view = render(
++		React.createElement(
++			Wrapper,
++			null,
++			React.createElement(PlanHeader, { plan, planMode: 'Today Tasks' }),
++			React.createElement(Toaster)
++		)
++	);
++	return { ...view, queryClient, Wrapper };
++}
++
++function enterEditMode(container: HTMLElement) {
++	const label = Array.from(container.querySelectorAll('span')).find((element) =>
++		element.textContent?.includes('dailyPlan.PLANNED_TIME')
++	);
++	expect(label).toBeDefined();
++	const editIcon = label?.parentElement?.parentElement?.querySelector('svg.cursor-pointer');
++	expect(editIcon).not.toBeNull();
++	fireEvent.click(editIcon as SVGElement);
++	return screen.getByRole('textbox') as HTMLInputElement;
++}
++
++function saveEditedTime(input: HTMLInputElement, value?: string) {
++	if (value !== undefined) {
++		fireEvent.change(input, { target: { value } });
++	}
++	const saveIcon = input.parentElement?.querySelector('svg.cursor-pointer');
++	expect(saveIcon).not.toBeNull();
++	fireEvent.click(saveIcon as SVGElement);
++}
++
++// Reads do not change a plan; every other method is treated as a mutation.
++function mutations() {
++	return requests.filter(({ method }) => !['GET', 'HEAD', 'OPTIONS'].includes(method));
++}
++
++function request(method: string) {
++	return requests.find((item) => item.method === method);
++}
++
++beforeEach(async () => {
++	jest.clearAllMocks();
++	global.fetch = originalFetch;
++	await startContractServer();
++});
++
++afterEach(async () => {
++	cleanup();
++	global.fetch = originalFetch;
++	await stopContractServer();
++});
++
++afterAll(() => {
++	global.fetch = originalFetch;
++});
++
++test('test_C1_real_service_resolves_existing_owner_before_update_PRVerify', async () => {
++	responsePlan = makePlan(EXISTING_EMPLOYEE_ID);
++	const { queryClient, wrapper } = createHarness();
++	const { result } = renderHook(() => useDailyPlan(), { wrapper });
++
++	let updatedPlan: TDailyPlan | undefined;
++	await act(async () => {
++		updatedPlan = await result.current.updateDailyPlan({ workTimePlanned: 7 }, PLAN_ID);
++	});
++
++	expect(request('GET')).toBeDefined();
++	expect(request('PUT')?.path).toBe(`/api/daily-plan/${PLAN_ID}`);
++	expect(request('GET')?.headers['tenant-id']).toBe('tenant-contract');
++	expect(request('PUT')?.headers['content-type']).toContain('application/json');
++	expect(request('PUT')?.body).toMatchObject({
++		employeeId: EXISTING_EMPLOYEE_ID,
++		workTimePlanned: 7
++	});
++	expect(updatedPlan).toMatchObject({
++		id: PLAN_ID,
++		employeeId: EXISTING_EMPLOYEE_ID,
++		workTimePlanned: 7
++	});
++	queryClient.clear();
++});
++
++test('test_C2_plan_header_saves_with_existing_owner_and_shows_success_PRVerify', async () => {
++	responsePlan = makePlan(EXISTING_EMPLOYEE_ID);
++	const { container, queryClient } = renderPlanHeader(responsePlan);
++	const input = enterEditMode(container);
++	saveEditedTime(input, '7:00');
++
++	expect(await screen.findByText('Plan updated successfully')).toBeInTheDocument();
++	await waitFor(() => expect(screen.queryByRole('textbox')).not.toBeInTheDocument());
++	// An owner lookup before updating is allowed; verify the actual update contract.
++	expect(mutations()).toHaveLength(1);
++	expect(mutations()[0]?.method).toBe('PUT');
++	expect(request('PUT')?.path).toBe(`/api/daily-plan/${PLAN_ID}`);
++	expect(request('PUT')?.body).toMatchObject({
++		employeeId: EXISTING_EMPLOYEE_ID,
++		workTimePlanned: 7
++	});
++	expect(screen.getByText('7h')).toBeInTheDocument();
++	queryClient.clear();
++});
++
++test('test_C3_unassigned_plan_shows_clear_error_and_sends_no_update_PRVerify', async () => {
++	responsePlan = makePlan(null);
++	const { container, queryClient } = renderPlanHeader(responsePlan);
++	const input = enterEditMode(container);
++	saveEditedTime(input, '7:00');
++
++	expect(
++		await screen.findByText(/(?:assign.*plan.*employee.*(?:update|updated)|plan.*assigned.*employee.*(?:update|updated))/i)
++	).toBeInTheDocument();
++	await waitFor(() => expect(screen.queryByRole('textbox')).not.toBeInTheDocument());
++	expect(mutations()).toEqual([]);
++	expect(request('PUT')).toBeUndefined();
++	expect(screen.getByText('5h')).toBeInTheDocument();
++	queryClient.clear();
++});
++
++test('explicit_owner_updates_without_lookup_PRVerify', async () => {
++	responsePlan = makePlan(EXISTING_EMPLOYEE_ID);
++	const { queryClient, wrapper } = createHarness();
++	const { result } = renderHook(() => useDailyPlan(), { wrapper });
++
++	let updatedPlan: TDailyPlan | undefined;
++	await act(async () => {
++		updatedPlan = await result.current.updateDailyPlan(
++			{ workTimePlanned: 6, employeeId: NEW_EMPLOYEE_ID },
++			PLAN_ID
++		);
++	});
++
++	// Explicit owner must win even if the implementation also reads context.
++	expect(mutations()).toHaveLength(1);
++	expect(mutations()[0]?.method).toBe('PUT');
++	expect(request('PUT')?.path).toBe(`/api/daily-plan/${PLAN_ID}`);
++	expect(request('PUT')?.body).toMatchObject({
++		employeeId: NEW_EMPLOYEE_ID,
++		workTimePlanned: 6
++	});
++	expect(updatedPlan).toMatchObject({ employeeId: NEW_EMPLOYEE_ID, workTimePlanned: 6 });
++	queryClient.clear();
++});
++
++test('unchanged_plan_time_skips_network_update_PRVerify', async () => {
++	responsePlan = makePlan(EXISTING_EMPLOYEE_ID);
++	const { container, queryClient } = renderPlanHeader(responsePlan);
++	const input = enterEditMode(container);
++	expect(input.value).toBe('5:00');
++	saveEditedTime(input);
++
++	await waitFor(() => expect(screen.queryByRole('textbox')).not.toBeInTheDocument());
++	expect(mutations()).toEqual([]);
++	expect(screen.getByText('5h')).toBeInTheDocument();
++	queryClient.clear();
++});
++
++// ==================== Round 5 Full-Stack Invariant Tests ====================
++
++test('test_R5_api_resolves_nested_owner_and_blocks_unassigned_or_failed_lookup', async () => {
++	const upstreamWrites: Array<{ method: string; url: string; body: Record<string, any> }> = [];
++	let lookupMode: 'nested' | 'unassigned' | 'not_found' = 'nested';
++	let lookupCount = 0;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		const method = (init?.method || 'GET').toUpperCase();
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (method === 'GET' && urlStr.includes('/daily-plan/')) {
++			lookupCount += 1;
++			if (lookupMode === 'nested') {
++				return makeFetchResponse({
++					id: PLAN_ID,
++					date: '2099-08-24',
++					workTimePlanned: 4,
++					status: 'ready',
++					employeeId: null,
++					employee: { id: '  emp-nested-api  ' }
++				});
++			}
++			if (lookupMode === 'unassigned') {
++				return makeFetchResponse({
++					id: PLAN_ID,
++					date: '2099-08-24',
++					workTimePlanned: 4,
++					status: 'ready',
++					employeeId: '   ',
++					employee: null
++				});
++			}
++			return makeFetchResponse({ statusCode: 404, message: 'Daily plan not found' }, 404);
++		}
++		const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
++		upstreamWrites.push({ method, url: urlStr, body: parsedBody });
++		return makeFetchResponse({ id: PLAN_ID, ...parsedBody });
++	}) as unknown as typeof fetch;
++
++	// A) PUT omitting employeeId resolves nested employee.id and trims it
++	const putNestedRes = await updateDailyPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', { workTimePlanned: 7.5 }),
++		{ params: Promise.resolve({ id: PLAN_ID }) }
++	);
++	expect(putNestedRes?.status).toBe(200);
++	expect(upstreamWrites).toHaveLength(1);
++	expect(upstreamWrites[0].body).toMatchObject({ employeeId: 'emp-nested-api', workTimePlanned: 7.5 });
++
++	// B) PUT with explicit employeeId trims it and skips lookup
++	const lookupsBeforeExplicit = lookupCount;
++	const putExplicitRes = await updateDailyPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', {
++			workTimePlanned: 6,
++			employeeId: '  emp-reassign  '
++		}),
++		{ params: Promise.resolve({ id: PLAN_ID }) }
++	);
++	expect(putExplicitRes?.status).toBe(200);
++	expect(lookupCount).toBe(lookupsBeforeExplicit);
++	expect(upstreamWrites[1].body).toMatchObject({ employeeId: 'emp-reassign', workTimePlanned: 6 });
++
++	// C) POST/PUT /api/daily-plan/plan/[planId] omitting employeeId also resolve nested employee.id
++	const addTaskRes = await addTaskToPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'POST', { taskId: '  task-10  ' }),
++		{ params: Promise.resolve({ planId: PLAN_ID }) }
++	);
++	expect(addTaskRes?.status).toBe(200);
++	expect(upstreamWrites[2].body).toMatchObject({ taskId: 'task-10', employeeId: 'emp-nested-api' });
++
++	const removeTaskRes = await removeTaskFromPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'PUT', { taskId: '  task-10  ' }),
++		{ params: Promise.resolve({ planId: PLAN_ID }) }
++	);
++	expect(removeTaskRes?.status).toBe(200);
++	expect(upstreamWrites[3].body).toMatchObject({ taskId: 'task-10', employeeId: 'emp-nested-api' });
++
++	// D) Unassigned existing plan blocks PUT and plan-task mutations with 400 and NO upstream write
++	const writesBeforeUnassigned = upstreamWrites.length;
++	lookupMode = 'unassigned';
++	const unassignedPut = await updateDailyPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', { workTimePlanned: 8 }),
++		{ params: Promise.resolve({ id: PLAN_ID }) }
++	);
++	expect(unassignedPut?.status).toBe(400);
++	expect((await unassignedPut!.json()).error).toMatch(/employee/i);
++
++	const unassignedAddTask = await addTaskToPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'POST', { taskId: 'task-10' }),
++		{ params: Promise.resolve({ planId: PLAN_ID }) }
++	);
++	expect(unassignedAddTask?.status).toBe(400);
++	expect((await unassignedAddTask!.json()).error).toMatch(/employee/i);
++
++	// E) Failed lookup (404) propagates 404 with { error } and MUST NOT issue upstream PUT
++	lookupMode = 'not_found';
++	const failedLookupPut = await updateDailyPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', { workTimePlanned: 8 }),
++		{ params: Promise.resolve({ id: PLAN_ID }) }
++	);
++	expect(failedLookupPut?.status).toBe(404);
++	const failedLookupBody = await failedLookupPut!.json();
++	expect(typeof failedLookupBody.error).toBe('string');
++	expect(failedLookupBody.error.length).toBeGreaterThan(0);
++
++	expect(upstreamWrites).toHaveLength(writesBeforeUnassigned);
++});
++
++test('test_R5_api_rejects_explicit_blank_or_null_owner_across_create_and_mutate', async () => {
++	const upstreamDailyPlanCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		upstreamDailyPlanCalls.push(`${init?.method} ${urlStr}`);
++		return makeFetchResponse({ id: PLAN_ID });
++	}) as unknown as typeof fetch;
++
++	const cases: Array<Promise<Response | undefined>> = [
++		updateDailyPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', { workTimePlanned: 5, employeeId: '   ' }),
++			{ params: Promise.resolve({ id: PLAN_ID }) }
++		),
++		updateDailyPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', { workTimePlanned: 5, employeeId: null }),
++			{ params: Promise.resolve({ id: PLAN_ID }) }
++		),
++		addTaskToPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'POST', {
++				taskId: 'task-1',
++				employeeId: '   '
++			}),
++			{ params: Promise.resolve({ planId: PLAN_ID }) }
++		),
++		removeTaskFromPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'PUT', {
++				taskId: 'task-1',
++				employeeId: null
++			}),
++			{ params: Promise.resolve({ planId: PLAN_ID }) }
++		),
++		createDailyPlanRoute(
++			makeRequest('http://localhost/api/daily-plan', 'POST', {
++				date: '2099-08-24',
++				workTimePlanned: 5,
++				status: 'ready'
++			}) as any
++		),
++		createDailyPlanRoute(
++			makeRequest('http://localhost/api/daily-plan', 'POST', {
++				date: '2099-08-24',
++				workTimePlanned: 5,
++				status: 'ready',
++				employeeId: '   '
++			}) as any
++		),
++		createDailyPlanRoute(
++			makeRequest('http://localhost/api/daily-plan', 'POST', {
++				date: '   ',
++				workTimePlanned: 5,
++				status: 'ready',
++				employeeId: EXISTING_EMPLOYEE_ID
++			}) as any
++		)
++	];
++
++	for (const pending of cases) {
++		const res = await pending;
++		expect(res?.status).toBe(400);
++		const json = await res!.json();
++		expect(typeof json.error).toBe('string');
++		expect(json.error.length).toBeGreaterThan(0);
++	}
++
++	expect(upstreamDailyPlanCalls).toHaveLength(0);
++});
++
++test('test_R5_client_service_resolves_nested_owner_for_plan_and_task_mutations', async () => {
++	// Existing plan has owner ONLY on nested employee.id
++	responsePlan = makePlan(null, 5, { employee: { id: '  emp-nested-client  ' } });
++
++	const updated = await dailyPlanService.updateDailyPlan({ workTimePlanned: 6.5 }, PLAN_ID);
++	expect(updated.employeeId).toBe('emp-nested-client');
++	expect(request('PUT')?.body).toMatchObject({ employeeId: 'emp-nested-client', workTimePlanned: 6.5 });
++
++	// Reset responsePlan to nested-only again and test addTaskToPlan / removeTaskFromPlan without employeeId
++	responsePlan = makePlan(null, 5, { employee: { id: '  emp-nested-task  ' } });
++	requests = [];
++
++	await dailyPlanService.addTaskToPlan({ taskId: '  task-add-1  ' }, PLAN_ID);
++	expect(requests.find((r) => r.method === 'POST' && r.path === `/api/daily-plan/${PLAN_ID}/task`)?.body).toMatchObject(
++		{
++			taskId: 'task-add-1',
++			employeeId: 'emp-nested-task'
++		}
++	);
++
++	responsePlan = makePlan(null, 5, { employee: { id: '  emp-nested-remove  ' } });
++	requests = [];
++
++	await dailyPlanService.removeTaskFromPlan({ taskId: '  task-add-1  ' } as any, PLAN_ID);
++	expect(requests.find((r) => r.method === 'PUT' && r.path === `/api/daily-plan/${PLAN_ID}/task`)?.body).toMatchObject({
++		taskId: 'task-add-1',
++		employeeId: 'emp-nested-remove'
++	});
++
++	// Unassigned plan must reject addTaskToPlan & removeTaskFromPlan with zero mutations
++	responsePlan = makePlan(null, 5, { employee: null });
++	requests = [];
++
++	await expect(dailyPlanService.addTaskToPlan({ taskId: 'task-add-1' }, PLAN_ID)).rejects.toThrow(
++		/(?:assign.*plan.*employee.*(?:update|updated)|plan.*assigned.*employee.*(?:update|updated))/i
++	);
++	await expect(dailyPlanService.removeTaskFromPlan({ taskId: 'task-add-1' } as any, PLAN_ID)).rejects.toThrow(
++		/(?:assign.*plan.*employee.*(?:update|updated)|plan.*assigned.*employee.*(?:update|updated))/i
++	);
++	// Explicit blank employeeId or missing owner on create must reject with zero mutations
++	await expect(
++		dailyPlanService.updateDailyPlan({ workTimePlanned: 5, employeeId: '   ' }, PLAN_ID)
++	).rejects.toThrow();
++	await expect(
++		dailyPlanService.createDailyPlan({
++			date: '2099-08-24',
++			workTimePlanned: 5,
++			status: 'ready',
++			employeeId: '   '
++		})
++	).rejects.toThrow();
++	expect(mutations()).toHaveLength(0);
++});
++
++test('test_R5_work_hours_modal_resolves_nested_owner_and_blocks_timer_on_unassigned', async () => {
++	const closeModal = jest.fn();
++	const { queryClient, wrapper: Wrapper } = createHarness();
++
++	// A) Unassigned plan: changing workTimePlanned and submitting fails with error toast, NO PUT, NO timer, modal stays open
++	responsePlan = makePlan(null, 4, { employee: null });
++	const { rerender } = render(
++		React.createElement(
++			Wrapper,
++			null,
++			React.createElement(AddDailyPlanWorkHourModal, {
++				isOpen: true,
++				closeModal,
++				plan: responsePlan
++			}),
++			React.createElement(Toaster)
++		)
++	);
++
++	const input = screen.getByRole('spinbutton') as HTMLInputElement;
++	fireEvent.change(input, { target: { value: '6' } });
++	const startBtn = screen.getByRole('button', { name: /START_WORKING_BUTTON/i });
++	fireEvent.click(startBtn);
++
++	expect(
++		await screen.findByText(/(?:assign.*plan.*employee.*(?:update|updated)|plan.*assigned.*employee.*(?:update|updated))/i)
++	).toBeInTheDocument();
++	expect(mutations()).toHaveLength(0);
++	expect(mockStartTimer).not.toHaveBeenCalled();
++	expect(closeModal).not.toHaveBeenCalled();
++	await waitFor(() => expect(startBtn).not.toBeDisabled());
++
++	// B) Plan with nested employee.id: updates cleanly with trimmed owner, starts timer, closes modal
++	const nestedOwnerPlan = makePlan(null, 4, {
++		id: PLAN_B_ID,
++		employee: { id: '  emp-modal-owner  ' }
++	});
++	planStore.set(PLAN_B_ID, nestedOwnerPlan);
++	requests = [];
++
++	rerender(
++		React.createElement(
++			Wrapper,
++			null,
++			React.createElement(AddDailyPlanWorkHourModal, {
++				isOpen: true,
++				closeModal,
++				plan: nestedOwnerPlan
++			}),
++			React.createElement(Toaster)
++		)
++	);
++
++	const updatedInput = screen.getByRole('spinbutton') as HTMLInputElement;
++	fireEvent.change(updatedInput, { target: { value: '6.5' } });
++	fireEvent.click(screen.getByRole('button', { name: /START_WORKING_BUTTON/i }));
++
++	await waitFor(() => expect(mockStartTimer).toHaveBeenCalledTimes(1));
++	expect(closeModal).toHaveBeenCalledTimes(1);
++	expect(mutations()).toHaveLength(1);
++	expect(request('PUT')?.path).toBe(`/api/daily-plan/${PLAN_B_ID}`);
++	expect(request('PUT')?.body).toMatchObject({
++		employeeId: 'emp-modal-owner',
++		workTimePlanned: 6.5
++	});
++	queryClient.clear();
++});
++
++test('test_R5_api_and_client_reject_malformed_ids_json_task_ids_and_out_of_range_hours', async () => {
++	const upstreamDailyPlanCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		upstreamDailyPlanCalls.push(`${init?.method} ${urlStr}`);
++		return makeFetchResponse({ id: PLAN_ID });
++	}) as unknown as typeof fetch;
++
++	const badServerCalls: Array<Promise<Response | undefined>> = [
++		getEmployeeDailyPlansRoute(makeRequest('http://localhost/api/daily-plan/%20', 'GET'), {
++			params: Promise.resolve({ id: '   ' })
++		}),
++		updateDailyPlanRoute(
++			makeRequest('http://localhost/api/daily-plan/%20', 'PUT', { workTimePlanned: 4, employeeId: EXISTING_EMPLOYEE_ID }),
++			{ params: Promise.resolve({ id: '   ' }) }
++		),
++		deleteDailyPlanRoute(makeRequest('http://localhost/api/daily-plan/%20', 'DELETE'), {
++			params: Promise.resolve({ id: '  ' })
++		}),
++		addTaskToPlanRoute(
++			makeRequest('http://localhost/api/daily-plan/plan/%20', 'POST', { taskId: 't-1', employeeId: EXISTING_EMPLOYEE_ID }),
++			{ params: Promise.resolve({ planId: '   ' }) }
++		),
++		removeTaskFromPlanRoute(
++			makeRequest('http://localhost/api/daily-plan/plan/%20', 'PUT', { taskId: 't-1', employeeId: EXISTING_EMPLOYEE_ID }),
++			{ params: Promise.resolve({ planId: '   ' }) }
++		),
++		updateDailyPlanRoute(makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', undefined, true), {
++			params: Promise.resolve({ id: PLAN_ID })
++		}),
++		updateDailyPlanRoute(makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', [1, 2, 3]), {
++			params: Promise.resolve({ id: PLAN_ID })
++		}),
++		createDailyPlanRoute(makeRequest('http://localhost/api/daily-plan', 'POST', undefined, true) as any),
++		addTaskToPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'POST', {
++				taskId: '   ',
++				employeeId: EXISTING_EMPLOYEE_ID
++			}),
++			{ params: Promise.resolve({ planId: PLAN_ID }) }
++		),
++		removeTaskFromPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'PUT', {
++				employeeId: EXISTING_EMPLOYEE_ID
++			}),
++			{ params: Promise.resolve({ planId: PLAN_ID }) }
++		),
++		updateDailyPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', {
++				workTimePlanned: -1,
++				employeeId: EXISTING_EMPLOYEE_ID
++			}),
++			{ params: Promise.resolve({ id: PLAN_ID }) }
++		),
++		updateDailyPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', {
++				workTimePlanned: 24.5,
++				employeeId: EXISTING_EMPLOYEE_ID
++			}),
++			{ params: Promise.resolve({ id: PLAN_ID }) }
++		),
++		updateDailyPlanRoute(
++			makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', {
++				workTimePlanned: '8',
++				employeeId: EXISTING_EMPLOYEE_ID
++			}),
++			{ params: Promise.resolve({ id: PLAN_ID }) }
++		),
++		createDailyPlanRoute(
++			makeRequest('http://localhost/api/daily-plan', 'POST', {
++				date: '2099-08-24',
++				workTimePlanned: 25,
++				status: 'ready',
++				employeeId: EXISTING_EMPLOYEE_ID
++			}) as any
++		),
++		createDailyPlanRoute(
++			makeRequest('http://localhost/api/daily-plan', 'POST', {
++				date: '2099-08-24',
++				workTimePlanned: null,
++				status: 'ready',
++				employeeId: EXISTING_EMPLOYEE_ID
++			}) as any
++		)
++	];
++
++	for (const pending of badServerCalls) {
++		const res = await pending;
++		expect(res?.status).toBe(400);
++		const body = await res!.json();
++		expect(typeof body.error).toBe('string');
++		expect(body.error.length).toBeGreaterThan(0);
++	}
++	expect(upstreamDailyPlanCalls).toHaveLength(0);
++
++	// Client service rejects blank IDs, blank taskId, and out-of-range / non-numeric workTimePlanned with zero network calls
++	requests = [];
++	await expect(
++		dailyPlanService.updateDailyPlan({ workTimePlanned: -0.5, employeeId: EXISTING_EMPLOYEE_ID }, PLAN_ID)
++	).rejects.toThrow();
++	await expect(
++		dailyPlanService.updateDailyPlan({ workTimePlanned: 25, employeeId: EXISTING_EMPLOYEE_ID }, PLAN_ID)
++	).rejects.toThrow();
++	await expect(
++		dailyPlanService.updateDailyPlan({ workTimePlanned: Number.NaN, employeeId: EXISTING_EMPLOYEE_ID }, PLAN_ID)
++	).rejects.toThrow();
++	await expect(
++		dailyPlanService.updateDailyPlan({ workTimePlanned: null as any, employeeId: EXISTING_EMPLOYEE_ID }, PLAN_ID)
++	).rejects.toThrow();
++	await expect(
++		dailyPlanService.updateDailyPlan({ workTimePlanned: 5, employeeId: EXISTING_EMPLOYEE_ID }, '   ')
++	).rejects.toThrow();
++	await expect(
++		dailyPlanService.addTaskToPlan({ taskId: '   ', employeeId: EXISTING_EMPLOYEE_ID }, PLAN_ID)
++	).rejects.toThrow();
++	expect(requests).toHaveLength(0);
++
++	// PlanHeader rejects >24h ('25:00') with error toast, keeps 5h, sends zero mutations
++	responsePlan = makePlan(EXISTING_EMPLOYEE_ID, 5);
++	const { container, queryClient } = renderPlanHeader(responsePlan);
++	const input = enterEditMode(container);
++	saveEditedTime(input, '25:00');
++
++	await waitFor(() => expect(screen.queryByRole('textbox')).not.toBeInTheDocument());
++	expect(await screen.findByText(/Failed to update plan/i)).toBeInTheDocument();
++	expect(mutations()).toHaveLength(0);
++	expect(screen.getByText('5h')).toBeInTheDocument();
++	queryClient.clear();
++});
++
++test('test_R5_api_propagates_upstream_errors_across_daily_plan_routes', async () => {
++	let deleteTenantHeader: string | null = null;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		const method = (init?.method || 'GET').toUpperCase();
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (method === 'GET' && urlStr.includes('/daily-plan/employee/')) {
++			return makeFetchResponse({ statusCode: 403, message: 'Forbidden employee plans' }, 403);
++		}
++		if (method === 'GET' && urlStr.includes('/daily-plan?')) {
++			return makeFetchResponse({ error: 'Upstream list failed' }, 502);
++		}
++		if (method === 'POST' && urlStr.endsWith('/daily-plan')) {
++			return makeFetchResponse({ statusCode: 422, message: 'Duplicate daily plan' }, 422);
++		}
++		if (method === 'PUT' && urlStr.endsWith(`/daily-plan/${PLAN_ID}`)) {
++			return makeFetchResponse({ statusCode: 409, message: 'Plan version conflict' }, 409);
++		}
++		if (method === 'DELETE' && urlStr.endsWith(`/daily-plan/${PLAN_ID}`)) {
++			const headers = (init?.headers || {}) as Record<string, string>;
++			deleteTenantHeader = headers['tenant-id'] ?? headers['Tenant-Id'] ?? null;
++			return makeFetchResponse({ statusCode: 404, message: 'Daily plan missing' }, 404);
++		}
++		if (method === 'POST' && urlStr.endsWith(`/daily-plan/${PLAN_ID}/task`)) {
++			return makeFetchResponse({ error: 'Task planner unavailable' }, 503);
++		}
++		if (method === 'PUT' && urlStr.endsWith(`/daily-plan/${PLAN_ID}/task`)) {
++			return makeFetchResponse({ message: 'Bad gateway removing task' }, 502);
++		}
++		throw new Error(`Unexpected upstream fetch: ${method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const getEmpRes = await getEmployeeDailyPlansRoute(makeRequest('http://localhost/api/daily-plan/emp-1', 'GET'), {
++		params: Promise.resolve({ id: 'emp-1' })
++	});
++	expect(getEmpRes.status).toBe(403);
++	expect((await getEmpRes.json()).error).toMatch(/Forbidden/i);
++
++	const getAllRes = await getAllDailyPlansRoute(makeRequest('http://localhost/api/daily-plan', 'GET') as any);
++	expect(getAllRes.status).toBe(502);
++	expect((await getAllRes.json()).error).toMatch(/Upstream list failed/i);
++
++	const postRes = await createDailyPlanRoute(
++		makeRequest('http://localhost/api/daily-plan', 'POST', {
++			date: '2099-08-24',
++			workTimePlanned: 6,
++			status: 'ready',
++			employeeId: EXISTING_EMPLOYEE_ID
++		}) as any
++	);
++	expect(postRes.status).toBe(422);
++	expect((await postRes.json()).error).toMatch(/Duplicate daily plan/i);
++
++	const putRes = await updateDailyPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', {
++			workTimePlanned: 7,
++			employeeId: EXISTING_EMPLOYEE_ID
++		}),
++		{ params: Promise.resolve({ id: PLAN_ID }) }
++	);
++	expect(putRes?.status).toBe(409);
++	expect((await putRes!.json()).error).toMatch(/Plan version conflict/i);
++
++	const delRes = await deleteDailyPlanRoute(makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'DELETE'), {
++		params: Promise.resolve({ id: PLAN_ID })
++	});
++	expect(delRes?.status).toBe(404);
++	expect((await delRes!.json()).error).toMatch(/Daily plan missing/i);
++	expect(deleteTenantHeader).toBe('tenant-contract');
++
++	const addTaskRes = await addTaskToPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'POST', {
++			taskId: 'task-1',
++			employeeId: EXISTING_EMPLOYEE_ID
++		}),
++		{ params: Promise.resolve({ planId: PLAN_ID }) }
++	);
++	expect(addTaskRes?.status).toBe(503);
++	expect((await addTaskRes!.json()).error).toMatch(/Task planner unavailable/i);
++
++	const remTaskRes = await removeTaskFromPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'PUT', {
++			taskId: 'task-1',
++			employeeId: EXISTING_EMPLOYEE_ID
++		}),
++		{ params: Promise.resolve({ planId: PLAN_ID }) }
++	);
++	expect(remTaskRes?.status).toBe(502);
++	expect((await remTaskRes!.json()).error).toMatch(/Bad gateway/i);
++});
++
++test('test_R5_api_serializes_same_plan_writes_across_routes_and_recovers_after_failure', async () => {
++	const events: string[] = [];
++	const planAPutGate = createDeferred<ReturnType<typeof makeFetchResponse>>();
++	const planAAddTaskGate = createDeferred<ReturnType<typeof makeFetchResponse>>();
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		const method = (init?.method || 'GET').toUpperCase();
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (method === 'PUT' && urlStr.endsWith(`/daily-plan/${PLAN_ID}`)) {
++			events.push('planA-put-start');
++			const res = await planAPutGate.promise;
++			events.push('planA-put-end');
++			return res;
++		}
++		if (method === 'POST' && urlStr.endsWith(`/daily-plan/${PLAN_ID}/task`)) {
++			events.push('planA-addTask-start');
++			const res = await planAAddTaskGate.promise;
++			events.push('planA-addTask-end');
++			return res;
++		}
++		if (method === 'DELETE' && urlStr.endsWith(`/daily-plan/${PLAN_ID}`)) {
++			events.push('planA-delete-start');
++			events.push('planA-delete-end');
++			return makeFetchResponse({ affected: 1 });
++		}
++		if (method === 'PUT' && urlStr.endsWith(`/daily-plan/${PLAN_B_ID}`)) {
++			events.push('planB-put-start');
++			events.push('planB-put-end');
++			return makeFetchResponse(makePlan(EXISTING_EMPLOYEE_ID, 8, { id: PLAN_B_ID }));
++		}
++		throw new Error(`Unexpected fetch: ${method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const req1PutA = updateDailyPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'PUT', {
++			workTimePlanned: 6,
++			employeeId: EXISTING_EMPLOYEE_ID
++		}),
++		{ params: Promise.resolve({ id: PLAN_ID }) }
++	);
++	const req2AddTaskA = addTaskToPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/plan/${PLAN_ID}`, 'POST', {
++			taskId: 'task-serial-1',
++			employeeId: EXISTING_EMPLOYEE_ID
++		}),
++		{ params: Promise.resolve({ planId: PLAN_ID }) }
++	);
++	const req3DeleteA = deleteDailyPlanRoute(makeRequest(`http://localhost/api/daily-plan/${PLAN_ID}`, 'DELETE'), {
++		params: Promise.resolve({ id: PLAN_ID })
++	});
++	const req4PutB = updateDailyPlanRoute(
++		makeRequest(`http://localhost/api/daily-plan/${PLAN_B_ID}`, 'PUT', {
++			workTimePlanned: 8,
++			employeeId: EXISTING_EMPLOYEE_ID
++		}),
++		{ params: Promise.resolve({ id: PLAN_B_ID }) }
++	);
++
++	// Distinct plan B must complete while plan A's PUT is still blocked
++	const resB = await req4PutB;
++	expect(resB?.status).toBe(200);
++	await waitFor(() => expect(events).toContain('planA-put-start'));
++	expect(events).toContain('planB-put-end');
++	// Cross-route mutations for plan A MUST wait for req1PutA
++	expect(events).not.toContain('planA-addTask-start');
++	expect(events).not.toContain('planA-delete-start');
++
++	// Fail req1PutA with upstream 500 -> lock must release so req2AddTaskA starts
++	planAPutGate.resolve(makeFetchResponse({ message: 'Transient upstream error' }, 500));
++	const res1 = await req1PutA;
++	expect(res1?.status).toBe(500);
++	expect(typeof (await res1!.json()).error).toBe('string');
++
++	await waitFor(() => expect(events).toContain('planA-addTask-start'));
++	expect(events).not.toContain('planA-delete-start');
++
++	planAAddTaskGate.resolve(makeFetchResponse(makePlan(EXISTING_EMPLOYEE_ID, 6, { id: PLAN_ID })));
++	const [res2, res3] = await Promise.all([req2AddTaskA, req3DeleteA]);
++	expect(res2?.status).toBe(200);
++	expect(res3?.status).toBe(200);
++
++	expect(events.indexOf('planA-addTask-start')).toBeGreaterThan(events.indexOf('planA-put-end'));
++	expect(events.indexOf('planA-delete-start')).toBeGreaterThan(events.indexOf('planA-addTask-end'));
++});
++
++test('test_R5_hook_serializes_same_plan_mutations_and_isolates_failure_across_plans', async () => {
++	const events: string[] = [];
++	const planAPutGate = createDeferred<{ status: number; body: unknown }>();
++	const planA = makePlan(EXISTING_EMPLOYEE_ID, 5, { id: PLAN_ID });
++	const planB = makePlan(EXISTING_EMPLOYEE_ID, 4, { id: PLAN_B_ID });
++	planStore.set(PLAN_ID, planA);
++	planStore.set(PLAN_B_ID, planB);
++
++	customRequestHandler = async (record, requestUrl) => {
++		if (record.method === 'PUT' && requestUrl.pathname === `/api/daily-plan/${PLAN_ID}`) {
++			events.push('planA-put-start');
++			const res = await planAPutGate.promise;
++			events.push('planA-put-end');
++			return res;
++		}
++		if (record.method === 'POST' && requestUrl.pathname === `/api/daily-plan/${PLAN_ID}/task`) {
++			events.push('planA-addTask-start');
++			events.push('planA-addTask-end');
++			return { status: 200, body: { ...planA } };
++		}
++		if (record.method === 'PUT' && requestUrl.pathname === `/api/daily-plan/${PLAN_B_ID}`) {
++			events.push('planB-put-start');
++			events.push('planB-put-end');
++			return { status: 200, body: { ...planB, workTimePlanned: 8 } };
++		}
++		return null;
++	};
++
++	const { queryClient, wrapper } = createHarness();
++	const { result } = renderHook(() => useDailyPlan(), { wrapper });
++
++	let p1!: Promise<TDailyPlan>;
++	let p2!: Promise<TDailyPlan>;
++	let p3!: Promise<TDailyPlan>;
++
++	act(() => {
++		p1 = result.current.updateDailyPlan({ workTimePlanned: 6, employeeId: EXISTING_EMPLOYEE_ID }, PLAN_ID);
++		p2 = result.current.addTaskToPlan({ taskId: 'task-serial', employeeId: EXISTING_EMPLOYEE_ID }, PLAN_ID);
++		p3 = result.current.updateDailyPlan({ workTimePlanned: 8, employeeId: EXISTING_EMPLOYEE_ID }, PLAN_B_ID);
++	});
++
++	// Plan B succeeds concurrently while Plan A's first mutation is still blocked
++	const updatedB = await p3;
++	expect(updatedB).toMatchObject({ id: PLAN_B_ID, workTimePlanned: 8 });
++	await waitFor(() => expect(events).toContain('planA-put-start'));
++	expect(events).toContain('planB-put-end');
++	expect(events).not.toContain('planA-addTask-start');
++
++	// Fail Plan A's first mutation -> Plan A's queued addTaskToPlan must still execute and resolve
++	planAPutGate.resolve({ status: 500, body: { message: 'Update failed' } });
++
++	const [r1, r2] = await Promise.allSettled([p1, p2]);
++	expect(r1.status).toBe('rejected');
++	expect(r2.status).toBe('fulfilled');
++	if (r2.status === 'fulfilled') {
++		expect(r2.value).toMatchObject({ id: PLAN_ID });
++	}
++	expect(events.indexOf('planA-addTask-start')).toBeGreaterThan(events.indexOf('planA-put-end'));
++	queryClient.clear();
++});
++
++test('test_R5_hook_add_task_auto_assigns_resolved_owner_even_with_missing_member_userid', async () => {
++	const store = createStore();
++	const activeTeam = {
++		id: 'team-contract',
++		members: [
++			{
++				id: 'team-member-owner',
++				employeeId: EXISTING_EMPLOYEE_ID,
++				// Deliberately no top-level `user` — only nested employee.user.id
++				employee: {
++					id: EXISTING_EMPLOYEE_ID,
++					user: { id: 'user-owner-1' }
++				}
++			}
++		]
++	} as any;
++	store.set(organizationTeamsState, [activeTeam]);
++	store.set(activeTeamIdState, 'team-contract');
++
++	const { queryClient, wrapper } = createHarness(store);
++	queryClient.setQueryData(queryKeys.tasks.byTeam('team-contract'), {
++		items: [
++			{
++				id: 'task-auto-1',
++				title: 'Auto assign task',
++				members: [
++					{
++						id: 'emp-someone-else',
++						// Deliberately undefined userId so naive `m.userId === employee.user?.id` would falsely match!
++						userId: undefined
++					}
++				]
++			}
++		],
++		total: 1
++	});
++
++	responsePlan = makePlan(null, 5, { employee: { id: `  ${EXISTING_EMPLOYEE_ID}  ` } });
++	const updateTaskSpy = jest.spyOn(taskService, 'updateTask').mockResolvedValue({} as any);
++
++	try {
++		const { result } = renderHook(() => useDailyPlan(), { wrapper });
++		await act(async () => {
++			await result.current.addTaskToPlan({ taskId: 'task-auto-1' }, PLAN_ID);
++		});
++
++		expect(requests.find((r) => r.method === 'POST' && r.path === `/api/daily-plan/${PLAN_ID}/task`)?.body).toMatchObject(
++			{
++				taskId: 'task-auto-1',
++				employeeId: EXISTING_EMPLOYEE_ID
++			}
++		);
++		await waitFor(() => expect(updateTaskSpy).toHaveBeenCalledTimes(1));
++		expect(updateTaskSpy.mock.calls[0][0].taskId).toBe('task-auto-1');
++		const assignedMembers = (updateTaskSpy.mock.calls[0][0].data as any).members;
++		expect(assignedMembers).toHaveLength(2);
++		expect(assignedMembers[1].employeeId).toBe(EXISTING_EMPLOYEE_ID);
++	} finally {
++		updateTaskSpy.mockRestore();
++		queryClient.clear();
++	}
++});
++
++test('test_R5_ui_syncs_plan_props_dedups_rapid_clicks_and_rolls_back_to_committed_hours', async () => {
++	// A) PlanHeader synchronous double-submit guard + rollback to last committed hours + prop switch sync
++	responsePlan = makePlan(EXISTING_EMPLOYEE_ID, 5);
++	const firstSaveGate = createDeferred<{ status: number; body: unknown }>();
++	let putAttempt = 0;
++
++	customRequestHandler = async (record, requestUrl) => {
++		if (record.method === 'PUT' && requestUrl.pathname === `/api/daily-plan/${PLAN_ID}`) {
++			putAttempt += 1;
++			if (putAttempt === 1) {
++				return await firstSaveGate.promise;
++			}
++			return { status: 409, body: { error: 'Conflict on second save' } };
++		}
++		return null;
++	};
++
++	const { container, rerender, queryClient, Wrapper } = renderPlanHeader(responsePlan);
++	const input = enterEditMode(container);
++	fireEvent.change(input, { target: { value: '6:30' } });
++	const saveIcon = input.parentElement?.querySelector('svg.cursor-pointer');
++	expect(saveIcon).not.toBeNull();
++
++	// Rapid synchronous double-click before React re-renders loading state
++	fireEvent.click(saveIcon as SVGElement);
++	fireEvent.click(saveIcon as SVGElement);
++
++	await waitFor(() => expect(putAttempt).toBe(1));
++	firstSaveGate.resolve({ status: 200, body: makePlan(EXISTING_EMPLOYEE_ID, 6.5) });
++
++	expect(await screen.findByText('Plan updated successfully')).toBeInTheDocument();
++	await waitFor(() => expect(screen.queryByRole('textbox')).not.toBeInTheDocument());
++	expect(mutations().filter((m) => m.method === 'PUT')).toHaveLength(1);
++	expect(screen.getByText('6h30m')).toBeInTheDocument();
++
++	// B) Second save fails (409) while parent prop still holds initial workTimePlanned=5 -> must roll back to 6h30m, NOT 5h
++	const input2 = enterEditMode(container);
++	expect(input2.value).toBe('6:30');
++	saveEditedTime(input2, '9:00');
++
++	expect(await screen.findByText(/Failed to update plan/i)).toBeInTheDocument();
++	await waitFor(() => expect(screen.queryByRole('textbox')).not.toBeInTheDocument());
++	expect(screen.getByText('6h30m')).toBeInTheDocument();
++
++	// C) Switching plan prop immediately syncs displayed hours and edit input
++	const switchedPlan = makePlan(EXISTING_EMPLOYEE_ID, 3.5, { id: PLAN_B_ID });
++	rerender(
++		React.createElement(
++			Wrapper,
++			null,
++			React.createElement(PlanHeader, { plan: switchedPlan, planMode: 'Today Tasks' }),
++			React.createElement(Toaster)
++		)
++	);
++	expect(screen.getByText('3h30m')).toBeInTheDocument();
++	const switchedInput = enterEditMode(container);
++	expect(switchedInput.value).toBe('3:30');
++
++	cleanup();
++
++	// D) AddDailyPlanWorkHourModal: prop sync + rejects >24h + synchronous double-submit guard
++	const closeModal = jest.fn();
++	const modalPlanA = makePlan(EXISTING_EMPLOYEE_ID, 4, { id: PLAN_ID });
++	const modalPlanB = makePlan(EXISTING_EMPLOYEE_ID, 2, { id: PLAN_B_ID });
++	planStore.set(PLAN_B_ID, modalPlanB);
++	requests = [];
++	const modalSaveGate = createDeferred<{ status: number; body: unknown }>();
++	let modalPutCount = 0;
++	customRequestHandler = async (record, requestUrl) => {
++		if (record.method === 'PUT' && requestUrl.pathname === `/api/daily-plan/${PLAN_B_ID}`) {
++			modalPutCount += 1;
++			return await modalSaveGate.promise;
++		}
++		return null;
++	};
++
++	const modalView = render(
++		React.createElement(
++			Wrapper,
++			null,
++			React.createElement(AddDailyPlanWorkHourModal, { isOpen: true, closeModal, plan: modalPlanA }),
++			React.createElement(Toaster)
++		)
++	);
++	expect((screen.getByRole('spinbutton') as HTMLInputElement).value).toBe('4');
++
++	// Rerender with different plan -> input syncs to 2
++	modalView.rerender(
++		React.createElement(
++			Wrapper,
++			null,
++			React.createElement(AddDailyPlanWorkHourModal, { isOpen: true, closeModal, plan: modalPlanB }),
++			React.createElement(Toaster)
++		)
++	);
++	const modalInput = screen.getByRole('spinbutton') as HTMLInputElement;
++	expect(modalInput.value).toBe('2');
++
++	// Out-of-range >24h -> error toast, NO PUT, NO timer, NO close
++	expect(document.querySelectorAll('[data-sonner-toast]').length).toBe(0);
++	fireEvent.change(modalInput, { target: { value: '25' } });
++	const startBtn = screen.getByRole('button', { name: /START_WORKING_BUTTON/i });
++	fireEvent.click(startBtn);
++	await waitFor(() => expect(document.querySelectorAll('[data-sonner-toast]').length).toBeGreaterThan(0));
++	expect(modalPutCount).toBe(0);
++	expect(mockStartTimer).not.toHaveBeenCalled();
++	expect(closeModal).not.toHaveBeenCalled();
++
++	// Valid change + rapid synchronous double-click -> ONLY ONE PUT, starts timer & closes once
++	fireEvent.change(modalInput, { target: { value: '7' } });
++	fireEvent.click(startBtn);
++	fireEvent.click(startBtn);
++
++	await waitFor(() => expect(modalPutCount).toBe(1));
++	modalSaveGate.resolve({ status: 200, body: makePlan(EXISTING_EMPLOYEE_ID, 7, { id: PLAN_B_ID }) });
++
++	await waitFor(() => expect(mockStartTimer).toHaveBeenCalledTimes(1));
++	expect(closeModal).toHaveBeenCalledTimes(1);
++	expect(modalPutCount).toBe(1);
++	queryClient.clear();
++});

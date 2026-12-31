@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_mutations_match_relation_id_PRVerify",
+    "test_C2_rls_relation_predicates_match_related_id_PRVerify",
+    "test_C3_resolves_unhydrated_join_column_and_nested_id_filters_PRVerify",
+    "test_C4_handles_compound_relation_filters_across_create_update_delete_PRVerify",
+    "test_C5_server_rls_handles_unhydrated_fk_nested_id_morph_and_compound_PRVerify"
+  ],
+  "instance_id": "t-ba123e78974a54330fb1",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should return empty object when all filters are empty_PRVerify",
+    "should return empty object when there are no filters_PRVerify",
+    "should return empty object when one filter is empty_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/twenty-front/src/modules/object-record/record-filter/utils/__tests__/isRecordMatchingFilter.test.ts",
+    "packages/twenty-front/src/modules/object-record/record-filter/utils/__tests__/relation-filter.PRVerify.test.ts",
+    "packages/twenty-server/src/engine/twenty-orm/utils/__tests__/is-record-matching-rls-row-level-permission-predicate.util.spec.ts",
+    "packages/twenty-server/src/engine/twenty-orm/utils/__tests__/relation-rls-predicate.PRVerify.spec.ts"
+  ]
+}

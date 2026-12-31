@@ -1,0 +1,28 @@
+{
+  "fail_to_pass": [
+    "test_C1_money_map_30d_uses_rolling_figures_PRVerify",
+    "test_C2_income_expenses_rejects_day_count_below_one_PRVerify",
+    "test_C3_money_map_30d_frontend_consumer_PRVerify",
+    "test_report_start_date_days_window_is_exact_and_inclusive",
+    "test_report_start_date_days_overrides_months_and_period",
+    "test_C4_income_expenses_day_count_bounds_PRVerify",
+    "test_C5_rolling_projections_land_in_their_own_period_PRVerify",
+    "test_C6_income_expenses_meta_reports_window_PRVerify",
+    "test_C7_rolling_window_compares_with_previous_window_PRVerify"
+  ],
+  "instance_id": "t-5d2cd197191d773045cb",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_P1_money_map_other_range_stays_month_aligned_PRVerify",
+    "test_income_expenses_api_requires_auth_PRVerify",
+    "test_income_expenses_api_accepts_ytd_period",
+    "test_income_expenses_api_validation_PRVerify",
+    "test_net_worth_api_validation_PRVerify"
+  ],
+  "scoped_test_files": [
+    "backend/tests/test_report_service.py",
+    "backend/tests/test_money_map_rolling_window_prverify.py",
+    "backend/tests/test_money_map_frontend_consumer_prverify.py",
+    "frontend/src/pages/reports.money-map.pr-verify.test.tsx"
+  ]
+}

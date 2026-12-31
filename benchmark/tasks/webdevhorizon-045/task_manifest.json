@@ -1,0 +1,37 @@
+{
+  "task_id": "webdevhorizon-045",
+  "ordinal": 45,
+  "instance_id": "frappe_insights_v3.7.0_t42",
+  "source_task_key": "t-9789e05e4db4898478e6",
+  "repository": "frappe/insights",
+  "upstream_url": "https://github.com/frappe/insights",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "6c582ce7673c6f5a9b7cd4fd1c034cdf3d1ddfaf",
+  "release_tag": "v3.7.0",
+  "release_date": "2026-04-13",
+  "release_url": "https://github.com/frappe/insights/releases/tag/v3.7.0",
+  "pr_urls": [
+    "https://github.com/frappe/insights/pull/812",
+    "https://github.com/frappe/insights/pull/815"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": false,
+  "is_stratified_40": false,
+  "request_words": 832,
+  "reference_patch_files_nontest": 6,
+  "reference_patch_lines_nontest": 327,
+  "target_check_count": 9,
+  "regression_check_count": 2,
+  "log_parser": "unittest_playwright",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

@@ -1,0 +1,577 @@
+diff --git a/app/scenes/Search/Search.PRVerify.test.tsx b/app/scenes/Search/Search.PRVerify.test.tsx
+new file mode 100644
+index 0000000..fe73c54
+--- /dev/null
++++ b/app/scenes/Search/Search.PRVerify.test.tsx
+@@ -0,0 +1,389 @@
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { createMemoryHistory } from "history";
++import { Provider } from "mobx-react";
++import { Router } from "react-router-dom";
++import { ThemeProvider } from "styled-components";
++import light from "@shared/styles/theme";
++import { ActionContextProvider } from "~/hooks/useActionContext";
++import stores from "~/stores";
++import { client } from "~/utils/ApiClient";
++
++// jsdom does not implement these browser APIs; menus and popovers need them.
++(global as any).ResizeObserver =
++  (global as any).ResizeObserver ||
++  class {
++    observe() {}
++    unobserve() {}
++    disconnect() {}
++  };
++(window.HTMLElement.prototype as any).scrollIntoView =
++  (window.HTMLElement.prototype as any).scrollIntoView || (() => {});
++(window.HTMLElement.prototype as any).hasPointerCapture =
++  (window.HTMLElement.prototype as any).hasPointerCapture || (() => false);
++(window.HTMLElement.prototype as any).releasePointerCapture =
++  (window.HTMLElement.prototype as any).releasePointerCapture || (() => {});
++
++// Stubs for unrelated base components that need a full application shell.
++jest.mock("react-waypoint", () => ({ Waypoint: () => null }));
++// react-merge-refs ships ES modules only, which this jest config does not
++// transform; it is needed by the real Input used inside menus and filters.
++jest.mock("react-merge-refs", () => ({
++  mergeRefs:
++    (refs: Array<any>) =>
++    (value: unknown) =>
++      refs.forEach((ref) => {
++        if (typeof ref === "function") {
++          ref(value);
++        } else if (ref != null) {
++          ref.current = value;
++        }
++      }),
++}));
++jest.mock("~/components/Switch", () => () => null);
++jest.mock("~/components/Scene", () => {
++  const React = require("react");
++  return (props: { children?: React.ReactNode }) =>
++    React.createElement("section", null, props.children);
++});
++jest.mock("~/components/LoadingIndicator", () => () => null);
++jest.mock("~/components/RegisterKeyDown", () => () => null);
++jest.mock("~/components/DocumentListItem", () => {
++  const React = require("react");
++  return (props: { document: { title: string } }) =>
++    React.createElement(
++      "div",
++      { "data-result": "true" },
++      props.document.title
++    );
++});
++jest.mock("./components/SearchInput", () => {
++  const React = require("react");
++  return React.forwardRef(function SearchInputMock(
++    props: React.InputHTMLAttributes<HTMLInputElement>,
++    ref: React.Ref<HTMLInputElement>
++  ) {
++    return React.createElement("input", { ...props, ref });
++  });
++});
++jest.mock("./components/CollectionFilter", () => () => null);
++jest.mock("./components/DateFilter", () => () => null);
++jest.mock("./components/DocumentFilter", () => ({
++  DocumentFilter: () => null,
++}));
++jest.mock("./components/DocumentTypeFilter", () => () => null);
++jest.mock("./components/RecentSearches", () => () => null);
++jest.mock("./components/UserFilter", () => () => null);
++
++import Search from "./Search";
++
++const SORT_LABELS = [
++  "Relevance",
++  "Recently updated",
++  "Least recently updated",
++  "Newest",
++  "Oldest",
++  "A → Z",
++  "Z → A",
++];
++
++// Three documents whose title, creation and update orders all differ.
++const DOCS = [
++  {
++    id: "00000000-0000-4000-8000-000000000001",
++    title: "Contract Alpha",
++    createdAt: "2023-06-01T00:00:00.000Z",
++    updatedAt: "2023-01-01T00:00:00.000Z",
++  },
++  {
++    id: "00000000-0000-4000-8000-000000000002",
++    title: "Contract Beta",
++    createdAt: "2023-01-01T00:00:00.000Z",
++    updatedAt: "2023-06-01T00:00:00.000Z",
++  },
++  {
++    id: "00000000-0000-4000-8000-000000000003",
++    title: "Contract Zulu",
++    createdAt: "2023-12-01T00:00:00.000Z",
++    updatedAt: "2023-12-01T00:00:00.000Z",
++  },
++];
++
++type SearchBody = { sort?: string; direction?: string; query?: string };
++
++// Stand-in for the search API, which orders results by the documented
++// `sort` / `direction` parameters (default: most recently updated first).
++const fakeSearchApi = (body: SearchBody = {}) => {
++  const field = (body.sort || "updatedAt") as "createdAt" | "updatedAt" | "title";
++  const sign = body.direction === "ASC" ? 1 : -1;
++  return [...DOCS].sort((a, b) =>
++    field === "title"
++      ? sign * a.title.localeCompare(b.title)
++      : sign * (Date.parse(a[field]) - Date.parse(b[field]))
++  );
++};
++
++const searchCalls = () =>
++  (client.post as jest.Mock).mock.calls.filter(
++    ([path]) => path === "/documents.search"
++  ) as Array<[string, SearchBody]>;
++
++const text = (element: Element) =>
++  (element.textContent || "").replace(/\s+/g, " ").trim();
++
++const settle = async () => {
++  for (let i = 0; i < 3; i++) {
++    await act(async () => {
++      await new Promise((resolve) => setTimeout(resolve, 0));
++    });
++  }
++};
++
++const fire = (element: Element, type: string, init: object = {}) => {
++  act(() => {
++    element.dispatchEvent(
++      new MouseEvent(type, { bubbles: true, cancelable: true, ...init })
++    );
++  });
++};
++
++// Press a control the way a user does: pointer press, then click. Menu
++// libraries listen for one or the other.
++const press = (element: Element) => {
++  fire(element, "pointerdown", { button: 0, ctrlKey: false });
++  fire(element, "mousedown", { button: 0 });
++  fire(element, "pointerup", { button: 0 });
++  fire(element, "mouseup", { button: 0 });
++  fire(element, "click", { button: 0 });
++};
++
++const OPTION_SELECTOR = [
++  '[role="menuitem"]',
++  '[role="menuitemradio"]',
++  '[role="menuitemcheckbox"]',
++  '[role="option"]',
++  '[role="radio"]',
++  "option",
++  "li",
++  "button",
++  "a",
++  '[role="button"]',
++].join(",");
++
++type SortOption = { label: string; element: Element };
++
++// Finds the offered sort options. A native <select> already lists them. Any
++// other control (menu, listbox, popover) is opened first, trying each
++// interactive element until one reveals all of the sort options.
++const openSortControl = (container: HTMLElement) => {
++  const optionsFor = (excluded?: Element): SortOption[] | undefined => {
++    const found = SORT_LABELS.map((label) => {
++      const matches = Array.from(
++        document.body.querySelectorAll(OPTION_SELECTOR)
++      ).filter(
++        (element) =>
++          text(element) === label &&
++          !(excluded && (excluded === element || excluded.contains(element)))
++      );
++      return matches.length ? { label, element: matches[matches.length - 1] } : null;
++    });
++    return found.every(Boolean) ? (found as SortOption[]) : undefined;
++  };
++
++  const select = Array.from(container.querySelectorAll("select")).find((s) =>
++    SORT_LABELS.every((label) =>
++      Array.from(s.options).some((option) => text(option) === label)
++    )
++  );
++  if (select) {
++    return {
++      select,
++      options: SORT_LABELS.map((label) => ({
++        label,
++        element: Array.from(select.options).find(
++          (option) => text(option) === label
++        ) as Element,
++      })),
++    };
++  }
++
++  const candidates = Array.from(
++    container.querySelectorAll(
++      'button, [role="button"], [role="combobox"], [aria-haspopup]'
++    )
++  );
++  for (const candidate of candidates) {
++    press(candidate);
++    const options = optionsFor(candidate);
++    if (options) {
++      return { select: undefined, options };
++    }
++    fire(document.body, "keydown", { key: "Escape" });
++  }
++  return undefined;
++};
++
++type SortControl = NonNullable<ReturnType<typeof openSortControl>>;
++
++const selectSortOption = (control: SortControl, label: string) => {
++  const option = control.options.find((o) => o.label === label)!;
++  if (control.select) {
++    act(() => {
++      (option.element as HTMLOptionElement).selected = true;
++      control.select!.dispatchEvent(new Event("change", { bubbles: true }));
++    });
++  } else {
++    press(option.element);
++  }
++};
++
++// The labels of everything the open sort control offers: a native <select> by
++// its options, any other control by the option items found around the sort
++// options (menu items / listbox options / radios first, then list items,
++// buttons and links).
++const offeredLabels = (control: SortControl) => {
++  if (control.select) {
++    return Array.from(control.select.options).map(text);
++  }
++  const elements = control.options.map((option) => option.element);
++  let root: Element | null = elements[0].parentElement;
++  while (root && !elements.every((element) => root!.contains(element))) {
++    root = root.parentElement;
++  }
++  const selectors = [
++    '[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="option"],[role="radio"],option',
++    "li",
++    "button",
++    "a",
++  ];
++  for (const selector of selectors) {
++    const items = Array.from(root?.querySelectorAll(selector) ?? []).filter(
++      (element) => text(element)
++    );
++    if (items.length >= SORT_LABELS.length) {
++      return items.map(text);
++    }
++  }
++  return [];
++};
++
++const chooseSortOption = (container: HTMLElement, label: string) => {
++  const control = openSortControl(container);
++  expect(control).toBeDefined();
++  selectSortOption(control!, label);
++};
++
++const renderedTitles = (container: HTMLElement) =>
++  Array.from(container.querySelectorAll('[data-result="true"]')).map(text);
++
++describe("search screen sorting", () => {
++  let container: HTMLDivElement;
++
++  beforeEach(() => {
++    container = document.createElement("div");
++    document.body.appendChild(container);
++    (client.post as jest.Mock).mockReset();
++    (client.post as jest.Mock).mockImplementation(
++      async (path: string, body?: SearchBody) => {
++        if (path === "/documents.search") {
++          return {
++            data: fakeSearchApi(body).map((document) => ({
++              ranking: 1,
++              context: "",
++              document,
++            })),
++            policies: [],
++          };
++        }
++        if (path === "/documents.search_titles") {
++          return { data: fakeSearchApi(body), policies: [] };
++        }
++        return { data: [], policies: [] };
++      }
++    );
++  });
++
++  afterEach(() => {
++    act(() => {
++      ReactDOM.unmountComponentAtNode(container);
++    });
++    container.remove();
++  });
++
++  it("test_C1_offers_sort_options_and_updates_url_PRVerify", async () => {
++    const history = createMemoryHistory({
++      initialEntries: ["/search?query=contract"],
++    });
++
++    act(() => {
++      ReactDOM.render(
++        <Provider {...(stores as any)}>
++          <ThemeProvider theme={light}>
++            <Router history={history}>
++              <ActionContextProvider>
++                <Search />
++              </ActionContextProvider>
++            </Router>
++          </ThemeProvider>
++        </Provider>,
++        container
++      );
++    });
++    await settle();
++    expect(searchCalls().length).toBeGreaterThan(0);
++    expect(renderedTitles(container)).toEqual([
++      "Contract Zulu",
++      "Contract Beta",
++      "Contract Alpha",
++    ]);
++
++    // The control offers every sort option, in the order the request lists.
++    const control = openSortControl(container);
++    expect(control).toBeDefined();
++    const offered = control!.options.map((option) => option.element);
++    offered.slice(1).forEach((element, index) => {
++      expect(
++        offered[index].compareDocumentPosition(element) &
++          Node.DOCUMENT_POSITION_FOLLOWING
++      ).toBeTruthy();
++    });
++
++    // Exactly the seven options of the request, in its order.
++    expect(offeredLabels(control!)).toEqual(SORT_LABELS);
++
++    (client.post as jest.Mock).mockClear();
++    selectSortOption(control!, "A → Z");
++    let params = new URLSearchParams(history.location.search);
++    expect(params.get("sort")).toBe("title");
++    expect(params.get("direction")).toBe("ASC");
++    await settle();
++    const sorted = searchCalls();
++    expect(sorted.length).toBeGreaterThan(0);
++    expect(sorted[sorted.length - 1][1]).toEqual(
++      expect.objectContaining({ sort: "title", direction: "ASC" })
++    );
++    expect(renderedTitles(container)).toEqual([
++      "Contract Alpha",
++      "Contract Beta",
++      "Contract Zulu",
++    ]);
++
++    (client.post as jest.Mock).mockClear();
++    chooseSortOption(container, "Relevance");
++    params = new URLSearchParams(history.location.search);
++    expect(params.has("sort")).toBe(false);
++    expect(params.has("direction")).toBe(false);
++    await settle();
++    const reset = searchCalls();
++    expect(reset.length).toBeGreaterThan(0);
++    const resetBody = reset[reset.length - 1][1];
++    expect(resetBody.sort || undefined).toBeUndefined();
++    expect(resetBody.direction || undefined).toBeUndefined();
++    expect(renderedTitles(container)).toEqual([
++      "Contract Zulu",
++      "Contract Beta",
++      "Contract Alpha",
++    ]);
++  });
++});
+diff --git a/server/routes/api/documents/searchSorting.PRVerify.test.ts b/server/routes/api/documents/searchSorting.PRVerify.test.ts
+new file mode 100644
+--- /dev/null
++++ b/server/routes/api/documents/searchSorting.PRVerify.test.ts
+@@ -0,0 +1,177 @@
++import {
++  buildCollection,
++  buildDocument,
++  buildUser,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++type SearchEndpoint =
++  | "/api/documents.search"
++  | "/api/documents.search_titles";
++
++type SearchResult = {
++  title?: string;
++  document?: { title?: string };
++};
++
++const titlesFromResponse = (body: unknown): string[] => {
++  if (!body || typeof body !== "object") {
++    return [];
++  }
++
++  const data = (body as { data?: unknown }).data;
++  if (!Array.isArray(data)) {
++    return [];
++  }
++
++  return data
++    .map((result: SearchResult) => result.document?.title ?? result.title)
++    .filter((title): title is string => typeof title === "string");
++};
++
++describe("search API sorting", () => {
++  it("test_C2_search_endpoints_sort_validate_and_default_PRVerify", async () => {
++    const user = await buildUser();
++    const collection = await buildCollection({
++      userId: user.id,
++      teamId: user.teamId,
++    });
++
++    await Promise.all([
++      buildDocument({
++        userId: user.id,
++        teamId: user.teamId,
++        collectionId: collection.id,
++        title: "Contract Alpha",
++        createdAt: new Date("2023-06-01T00:00:00.000Z"),
++        updatedAt: new Date("2023-01-01T00:00:00.000Z"),
++      }),
++      buildDocument({
++        userId: user.id,
++        teamId: user.teamId,
++        collectionId: collection.id,
++        title: "Contract Beta",
++        createdAt: new Date("2023-01-01T00:00:00.000Z"),
++        updatedAt: new Date("2023-06-01T00:00:00.000Z"),
++      }),
++      buildDocument({
++        userId: user.id,
++        teamId: user.teamId,
++        collectionId: collection.id,
++        title: "Contract Zulu",
++        createdAt: new Date("2023-12-01T00:00:00.000Z"),
++        updatedAt: new Date("2023-12-01T00:00:00.000Z"),
++      }),
++    ]);
++
++    const cases = [
++      {
++        sort: "title",
++        direction: "ASC",
++        expected: ["Contract Alpha", "Contract Beta", "Contract Zulu"],
++      },
++      {
++        sort: "title",
++        direction: "DESC",
++        expected: ["Contract Zulu", "Contract Beta", "Contract Alpha"],
++      },
++      {
++        sort: "createdAt",
++        direction: "ASC",
++        expected: ["Contract Beta", "Contract Alpha", "Contract Zulu"],
++      },
++      {
++        sort: "createdAt",
++        direction: "DESC",
++        expected: ["Contract Zulu", "Contract Alpha", "Contract Beta"],
++      },
++      {
++        sort: "updatedAt",
++        direction: "ASC",
++        expected: ["Contract Alpha", "Contract Beta", "Contract Zulu"],
++      },
++      {
++        sort: "updatedAt",
++        direction: "DESC",
++        expected: ["Contract Zulu", "Contract Beta", "Contract Alpha"],
++      },
++    ];
++    const endpoints: SearchEndpoint[] = [
++      "/api/documents.search",
++      "/api/documents.search_titles",
++    ];
++
++    for (const endpoint of endpoints) {
++      for (const testCase of cases) {
++        const response = await server.post(endpoint, {
++          body: {
++            token: user.getJwtToken(),
++            query: "contract",
++            sort: testCase.sort,
++            direction: testCase.direction,
++          },
++        });
++        const body = await response.json();
++
++        expect(response.status).toBe(200);
++        expect(titlesFromResponse(body)).toEqual(testCase.expected);
++      }
++
++      const defaultResponse = await server.post(endpoint, {
++        body: {
++          token: user.getJwtToken(),
++          query: "contract",
++        },
++      });
++      const defaultBody = await defaultResponse.json();
++      expect(defaultResponse.status).toBe(200);
++      expect(titlesFromResponse(defaultBody)).toEqual([
++        "Contract Zulu",
++        "Contract Beta",
++        "Contract Alpha",
++      ]);
++
++      const invalidSortResponse = await server.post(endpoint, {
++        body: {
++          token: user.getJwtToken(),
++          query: "contract",
++          sort: "popularity",
++          direction: "ASC",
++        },
++      });
++      expect(invalidSortResponse.status).toBe(400);
++
++      const invalidDirectionResponse = await server.post(endpoint, {
++        body: {
++          token: user.getJwtToken(),
++          query: "contract",
++          sort: "title",
++          direction: "SIDEWAYS",
++        },
++      });
++      expect(invalidDirectionResponse.status).toBe(400);
++    }
++  });
++
++  // P2P from server/routes/api/documents/documents.test.ts:1438
++  it("should return results_PRVerify", async () => {
++    const user = await buildUser();
++    await buildDocument({
++      userId: user.id,
++      teamId: user.teamId,
++      title: "Much test support",
++    });
++    const res = await server.post("/api/documents.search", {
++      body: {
++        token: user.getJwtToken(),
++        query: "much",
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.length).toEqual(1);
++    expect(body.data[0].document.title).toEqual("Much test support");
++  });
++});

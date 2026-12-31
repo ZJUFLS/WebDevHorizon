@@ -1,0 +1,766 @@
+diff --git a/config/gradle/export-http-prverify.init.gradle b/config/gradle/export-http-prverify.init.gradle
+new file mode 100644
+index 0000000..b83a86d
+--- /dev/null
++++ b/config/gradle/export-http-prverify.init.gradle
+@@ -0,0 +1,10 @@
++allprojects {
++    afterEvaluate {
++        if (plugins.hasPlugin('java')) {
++            sourceSets.test.java.setIncludes(['de/tum/cit/aet/artemis/exam/ExportHttpBridgePRVerifyTest.java'])
++            // This dedicated bridge does not compile unrelated integration cleanup tests.
++            sourceSets.test.resources.exclude('META-INF/services/org.junit.platform.launcher.TestExecutionListener', 'META-INF/services/org.junit.jupiter.api.extension.Extension')
++            tasks.withType(Test).configureEach { maxParallelForks = 1 }
++        }
++    }
++}
+diff --git a/src/main/webapp/app/exam/manage/students/export-users/students-export-dialog.f2p.spec.ts b/src/main/webapp/app/exam/manage/students/export-users/students-export-dialog.f2p.spec.ts
+new file mode 100644
+index 0000000..19f441e
+--- /dev/null
++++ b/src/main/webapp/app/exam/manage/students/export-users/students-export-dialog.f2p.spec.ts
+@@ -0,0 +1,563 @@
++import { spawn } from 'node:child_process';
++import { existsSync, readFileSync, openSync, appendFileSync } from 'node:fs';
++import { request as nodeRequest } from 'node:http';
++import { ComponentFixture, TestBed } from '@angular/core/testing';
++import { ActivatedRoute, UrlSegment, convertToParamMap, provideRouter } from '@angular/router';
++import { TranslateService } from '@ngx-translate/core';
++import { NgxDatatableModule } from '@siemens/ngx-datatable';
++import { User } from 'app/core/user/user.model';
++import { Course } from 'app/core/course/shared/entities/course.model';
++import { Exam } from 'app/exam/shared/entities/exam.model';
++import { ExamManagementService } from 'app/exam/manage/services/exam-management.service';
++import { ExamStudentsComponent } from 'app/exam/manage/students/exam-students.component';
++import { StudentsUploadImagesButtonComponent } from 'app/exam/manage/students/upload-images/students-upload-images-button.component';
++import { DataTableComponent } from 'app/shared/data-table/data-table.component';
++import { DeleteButtonDirective } from 'app/shared/delete-dialog/directive/delete-button.directive';
++import { ArtemisTranslatePipe } from 'app/shared/pipes/artemis-translate.pipe';
++import { MockComponent, MockDirective, MockPipe } from 'ng-mocks';
++import { Observable, of, throwError } from 'rxjs';
++import { MockTranslateService } from 'test/helpers/mocks/service/mock-translate.service';
++import { TranslateDirective } from 'app/shared/language/translate.directive';
++import { ExamUser } from 'app/exam/shared/entities/exam-user.model';
++import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
++import { HttpResponse, provideHttpClient } from '@angular/common/http';
++import { UserService } from 'app/core/user/shared/user.service';
++import { AccountService } from 'app/core/auth/account.service';
++import { MockAccountService } from 'test/helpers/mocks/service/mock-account.service';
++import { FaIconComponent } from '@fortawesome/angular-fontawesome';
++import { Component } from '@angular/core';
++import { ExamExerciseUpdateService } from 'app/exam/manage/services/exam-exercise-update.service';
++
++@Component({
++    selector: 'jhi-user-import-button',
++    template: '',
++    standalone: true,
++})
++class UsersImportButtonStubComponent {}
++
++describe('ExamStudentsComponent user-visible export behavior', () => {
++    jest.setTimeout(1_500_000);
++    let bridgePort: number;
++    let backend: ReturnType<typeof spawn>;
++    const bridgeFile = '/logs/verifier/export-http-bridge-port';
++    function bridgeCall(path: string, body: unknown = {}): Promise<any> {
++        return new Promise((resolve, reject) => {
++            const request = nodeRequest({hostname:'127.0.0.1',port:bridgePort,path,method:'POST',headers:{'Content-Type':'application/json'}}, response => {
++                const chunks: Buffer[] = [];response.on('data',chunk=>chunks.push(chunk));
++                response.on('end',()=>{try {resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {})} catch(error){reject(error)}});
++            });
++            request.setTimeout(30000,()=>request.destroy(new Error('HARNESS_PREREQUISITE: real backend HTTP bridge timeout')));
++            request.on('error',reject);request.end(JSON.stringify(body));
++        });
++    }
++    beforeAll(async () => {
++        const log = openSync('/logs/verifier/export-java.log','a');
++        backend=spawn('./gradlew',['--offline','-I','config/gradle/export-http-prverify.init.gradle','test','--tests','de.tum.cit.aet.artemis.exam.ExportHttpBridgePRVerifyTest','-x','webapp','-x','generateGitProperties','--no-daemon','--console=plain'],{stdio:['ignore',log,log],env:{...process.env,GRADLE_OPTS:'-Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=1'}});
++        let startError: Error | undefined;backend.on('error',error=>{startError=error});
++        const deadline=Date.now()+900000;
++        while(!existsSync(bridgeFile)) {
++            if(startError || backend.exitCode !== null || Date.now()>deadline) throw new Error('HARNESS_PREREQUISITE: backend bridge unavailable; see export-java.log: '+String(startError ?? backend.exitCode));
++            await new Promise(resolve=>setTimeout(resolve,200));
++        }
++        bridgePort=Number(readFileSync(bridgeFile,'utf8'));
++        expect(Number.isInteger(bridgePort) && bridgePort>0).toBe(true);
++    });
++    afterAll(async () => {
++        if(bridgePort) await bridgeCall('/finish');
++        if (backend) {
++            const rc = await new Promise<number | null>((resolve, reject) => {
++                if (backend.exitCode !== null) { resolve(backend.exitCode); return; }
++                if (backend.signalCode !== null) { reject(new Error('backend terminated by signal')); return; }
++                const timer = setTimeout(() => { backend.kill('SIGTERM'); reject(new Error('backend completion timeout')); }, 60000);
++                backend.once('exit', code => { clearTimeout(timer); resolve(code); });
++                backend.once('error', error => { clearTimeout(timer); reject(error); });
++            });
++            expect(rc).toBe(0);
++        }
++    });
++    const course = { id: 1 } as Course;
++    const user1 = { id: 1, name: 'name', login: 'login' } as User;
++    const examWithCourse: Exam = {
++        course,
++        id: 2,
++        title: 'Final Exam',
++        examUsers: [
++            { didCheckRegistrationNumber: false, didCheckLogin: false, didCheckName: false, didCheckImage: false, ...user1, user: user1 } as ExamUser,
++        ],
++    } as Exam;
++
++    const route = {
++        snapshot: { paramMap: convertToParamMap({ courseId: course.id }) },
++        url: new Observable<UrlSegment[]>(),
++        data: { subscribe: (fn: (value: any) => void) => fn({ exam: examWithCourse }) },
++    } as any as ActivatedRoute;
++
++    let fixture: ComponentFixture<ExamStudentsComponent>;
++    let examManagementService: ExamManagementService;
++
++    beforeEach(async () => {
++        await TestBed.configureTestingModule({
++            imports: [NgxDatatableModule, FaIconComponent, UsersImportButtonStubComponent],
++            declarations: [
++                ExamStudentsComponent,
++                MockComponent(StudentsUploadImagesButtonComponent),
++                MockComponent(DataTableComponent),
++                MockDirective(TranslateDirective),
++                MockDirective(DeleteButtonDirective),
++                MockPipe(ArtemisTranslatePipe),
++            ],
++            providers: [
++                provideRouter([]),
++                { provide: TranslateService, useClass: MockTranslateService },
++                { provide: ActivatedRoute, useValue: route },
++                { provide: AccountService, useClass: MockAccountService },
++                provideHttpClient(),
++                provideHttpClientTesting(),
++            ],
++        }).compileComponents();
++
++        fixture = TestBed.createComponent(ExamStudentsComponent);
++        examManagementService = TestBed.inject(ExamManagementService);
++    });
++
++    afterEach(() => {
++        jest.restoreAllMocks();
++        if (fixture) {
++            const http = TestBed.inject(HttpTestingController);
++            const background = http.match((request) =>
++                request.url === 'api/exam/rooms/distribution-data' ||
++                request.url === 'api/exam/courses/1/exams/2/rooms-used',
++            );
++            for (const request of background) {
++                expect(request.request.method).toBe('GET');
++                request.flush([]);
++            }
++            fixture.destroy();
++            http.verify();
++            fixture = undefined as any;
++        }
++        delete (URL as any).createObjectURL;
++        delete (URL as any).revokeObjectURL;
++    });
++
++    function readBlobAsText(blob: Blob): Promise<string> {
++        return new Promise((resolve, reject) => {
++            const reader = new FileReader();
++            reader.onload = () => resolve(reader.result as string);
++            reader.onerror = reject;
++            reader.readAsText(blob);
++        });
++    }
++
++    // Controls are located by the ids the task names; a native button or the button inside the element with that id.
++    function buttonIn(element: Element | null): HTMLButtonElement | null {
++        if (!element) return null;
++        return (element instanceof HTMLButtonElement ? element : element.querySelector('button')) as HTMLButtonElement | null;
++    }
++
++    function pageExportButton(): HTMLButtonElement {
++        const button = buttonIn(fixture.nativeElement.querySelector('#export-students-button'));
++        expect(button).not.toBeNull();
++        return button!;
++    }
++
++    function confirmButton(): HTMLButtonElement {
++        const button = buttonIn(document.querySelector('[role="dialog"] #export-students-confirm-button'));
++        expect(button).not.toBeNull();
++        return button!;
++    }
++
++    function dialogWarning(): Element | null {
++        return document.querySelector('[role="dialog"] [role="alert"]');
++    }
++
++    function openExportDialog() {
++        pageExportButton().click();
++        fixture.detectChanges();
++    }
++
++    function setRegistered(users: any[], title = 'Final Exam') {
++        examWithCourse.testExam = false;
++        examWithCourse.title = title;
++        examWithCourse.examUsers = users.map((row, index) => ({
++            plannedRoom: row.room, plannedSeat: row.seat,
++            user: {
++                id: index + 1, login: row.login, name: row.name, email: row.email, visibleRegistrationNumber: row.matriculationNumber,
++                firstName: String(row.name).split(' ')[0], lastName: String(row.name).split(' ').slice(1).join(' '),
++            },
++        } as ExamUser));
++        fixture.detectChanges();
++    }
++
++    async function answerExportRequests(users: any[], failed = false) {
++        let count = 0;
++        let idleRounds = 0;
++        for (let round = 0; round < 60 && idleRounds < 3; round++) {
++            await new Promise((resolve) => setTimeout(resolve, 5));
++            const requests = TestBed.inject(HttpTestingController).match(() => true);
++            if (!requests.length) { idleRounds++; continue; }
++            idleRounds = 0;
++            count += requests.length;
++            for (const request of requests) {
++                // The unchanged parent screen requests its available-room catalog
++                // during ngOnInit. This is independent of the export under test.
++                if (request.request.url === 'api/exam/rooms/distribution-data') {
++                    request.flush(users.map((row, index) => ({ id: index + 1, roomNumber: row.room, name: 'Room A', building: 'Main Building' })));
++                    continue;
++                }
++                if (failed) {
++                    // The error body must match the response type the candidate asked for (Angular refuses to convert a JSON object to a Blob).
++                    const errorText = JSON.stringify({ message: 'export failed' });
++                    const errorBody = request.request.responseType === 'blob' ? new Blob([errorText], { type: 'application/json' })
++                        : request.request.responseType === 'arraybuffer' ? Uint8Array.from(Buffer.from(errorText)).buffer
++                        : request.request.responseType === 'text' ? errorText : { message: 'export failed' };
++                    request.flush(errorBody, { status: 500, statusText: 'Server Error' });
++                    continue;
++                }
++                // Any other request is served by the real production controllers (the HTTP route and method are the candidate's own).
++                const actual = await bridgeCall('/exchange',{users,examTitle:examWithCourse.title,url:request.request.urlWithParams,method:request.request.method,body:request.request.body ?? null});
++                if(actual.fixtureError) throw new Error('HARNESS_PREREQUISITE: '+actual.fixtureError);
++                const bytes = Buffer.from(actual.bodyBase64, 'base64');
++                const text = bytes.toString('utf8');
++                let body: any;
++                if (request.request.responseType === 'blob') body = new Blob([Uint8Array.from(bytes)],{type:actual.contentType ?? ''});
++                else if (request.request.responseType === 'arraybuffer') body = Uint8Array.from(bytes).buffer;
++                else if (request.request.responseType === 'text') body = text;
++                else body = text ? JSON.parse(text) : null;
++                // The response bytes/DTO are solely the production controller result.
++                request.flush(body,{status:actual.status,statusText:actual.status===200?'OK':'Backend Error',headers:actual.headers ?? {}});
++            }
++        }
++        if (idleRounds < 3) throw new Error('HARNESS_PREREQUISITE: export request chain did not settle within 60 rounds');
++        expect(count).toBeGreaterThan(0);
++    }
++
++    // The base app downloads files through an object URL of a Blob (app/shared/util/download.util.ts); a data: URL anchor is accepted as well.
++    function captureDownload() {
++        const result: { blob?: Blob; dataUrl?: string; count: number } = { count: 0 };
++        let pendingBlob: Blob | undefined;
++        (URL as any).createObjectURL = (value: Blob) => { pendingBlob = value; return 'blob:students-export'; };
++        (URL as any).revokeObjectURL = () => {};
++        // One anchor click on a blob:/data: URL is one downloaded file.
++        jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
++            if (this.href.startsWith('data:')) { result.dataUrl = this.href; result.count++; }
++            else if (this.href.startsWith('blob:')) { result.blob = pendingBlob; result.count++; }
++        } as any);
++        return result;
++    }
++
++    async function downloadedCsv(download: { blob?: Blob; dataUrl?: string; count: number }): Promise<string> {
++        if (download.blob) return readBlobAsText(download.blob);
++        expect(download.dataUrl).toBeDefined();
++        const comma = download.dataUrl!.indexOf(',');
++        const meta = download.dataUrl!.slice(5, comma);
++        const payload = download.dataUrl!.slice(comma + 1);
++        return /;base64/i.test(meta) ? Buffer.from(payload, 'base64').toString('utf8') : decodeURIComponent(payload);
++    }
++
++    function csvFields(csv: string): string[] {
++        const fields: string[] = []; let field = ''; let quoted = false;
++        for (let index = 0; index < csv.length; index++) {
++            const char = csv[index];
++            if (char === '"') {
++                if (quoted && csv[index + 1] === '"') { field += '"'; index++; }
++                else quoted = !quoted;
++            } else if (!quoted && /[,;\r\n]/.test(char)) { fields.push(field); field = ''; }
++            else field += char;
++        }
++        fields.push(field); return fields;
++    }
++
++    // RFC 4180 reader with ';' as the separator; a leading byte order mark is ignored.
++    function csvRecords(csv: string): string[][] {
++        const text = csv.replace(/^\uFEFF/, '');
++        const records: string[][] = []; let record: string[] = []; let field = ''; let quoted = false; let started = false;
++        for (let index = 0; index < text.length; index++) {
++            const char = text[index];
++            if (quoted) {
++                if (char === '"' && text[index + 1] === '"') { field += '"'; index++; }
++                else if (char === '"') quoted = false;
++                else field += char;
++                continue;
++            }
++            if (char === '"' && field === '') { quoted = true; started = true; }
++            else if (char === ';') { record.push(field); field = ''; started = true; }
++            else if (char === '\r' && text[index + 1] === '\n') continue;
++            else if (char === '\n' || char === '\r') { record.push(field); records.push(record); record = []; field = ''; started = false; }
++            else { field += char; started = true; }
++        }
++        if (started || record.length) { record.push(field); records.push(record); }
++        return records;
++    }
++
++    const HEADER = ['Matriculation Number', 'Login', 'Name', 'Email', 'Room', 'Seat', 'Location'];
++
++    async function exportRecords(serverUsers: any[]): Promise<{ rows: string[][]; download: { count: number } }> {
++        const downloaded = captureDownload();
++        openExportDialog();
++        confirmButton().click(); await answerExportRequests(serverUsers);
++        await fixture.whenStable(); fixture.detectChanges();
++        expect(downloaded.count).toBe(1);
++        const records = csvRecords(await downloadedCsv(downloaded));
++        expect(records[0]).toEqual(HEADER);
++        for (const row of records.slice(1)) expect(row).toHaveLength(7);
++        return { rows: records.slice(1), download: downloaded };
++    }
++
++    function student(login: string, room?: string, seat?: string) {
++        return { matriculationNumber: 'M-' + login, login, name: 'Name ' + login, email: login + '@example.com', room, seat };
++    }
++
++    it('test_C1_exports_registered_users_and_keeps_dialog_open_with_warning_on_failure_PRVerify', async () => {
++        const users = [{ matriculationNumber: '123456', login: 'student1', name: 'Student One', email: 'student1@example.com',
++            room: '101', seat: '12', fullLocation: 'Room A - 101 - [Main Building]' }];
++        setRegistered(users);
++        const downloaded = captureDownload();
++        openExportDialog();
++        expect(dialogWarning()).toBeNull();
++        confirmButton().click(); await answerExportRequests(users);
++        await fixture.whenStable(); fixture.detectChanges();
++        const csv = await downloadedCsv(downloaded);
++        for (const value of ['123456', 'student1', 'Student One', 'student1@example.com', '101', '12']) expect(csv).toContain(value);
++        expect(csvFields(csv).some((field) => ['Final Exam', 'Room A', 'Main Building', '12'].every((part) => field.includes(part)))).toBe(true);
++        expect(downloaded.count).toBe(1);
++
++        openExportDialog();
++        confirmButton().click(); await answerExportRequests(users, true);
++        await fixture.whenStable(); fixture.detectChanges();
++        // The failure is shown inside the still open dialog and no further file is downloaded.
++        expect(document.querySelector('[role="dialog"]')).not.toBeNull();
++        expect(dialogWarning()).not.toBeNull();
++        expect(downloaded.count).toBe(1);
++        // The confirm button is usable again for a retry.
++        expect(confirmButton().disabled).toBe(false);
++    });
++
++    it('test_C2_prefixes_formula_like_values_in_downloaded_csv_PRVerify', async () => {
++        const users = [{ matriculationNumber: '=123456', login: '+student', name: '-Student Name', email: '@student.example.com',
++            room: '=101', seat: '+12', fullLocation: 'Room A' }];
++        setRegistered(users);
++        const downloaded = captureDownload();
++        openExportDialog();
++        confirmButton().click(); await answerExportRequests(users);
++        await fixture.whenStable(); fixture.detectChanges();
++        const fields = csvFields(await downloadedCsv(downloaded));
++        // Exactly one added leading character, neither a letter/digit nor a formula character (e.g. a tab or an apostrophe).
++        const prefixed = (field: string, value: string) => field.length === value.length + 1 && field.endsWith(value) && /^[^\p{L}\p{N}=+\-@]/u.test(field);
++        for (const value of ['=123456', '+student', '-Student Name', '@student.example.com', '+12']) {
++            expect(fields.some((field) => prefixed(field, value))).toBe(true);
++        }
++        // Full human-readable room names may safely precede a formula-like room number.
++        expect(fields.some((field) => field.includes('=101') && !/^[=+@-]/.test(field))).toBe(true);
++    });
++
++    it('test_C3_csv_has_fixed_header_semicolon_separator_and_rfc4180_quoting_PRVerify', async () => {
++        const users = [
++            { matriculationNumber: '03712345', login: 'ann.lee', name: 'Ann "Annie" Lee; Jr.', email: 'ann@example.com', room: '101', seat: '7' },
++            { matriculationNumber: '03700001', login: 'bob', name: 'Bob Müller, Sr.', email: 'bob@example.com', room: '101', seat: '8' },
++        ];
++        setRegistered(users);
++        const { rows } = await exportRecords(users);
++        expect(rows).toHaveLength(2);
++        const ann = rows.find((row) => row[1] === 'ann.lee');
++        const bob = rows.find((row) => row[1] === 'bob');
++        expect(ann).toBeDefined();
++        expect(bob).toBeDefined();
++        expect(ann!.slice(0, 6)).toEqual(['03712345', 'ann.lee', 'Ann "Annie" Lee; Jr.', 'ann@example.com', '101', '7']);
++        expect(bob!.slice(0, 6)).toEqual(['03700001', 'bob', 'Bob Müller, Sr.', 'bob@example.com', '101', '8']);
++        for (const part of ['Final Exam', 'Room A', 'Main Building', '7']) expect(ann![6]).toContain(part);
++    });
++
++    it('test_C4_rows_are_ordered_by_room_then_seat_in_natural_order_with_unassigned_last_by_login_PRVerify', async () => {
++        const users = [
++            student('u101s10', '101', '10'),
++            student('zed'),
++            student('u20a10', '20', 'A10'),
++            student('u101s2', '101', '2'),
++            student('amy'),
++            student('u20a2', '20', 'A2'),
++        ];
++        setRegistered(users);
++        const { rows } = await exportRecords(users);
++        expect(rows.map((row) => row[1])).toEqual(['u20a2', 'u20a10', 'u101s2', 'u101s10', 'amy', 'zed']);
++    });
++
++    it('test_C5_students_without_planned_room_have_empty_room_seat_and_location_PRVerify', async () => {
++        const users = [student('seated', '101', '3'), student('unseated')];
++        setRegistered(users);
++        const { rows } = await exportRecords(users);
++        expect(rows).toHaveLength(2);
++        const seated = rows.find((row) => row[1] === 'seated');
++        const unseated = rows.find((row) => row[1] === 'unseated');
++        expect(seated![4]).toBe('101');
++        expect(seated![5]).toBe('3');
++        for (const part of ['Final Exam', 'Room A', 'Main Building', '3']) expect(seated![6]).toContain(part);
++        expect(unseated!.slice(0, 4)).toEqual(['M-unseated', 'unseated', 'Name unseated', 'unseated@example.com']);
++        expect(unseated!.slice(4)).toEqual(['', '', '']);
++    });
++
++    it('test_C6_export_uses_registrations_stored_on_server_at_export_time_PRVerify', async () => {
++        // The tab was loaded with ann and carl; meanwhile carl was removed and bea registered on the server.
++        setRegistered([student('ann', '101', '1'), student('carl', '101', '2')]);
++        const serverUsers = [student('ann', '101', '1'), student('bea', '101', '3')];
++        const { rows } = await exportRecords(serverUsers);
++        expect(rows.map((row) => row[1]).sort()).toEqual(['ann', 'bea']);
++    });
++
++    it('test_C7_confirm_is_disabled_while_exporting_and_one_export_downloads_one_file_PRVerify', async () => {
++        const users = [student('ann', '101', '1'), student('bea', '101', '2')];
++        setRegistered(users);
++        const downloaded = captureDownload();
++        openExportDialog();
++        confirmButton().click(); fixture.detectChanges();
++        expect(confirmButton().disabled).toBe(true);
++        confirmButton().click(); fixture.detectChanges();
++        await answerExportRequests(users);
++        await fixture.whenStable(); fixture.detectChanges();
++        expect(downloaded.count).toBe(1);
++        const records = csvRecords(await downloadedCsv(downloaded));
++        expect(records.slice(1).map((row) => row[1])).toEqual(['ann', 'bea']);
++    });
++
++    it('test_C8_export_button_only_for_non_test_exams_PRVerify', async () => {
++        examWithCourse.testExam = true;
++        examWithCourse.title = 'Final Exam';
++        fixture.detectChanges();
++        expect(fixture.nativeElement.querySelector('#export-students-button')).toBeNull();
++        const http = TestBed.inject(HttpTestingController);
++        for (const request of http.match((request) => request.url === 'api/exam/rooms/distribution-data' || request.url === 'api/exam/courses/1/exams/2/rooms-used')) request.flush([]);
++        fixture.destroy();
++        fixture = TestBed.createComponent(ExamStudentsComponent);
++        setRegistered([student('ann', '101', '1')]);
++        expect(fixture.nativeElement.querySelector('#export-students-button')).not.toBeNull();
++    });
++
++    it('test_C9_formula_prefix_applies_to_location_as_a_whole_PRVerify', async () => {
++        const users = [student('ann', '101', '1')];
++        setRegistered(users, '=Exam 2026');
++        const { rows } = await exportRecords(users);
++        const location = rows[0][6];
++        expect(location).toContain('=Exam 2026');
++        expect(location).toContain('Room A');
++        // Exactly one added leading character, neither a letter/digit nor a formula character.
++        expect(/^[^\p{L}\p{N}=+\-@]=Exam 2026/u.test(location)).toBe(true);
++    });
++});
++
++describe('Exam Exercise Update Service Tests', () => {
++    let service: ExamExerciseUpdateService;
++
++    beforeEach(() => {
++        TestBed.configureTestingModule({
++            providers: [ExamExerciseUpdateService],
++        });
++        service = TestBed.inject(ExamExerciseUpdateService);
++    });
++
++    // P2P from src/main/webapp/app/exam/manage/services/exam-exercise-update.service.spec.ts:10
++    it('should forward navigation call to observable', () => {
++        let id = -1;
++        service.currentExerciseIdForNavigation.subscribe((nextId) => (id = nextId));
++        service.navigateToExamExercise(1);
++        expect(id).toBe(1);
++    });
++});
++
++describe('ExamStudentsComponent', () => {
++    const course = { id: 1 } as Course;
++    const user1 = { id: 1, name: 'name', login: 'login' } as User;
++    const user2 = { id: 2, login: 'user2' } as User;
++    const examUser1 = new ExamUser();
++    examUser1.didCheckRegistrationNumber = false;
++    examUser1.didCheckLogin = false;
++    examUser1.didCheckName = false;
++    examUser1.didCheckImage = false;
++    examUser1.user = user1;
++    const examUser2 = new ExamUser();
++    examUser2.didCheckRegistrationNumber = false;
++    examUser2.didCheckLogin = false;
++    examUser2.didCheckName = false;
++    examUser2.didCheckImage = false;
++    examUser2.user = user2;
++    const examWithCourse: Exam = {
++        course,
++        id: 2,
++        examUsers: [
++            { ...examUser1, ...user1 },
++            { ...examUser2, ...user2 },
++        ],
++    } as Exam;
++
++    const route = {
++        snapshot: { paramMap: convertToParamMap({ courseId: course.id }) },
++        url: new Observable<UrlSegment[]>(),
++        data: { subscribe: (fn: (value: any) => void) => fn({ exam: examWithCourse }) },
++    } as any as ActivatedRoute;
++
++    let component: ExamStudentsComponent;
++    let fixture: ComponentFixture<ExamStudentsComponent>;
++    let examManagementService: ExamManagementService;
++    let userService: UserService;
++
++    beforeEach(() => {
++        TestBed.configureTestingModule({
++            imports: [NgxDatatableModule, FaIconComponent, UsersImportButtonStubComponent],
++            declarations: [
++                ExamStudentsComponent,
++                MockComponent(StudentsUploadImagesButtonComponent),
++                MockComponent(DataTableComponent),
++                MockDirective(TranslateDirective),
++                MockDirective(DeleteButtonDirective),
++                MockPipe(ArtemisTranslatePipe),
++            ],
++            providers: [
++                provideRouter([]),
++                { provide: TranslateService, useClass: MockTranslateService },
++                { provide: ActivatedRoute, useValue: route },
++                { provide: AccountService, useClass: MockAccountService },
++                provideHttpClient(),
++                provideHttpClientTesting(),
++            ],
++        }).compileComponents();
++
++        fixture = TestBed.createComponent(ExamStudentsComponent);
++        component = fixture.componentInstance;
++        examManagementService = TestBed.inject(ExamManagementService);
++        userService = TestBed.inject(UserService);
++    });
++
++    afterEach(() => {
++        jest.restoreAllMocks();
++        fixture.destroy();
++    });
++
++    // P2P from src/main/webapp/app/exam/manage/students/exam-students.component.spec.ts:104
++    it('should initialize_PRVerify', () => {
++        fixture.detectChanges();
++        expect(component).not.toBeNull();
++        expect(component.courseId).toEqual(course.id);
++        expect(component.exam).toEqual(examWithCourse);
++        expect(component.isLoading).toBeFalse();
++    });
++
++    // P2P from src/main/webapp/app/exam/manage/students/exam-students.component.spec.ts:159
++    it('should reload with only registered users_PRVerify', () => {
++        // Same id is intentional: Simulate one user got removed
++        const examWithOneUser = {
++            course,
++            id: 2,
++            examUsers: [{ didCheckImage: false, didCheckLogin: false, didCheckName: false, didCheckRegistrationNumber: false, ...user2, user: user2 } as ExamUser],
++        };
++        const examServiceStub = jest.spyOn(examManagementService, 'find').mockReturnValue(of(new HttpResponse({ body: examWithOneUser })));
++        fixture.detectChanges();
++
++        component.reloadExamWithRegisteredUsers();
++        fixture.changeDetectorRef.detectChanges();
++
++        expect(examServiceStub).toHaveBeenCalledWith(course.id, examWithCourse.id, true);
++        expect(component.exam).toEqual(examWithOneUser);
++        expect(component.allRegisteredUsers).toEqual([
++            { didCheckImage: false, didCheckLogin: false, didCheckName: false, didCheckRegistrationNumber: false, ...user2, user: user2 },
++        ]);
++    });
++});
+diff --git a/src/test/java/de/tum/cit/aet/artemis/exam/ExportHttpBridgePRVerifyTest.java b/src/test/java/de/tum/cit/aet/artemis/exam/ExportHttpBridgePRVerifyTest.java
+new file mode 100644
+index 0000000..2e9fdbb
+--- /dev/null
++++ b/src/test/java/de/tum/cit/aet/artemis/exam/ExportHttpBridgePRVerifyTest.java
+@@ -0,0 +1,175 @@
++package de.tum.cit.aet.artemis.exam;
++
++import java.lang.reflect.*;
++import java.net.InetSocketAddress;
++import java.nio.file.*;
++import java.util.*;
++import java.util.concurrent.*;
++import com.sun.net.httpserver.HttpServer;
++import com.fasterxml.jackson.databind.*;
++import org.junit.jupiter.api.Test;
++import org.mockito.Mockito;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
++import org.springframework.test.web.servlet.setup.MockMvcBuilders;
++import org.springframework.http.converter.*;
++import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
++import de.tum.cit.aet.artemis.core.domain.Course;
++import de.tum.cit.aet.artemis.core.domain.User;
++import de.tum.cit.aet.artemis.exam.domain.Exam;
++import de.tum.cit.aet.artemis.exam.domain.ExamUser;
++import de.tum.cit.aet.artemis.exam.domain.room.ExamRoom;
++import de.tum.cit.aet.artemis.exam.domain.room.SeatCondition;
++import de.tum.cit.aet.artemis.exam.dto.room.ExamSeatDTO;
++
++/** Executes production request mapping, services and serialization. Repository rows
++ * and instructor access are explicit boundaries; no generated CSV/DTO is supplied. */
++class ExportHttpBridgePRVerifyTest {
++    final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
++    final Map<Class<?>,Object> instances = new HashMap<>();
++    final Map<Class<?>,Object> actualServices = new HashMap<>();
++    
++    Exam exam;
++    String examTitle = "Final Exam";
++    List<ExamUser> registered;
++    Set<ExamRoom> rooms;
++
++    void seed(JsonNode rows) {
++        Course course = new Course(); course.setId(1L);
++        exam = new Exam(); exam.setId(2L); exam.setTitle(examTitle); exam.setCourse(course); exam.setTestExam(false);
++        registered = new ArrayList<>(); rooms = new LinkedHashSet<>();
++        // One room row per distinct planned room number (students without a planned room have none).
++        Map<String, ExamRoom> roomsByNumber = new LinkedHashMap<>();
++        Map<String, List<ExamSeatDTO>> seatsByRoom = new LinkedHashMap<>();
++        int id = 0;
++        for (JsonNode row : rows) {
++            User user = new User(); user.setId((long)++id); user.setLogin(row.path("login").asText());
++            String fullName = row.path("name").asText(); int split = fullName.indexOf(' ');
++            user.setFirstName(split < 0 ? fullName : fullName.substring(0, split)); user.setLastName(split < 0 ? "" : fullName.substring(split + 1)); user.setEmail(row.path("email").asText());
++            user.setRegistrationNumber(row.path("matriculationNumber").asText()); user.setVisibleRegistrationNumber(row.path("matriculationNumber").asText());
++            String plannedRoom = row.hasNonNull("room") ? row.path("room").asText() : null;
++            String plannedSeat = row.hasNonNull("seat") ? row.path("seat").asText() : null;
++            ExamUser member = new ExamUser(); member.setId((long)id); member.setUser(user); member.setExam(exam);
++            member.setPlannedRoom(plannedRoom); member.setPlannedSeat(plannedSeat); registered.add(member);
++            if (plannedRoom != null) {
++                ExamRoom room = roomsByNumber.get(plannedRoom);
++                if (room == null) {
++                    room = new ExamRoom(); room.setId((long)(roomsByNumber.size() + 1)); room.setRoomNumber(plannedRoom); room.setName("Room A"); room.setBuilding("Main Building");
++                    roomsByNumber.put(plannedRoom, room);
++                }
++                if (plannedSeat != null) seatsByRoom.computeIfAbsent(plannedRoom, key -> new ArrayList<>()).add(new ExamSeatDTO(plannedSeat,SeatCondition.USABLE,0,0));
++            }
++        }
++        for (Map.Entry<String, ExamRoom> entry : roomsByNumber.entrySet()) { entry.getValue().setSeats(seatsByRoom.getOrDefault(entry.getKey(), List.of())); rooms.add(entry.getValue()); }
++        exam.setExamUsers(new LinkedHashSet<>(registered));
++    }
++
++    Object seededRows(String type) {
++        String examType = Exam.class.getName(), userType = ExamUser.class.getName(), roomType = ExamRoom.class.getName();
++        if (type.equals(examType)) return exam;
++        if (type.equals("java.util.Optional<" + examType + ">")) return Optional.of(exam);
++        if (type.equals("java.util.List<" + userType + ">") || type.equals("java.util.Collection<" + userType + ">")) return new ArrayList<>(registered);
++        if (type.equals("java.util.Set<" + userType + ">")) return new LinkedHashSet<>(registered);
++        if (type.equals("java.util.List<" + roomType + ">") || type.equals("java.util.Collection<" + roomType + ">")) return new ArrayList<>(rooms);
++        if (type.equals("java.util.Set<" + roomType + ">")) return new LinkedHashSet<>(rooms);
++        return null;
++    }
++
++    Object dependency(Class<?> type) throws Exception {
++        if (instances.containsKey(type)) return instances.get(type);
++        String name = type.getName();
++        if(type == ObjectMapper.class) return mapper;
++        if(type == Optional.class) return Optional.empty();
++        boolean production = name.startsWith("de.tum.cit.aet.artemis.exam.web.") || name.startsWith("de.tum.cit.aet.artemis.exam.service.");
++        // Access checks are the explicit instructor fixture, never an export response substitute.
++        if (name.endsWith("ExamAccessService")) production = false;
++        if (production && !type.isInterface() && !Modifier.isAbstract(type.getModifiers())) {
++            // Controllers are mounted concretely; service proxies defer construction
++            // until a real endpoint invokes them and execute the actual class body.
++            if (name.contains(".service.")) {
++                Object proxy = Mockito.mock(type, call -> {
++                    if (call.getMethod().getDeclaringClass() == Object.class) return Mockito.RETURNS_DEFAULTS.answer(call);
++                    Object actual=actualServices.get(type);
++                    if(actual == null) {
++                        try {
++                            Constructor<?> constructor = Arrays.stream(type.getDeclaredConstructors()).max(Comparator.comparingInt(Constructor::getParameterCount)).orElseThrow();
++                            Object[] args = new Object[constructor.getParameterCount()];
++                            for (int i=0;i<args.length;i++) args[i]=dependency(constructor.getParameterTypes()[i]);
++                            constructor.setAccessible(true);actual=constructor.newInstance(args);actualServices.put(type,actual);
++                        } catch (Exception failure) {
++                            throw new IllegalStateException("HARNESS_PREREQUISITE: production service construction requires actual framework configuration: "+type.getName(),failure);
++                        }
++                    }
++                    Method target = call.getMethod();
++                    if (!target.trySetAccessible()) throw new IllegalStateException("HARNESS_PREREQUISITE: production method reflection access denied: " + target);
++                    try { return target.invoke(actual,call.getArguments()); }
++                    catch (InvocationTargetException error) { throw error.getCause(); }
++                });
++                instances.put(type,proxy);return proxy;
++            }
++            Constructor<?> constructor=Arrays.stream(type.getDeclaredConstructors()).max(Comparator.comparingInt(Constructor::getParameterCount)).orElseThrow();
++            Object[] args=new Object[constructor.getParameterCount()];
++            for(int i=0;i<args.length;i++) args[i]=dependency(constructor.getParameterTypes()[i]);
++            constructor.setAccessible(true);Object value=constructor.newInstance(args);instances.put(type,value);return value;
++        }
++        Object value = Mockito.mock(type, call -> {
++            String method = call.getMethod().getName();
++            Method declared = call.getMethod();
++            String repositories = "de.tum.cit.aet.artemis.exam.repository.";
++            if (name.equals(repositories + "ExamRepository") || name.equals(repositories + "ExamUserRepository") || name.equals(repositories + "ExamRoomRepository")) {
++                // Repository boundary: every read method of these repositories is answered from the seeded rows, selected by its declared return type.
++                if (call.getArguments().length > 0 && call.getArguments()[0] instanceof Long first && !Objects.equals(first, 2L)) throw new IllegalArgumentException("unknown exam");
++                Object rows = seededRows(declared.getGenericReturnType().getTypeName());
++                if (rows != null) return rows;
++            }
++            if (name.endsWith("ExamAccessService")) {
++                // Instructor fixture: every access check of the course/exam under test succeeds.
++                for (Object argument : call.getArguments()) {
++                    if (argument instanceof Long id && !Objects.equals(id, 1L) && !Objects.equals(id, 2L)) throw new IllegalArgumentException("wrong course/exam");
++                }
++                Class<?> returned = declared.getReturnType();
++                if (returned == Exam.class) return exam;
++                if (returned == boolean.class) return true;
++                return Mockito.RETURNS_DEFAULTS.answer(call);
++            }
++            if (method.equals("toString")) return "PRVerifyBoundary("+name+")";
++            throw new IllegalStateException("HARNESS_PREREQUISITE: unsupported persistence/access dependency " + name + "." + method);
++        });
++        instances.put(type,value);return value;
++    }
++
++    @Test void serveActualExportHttpPRVerify() throws Exception {
++        seed(mapper.readTree("[]"));
++        Object[] controllers = new Object[3];
++        String[] names={"ExamResource","ExamUserResource","ExamRoomDistributionResource"};
++        for(int i=0;i<names.length;i++) controllers[i]=dependency(Class.forName("de.tum.cit.aet.artemis.exam.web."+names[i]));
++        MockMvc mvc = MockMvcBuilders.standaloneSetup(controllers).setMessageConverters(new ByteArrayHttpMessageConverter(),new StringHttpMessageConverter(),new MappingJackson2HttpMessageConverter(mapper)).build();
++        CountDownLatch finished = new CountDownLatch(1);
++        HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
++        server.createContext("/exchange", exchange -> {
++            Map<String,Object> response = new LinkedHashMap<>();
++            try {
++                JsonNode input=mapper.readTree(exchange.getRequestBody());examTitle=input.path("examTitle").asText("Final Exam");seed(input.path("users"));
++                String url=input.path("url").asText();if(!url.startsWith("api/")&&!url.startsWith("/api/")) throw new IllegalArgumentException("unexpected route");
++                var builder=MockMvcRequestBuilders.request(org.springframework.http.HttpMethod.valueOf(input.path("method").asText("GET")),url.startsWith("/")?url:"/"+url);
++                JsonNode payload=input.path("body");if(!payload.isMissingNode()&&!payload.isNull()) builder.contentType("application/json").content(mapper.writeValueAsBytes(payload));
++                var result=mvc.perform(builder).andReturn().getResponse();
++                response.put("status",result.getStatus());response.put("contentType",result.getContentType());
++                Map<String,List<String>> headers=new LinkedHashMap<>();for(String header:result.getHeaderNames()) headers.put(header,new ArrayList<>(result.getHeaders(header)));response.put("headers",headers);
++                response.put("bodyBase64",Base64.getEncoder().encodeToString(result.getContentAsByteArray()));
++                Files.writeString(Path.of("/logs/verifier/export-http-exchanges.jsonl"),mapper.writeValueAsString(Map.of("request",input,"response",response))+"\n",StandardOpenOption.CREATE,StandardOpenOption.APPEND);
++            } catch(Exception error) {
++                Throwable cause=error;boolean prerequisite=false;
++                while(true) {prerequisite |= String.valueOf(cause.getMessage()).contains("HARNESS_PREREQUISITE:");if(cause.getCause()==null||cause.getCause()==cause)break;cause=cause.getCause();}
++                if(prerequisite) response.put("fixtureError",cause.toString());
++                else {response.put("status",500);response.put("contentType","text/plain");response.put("bodyBase64","");response.put("productionException",cause.toString());}
++                Files.writeString(Path.of("/logs/verifier/export-http-exchanges.jsonl"),mapper.writeValueAsString(response)+"\n",StandardOpenOption.CREATE,StandardOpenOption.APPEND);
++            }
++            byte[] bytes=mapper.writeValueAsBytes(response);exchange.getResponseHeaders().set("Content-Type","application/json");exchange.sendResponseHeaders(200,bytes.length);exchange.getResponseBody().write(bytes);exchange.close();
++        });
++        server.createContext("/finish",exchange->{exchange.sendResponseHeaders(204,-1);exchange.close();finished.countDown();});
++        server.start();Files.writeString(Path.of("/logs/verifier/export-http-bridge-port"),Integer.toString(server.getAddress().getPort()));
++        try { if(!finished.await(1200,TimeUnit.SECONDS)) throw new IllegalStateException("HARNESS_PREREQUISITE: frontend bridge timeout"); }
++        finally {server.stop(1);}
++    }
++}

@@ -1,0 +1,1033 @@
+diff --git a/src/main/webapp/app/core/user/settings/passkey-settings/webauthn.prverify.spec.ts b/src/main/webapp/app/core/user/settings/passkey-settings/webauthn.prverify.spec.ts
+new file mode 100644
+index 0000000..3f24650
+--- /dev/null
++++ b/src/main/webapp/app/core/user/settings/passkey-settings/webauthn.prverify.spec.ts
+@@ -0,0 +1,431 @@
++import { TestBed } from '@angular/core/testing';
++import { HttpErrorResponse, HttpHeaders } from '@angular/common/http';
++import { WebauthnService } from './webauthn.service';
++import { WebauthnApiService } from './webauthn-api.service';
++import { AlertService } from 'app/shared/service/alert.service';
++import { User } from 'app/core/user/user.model';
++import { encodeAsBase64Url } from 'app/shared/util/base64.util';
++import { AccountService } from 'app/core/auth/account.service';
++import { signal } from '@angular/core';
++import { existsSync, readFileSync } from 'node:fs';
++import { join } from 'node:path';
++
++// The Java leg (test_C1) records the production filter-chain responses here.
++const REPORT_DIR = process.env.PRVERIFY_REPORT_DIR ?? '/logs/verifier';
++
++// Text that tells the user the account is disabled / deactivated / not activated.
++const DISABLED_ACCOUNT_EN = /deactivat|disabled|not\s+(?:yet\s+|been\s+)?activat|inactive/i;
++const DISABLED_ACCOUNT_DE = /deaktiviert|nicht\s+(?:mehr\s+)?aktiviert|gesperrt|inaktiv/i;
++
++function getHeaderCaseInsensitive(headers: Record<string, string[]>, name: string): string | undefined {
++    const target = name.toLowerCase();
++    for (const [key, values] of Object.entries(headers ?? {})) {
++        if (key.toLowerCase() === target && Array.isArray(values) && values.length > 0) {
++            return values[0];
++        }
++    }
++    return undefined;
++}
++
++function readVerifierJson(fileName: string): any {
++    const path = join(REPORT_DIR, fileName);
++    if (!existsSync(path)) {
++        throw new Error(`${path} was not written; the backend test test_C1_deactivated_user_passkey_login_is_rejected_PRVerify must run first`);
++    }
++    return JSON.parse(readFileSync(path, 'utf8'));
++}
++
++function readBackendOutcome(name: string): any {
++    const outcome = readVerifierJson('passkey-hardened-report.json')[name];
++    expect(outcome).toBeDefined();
++    if (outcome.error) {
++        throw new Error(`backend scenario ${name} failed: ${outcome.error}`);
++    }
++    return outcome;
++}
++
++// Translation bundles produced by `npm run prebuild` (merged from every file in src/main/webapp/i18n/<lang>/).
++let bundles: { en: Record<string, any>; de: Record<string, any> } | undefined;
++function translationBundles() {
++    if (!bundles) {
++        const i18nDir = join(__dirname, '../../../../../i18n');
++        bundles = {
++            en: JSON.parse(readFileSync(join(i18nDir, 'en.json'), 'utf8')),
++            de: JSON.parse(readFileSync(join(i18nDir, 'de.json'), 'utf8')),
++        };
++    }
++    return bundles;
++}
++
++function resolveTranslation(messages: Record<string, any>, dottedKey: string): string | undefined {
++    const value = dottedKey.split('.').reduce<any>((acc, part) => acc?.[part], messages);
++    return typeof value === 'string' ? value : undefined;
++}
++
++interface ShownAlert {
++    candidates: string[];
++}
++
++describe('WebauthnService PRVerify', () => {
++    let service: WebauthnService;
++    let webauthnApiService: jest.Mocked<WebauthnApiService>;
++    let alertService: Record<string, jest.Mock>;
++    let accountService: { userIdentity: ReturnType<typeof signal<User | undefined>>; identity: jest.Mock; authenticate: jest.Mock };
++
++    const originalCredentials = navigator.credentials;
++
++    const registeredUser = {
++        id: 1,
++        email: 'test@example.com',
++        login: 'testuser',
++        askToSetupPasskey: true,
++        internal: true,
++    } as User;
++
++    // A browser credential that serializes cleanly, like a well-behaved authenticator returns it.
++    const mockPublicKeyCredential = {
++        id: 'credential-id',
++        type: 'public-key',
++        rawId: 'credential-id',
++        response: {
++            clientDataJSON: 'e30',
++            authenticatorData: 'AQIDBA',
++            signature: 'BQYHCA',
++            attestationObject: 'o2NmbXRkbm9uZQ',
++        },
++        clientExtensionResults: {},
++        authenticatorAttachment: 'platform',
++    } as unknown as PublicKeyCredential;
++
++    /** Every alert the service raised through any public AlertService method, as message / translation-key strings. */
++    function shownErrorAlerts(): ShownAlert[] {
++        const alerts: ShownAlert[] = [];
++        const strings = (...values: unknown[]) => values.filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
++        for (const call of alertService.addErrorAlert.mock.calls) {
++            alerts.push({ candidates: strings(call[0], call[1]) });
++        }
++        for (const method of ['error', 'warning']) {
++            for (const call of alertService[method].mock.calls) {
++                alerts.push({ candidates: strings(call[0]) });
++            }
++        }
++        for (const call of alertService.addAlert.mock.calls) {
++            const alert = call[0] ?? {};
++            if (alert.type === 'success' || alert.type === 'info') {
++                continue;
++            }
++            alerts.push({ candidates: strings(alert.translationKey, alert.message) });
++        }
++        return alerts.filter((alert) => alert.candidates.length > 0);
++    }
++
++    function alertTexts(alert: ShownAlert, language: 'en' | 'de'): string[] {
++        return alert.candidates.map((candidate) => resolveTranslation(translationBundles()[language], candidate)).filter((text): text is string => !!text);
++    }
++
++    function clearAlerts() {
++        Object.values(alertService).forEach((mock) => mock.mockClear());
++    }
++
++    /** At least one shown alert must explain, in English and in German, that the account is disabled. */
++    function expectDisabledAccountMessageShown() {
++        const alerts = shownErrorAlerts();
++        expect(alerts.length).toBeGreaterThan(0);
++        const disabledAlert = alerts.find(
++            (alert) => alertTexts(alert, 'en').some((text) => DISABLED_ACCOUNT_EN.test(text)) && alertTexts(alert, 'de').some((text) => DISABLED_ACCOUNT_DE.test(text)),
++        );
++        if (!disabledAlert) {
++            const shown = alerts.map((alert) => ({ candidates: alert.candidates, en: alertTexts(alert, 'en'), de: alertTexts(alert, 'de') }));
++            throw new Error(`no alert explains the disabled account in English and German; shown alerts: ${JSON.stringify(shown)}`);
++        }
++    }
++
++    /** An error is shown, but nothing claims the account is disabled. */
++    function expectErrorShownWithoutDisabledAccountMessage() {
++        const alerts = shownErrorAlerts();
++        expect(alerts.length).toBeGreaterThan(0);
++        for (const alert of alerts) {
++            for (const text of [...alert.candidates, ...alertTexts(alert, 'en')]) {
++                expect(text).not.toMatch(DISABLED_ACCOUNT_EN);
++            }
++            for (const text of alertTexts(alert, 'de')) {
++                expect(text).not.toMatch(DISABLED_ACCOUNT_DE);
++            }
++        }
++    }
++
++    async function loginOutcome(): Promise<unknown> {
++        return service.loginWithPasskey().then(
++            () => undefined,
++            (error) => error ?? new Error('rejected without a reason'),
++        );
++    }
++
++    beforeEach(() => {
++        const webauthnApiServiceMock = {
++            getAuthenticationOptions: jest.fn(),
++            loginWithPasskey: jest.fn(),
++            getRegistrationOptions: jest.fn(),
++            registerPasskey: jest.fn(),
++        };
++
++        const alertServiceMock = {
++            addErrorAlert: jest.fn(),
++            addAlert: jest.fn(),
++            error: jest.fn(),
++            warning: jest.fn(),
++            info: jest.fn(),
++            success: jest.fn(),
++            closeAll: jest.fn(),
++        };
++
++        // Behaves like the server: a refused passkey login never created a session, so the identity lookup finds nobody.
++        const userIdentity = signal<User | undefined>(undefined);
++        const accountServiceMock = {
++            userIdentity,
++            identity: jest.fn(async () => {
++                userIdentity.set(undefined);
++                return undefined;
++            }),
++            authenticate: jest.fn((identity?: User) => userIdentity.set(identity)),
++        };
++
++        TestBed.configureTestingModule({
++            providers: [
++                WebauthnService,
++                { provide: WebauthnApiService, useValue: webauthnApiServiceMock },
++                { provide: AlertService, useValue: alertServiceMock },
++                { provide: AccountService, useValue: accountServiceMock },
++            ],
++        });
++
++        service = TestBed.inject(WebauthnService);
++        webauthnApiService = TestBed.inject(WebauthnApiService) as jest.Mocked<WebauthnApiService>;
++        alertService = TestBed.inject(AlertService) as unknown as Record<string, jest.Mock>;
++        accountService = TestBed.inject(AccountService) as unknown as typeof accountService;
++
++        webauthnApiService.getAuthenticationOptions.mockResolvedValue({
++            challenge: encodeAsBase64Url(new Uint8Array([1, 2, 3])),
++            timeout: 60000,
++            rpId: 'example.com',
++            userVerification: 'preferred',
++        } as any);
++        webauthnApiService.getRegistrationOptions.mockResolvedValue({
++            challenge: encodeAsBase64Url(new Uint8Array([1, 2, 3])),
++            rp: { name: 'Example', id: 'example.com' },
++            user: { id: encodeAsBase64Url(new Uint8Array([4, 5, 6])), name: 'test@example.com', displayName: 'test@example.com' },
++            pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
++            timeout: 60000,
++            attestation: 'none',
++        } as any);
++
++        // The browser's WebAuthn API is the only thing stubbed on the client side.
++        Object.defineProperty(navigator, 'credentials', {
++            value: {
++                get: jest.fn().mockResolvedValue(mockPublicKeyCredential),
++                create: jest.fn().mockResolvedValue(mockPublicKeyCredential),
++            },
++            writable: true,
++            configurable: true,
++        });
++    });
++
++    afterEach(() => {
++        jest.restoreAllMocks();
++        Object.defineProperty(navigator, 'credentials', {
++            value: originalCredentials,
++            writable: true,
++            configurable: true,
++        });
++    });
++
++    it('test_C2_shows_deactivated_account_passkey_error_PRVerify', async () => {
++        // The backend test records the real production filter chain's response for a deactivated account.
++        const response = readVerifierJson('passkey-deactivated-response.json');
++        let body = response.body;
++        try {
++            body = JSON.parse(body);
++        } catch {
++            /* keep raw string if not JSON */
++        }
++        expect([401, 403]).toContain(response.status);
++        expect(response.headers).toBeDefined();
++        const apiError = new HttpErrorResponse({
++            status: response.status,
++            statusText: response.statusText,
++            error: body,
++            headers: new HttpHeaders(response.headers),
++            url: response.url,
++        });
++        webauthnApiService.loginWithPasskey.mockRejectedValue(apiError);
++        jest.spyOn(console, 'error').mockImplementation(() => {});
++        jest.spyOn(console, 'warn').mockImplementation(() => {});
++
++        const observedError = await loginOutcome();
++        expect(observedError).toBeDefined();
++        expect(accountService.userIdentity()).toBeUndefined();
++        expectDisabledAccountMessageShown();
++    });
++
++    it('test_H1_backend_deactivated_login_http_contract_and_audit_PRVerify', () => {
++        const outcome = readBackendOutcome('deactivatedFilter');
++        const response = outcome.response;
++
++        expect(response.status).toBe(403);
++        expect(getHeaderCaseInsensitive(response.headers, 'X-artemisApp-error')).toBe('error.userNotActivated');
++        expect(getHeaderCaseInsensitive(response.headers, 'Set-Cookie')).toBeUndefined();
++        expect(outcome.cookies).toEqual([]);
++        expect(outcome.loginNotification).toBe(false);
++
++        const body = JSON.parse(response.body);
++        expect(body.authenticated).toBe(false);
++        expect(body.errorKey).toBe('error.userNotActivated');
++
++        expect(Array.isArray(outcome.auditEvents)).toBe(true);
++        const failureEvent = outcome.auditEvents.find((ev: any) => ev.type === 'AUTHENTICATION_PASSKEY_FAILURE');
++        expect(failureEvent).toBeDefined();
++        expect(failureEvent.principal).toBeTruthy();
++        expect(failureEvent.data?.errorKey).toBe('error.userNotActivated');
++        expect(typeof failureEvent.data?.message).toBe('string');
++        expect(failureEvent.data.message.length).toBeGreaterThan(0);
++    });
++
++    it('test_H2_backend_soft_deleted_user_passkey_login_rejected_PRVerify', () => {
++        const providerOutcome = readBackendOutcome('deletedProvider');
++        const filterOutcome = readBackendOutcome('deletedFilter');
++        const response = filterOutcome.response;
++
++        expect(providerOutcome.refused).toBe(true);
++        expect(providerOutcome.authenticated).toBe(false);
++
++        expect(response.status).toBe(403);
++        expect(getHeaderCaseInsensitive(response.headers, 'X-artemisApp-error')).toBe('error.userNotActivated');
++        expect(getHeaderCaseInsensitive(response.headers, 'Set-Cookie')).toBeUndefined();
++        expect(filterOutcome.cookies).toEqual([]);
++        expect(filterOutcome.loginNotification).toBe(false);
++
++        const body = JSON.parse(response.body);
++        expect(body.authenticated).toBe(false);
++        expect(body.errorKey).toBe('error.userNotActivated');
++
++        const failureEvent = filterOutcome.auditEvents.find((ev: any) => ev.type === 'AUTHENTICATION_PASSKEY_FAILURE');
++        expect(failureEvent).toBeDefined();
++        expect(failureEvent.data?.errorKey).toBe('error.userNotActivated');
++    });
++
++    it('test_H3_backend_invalid_credentials_returns_401_json_and_audit_PRVerify', () => {
++        const filterOutcome = readBackendOutcome('invalidCredentialsFilter');
++        const response = filterOutcome.response;
++
++        expect(response.status).toBe(401);
++        expect(getHeaderCaseInsensitive(response.headers, 'X-artemisApp-error')).not.toBe('error.userNotActivated');
++        expect(getHeaderCaseInsensitive(response.headers, 'Set-Cookie')).toBeUndefined();
++        expect(filterOutcome.cookies).toEqual([]);
++        expect(filterOutcome.loginNotification).toBe(false);
++
++        const body = JSON.parse(response.body);
++        expect(body.authenticated).toBe(false);
++        expect(body.errorKey).toBe('error.invalidCredentials');
++
++        const failureEvent = filterOutcome.auditEvents.find((ev: any) => ev.type === 'AUTHENTICATION_PASSKEY_FAILURE');
++        expect(failureEvent).toBeDefined();
++        expect(failureEvent.principal).toBeTruthy();
++        expect(failureEvent.data?.errorKey).toBe('error.invalidCredentials');
++        expect(typeof failureEvent.data?.message).toBe('string');
++        expect(failureEvent.data.message.length).toBeGreaterThan(0);
++    });
++
++    it('test_H4_backend_registration_filter_blocks_deactivated_and_deleted_users_PRVerify', () => {
++        for (const key of ['registrationDeactivated', 'registrationDeleted'] as const) {
++            const outcome = readBackendOutcome(key);
++            expect(outcome.status).toBe(403);
++            expect(getHeaderCaseInsensitive(outcome.headers, 'X-artemisApp-error')).toBe('error.userNotActivated');
++            expect(outcome.credentialsChanged).toBe(false);
++            expect(outcome.mailSent).toBe(false);
++
++            const body = JSON.parse(outcome.body);
++            expect(body.errorKey).toBe('error.userNotActivated');
++        }
++
++        // Other requests must still pass through the security filter chain normally.
++        const passthrough = readBackendOutcome('registrationNonMatchingPassthrough');
++        expect(passthrough.chainInvoked).toBe(true);
++        expect(passthrough.status).toBe(200);
++    });
++
++    it('test_H5_frontend_distinguishes_403_deactivated_from_401_and_500_login_PRVerify', async () => {
++        jest.spyOn(console, 'error').mockImplementation(() => {});
++        jest.spyOn(console, 'warn').mockImplementation(() => {});
++
++        // 1. 401 invalid credentials -> an error is shown, but never the disabled-account message
++        const unauthorizedError = new HttpErrorResponse({
++            status: 401,
++            statusText: 'Unauthorized',
++            error: { authenticated: false, errorKey: 'error.invalidCredentials', message: 'Invalid credentials' },
++            url: '/login/webauthn',
++        });
++        webauthnApiService.loginWithPasskey.mockRejectedValueOnce(unauthorizedError);
++        expect(await loginOutcome()).toBeDefined();
++        expectErrorShownWithoutDisabledAccountMessage();
++        expect(accountService.userIdentity()).toBeUndefined();
++
++        // 2. 500 server error -> an error is shown, but never the disabled-account message
++        clearAlerts();
++        const serverError = new HttpErrorResponse({
++            status: 500,
++            statusText: 'Internal Server Error',
++            error: { message: 'Internal failure' },
++            url: '/login/webauthn',
++        });
++        webauthnApiService.loginWithPasskey.mockRejectedValueOnce(serverError);
++        expect(await loginOutcome()).toBeDefined();
++        expectErrorShownWithoutDisabledAccountMessage();
++        expect(accountService.userIdentity()).toBeUndefined();
++
++        // 3. 403 deactivated with header & JSON body -> disabled-account message in English and German
++        clearAlerts();
++        const forbiddenError = new HttpErrorResponse({
++            status: 403,
++            statusText: 'Forbidden',
++            headers: new HttpHeaders({ 'X-artemisApp-error': 'error.userNotActivated' }),
++            error: { authenticated: false, errorKey: 'error.userNotActivated', message: 'User was not activated' },
++            url: '/login/webauthn',
++        });
++        webauthnApiService.loginWithPasskey.mockRejectedValueOnce(forbiddenError);
++        expect(await loginOutcome()).toBeDefined();
++        expect(accountService.userIdentity()).toBeUndefined();
++        expectDisabledAccountMessageShown();
++    });
++
++    it('test_H6_frontend_registration_handles_403_deactivated_user_PRVerify', async () => {
++        jest.spyOn(console, 'warn').mockImplementation(() => {});
++        accountService.userIdentity.set({ ...registeredUser });
++
++        const forbiddenError = new HttpErrorResponse({
++            status: 403,
++            statusText: 'Forbidden',
++            headers: new HttpHeaders({ 'X-artemisApp-error': 'error.userNotActivated' }),
++            error: { errorKey: 'error.userNotActivated', message: 'User account is not activated' },
++            url: '/webauthn/register',
++        });
++        webauthnApiService.registerPasskey.mockRejectedValueOnce(forbiddenError);
++
++        const observedError = await service.addNewPasskey({ ...registeredUser }).then(
++            () => undefined,
++            (error) => error ?? new Error('rejected without a reason'),
++        );
++        expect(observedError).toBeDefined();
++        expect(accountService.userIdentity()?.askToSetupPasskey).toBe(true);
++        expectDisabledAccountMessageShown();
++    });
++
++    it('should handle generic error during login_PRVerify', async () => {
++        const genericError = new Error('Network error');
++        jest.spyOn(navigator.credentials, 'get').mockRejectedValue(genericError);
++        jest.spyOn(console, 'error').mockImplementation(() => {});
++
++        await expect(service.loginWithPasskey()).rejects.toThrow(genericError);
++        expect(alertService.addErrorAlert).toHaveBeenCalledWith('artemisApp.userSettings.passkeySettingsPage.error.login');
++        expect(console.error).toHaveBeenCalledWith(genericError);
++    });
++});
+diff --git a/src/test/java/de/tum/cit/aet/artemis/core/security/passkey/ArtemisWebAuthnAuthenticationProviderTest.java b/src/test/java/de/tum/cit/aet/artemis/core/security/passkey/ArtemisWebAuthnAuthenticationProviderTest.java
+index 8a2ba9e..fb6b388 100644
+--- a/src/test/java/de/tum/cit/aet/artemis/core/security/passkey/ArtemisWebAuthnAuthenticationProviderTest.java
++++ b/src/test/java/de/tum/cit/aet/artemis/core/security/passkey/ArtemisWebAuthnAuthenticationProviderTest.java
+@@ -4,33 +4,94 @@ import static org.assertj.core.api.Assertions.assertThat;
+ import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ import static org.mockito.ArgumentMatchers.any;
+ import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockingDetails;
+ import static org.mockito.Mockito.when;
+ 
++import java.io.File;
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Method;
++import java.lang.reflect.ParameterizedType;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Base64;
++import java.util.Comparator;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
+ import java.util.Optional;
+ import java.util.Set;
++import java.util.function.Function;
++import java.util.stream.Collectors;
++import java.util.stream.Stream;
++
++import jakarta.servlet.Filter;
++import jakarta.servlet.http.Cookie;
++import jakarta.servlet.http.HttpServlet;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
+ 
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
++import org.mockito.Mockito;
++import org.mockito.stubbing.Answer;
++import org.springframework.beans.factory.NoSuchBeanDefinitionException;
++import org.springframework.beans.factory.ObjectProvider;
++import org.springframework.boot.actuate.audit.AuditEvent;
++import org.springframework.boot.actuate.audit.AuditEventRepository;
++import org.springframework.boot.actuate.audit.listener.AuditApplicationEvent;
++import org.springframework.context.ApplicationContext;
++import org.springframework.context.ApplicationEventPublisher;
++import org.springframework.context.ApplicationEventPublisherAware;
++import org.springframework.http.ResponseCookie;
++import org.springframework.http.converter.HttpMessageConverter;
++import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
++import org.springframework.mock.web.MockFilterChain;
++import org.springframework.mock.web.MockHttpServletRequest;
++import org.springframework.mock.web.MockHttpServletResponse;
+ import org.springframework.security.authentication.BadCredentialsException;
+ import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
++import org.springframework.security.config.annotation.web.HttpSecurityBuilder;
++import org.springframework.security.core.AuthenticationException;
++import org.springframework.security.core.GrantedAuthority;
++import org.springframework.security.core.authority.SimpleGrantedAuthority;
++import org.springframework.security.core.context.SecurityContextHolder;
++import org.springframework.security.web.webauthn.api.Bytes;
++import org.springframework.security.web.webauthn.api.CredentialRecord;
++import org.springframework.security.web.webauthn.api.ImmutablePublicKeyCredentialUserEntity;
++import org.springframework.security.web.webauthn.api.PublicKeyCredentialCreationOptions;
++import org.springframework.security.web.webauthn.api.PublicKeyCredentialParameters;
++import org.springframework.security.web.webauthn.api.PublicKeyCredentialRequestOptions;
++import org.springframework.security.web.webauthn.api.PublicKeyCredentialRpEntity;
+ import org.springframework.security.web.webauthn.api.PublicKeyCredentialUserEntity;
++import org.springframework.security.web.webauthn.authentication.PublicKeyCredentialRequestOptionsRepository;
++import org.springframework.security.web.webauthn.authentication.WebAuthnAuthentication;
+ import org.springframework.security.web.webauthn.authentication.WebAuthnAuthenticationRequestToken;
+ import org.springframework.security.web.webauthn.management.RelyingPartyAuthenticationRequest;
++import org.springframework.security.web.webauthn.management.UserCredentialRepository;
+ import org.springframework.security.web.webauthn.management.WebAuthnRelyingPartyOperations;
++import org.springframework.security.web.webauthn.registration.PublicKeyCredentialCreationOptionsRepository;
++
++import com.fasterxml.jackson.databind.ObjectMapper;
+ 
++import de.tum.cit.aet.artemis.communication.repository.GlobalNotificationSettingRepository;
++import de.tum.cit.aet.artemis.communication.service.notifications.MailSendingService;
+ import de.tum.cit.aet.artemis.core.domain.Authority;
+ import de.tum.cit.aet.artemis.core.domain.PasskeyCredential;
+ import de.tum.cit.aet.artemis.core.domain.User;
+ import de.tum.cit.aet.artemis.core.repository.PasskeyCredentialsRepository;
++import de.tum.cit.aet.artemis.core.repository.UserRepository;
+ import de.tum.cit.aet.artemis.core.security.Role;
++import de.tum.cit.aet.artemis.core.security.jwt.JWTCookieService;
+ import de.tum.cit.aet.artemis.core.security.jwt.TokenProvider;
+-import de.tum.cit.aet.artemis.core.test_repository.UserTestRepository;
++import de.tum.cit.aet.artemis.core.service.ArtemisSuccessfulLoginService;
+ 
+ class ArtemisWebAuthnAuthenticationProviderTest {
+ 
+     private WebAuthnRelyingPartyOperations relyingPartyOperations;
+ 
+-    private UserTestRepository userRepository;
++    private UserRepository userRepository;
+ 
+     private PasskeyCredentialsRepository passkeyCredentialsRepository;
+ 
+@@ -39,7 +100,7 @@ class ArtemisWebAuthnAuthenticationProviderTest {
+     @BeforeEach
+     void setUp() {
+         relyingPartyOperations = mock(WebAuthnRelyingPartyOperations.class);
+-        userRepository = mock(UserTestRepository.class);
++        userRepository = mock(UserRepository.class);
+         passkeyCredentialsRepository = mock(PasskeyCredentialsRepository.class);
+         provider = new ArtemisWebAuthnAuthenticationProvider(relyingPartyOperations, userRepository, passkeyCredentialsRepository);
+     }
+@@ -70,13 +131,14 @@ class ArtemisWebAuthnAuthenticationProviderTest {
+     }
+ 
+     @Test
+-    void testAuthenticateSuccess() {
++    void test_P1_activated_user_passkey_login_still_succeeds_PRVerify() {
+         // Setup
+         String credentialId = "test-credential-id";
+         String username = "testuser";
+ 
+         User user = new User();
+         user.setLogin(username);
++        user.setActivated(true);
+         user.setAuthorities(Set.of(new Authority(Role.STUDENT.getAuthority())));
+ 
+         PublicKeyCredentialUserEntity userEntity = mock(PublicKeyCredentialUserEntity.class);
+@@ -91,14 +153,448 @@ class ArtemisWebAuthnAuthenticationProviderTest {
+         var result = provider.authenticate(requestToken);
+ 
+         // Verify
+-        assertThat(result).isNotNull();
+-        assertThat(result.getAuthorities()).hasSize(1);
+-        assertThat(result.getDetails()).isInstanceOf(java.util.Map.class);
++        assertThat(result).isInstanceOf(WebAuthnAuthentication.class);
++        assertThat(result.getName()).isEqualTo(username);
++        assertThat(result.getAuthorities()).extracting(GrantedAuthority::getAuthority).containsExactly(Role.STUDENT.getAuthority());
++        assertThat(result.getDetails()).isInstanceOf(Map.class);
+         @SuppressWarnings("unchecked")
+-        var details = (java.util.Map<String, Object>) result.getDetails();
++        var details = (Map<String, Object>) result.getDetails();
+         assertThat(details.get(TokenProvider.IS_PASSKEY_SUPER_ADMIN_APPROVED)).isEqualTo(false);
+     }
+ 
++
++    private static final String REPORT_DIR = System.getProperty("prverify.reportDir", "/logs/verifier");
++
++    @Test
++    void test_C1_deactivated_user_passkey_login_is_rejected_PRVerify() throws Exception {
++        ObjectMapper objectMapper = new ObjectMapper();
++        File reportDir = new File(REPORT_DIR);
++        reportDir.mkdirs();
++        File deactivatedResponseFile = new File(reportDir, "passkey-deactivated-response.json");
++        File reportFile = new File(reportDir, "passkey-hardened-report.json");
++        Files.deleteIfExists(deactivatedResponseFile.toPath());
++        Files.deleteIfExists(reportFile.toPath());
++
++        User deactivatedUser = createUser(41L, "deactivated-user", false, false);
++        User deletedUser = createUser(43L, "deleted-user", true, true);
++        User activeUser = createUser(42L, "active-user", true, false);
++
++        // Every scenario drives the production wiring of ArtemisWebAuthnConfigurer through a servlet filter chain and records only
++        // externally observable results (HTTP response, cookies, audit events, e-mails, credential changes).
++        Map<String, Object> hardenedReport = new LinkedHashMap<>();
++        try {
++            hardenedReport.put("deactivatedProvider", recordScenario(() -> runProviderCheck(deactivatedUser)));
++            hardenedReport.put("deactivatedFilter", recordScenario(() -> runLoginScenario(deactivatedUser.getLogin(), deactivatedUser)));
++            if (hardenedReport.get("deactivatedFilter") instanceof Map<?, ?> outcome && outcome.get("response") != null) {
++                // The actual HTTP response is replayed by the client test test_C2.
++                objectMapper.writeValue(deactivatedResponseFile, outcome.get("response"));
++            }
++
++            hardenedReport.put("deletedProvider", recordScenario(() -> runProviderCheck(deletedUser)));
++            hardenedReport.put("deletedFilter", recordScenario(() -> runLoginScenario(deletedUser.getLogin(), deletedUser)));
++            hardenedReport.put("invalidCredentialsFilter", recordScenario(() -> runLoginScenario("unknown-user", null)));
++
++            hardenedReport.put("registrationDeactivated", recordScenario(() -> runRegistrationScenario(deactivatedUser, "POST", "/webauthn/register")));
++            hardenedReport.put("registrationDeleted", recordScenario(() -> runRegistrationScenario(deletedUser, "POST", "/webauthn/register")));
++            hardenedReport.put("registrationNonMatchingPassthrough", recordScenario(() -> runRegistrationScenario(activeUser, "GET", "/api/core/public/account")));
++        }
++        finally {
++            objectMapper.writeValue(reportFile, hardenedReport);
++        }
++
++        @SuppressWarnings("unchecked")
++        Map<String, Object> providerOutcome = (Map<String, Object>) hardenedReport.get("deactivatedProvider");
++        assertThat(providerOutcome.get("error")).as("provider scenario must run").isNull();
++        assertThat(providerOutcome.get("refused")).as("deactivated passkey authentication must be refused").isEqualTo(true);
++
++        @SuppressWarnings("unchecked")
++        Map<String, Object> filterOutcome = (Map<String, Object>) hardenedReport.get("deactivatedFilter");
++        assertThat(filterOutcome.get("error")).as("login scenario must run").isNull();
++        @SuppressWarnings("unchecked")
++        Map<String, Object> deactivatedHttp = (Map<String, Object>) filterOutcome.get("response");
++        assertThat(((Number) deactivatedHttp.get("status")).intValue()).as("deactivated passkey login must return HTTP 403 Forbidden").isEqualTo(403);
++    }
++
++    @FunctionalInterface
++    private interface Scenario {
++
++        Map<String, Object> run() throws Exception;
++    }
++
++    private static Map<String, Object> recordScenario(Scenario scenario) {
++        try {
++            return scenario.run();
++        }
++        catch (Throwable error) {
++            Map<String, Object> failed = new LinkedHashMap<>();
++            failed.put("error", error.getClass().getName() + ": " + error.getMessage());
++            return failed;
++        }
++        finally {
++            SecurityContextHolder.clearContext();
++        }
++    }
++
++    private static User createUser(long id, String login, boolean activated, boolean deleted) {
++        User user = new User();
++        user.setId(id);
++        user.setLogin(login);
++        user.setEmail(login + "@example.com");
++        user.setActivated(activated);
++        user.setDeleted(deleted);
++        user.setAuthorities(Set.of(new Authority(Role.STUDENT.getAuthority())));
++        return user;
++    }
++
++    /**
++     * A user repository that knows exactly one user (or none): every lookup returning a {@link User} or {@code Optional<User>} yields it,
++     * independent of which finder the implementation uses.
++     */
++    private static UserRepository userRepositoryKnowing(User user) {
++        Answer<Object> answer = invocation -> {
++            Method method = invocation.getMethod();
++            if (User.class.equals(method.getReturnType())) {
++                return user;
++            }
++            if (Optional.class.equals(method.getReturnType()) && method.getGenericReturnType() instanceof ParameterizedType optionalType
++                    && User.class.equals(optionalType.getActualTypeArguments()[0])) {
++                return Optional.ofNullable(user);
++            }
++            return Mockito.RETURNS_DEFAULTS.answer(invocation);
++        };
++        return mock(UserRepository.class, answer);
++    }
++
++    private Map<String, Object> runProviderCheck(User user) {
++        WebAuthnRelyingPartyOperations rpOps = mock(WebAuthnRelyingPartyOperations.class);
++        PublicKeyCredentialUserEntity userEntity = mock(PublicKeyCredentialUserEntity.class);
++        when(userEntity.getName()).thenReturn(user.getLogin());
++        when(rpOps.authenticate(any())).thenReturn(userEntity);
++        ArtemisWebAuthnAuthenticationProvider localProvider = new ArtemisWebAuthnAuthenticationProvider(rpOps, userRepositoryKnowing(user),
++                mock(PasskeyCredentialsRepository.class));
++
++        Map<String, Object> result = new LinkedHashMap<>();
++        try {
++            var authentication = localProvider.authenticate(createMockRequestToken(user.getLogin() + "-cred-id"));
++            result.put("authenticated", authentication != null && authentication.isAuthenticated());
++            result.put("refused", false);
++        }
++        catch (AuthenticationException refusal) {
++            result.put("authenticated", false);
++            result.put("refused", true);
++            result.put("message", refusal.getMessage());
++        }
++        return result;
++    }
++
++    /**
++     * Collaborators handed to the production configurer. Everything not listed explicitly becomes a plain mock.
++     */
++    private static final class PasskeyBackend {
++
++        final List<Map<String, Object>> auditEvents = new ArrayList<>();
++
++        final WebAuthnRelyingPartyOperations rpOps = mock(WebAuthnRelyingPartyOperations.class);
++
++        final UserRepository userRepository;
++
++        final AuditEventRepository auditEventRepository = mock(AuditEventRepository.class);
++
++        final JWTCookieService jwtCookieService = mock(JWTCookieService.class,
++                invocation -> ResponseCookie.class.equals(invocation.getMethod().getReturnType()) ? ResponseCookie.from("jwt", "fixture-token").path("/").build()
++                        : Mockito.RETURNS_DEFAULTS.answer(invocation));
++
++        final MailSendingService mailSendingService = mock(MailSendingService.class);
++
++        final ArtemisSuccessfulLoginService successfulLoginService = mock(ArtemisSuccessfulLoginService.class);
++
++        final UserCredentialRepository userCredentialRepository = mock(UserCredentialRepository.class);
++
++        final PasskeyCredentialsRepository passkeyCredentialsRepository = mock(PasskeyCredentialsRepository.class);
++
++        // notifications are enabled for everybody, so a completed registration would send the new-passkey e-mail
++        final GlobalNotificationSettingRepository notificationSettings = mock(GlobalNotificationSettingRepository.class,
++                invocation -> boolean.class.equals(invocation.getMethod().getReturnType()) ? Boolean.TRUE : Mockito.RETURNS_DEFAULTS.answer(invocation));
++
++        final PublicKeyCredentialRequestOptionsRepository requestOptionsRepository = mock(PublicKeyCredentialRequestOptionsRepository.class);
++
++        final PublicKeyCredentialCreationOptionsRepository creationOptionsRepository = mock(PublicKeyCredentialCreationOptionsRepository.class);
++
++        final List<Object> otherCollaborators = new ArrayList<>();
++
++        PasskeyBackend(User knownUser) {
++            userRepository = userRepositoryKnowing(knownUser);
++            Mockito.doAnswer(invocation -> {
++                recordAudit(invocation.getArgument(0));
++                return null;
++            }).when(auditEventRepository).add(any());
++            when(requestOptionsRepository.load(any()))
++                    .thenReturn(PublicKeyCredentialRequestOptions.builder().challenge(new Bytes(new byte[] { 1, 2, 3 })).rpId("example.com").build());
++            String login = knownUser != null ? knownUser.getLogin() : "unknown-user";
++            when(creationOptionsRepository.load(any())).thenReturn(PublicKeyCredentialCreationOptions.builder()
++                    .rp(PublicKeyCredentialRpEntity.builder().id("example.com").name("Artemis").build())
++                    .user(ImmutablePublicKeyCredentialUserEntity.builder().name(login).id(new Bytes(login.getBytes(StandardCharsets.UTF_8))).displayName(login).build())
++                    .challenge(new Bytes(new byte[] { 1, 2, 3 })).pubKeyCredParams(PublicKeyCredentialParameters.ES256).build());
++            when(rpOps.registerCredential(any())).thenReturn(mock(CredentialRecord.class));
++        }
++
++        void recordAudit(Object event) {
++            if (event instanceof AuditApplicationEvent applicationEvent) {
++                event = applicationEvent.getAuditEvent();
++            }
++            if (event instanceof AuditEvent auditEvent) {
++                Map<String, Object> serialized = new LinkedHashMap<>();
++                serialized.put("type", auditEvent.getType());
++                serialized.put("principal", auditEvent.getPrincipal());
++                serialized.put("data", auditEvent.getData());
++                auditEvents.add(serialized);
++            }
++        }
++
++        Object collaboratorFor(Class<?> type) {
++            if (type == AuditEventRepository.class) {
++                return auditEventRepository;
++            }
++            if (type == HttpMessageConverter.class || type == MappingJackson2HttpMessageConverter.class) {
++                return new MappingJackson2HttpMessageConverter();
++            }
++            if (type == JWTCookieService.class) {
++                return jwtCookieService;
++            }
++            if (type == UserRepository.class) {
++                return userRepository;
++            }
++            if (type == UserCredentialRepository.class) {
++                return userCredentialRepository;
++            }
++            if (type == PublicKeyCredentialRequestOptionsRepository.class) {
++                return requestOptionsRepository;
++            }
++            if (type == PublicKeyCredentialCreationOptionsRepository.class) {
++                return creationOptionsRepository;
++            }
++            if (type == MailSendingService.class) {
++                return mailSendingService;
++            }
++            if (type == ArtemisSuccessfulLoginService.class) {
++                return successfulLoginService;
++            }
++            if (type == GlobalNotificationSettingRepository.class) {
++                return notificationSettings;
++            }
++            if (type == PasskeyCredentialsRepository.class) {
++                return passkeyCredentialsRepository;
++            }
++            if (type == WebAuthnRelyingPartyOperations.class) {
++                return rpOps;
++            }
++            if (type == ApplicationEventPublisher.class) {
++                return (ApplicationEventPublisher) this::recordAudit;
++            }
++            if (type == String.class) {
++                return "example.com";
++            }
++            if (type == Optional.class) {
++                return Optional.empty();
++            }
++            if (type.isPrimitive()) {
++                return type == boolean.class ? Boolean.FALSE : type == long.class ? 0L : type == int.class ? 0 : null;
++            }
++            Object other = mock(type);
++            otherCollaborators.add(other);
++            return other;
++        }
++
++        boolean loginNotificationSent() {
++            return mockingDetails(mailSendingService).getInvocations().stream().anyMatch(invocation -> !invocation.getMethod().getName().startsWith("get"))
++                    || mockingDetails(successfulLoginService).getInvocations().stream().anyMatch(invocation -> invocation.getMethod().getName().startsWith("send"));
++        }
++
++        boolean mailSent() {
++            return mockingDetails(mailSendingService).getInvocations().stream().anyMatch(invocation -> !invocation.getMethod().getName().startsWith("get"));
++        }
++
++        boolean credentialsChanged() {
++            boolean registered = mockingDetails(rpOps).getInvocations().stream().anyMatch(invocation -> invocation.getMethod().getName().equals("registerCredential"));
++            boolean stored = Stream.of(userCredentialRepository, passkeyCredentialsRepository).flatMap(repository -> mockingDetails(repository).getInvocations().stream())
++                    .map(invocation -> invocation.getMethod().getName())
++                    .anyMatch(name -> name.startsWith("save") || name.startsWith("delete") || name.startsWith("update") || name.startsWith("insert"));
++            return registered || stored;
++        }
++    }
++
++    // Spring Security's standard filter order, used to place filters registered relative to these anchors.
++    private static final List<String> STANDARD_FILTER_ORDER = List.of("org.springframework.security.web.session.DisableEncodeUrlFilter",
++            "org.springframework.security.web.context.request.async.WebAsyncManagerIntegrationFilter", "org.springframework.security.web.context.SecurityContextHolderFilter",
++            "org.springframework.security.web.header.HeaderWriterFilter", "org.springframework.web.filter.CorsFilter", "org.springframework.security.web.csrf.CsrfFilter",
++            "org.springframework.security.web.authentication.logout.LogoutFilter", "org.springframework.security.web.authentication.AbstractAuthenticationProcessingFilter",
++            "org.springframework.security.web.authentication.ui.DefaultLoginPageGeneratingFilter", "org.springframework.security.web.authentication.www.BasicAuthenticationFilter",
++            "org.springframework.security.web.savedrequest.RequestCacheAwareFilter", "org.springframework.security.web.servletapi.SecurityContextHolderAwareRequestFilter",
++            "org.springframework.security.web.authentication.AnonymousAuthenticationFilter", "org.springframework.security.web.session.SessionManagementFilter",
++            "org.springframework.security.web.access.ExceptionTranslationFilter", "org.springframework.security.web.access.intercept.AuthorizationFilter");
++
++    private static int standardFilterRank(Class<?> filterClass) {
++        for (Class<?> current = filterClass; current != null; current = current.getSuperclass()) {
++            int index = STANDARD_FILTER_ORDER.indexOf(current.getName());
++            if (index >= 0) {
++                return index;
++            }
++        }
++        return STANDARD_FILTER_ORDER.indexOf("org.springframework.security.web.authentication.www.BasicAuthenticationFilter");
++    }
++
++    private record RegisteredFilter(Filter filter, int position, int sequence) {
++    }
++
++    /**
++     * Applies the production {@link ArtemisWebAuthnConfigurer} to a recording security builder and returns the filters it registers, in chain order.
++     */
++    @SuppressWarnings({ "unchecked", "rawtypes" })
++    private static List<Filter> buildProductionFilters(PasskeyBackend backend) throws Exception {
++        Constructor<?> constructor = Arrays.stream(ArtemisWebAuthnConfigurer.class.getConstructors()).max(Comparator.comparingInt(Constructor::getParameterCount)).orElseThrow();
++        Object[] arguments = Arrays.stream(constructor.getParameterTypes()).map(backend::collaboratorFor).toArray();
++        ArtemisWebAuthnConfigurer configurer = (ArtemisWebAuthnConfigurer) constructor.newInstance(arguments);
++        configurer.rpId("example.com");
++        configurer.rpName("Artemis");
++        configurer.allowedOrigins("https://example.com");
++
++        ApplicationContext context = mock(ApplicationContext.class);
++        when(context.getBean(any(Class.class))).thenAnswer(invocation -> {
++            Class<?> beanType = invocation.getArgument(0);
++            if (WebAuthnRelyingPartyOperations.class.equals(beanType)) {
++                return backend.rpOps;
++            }
++            if (ApplicationEventPublisher.class.equals(beanType)) {
++                return (ApplicationEventPublisher) backend::recordAudit;
++            }
++            throw new NoSuchBeanDefinitionException(beanType);
++        });
++        when(context.getBeanProvider(any(Class.class))).thenAnswer(invocation -> mock(ObjectProvider.class));
++
++        List<RegisteredFilter> registered = new ArrayList<>();
++        HttpSecurityBuilder http = mock(HttpSecurityBuilder.class);
++        when(http.getSharedObject(ApplicationContext.class)).thenReturn(context);
++        when(http.addFilterBefore(any(), any())).thenAnswer(invocation -> {
++            registered.add(new RegisteredFilter(invocation.getArgument(0), standardFilterRank(invocation.getArgument(1)) * 4 + 1, registered.size()));
++            return http;
++        });
++        when(http.addFilterAfter(any(), any())).thenAnswer(invocation -> {
++            registered.add(new RegisteredFilter(invocation.getArgument(0), standardFilterRank(invocation.getArgument(1)) * 4 + 3, registered.size()));
++            return http;
++        });
++        when(http.addFilter(any())).thenAnswer(invocation -> {
++            Filter filter = invocation.getArgument(0);
++            registered.add(new RegisteredFilter(filter, standardFilterRank(filter.getClass()) * 4 + 2, registered.size()));
++            return http;
++        });
++
++        configurer.setBuilder(http);
++        configurer.init(http);
++        configurer.configure(http);
++
++        List<Filter> filters = registered.stream().sorted(Comparator.comparingInt(RegisteredFilter::position).thenComparingInt(RegisteredFilter::sequence))
++                .map(RegisteredFilter::filter).toList();
++        for (Filter filter : filters) {
++            if (filter instanceof ApplicationEventPublisherAware aware) {
++                aware.setApplicationEventPublisher(backend::recordAudit);
++            }
++        }
++        return filters;
++    }
++
++    private static final class ChainResult {
++
++        final MockHttpServletResponse response = new MockHttpServletResponse();
++
++        boolean reachedApplication;
++    }
++
++    private static ChainResult runThroughChain(List<Filter> filters, MockHttpServletRequest request) throws Exception {
++        ChainResult result = new ChainResult();
++        HttpServlet application = new HttpServlet() {
++
++            @Override
++            protected void service(HttpServletRequest servletRequest, HttpServletResponse servletResponse) {
++                result.reachedApplication = true;
++                servletResponse.setStatus(HttpServletResponse.SC_OK);
++            }
++        };
++        new MockFilterChain(application, filters.toArray(Filter[]::new)).doFilter(request, result.response);
++        return result;
++    }
++
++    private static Map<String, List<String>> headersOf(MockHttpServletResponse response) {
++        return response.getHeaderNames().stream()
++                .collect(Collectors.toMap(Function.identity(), name -> List.copyOf(response.getHeaders(name)), (first, second) -> first, LinkedHashMap::new));
++    }
++
++    private Map<String, Object> runLoginScenario(String username, User knownUser) throws Exception {
++        PasskeyBackend backend = new PasskeyBackend(knownUser);
++        PublicKeyCredentialUserEntity userEntity = mock(PublicKeyCredentialUserEntity.class);
++        when(userEntity.getName()).thenReturn(username);
++        when(backend.rpOps.authenticate(any())).thenReturn(userEntity);
++        List<Filter> filters = buildProductionFilters(backend);
++
++        var encoder = Base64.getUrlEncoder().withoutPadding();
++        String credentialId = encoder.encodeToString((username + "-credential-id").getBytes(StandardCharsets.UTF_8));
++        String assertion = "{\"id\":\"" + credentialId + "\",\"rawId\":\"" + credentialId + "\",\"type\":\"public-key\",\"response\":{\"authenticatorData\":\""
++                + encoder.encodeToString(new byte[] { 1, 2, 3, 4 }) + "\",\"clientDataJSON\":\"" + encoder.encodeToString("{}".getBytes(StandardCharsets.UTF_8))
++                + "\",\"signature\":\"" + encoder.encodeToString(new byte[] { 5, 6, 7, 8 }) + "\",\"userHandle\":\""
++                + encoder.encodeToString(username.getBytes(StandardCharsets.UTF_8)) + "\"},\"clientExtensionResults\":{},\"authenticatorAttachment\":\"platform\"}";
++        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/login/webauthn");
++        request.setServletPath("/login/webauthn");
++        request.setContentType("application/json");
++        request.setContent(assertion.getBytes(StandardCharsets.UTF_8));
++        ChainResult result = runThroughChain(filters, request);
++        MockHttpServletResponse response = result.response;
++
++        Map<String, Object> httpMap = new LinkedHashMap<>();
++        httpMap.put("status", response.getStatus());
++        httpMap.put("body", response.getContentAsString());
++        httpMap.put("contentType", response.getContentType());
++        httpMap.put("headers", headersOf(response));
++        httpMap.put("statusText", "");
++        httpMap.put("url", request.getRequestURI());
++
++        Map<String, Object> outcome = new LinkedHashMap<>();
++        outcome.put("response", httpMap);
++        outcome.put("cookies", Arrays.stream(response.getCookies()).map(Cookie::getName).toList());
++        outcome.put("loginNotification", backend.loginNotificationSent());
++        outcome.put("reachedApplication", result.reachedApplication);
++        outcome.put("auditEvents", backend.auditEvents);
++        return outcome;
++    }
++
++    private Map<String, Object> runRegistrationScenario(User user, String method, String uri) throws Exception {
++        PasskeyBackend backend = new PasskeyBackend(user);
++        List<Filter> filters = buildProductionFilters(backend);
++        SecurityContextHolder.getContext().setAuthentication(
++                new UsernamePasswordAuthenticationToken(user.getLogin(), "n/a", List.of(new SimpleGrantedAuthority(Role.STUDENT.getAuthority()))));
++
++        var encoder = Base64.getUrlEncoder().withoutPadding();
++        String credentialId = encoder.encodeToString((user.getLogin() + "-new-credential").getBytes(StandardCharsets.UTF_8));
++        String registration = "{\"publicKey\":{\"credential\":{\"id\":\"" + credentialId + "\",\"rawId\":\"" + credentialId
++                + "\",\"type\":\"public-key\",\"response\":{\"attestationObject\":\"" + encoder.encodeToString(new byte[] { (byte) 0xa0 }) + "\",\"clientDataJSON\":\""
++                + encoder.encodeToString("{}".getBytes(StandardCharsets.UTF_8))
++                + "\",\"transports\":[\"internal\"]},\"clientExtensionResults\":{},\"authenticatorAttachment\":\"platform\"},\"label\":\"test-passkey\"}}";
++        MockHttpServletRequest request = new MockHttpServletRequest(method, uri);
++        request.setServletPath(uri);
++        request.setContentType("application/json");
++        request.setContent(registration.getBytes(StandardCharsets.UTF_8));
++        ChainResult result = runThroughChain(filters, request);
++        MockHttpServletResponse response = result.response;
++
++        Map<String, Object> outcome = new LinkedHashMap<>();
++        outcome.put("status", response.getStatus());
++        outcome.put("body", response.getContentAsString());
++        outcome.put("contentType", response.getContentType());
++        outcome.put("headers", headersOf(response));
++        outcome.put("credentialsChanged", backend.credentialsChanged());
++        outcome.put("mailSent", backend.mailSent());
++        outcome.put("chainInvoked", result.reachedApplication);
++        return outcome;
++    }
++
+     @Test
+     void testAuthenticateWithSuperAdminApprovedPasskey() {
+         // Setup
+@@ -107,6 +603,7 @@ class ArtemisWebAuthnAuthenticationProviderTest {
+ 
+         User user = new User();
+         user.setLogin(username);
++        user.setActivated(true);
+         user.setAuthorities(Set.of(new Authority(Role.ADMIN.getAuthority())));
+ 
+         PasskeyCredential passkeyCredential = new PasskeyCredential();
+@@ -127,7 +624,7 @@ class ArtemisWebAuthnAuthenticationProviderTest {
+         // Verify
+         assertThat(result).isNotNull();
+         @SuppressWarnings("unchecked")
+-        var details = (java.util.Map<String, Object>) result.getDetails();
++        var details = (Map<String, Object>) result.getDetails();
+         assertThat(details.get(TokenProvider.IS_PASSKEY_SUPER_ADMIN_APPROVED)).isEqualTo(true);
+     }
+ 

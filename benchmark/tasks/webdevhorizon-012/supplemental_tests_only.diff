@@ -1,0 +1,393 @@
+diff --git a/apps/web/app/api/defaultResponderForAppDir.PRVerify.test.ts b/apps/web/app/api/defaultResponderForAppDir.PRVerify.test.ts
+new file mode 100644
+index 0000000..a265c01
+--- /dev/null
++++ b/apps/web/app/api/defaultResponderForAppDir.PRVerify.test.ts
+@@ -0,0 +1,69 @@
++import type { Params } from "app/_types";
++import { NextResponse, type NextRequest } from "next/server";
++import { describe, expect, it, vi } from "vitest";
++
++import { ErrorCode } from "@calcom/lib/errorCodes";
++
++import { TRPCError } from "@trpc/server";
++
++import { defaultResponderForAppDir } from "./defaultResponderForAppDir";
++
++vi.mock("next/server", () => {
++  class MockNextRequest extends Request {}
++  return {
++    NextRequest: MockNextRequest,
++    NextResponse: {
++      json: vi.fn((body, init) => ({
++        json: vi.fn().mockResolvedValue(body),
++        status: init?.status || 200,
++      })),
++    },
++  };
++});
++
++describe("defaultResponderForAppDir PR verification", () => {
++  // P2P from apps/web/app/api/defaultResponderForAppDir.test.ts:23
++  it("should return a JSON response when handler resolves with a result_PRVerify", async () => {
++    const f = vi.fn().mockResolvedValue(NextResponse.json({ success: true }));
++    const req = { method: "GET", url: "/api/test" } as unknown as NextRequest;
++    const params = Promise.resolve<Params>({});
++
++    const response = await defaultResponderForAppDir(f)(req, { params });
++    const json = await response.json();
++
++    expect(response.status).toBe(200);
++    expect(json).toEqual({ success: true });
++  });
++
++  // P2P from apps/web/app/api/defaultResponderForAppDir.test.ts:37
++  it("should return an empty JSON response when handler resolves with no result_PRVerify", async () => {
++    const f = vi.fn().mockResolvedValue(null);
++    const req = { method: "GET", url: "/api/test" } as unknown as NextRequest;
++    const params = Promise.resolve<Params>({});
++
++    const response = await defaultResponderForAppDir(f)(req, { params });
++    const json = await response.json();
++
++    expect(response.status).toBe(200);
++    expect(json).toEqual({});
++  });
++
++  // P2P from apps/web/app/api/defaultResponderForAppDir.test.ts:49
++  it("should respond with status code 409 for NoAvailableUsersFound_PRVerify", async () => {
++    const f = vi
++      .fn()
++      .mockRejectedValue(new Error(ErrorCode.NoAvailableUsersFound));
++    const req = { method: "GET", url: "/api/test" } as unknown as NextRequest;
++    const params = Promise.resolve<Params>({});
++
++    const response = await defaultResponderForAppDir(f)(req, { params });
++    const json = await response.json();
++
++    expect(response.status).toBe(409);
++    expect(json).toEqual({
++      message: ErrorCode.NoAvailableUsersFound,
++      url: undefined,
++      method: undefined,
++    });
++  });
++});
+diff --git a/apps/web/playwright/apps/installation-no-teams.e2e.ts b/apps/web/playwright/apps/installation-no-teams.e2e.ts
+new file mode 100644
+index 0000000..c995061
+--- /dev/null
++++ b/apps/web/playwright/apps/installation-no-teams.e2e.ts
+@@ -0,0 +1,312 @@
++import { expect } from "@playwright/test";
++
++import { test } from "../lib/fixtures";
++import { prisma } from "@calcom/prisma";
++
++const APP_SLUG = "gtm";
++const NON_EVENT_TYPE_APP_SLUG = "weather_in_your_calendar";
++const NON_EVENT_TYPE_APP_CATEGORY = "other";
++
++const EVENT_TYPES_URL = new RegExp(`/apps/installation/event-types\\?slug=${APP_SLUG}(?:&.*)?$`);
++const ACCOUNTS_URL = new RegExp(`/apps/installation/accounts\\?slug=${APP_SLUG}(?:&.*)?$`);
++const NON_EVENT_TYPE_INSTALLED_URL = new RegExp(
++  `/apps/installed/${NON_EVENT_TYPE_APP_CATEGORY}\\?hl=${NON_EVENT_TYPE_APP_SLUG}(?:&.*)?$`
++);
++const APPS_REDIRECT_URL = /\/apps\/?(?:\?.*)?$/;
++const LOGIN_REDIRECT_URL = /\/auth\/login(?:\?.*)?$/;
++
++const REDUCED_STEP_ONE = /(?:step\s*)?1\s*(?:of|\/)\s*2/i;
++const REDUCED_STEP_TWO = /(?:step\s*)?2\s*(?:of|\/)\s*2/i;
++const FULL_STEP_ONE = /(?:step\s*)?1\s*(?:of|\/)\s*3/i;
++const FULL_STEP_TWO = /(?:step\s*)?2\s*(?:of|\/)\s*3/i;
++const FULL_STEP_THREE = /(?:step\s*)?3\s*(?:of|\/)\s*3/i;
++
++async function startInstallation(page: Parameters<typeof test>[0]["page"], slug = APP_SLUG) {
++  await page.goto(`/apps/${slug}`);
++  await page.getByTestId("install-app-button").click();
++}
++
++test.describe("personal app installation for a user without teams", () => {
++  test("test_C1_skips_account_selection_and_opens_event_types_PRVerify", async ({ page, users }) => {
++    const user = await users.create();
++    await user.apiLogin();
++
++    await startInstallation(page);
++
++    await expect(page).toHaveURL(EVENT_TYPES_URL);
++    await expect(page.getByTestId("install-app-button-personal")).toHaveCount(0);
++    await expect(page.getByTestId("set-up-later")).toBeVisible();
++    const personalInstall = await prisma.credential.findFirst({
++      where: { appId: APP_SLUG, userId: user.id, teamId: null },
++    });
++    expect(personalInstall).not.toBeNull();
++
++    // A regular team member also has no owner/admin team. Membership alone
++    // must not send them through team account selection or block installation.
++    const member = await users.create();
++    const team = await prisma.team.create({
++      data: { name: "PRVerify Member Team", slug: `prverify-member-install-${member.id}-${Date.now()}` },
++    });
++    try {
++      const membership = await prisma.membership.create({
++        data: { teamId: team.id, userId: member.id, accepted: true, role: "MEMBER" },
++      });
++      expect(membership.role).toBe("MEMBER");
++      await member.apiLogin();
++      await startInstallation(page);
++      await expect(page).toHaveURL(EVENT_TYPES_URL);
++      await expect(page.getByTestId("install-app-button-personal")).toHaveCount(0);
++      const memberInstall = await prisma.credential.findFirst({
++        where: { appId: APP_SLUG, userId: member.id, teamId: null },
++      });
++      expect(memberInstall).not.toBeNull();
++    } finally {
++      await prisma.membership.deleteMany({ where: { teamId: team.id, userId: member.id } });
++      await prisma.team.delete({ where: { id: team.id } });
++    }
++  });
++
++  test("test_C2_renumbers_reduced_wizard_steps_PRVerify", async ({ page, users }) => {
++    const user = await users.create();
++    await user.apiLogin();
++
++    await startInstallation(page);
++
++    await expect(page).toHaveURL(EVENT_TYPES_URL);
++    await expect(page.locator("body")).toContainText(REDUCED_STEP_ONE);
++
++    const firstEventType = page.locator('[data-testid^="select-event-type-"]').first();
++    await expect(firstEventType).toBeVisible();
++    await firstEventType.click();
++    await page.getByTestId("save-event-types").click();
++
++    await expect(page.getByTestId("configure-step-save")).toBeVisible();
++    await expect(page.locator("body")).toContainText(REDUCED_STEP_TWO);
++  });
++
++  test("test_C3_direct_routes_and_idempotent_auto_install_for_non_admin_users_PRVerify", async ({
++    page,
++    users,
++  }) => {
++    // 1. Direct visit to /apps/installation?slug=... (no step) auto-installs once and lands on event-types.
++    const user = await users.create();
++    await user.apiLogin();
++
++    const baseResp = await page.goto(`/apps/installation?slug=${APP_SLUG}`);
++    expect(baseResp?.status()).toBeLessThan(500);
++    await expect(page).toHaveURL(EVENT_TYPES_URL);
++    await expect(page.getByTestId("install-app-button-personal")).toHaveCount(0);
++    await expect(page.locator("body")).toContainText(REDUCED_STEP_ONE);
++
++    let creds = await prisma.credential.findMany({
++      where: { appId: APP_SLUG, userId: user.id, teamId: null },
++    });
++    expect(creds).toHaveLength(1);
++
++    // Revisit /apps/installation/accounts, /apps/installation/event-types, and reload: must remain idempotent.
++    await page.goto(`/apps/installation/accounts?slug=${APP_SLUG}`);
++    await expect(page).toHaveURL(EVENT_TYPES_URL);
++
++    await page.goto(`/apps/installation/event-types?slug=${APP_SLUG}`);
++    await expect(page).toHaveURL(EVENT_TYPES_URL);
++    await page.reload();
++    await expect(page).toHaveURL(EVENT_TYPES_URL);
++
++    creds = await prisma.credential.findMany({
++      where: { appId: APP_SLUG, userId: user.id, teamId: null },
++    });
++    expect(creds).toHaveLength(1);
++
++    // 2. Direct visit to /apps/installation/event-types?slug=... for a fresh user without teams
++    // (including a user with only a pending accepted:false ADMIN invite) also auto-installs once.
++    const pendingAdmin = await users.create();
++    const pendingTeam = await prisma.team.create({
++      data: {
++        name: "Pending Invite Team",
++        slug: `pending-invite-team-${pendingAdmin.id}-${Date.now()}`,
++      },
++    });
++    try {
++      await prisma.membership.create({
++        data: { teamId: pendingTeam.id, userId: pendingAdmin.id, accepted: false, role: "ADMIN" },
++      });
++      await pendingAdmin.apiLogin();
++
++      const directEventTypesResp = await page.goto(`/apps/installation/event-types?slug=${APP_SLUG}`);
++      expect(directEventTypesResp?.status()).toBeLessThan(500);
++      await expect(page).toHaveURL(EVENT_TYPES_URL);
++      await expect(page.getByTestId("install-app-button-personal")).toHaveCount(0);
++      await expect(page.locator("body")).toContainText(REDUCED_STEP_ONE);
++
++      const pendingCreds = await prisma.credential.findMany({
++        where: { appId: APP_SLUG, userId: pendingAdmin.id, teamId: null },
++      });
++      expect(pendingCreds).toHaveLength(1);
++    } finally {
++      await prisma.membership.deleteMany({ where: { teamId: pendingTeam.id, userId: pendingAdmin.id } });
++      await prisma.team.delete({ where: { id: pendingTeam.id } });
++    }
++  });
++
++  test("test_C4_non_event_type_app_auto_installs_and_redirects_to_installed_PRVerify", async ({
++    page,
++    users,
++  }) => {
++    const user = await users.create();
++    await user.apiLogin();
++
++    // Navigating to /apps/installation/accounts for a team-installable app without an event-types step
++    // must auto-install on the personal account and redirect to /apps/installed/<primaryCategory>?hl=<slug>.
++    const accountsResp = await page.goto(
++      `/apps/installation/accounts?slug=${NON_EVENT_TYPE_APP_SLUG}`
++    );
++    expect(accountsResp?.status()).toBeLessThan(500);
++    await expect(page).toHaveURL(NON_EVENT_TYPE_INSTALLED_URL);
++    await expect(page.getByTestId("install-app-button-personal")).toHaveCount(0);
++
++    let creds = await prisma.credential.findMany({
++      where: { appId: NON_EVENT_TYPE_APP_SLUG, userId: user.id, teamId: null },
++    });
++    expect(creds).toHaveLength(1);
++
++    // Revisiting /apps/installation?slug=... again must not duplicate the credential and still redirect.
++    const repeatResp = await page.goto(`/apps/installation?slug=${NON_EVENT_TYPE_APP_SLUG}`);
++    expect(repeatResp?.status()).toBeLessThan(500);
++    await expect(page).toHaveURL(NON_EVENT_TYPE_INSTALLED_URL);
++
++    creds = await prisma.credential.findMany({
++      where: { appId: NON_EVENT_TYPE_APP_SLUG, userId: user.id, teamId: null },
++    });
++    expect(creds).toHaveLength(1);
++  });
++
++  test("test_C5_team_admin_keeps_account_selection_three_steps_and_blocks_unauthorized_team_PRVerify", async ({
++    page,
++    users,
++  }) => {
++    const admin = await users.create();
++    const otherOwner = await users.create();
++    const adminTeam = await prisma.team.create({
++      data: { name: "Admin Owned Team", slug: `admin-owned-${admin.id}-${Date.now()}` },
++    });
++    const foreignTeam = await prisma.team.create({
++      data: { name: "Foreign Team", slug: `foreign-team-${otherOwner.id}-${Date.now()}` },
++    });
++    try {
++      await prisma.membership.create({
++        data: { teamId: adminTeam.id, userId: admin.id, accepted: true, role: "OWNER" },
++      });
++      await prisma.membership.create({
++        data: { teamId: foreignTeam.id, userId: otherOwner.id, accepted: true, role: "OWNER" },
++      });
++
++      await admin.apiLogin();
++
++      // 1. Visiting /apps/installation?slug=... or /accounts shows account selection (1 of 3)
++      // and does NOT auto-install a personal credential.
++      const rootResp = await page.goto(`/apps/installation?slug=${APP_SLUG}`);
++      expect(rootResp?.status()).toBeLessThan(500);
++      await expect(page.getByTestId("install-app-button-personal")).toBeVisible();
++      await expect(page.getByTestId(`install-app-button-team${adminTeam.id}`)).toBeVisible();
++      await expect(page.locator("body")).toContainText(FULL_STEP_ONE);
++
++      let adminCreds = await prisma.credential.findMany({
++        where: { appId: APP_SLUG, userId: admin.id },
++      });
++      expect(adminCreds).toHaveLength(0);
++
++      // 2. Direct visit to /apps/installation/event-types without an existing credential redirects to /apps
++      // without auto-installing.
++      await page.goto(`/apps/installation/event-types?slug=${APP_SLUG}`);
++      await expect(page).toHaveURL(APPS_REDIRECT_URL);
++      adminCreds = await prisma.credential.findMany({
++        where: { appId: APP_SLUG, userId: admin.id },
++      });
++      expect(adminCreds).toHaveLength(0);
++
++      // 3. Unauthorized teamId redirects to /apps without creating any credential.
++      await page.goto(`/apps/installation/accounts?slug=${APP_SLUG}&teamId=${foreignTeam.id}`);
++      await expect(page).toHaveURL(APPS_REDIRECT_URL);
++      const foreignCreds = await prisma.credential.findMany({
++        where: {
++          appId: APP_SLUG,
++          OR: [{ userId: admin.id }, { teamId: foreignTeam.id }],
++        },
++      });
++      expect(foreignCreds).toHaveLength(0);
++
++      // 4. Selecting personal account from /apps/installation/accounts advances through 2 of 3 and 3 of 3.
++      await page.goto(`/apps/installation/accounts?slug=${APP_SLUG}`);
++      await expect(page).toHaveURL(ACCOUNTS_URL);
++      await expect(page.locator("body")).toContainText(FULL_STEP_ONE);
++      await page.getByTestId("install-app-button-personal").click();
++
++      await expect(page).toHaveURL(EVENT_TYPES_URL);
++      await expect(page.locator("body")).toContainText(FULL_STEP_TWO);
++
++      const firstEventType = page.locator('[data-testid^="select-event-type-"]').first();
++      await expect(firstEventType).toBeVisible();
++      await firstEventType.click();
++      await page.getByTestId("save-event-types").click();
++
++      await expect(page.getByTestId("configure-step-save")).toBeVisible();
++      await expect(page.locator("body")).toContainText(FULL_STEP_THREE);
++    } finally {
++      await prisma.credential.deleteMany({
++        where: { appId: APP_SLUG, OR: [{ userId: admin.id }, { teamId: { in: [adminTeam.id, foreignTeam.id] } }] },
++      });
++      await prisma.membership.deleteMany({ where: { teamId: { in: [adminTeam.id, foreignTeam.id] } } });
++      await prisma.team.deleteMany({ where: { id: { in: [adminTeam.id, foreignTeam.id] } } });
++    }
++  });
++
++  test("test_C6_auth_and_invalid_params_redirect_safely_PRVerify", async ({ page, users }) => {
++    // 1. Unauthenticated access to /apps/installation?slug=... and /accounts redirects to /auth/login (no 500).
++    await page.context().clearCookies();
++    const unauthBase = await page.goto(`/apps/installation?slug=${APP_SLUG}`);
++    expect(unauthBase?.status()).toBeLessThan(500);
++    await expect(page).toHaveURL(LOGIN_REDIRECT_URL);
++
++    const unauthAccounts = await page.goto(`/apps/installation/accounts?slug=${APP_SLUG}`);
++    expect(unauthAccounts?.status()).toBeLessThan(500);
++    await expect(page).toHaveURL(LOGIN_REDIRECT_URL);
++
++    // 2. Authenticated requests with invalid/missing params redirect safely to /apps without 500 or credentials.
++    const user = await users.create();
++    const otherOwner = await users.create();
++    const otherTeam = await prisma.team.create({
++      data: { name: "Non-Admin Foreign Team", slug: `nonadmin-foreign-${otherOwner.id}-${Date.now()}` },
++    });
++    try {
++      await prisma.membership.create({
++        data: { teamId: otherTeam.id, userId: otherOwner.id, accepted: true, role: "OWNER" },
++      });
++      await user.apiLogin();
++
++      const invalidUrls = [
++        "/apps/installation",
++        "/apps/installation/accounts",
++        "/apps/installation/accounts?slug=nonexistent-app-slug-xyz",
++        `/apps/installation/unknown-step?slug=${APP_SLUG}`,
++        `/apps/installation/accounts?slug=${APP_SLUG}&teamId=notanumber`,
++        `/apps/installation/accounts?slug=${APP_SLUG}&teamId=${otherTeam.id}`,
++      ];
++
++      for (const url of invalidUrls) {
++        const resp = await page.goto(url);
++        expect(resp?.status(), `Expected non-500 for ${url}`).toBeLessThan(500);
++        await expect(page).toHaveURL(APPS_REDIRECT_URL);
++      }
++
++      const createdCreds = await prisma.credential.findMany({
++        where: {
++          OR: [{ userId: user.id }, { teamId: otherTeam.id }],
++        },
++      });
++      expect(createdCreds).toHaveLength(0);
++    } finally {
++      await prisma.membership.deleteMany({ where: { teamId: otherTeam.id } });
++      await prisma.team.deleteMany({ where: { id: otherTeam.id } });
++    }
++  });
++});

@@ -1,0 +1,1165 @@
+diff --git a/packages/app-tests/e2e/organisations/direct-template-email-preference.spec.ts b/packages/app-tests/e2e/organisations/direct-template-email-preference.spec.ts
+new file mode 100644
+index 0000000..b1cccdd
+--- /dev/null
++++ b/packages/app-tests/e2e/organisations/direct-template-email-preference.spec.ts
+@@ -0,0 +1,1128 @@
++import { expect, test } from '@playwright/test';
++import { existsSync, readFileSync } from 'node:fs';
++import {
++  BackgroundJobStatus,
++  DocumentDistributionMethod,
++  DocumentVisibility,
++  EnvelopeType,
++  FieldType,
++  ReadStatus,
++  RecipientRole,
++  SendStatus,
++  SigningStatus,
++} from '@prisma/client';
++import type { Team, User } from '@prisma/client';
++import type { APIRequestContext } from 'playwright-core';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { jobs } from '@documenso/lib/jobs/client';
++import type { CreateEmbeddingPresignTokenOptions } from '@documenso/lib/server-only/embedding-presign/create-embedding-presign-token';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { createDocumentFromDirectTemplate } from '@documenso/lib/server-only/template/create-document-from-direct-template';
++import { createDocumentFromTemplate } from '@documenso/lib/server-only/template/create-document-from-template';
++import { extractDerivedDocumentEmailSettings } from '@documenso/lib/types/document-email';
++import { nanoid } from '@documenso/lib/universal/id';
++import { mapSecondaryIdToTemplateId } from '@documenso/lib/utils/envelope';
++import { prisma } from '@documenso/prisma';
++import { seedBlankDocument } from '@documenso/prisma/seed/documents';
++import {
++  seedBlankTemplate,
++  seedDirectTemplate,
++  seedTemplate,
++} from '@documenso/prisma/seed/templates';
++import { seedTestEmail, seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin } from '../fixtures/authentication';
++
++const OWNER_CREATED_CHECKBOX_NAME = /(?=.*owner)(?=.*direct template)/i;
++const RECIPIENT_SIGNED_CHECKBOX_NAME = /Email the owner when a recipient signs/i;
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++const ownerNotificationCountFor = (ownerEmail: string) => {
++  const file = '/logs/verifier/smtp.jsonl';
++  if (!existsSync(file)) return 0;
++
++  return readFileSync(file, 'utf8')
++    .trim()
++    .split('\n')
++    .filter(Boolean)
++    .map((line) => JSON.parse(line))
++    .filter(
++      (mail) =>
++        mail.recipients.some((address: string) =>
++          address.toLowerCase().includes(ownerEmail.toLowerCase()),
++        ) && /^Subject:\s*Document created from direct template\s*$/im.test(mail.message),
++    ).length;
++};
++
++const createSignedDirectTemplateDocument = async ({
++  title,
++  userId,
++  teamId,
++  templateMetaUpdate,
++  existingTemplate,
++}: {
++  title: string;
++  userId: number;
++  teamId: number;
++  templateMetaUpdate?: Parameters<typeof prisma.documentMeta.update>[0]['data'];
++  existingTemplate?: Awaited<ReturnType<typeof seedDirectTemplate>>;
++}) => {
++  const template = existingTemplate ?? (await seedDirectTemplate({ title, userId, teamId }));
++
++  if (templateMetaUpdate) {
++    await prisma.documentMeta.update({
++      where: { id: template.documentMetaId },
++      data: templateMetaUpdate,
++    });
++  }
++
++  const recipient = template.recipients.find(
++    (entry) => entry.id === template.directLink!.directTemplateRecipientId,
++  )!;
++  expect(recipient).toBeTruthy();
++
++  const item = await prisma.envelopeItem.findFirstOrThrow({
++    where: { envelopeId: template.id },
++  });
++
++  const existingSignature = existingTemplate
++    ? await prisma.field.findFirst({
++        where: {
++          envelopeId: template.id,
++          recipientId: recipient.id,
++          type: FieldType.SIGNATURE,
++        },
++      })
++    : null;
++
++  const signature =
++    existingSignature ??
++    (await prisma.field.create({
++      data: {
++        envelopeId: template.id,
++        envelopeItemId: item.id,
++        recipientId: recipient.id,
++        type: FieldType.SIGNATURE,
++        page: 1,
++        positionX: 10,
++        positionY: 10,
++        width: 30,
++        height: 10,
++        customText: '',
++        inserted: false,
++      },
++    }));
++
++  const refreshedTemplate = await prisma.envelope.findUniqueOrThrow({
++    where: { id: template.id },
++    select: { updatedAt: true },
++  });
++
++  // The base service deliberately catches sendDocument errors after persistence.
++  // Observe that error boundary without changing it, so invalid fixtures cannot pass.
++  const loggedErrors: unknown[][] = [];
++  const originalError = console.error;
++  console.error = (...args: unknown[]) => {
++    loggedErrors.push(args);
++    originalError(...args);
++  };
++
++  let result: Awaited<ReturnType<typeof createDocumentFromDirectTemplate>>;
++  try {
++    result = await createDocumentFromDirectTemplate({
++      directTemplateToken: template.directLink!.token,
++      directRecipientEmail: seedTestEmail(),
++      directRecipientName: 'Direct Link Recipient',
++      signedFieldValues: [
++        {
++          fieldId: signature.id,
++          token: recipient.token,
++          value: 'Direct Link Recipient',
++          isBase64: false,
++        },
++      ],
++      templateUpdatedAt: refreshedTemplate.updatedAt,
++      requestMetadata: { auth: null, requestMetadata: {}, source: 'app' },
++    });
++  } finally {
++    console.error = originalError;
++  }
++
++  expect(loggedErrors, 'Valid signed creation must not log a swallowed application error').toEqual(
++    [],
++  );
++  expect(result.envelopeId).toBeTruthy();
++
++  const envelope = await prisma.envelope.findUniqueOrThrow({
++    where: { id: result.envelopeId },
++    include: {
++      recipients: true,
++      documentMeta: true,
++      fields: { include: { signature: true } },
++    },
++  });
++
++  expect(envelope.userId).toBe(userId);
++  const directSigner = envelope.recipients.find((entry) => entry.id === result.recipientId)!;
++  expect(directSigner.signingStatus).toBe(SigningStatus.SIGNED);
++
++  const signedField = envelope.fields.find(
++    (field) => field.recipientId === directSigner.id && field.type === FieldType.SIGNATURE,
++  );
++  expect(signedField?.inserted).toBe(true);
++  expect(signedField?.signature?.typedSignature).toBe('Direct Link Recipient');
++
++  return { result, envelope, template };
++};
++
++test('test_C1_admin_can_disable_direct_template_owner_email_PRVerify', async ({ page }) => {
++  const { user, organisation } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/o/${organisation.url}/settings/email`,
++  });
++
++  const preference = page.getByRole('checkbox', {
++    name: OWNER_CREATED_CHECKBOX_NAME,
++  });
++
++  await expect(preference).toBeVisible();
++  await expect(preference).toBeChecked();
++
++  await preference.uncheck();
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++
++  await page.reload();
++
++  await expect(
++    page.getByRole('checkbox', {
++      name: OWNER_CREATED_CHECKBOX_NAME,
++    }),
++  ).not.toBeChecked();
++});
++
++test.describe('Embedding Presign API', () => {
++  // P2P from packages/app-tests/e2e/api/v2/embedding-presign.spec.ts:11
++  test('createEmbeddingPresignToken: should create a token with default expiration_PRVerify', async ({
++    request,
++  }) => {
++    const { user, team } = await seedUser();
++
++    const { token } = await createApiToken({
++      userId: user.id,
++      teamId: team.id,
++      tokenName: 'test',
++      expiresIn: null,
++    });
++
++    const response = await createPresignToken(request, token);
++
++    const responseData = await response.json();
++
++    console.log(responseData);
++
++    expect(response.ok()).toBeTruthy();
++    expect(response.status()).toBe(200);
++
++    expect(responseData.token).toBeDefined();
++    expect(responseData.expiresAt).toBeDefined();
++    expect(responseData.expiresIn).toBe(3600); // Default 1 hour in seconds
++  });
++});
++
++const createPresignToken = async (
++  request: APIRequestContext,
++  apiToken: string,
++  data?: Partial<CreateEmbeddingPresignTokenOptions>,
++) => {
++  return await request.post(
++    `${NEXT_PUBLIC_WEBAPP_URL()}/api/v2-beta/embedding/create-presign-token`,
++    {
++      headers: {
++        Authorization: `Bearer ${apiToken}`,
++        'Content-Type': 'application/json',
++      },
++      data: {
++        apiToken,
++        ...data,
++      },
++    },
++  );
++};
++
++// Exercise a valid signed direct-template creation and inspect actual SMTP delivery.
++// All fixture fields belong to the existing base schema; preferences are set via UI.
++test('test_C2_direct_template_owner_email_outbox_respects_preference_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(60000);
++  const { user, organisation, team } = await seedUser({ isPersonalOrganisation: false });
++  const ownerNotificationCount = () => ownerNotificationCountFor(user.email);
++
++  const before = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Owner notification enabled by default',
++    userId: user.id,
++    teamId: team.id,
++  });
++  await expect.poll(ownerNotificationCount, { timeout: 10000 }).toBe(before + 1);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/o/${organisation.url}/settings/email`,
++  });
++  const preference = page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME });
++  await expect(preference).toBeChecked();
++  await preference.uncheck();
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++  await page.reload();
++  await expect(preference).not.toBeChecked();
++
++  const enabledCount = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Owner notification disabled by administrator',
++    userId: user.id,
++    teamId: team.id,
++  });
++  await page.waitForTimeout(3000);
++  expect(ownerNotificationCount()).toBe(enabledCount);
++
++  // Re-enable and prove the delivery path remains healthy after the negative case.
++  await preference.check();
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++  await createSignedDirectTemplateDocument({
++    title: 'Owner notification enabled again',
++    userId: user.id,
++    teamId: team.id,
++  });
++  await expect.poll(ownerNotificationCount, { timeout: 10000 }).toBe(enabledCount + 1);
++});
++
++test('test_H1_team_email_override_seeding_inheritance_and_reset_PRVerify', async ({ page }) => {
++  test.setTimeout(90000);
++  const { user, organisation, team } = await seedUser({ isPersonalOrganisation: false });
++  const ownerNotificationCount = () => ownerNotificationCountFor(user.email);
++
++  // 1. Disable ownerDocumentCreated AND recipientSigned at the organisation level.
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/o/${organisation.url}/settings/email`,
++  });
++
++  const orgOwnerCreated = page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME });
++  const orgRecipientSigned = page.getByRole('checkbox', { name: RECIPIENT_SIGNED_CHECKBOX_NAME });
++  await expect(orgOwnerCreated).toBeChecked();
++  await expect(orgRecipientSigned).toBeChecked();
++
++  await orgOwnerCreated.uncheck();
++  await orgRecipientSigned.uncheck();
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++
++  // 2. Navigate to team email preferences; switching to Override must seed from inherited org values.
++  await page.goto(`${NEXT_PUBLIC_WEBAPP_URL()}/t/${team.url}/settings/email`);
++  const defaultEmailSettingsSelect = page.getByRole('combobox').filter({
++    hasText: /Inherit from organisation/i,
++  });
++  await expect(defaultEmailSettingsSelect).toBeVisible();
++  await defaultEmailSettingsSelect.click();
++  await page.getByRole('option', { name: /Override organisation settings/i }).click();
++
++  const teamOwnerCreated = page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME });
++  const teamRecipientSigned = page.getByRole('checkbox', {
++    name: RECIPIENT_SIGNED_CHECKBOX_NAME,
++  });
++
++  // Both flags disabled at the org level must be pre-populated as unchecked, not hardcoded true.
++  await expect(teamOwnerCreated).toBeVisible();
++  await expect(teamOwnerCreated).not.toBeChecked();
++  await expect(teamRecipientSigned).not.toBeChecked();
++
++  // 3. Re-enable ownerDocumentCreated as a team override while keeping recipientSigned unchecked.
++  await teamOwnerCreated.check();
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++
++  await page.reload();
++  await expect(teamOwnerCreated).toBeChecked();
++  await expect(teamRecipientSigned).not.toBeChecked();
++
++  const beforeOverrideCount = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Team override re-enables owner notification',
++    userId: user.id,
++    teamId: team.id,
++  });
++  await expect.poll(ownerNotificationCount, { timeout: 10000 }).toBe(beforeOverrideCount + 1);
++
++  // 4. Switch back to Inherit from organisation and verify org false suppresses email again.
++  const overrideSelect = page.getByRole('combobox').filter({
++    hasText: /Override organisation settings/i,
++  });
++  await overrideSelect.click();
++  await page.getByRole('option', { name: /Inherit from organisation/i }).click();
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++
++  await page.reload();
++  await expect(
++    page.getByRole('combobox').filter({ hasText: /Inherit from organisation/i }),
++  ).toBeVisible();
++
++  const afterResetCount = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Team reset back to inherit org false',
++    userId: user.id,
++    teamId: team.id,
++  });
++  await page.waitForTimeout(3000);
++  expect(ownerNotificationCount()).toBe(afterResetCount);
++});
++
++test('test_H2_legacy_partial_email_settings_ui_hydration_and_field_merge_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(90000);
++  const { user, organisation, team } = await seedUser({ isPersonalOrganisation: false });
++  const ownerNotificationCount = () => ownerNotificationCountFor(user.email);
++
++  // 1. Seed a legacy/partial organisation emailDocumentSettings payload lacking ownerDocumentCreated.
++  await prisma.organisationGlobalSettings.update({
++    where: { id: organisation.organisationGlobalSettingsId },
++    data: {
++      emailDocumentSettings: {
++        recipientSigned: false,
++      },
++    },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/o/${organisation.url}/settings/email`,
++  });
++
++  const orgOwnerCreated = page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME });
++  const orgRecipientSigned = page.getByRole('checkbox', { name: RECIPIENT_SIGNED_CHECKBOX_NAME });
++
++  // Omitted ownerDocumentCreated must hydrate as checked while saved recipientSigned=false stays unchecked.
++  await expect(orgOwnerCreated).toBeVisible();
++  await expect(orgOwnerCreated).toBeChecked();
++  await expect(orgRecipientSigned).not.toBeChecked();
++
++  // Disable ownerDocumentCreated at the organisation level.
++  await orgOwnerCreated.uncheck();
++  await page.getByRole('button', { name: 'Update' }).first().click();
++  await expect(page.getByText('Your email preferences have been updated').first()).toBeVisible();
++
++  // 2. Seed a legacy/partial team override that omits ownerDocumentCreated (only sets documentPending: false).
++  // Field-level merging must preserve org ownerDocumentCreated=false instead of clobbering it with true.
++  await prisma.teamGlobalSettings.update({
++    where: { id: team.teamGlobalSettingsId },
++    data: {
++      emailDocumentSettings: {
++        documentPending: false,
++      },
++    },
++  });
++
++  // 3. Direct template with legacy/partial documentMeta.emailSettings omitting ownerDocumentCreated
++  // must inherit ownerDocumentCreated=false from org/team and suppress the SMTP email.
++  const countBeforeLegacy = ownerNotificationCount();
++  const { envelope: legacyDirectDoc } = await createSignedDirectTemplateDocument({
++    title: 'Legacy partial template meta inherits org false',
++    userId: user.id,
++    teamId: team.id,
++    templateMetaUpdate: {
++      emailSettings: {
++        documentDeleted: false,
++      },
++    },
++  });
++
++  expect(
++    (extractDerivedDocumentEmailSettings(legacyDirectDoc.documentMeta) as Record<string, unknown>)
++      .ownerDocumentCreated,
++  ).toBe(false);
++  expect(
++    extractDerivedDocumentEmailSettings(legacyDirectDoc.documentMeta).documentPending,
++  ).toBe(false);
++  expect(
++    extractDerivedDocumentEmailSettings(legacyDirectDoc.documentMeta).documentDeleted,
++  ).toBe(false);
++
++  await page.waitForTimeout(3000);
++  expect(ownerNotificationCount()).toBe(countBeforeLegacy);
++
++  // 4. Verify createDocumentFromTemplate also merges field-by-field across org -> team -> template -> override.
++  const templateForRegularDoc = await seedDirectTemplate({
++    title: 'Legacy partial regular template',
++    userId: user.id,
++    teamId: team.id,
++  });
++  await prisma.documentMeta.update({
++    where: { id: templateForRegularDoc.documentMetaId },
++    data: {
++      emailSettings: {
++        documentDeleted: false,
++      },
++    },
++  });
++
++  const createdFromTemplate = await createDocumentFromTemplate({
++    id: {
++      type: 'envelopeId',
++      id: templateForRegularDoc.id,
++    },
++    userId: user.id,
++    teamId: team.id,
++    recipients: [
++      {
++        id: templateForRegularDoc.recipients[0].id,
++        email: seedTestEmail(),
++        name: 'Regular Template Recipient',
++      },
++    ],
++    requestMetadata: { auth: null, requestMetadata: {}, source: 'app' },
++  });
++
++  const createdFromTemplateEnvelope = await prisma.envelope.findUniqueOrThrow({
++    where: { id: createdFromTemplate.id },
++    include: { documentMeta: true },
++  });
++
++  const derivedRegular = extractDerivedDocumentEmailSettings(
++    createdFromTemplateEnvelope.documentMeta,
++  );
++  expect((derivedRegular as Record<string, unknown>).ownerDocumentCreated).toBe(false);
++  expect(derivedRegular.recipientSigned).toBe(false);
++  expect(derivedRegular.documentPending).toBe(false);
++  expect(derivedRegular.documentDeleted).toBe(false);
++
++  // 5. Explicit template override ownerDocumentCreated=true overrides org/team false and sends SMTP email.
++  const countBeforeTemplateOverride = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Explicit template override re-enables owner email',
++    userId: user.id,
++    teamId: team.id,
++    templateMetaUpdate: {
++      emailSettings: {
++        ownerDocumentCreated: true,
++      },
++    },
++  });
++
++  await expect.poll(ownerNotificationCount, { timeout: 10000 }).toBe(
++    countBeforeTemplateOverride + 1,
++  );
++});
++
++test('test_H3_template_override_and_distribution_none_parity_PRVerify', async ({ page }) => {
++  test.setTimeout(90000);
++  const { user, team } = await seedUser({ isPersonalOrganisation: false });
++  const ownerNotificationCount = () => ownerNotificationCountFor(user.email);
++
++  // 1. Unit/public-function parity check for extractDerivedDocumentEmailSettings with distributionMethod: NONE.
++  const derivedEnabledNone = extractDerivedDocumentEmailSettings({
++    id: 'meta_enabled',
++    distributionMethod: DocumentDistributionMethod.NONE,
++    emailSettings: { ownerDocumentCreated: true },
++  } as Parameters<typeof extractDerivedDocumentEmailSettings>[0]);
++  expect((derivedEnabledNone as Record<string, unknown>).ownerDocumentCreated).toBe(true);
++  expect(derivedEnabledNone.recipientSigningRequest).toBe(false);
++
++  const derivedDisabledNone = extractDerivedDocumentEmailSettings({
++    id: 'meta_disabled',
++    distributionMethod: DocumentDistributionMethod.NONE,
++    emailSettings: { ownerDocumentCreated: false },
++  } as Parameters<typeof extractDerivedDocumentEmailSettings>[0]);
++  expect((derivedDisabledNone as Record<string, unknown>).ownerDocumentCreated).toBe(false);
++
++  // 2. Direct template with distributionMethod=NONE and ownerDocumentCreated=true sends owner email.
++  const countBeforeNoneEnabled = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'NONE distribution with owner email enabled',
++    userId: user.id,
++    teamId: team.id,
++    templateMetaUpdate: {
++      distributionMethod: DocumentDistributionMethod.NONE,
++      emailSettings: { ownerDocumentCreated: true },
++    },
++  });
++  await expect.poll(ownerNotificationCount, { timeout: 10000 }).toBe(countBeforeNoneEnabled + 1);
++
++  // 3. Direct template with distributionMethod=NONE and ownerDocumentCreated=false suppresses owner email.
++  const countBeforeNoneDisabled = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'NONE distribution with owner email disabled',
++    userId: user.id,
++    teamId: team.id,
++    templateMetaUpdate: {
++      distributionMethod: DocumentDistributionMethod.NONE,
++      emailSettings: { ownerDocumentCreated: false },
++    },
++  });
++  await page.waitForTimeout(3000);
++  expect(ownerNotificationCount()).toBe(countBeforeNoneDisabled);
++
++  // 4. Legacy template editor UI keeps Email Options checkboxes accessible when distributionMethod=NONE.
++  const editableTemplate = await seedDirectTemplate({
++    title: 'Legacy Editor NONE Parity Template',
++    userId: user.id,
++    teamId: team.id,
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/templates/${editableTemplate.id}/legacy_editor`,
++  });
++
++  await page.getByTestId('documentDistributionMethodSelectValue').click();
++  await page.getByRole('option', { name: /^None$/i }).click();
++  await expect(page.getByTestId('documentDistributionMethodSelectValue')).toContainText('None');
++
++  const emailOptionsTrigger = page.getByRole('button', { name: 'Email Options' });
++  await expect(emailOptionsTrigger).toBeVisible();
++  await emailOptionsTrigger.click();
++
++  const templateOwnerCreated = page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME });
++  await expect(templateOwnerCreated).toBeVisible();
++  await expect(templateOwnerCreated).toBeChecked();
++
++  // Recipient-facing Subject field stays hidden under distributionMethod=NONE.
++  await expect(page.getByLabel('Subject (Optional)')).toHaveCount(0);
++
++  // Uncheck and save; verify persistence on reload.
++  await templateOwnerCreated.uncheck();
++  await expect
++    .poll(
++      async () => {
++        const meta = await prisma.documentMeta.findUnique({
++          where: { id: editableTemplate.documentMetaId },
++        });
++        return (meta?.emailSettings as Record<string, unknown> | null)?.ownerDocumentCreated;
++      },
++      { timeout: 10000 },
++    )
++    .toBe(false);
++
++  await page.reload();
++  await expect(page.getByTestId('documentDistributionMethodSelectValue')).toContainText('None');
++  await page.getByRole('button', { name: 'Email Options' }).click();
++  await expect(
++    page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME }),
++  ).not.toBeChecked();
++});
++
++test('test_H4_direct_template_owner_email_job_handler_enforces_preference_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(60000);
++  const { user, organisation, team } = await seedUser({ isPersonalOrganisation: false });
++  const ownerNotificationCount = () => ownerNotificationCountFor(user.email);
++
++  // Disable ownerDocumentCreated at the organisation level so the created envelope has ownerDocumentCreated=false.
++  await prisma.organisationGlobalSettings.update({
++    where: { id: organisation.organisationGlobalSettingsId },
++    data: {
++      emailDocumentSettings: {
++        recipientSigningRequest: true,
++        recipientRemoved: true,
++        recipientSigned: true,
++        documentPending: true,
++        documentCompleted: true,
++        documentDeleted: true,
++        ownerDocumentCompleted: true,
++        ownerRecipientExpired: true,
++        ownerDocumentCreated: false,
++      },
++    },
++  });
++
++  const { result: disabledResult, envelope: disabledEnvelope } =
++    await createSignedDirectTemplateDocument({
++      title: 'Direct job defense-in-depth disabled envelope',
++      userId: user.id,
++      teamId: team.id,
++    });
++
++  expect(
++    (extractDerivedDocumentEmailSettings(disabledEnvelope.documentMeta) as Record<string, unknown>)
++      .ownerDocumentCreated,
++  ).toBe(false);
++
++  const countBeforeDirectTrigger = ownerNotificationCount();
++
++  // Directly trigger the background job for an envelope whose documentMeta disables ownerDocumentCreated.
++  await jobs.triggerJob({
++    name: 'send.document.created.from.direct.template.email',
++    payload: {
++      envelopeId: disabledResult.envelopeId,
++      recipientId: disabledResult.recipientId,
++    },
++  });
++
++  // Wait for the local background job to complete.
++  await expect
++    .poll(
++      async () => {
++        const job = await prisma.backgroundJob.findFirst({
++          where: {
++            jobId: 'send.document.created.from.direct.template.email',
++            payload: {
++              path: ['envelopeId'],
++              equals: disabledResult.envelopeId,
++            },
++          },
++          orderBy: { submittedAt: 'desc' },
++        });
++        return job?.status;
++      },
++      { timeout: 10000 },
++    )
++    .toBe(BackgroundJobStatus.COMPLETED);
++
++  // Handler must return early and NOT send an SMTP email.
++  await page.waitForTimeout(2000);
++  expect(ownerNotificationCount()).toBe(countBeforeDirectTrigger);
++
++  // Flip the envelope's documentMeta to ownerDocumentCreated=true and re-trigger the job:
++  // proves the job handler itself actually runs and delivers mail when enabled.
++  await prisma.documentMeta.update({
++    where: { id: disabledEnvelope.documentMetaId },
++    data: {
++      emailSettings: {
++        ownerDocumentCreated: true,
++      },
++    },
++  });
++
++  await jobs.triggerJob({
++    name: 'send.document.created.from.direct.template.email',
++    payload: {
++      envelopeId: disabledResult.envelopeId,
++      recipientId: disabledResult.recipientId,
++    },
++  });
++
++  await expect.poll(ownerNotificationCount, { timeout: 10000 }).toBe(countBeforeDirectTrigger + 1);
++});
++
++const ALL_EMAIL_SETTINGS_ENABLED = {
++  recipientSigningRequest: true,
++  recipientRemoved: true,
++  recipientSigned: true,
++  documentPending: true,
++  documentCompleted: true,
++  documentDeleted: true,
++  ownerDocumentCompleted: true,
++  ownerRecipientExpired: true,
++  ownerDocumentCreated: true,
++};
++
++const createTeamApiToken = async (userId: number, teamId: number) => {
++  const { token } = await createApiToken({
++    userId,
++    teamId,
++    tokenName: 'prverify-email-settings',
++    expiresIn: null,
++  });
++
++  return token;
++};
++
++const derivedEmailSettingsOf = async (envelopeId: string) => {
++  const envelope = await prisma.envelope.findUniqueOrThrow({
++    where: { id: envelopeId },
++    include: { documentMeta: true },
++  });
++
++  return extractDerivedDocumentEmailSettings(envelope.documentMeta) as Record<string, unknown>;
++};
++
++const storedEmailSettingsOf = async (documentMetaId: string) => {
++  const meta = await prisma.documentMeta.findUniqueOrThrow({ where: { id: documentMetaId } });
++
++  return (meta.emailSettings ?? null) as Record<string, unknown> | null;
++};
++
++test('test_H5_api_use_override_email_settings_are_partial_PRVerify', async ({ request }) => {
++  test.setTimeout(120000);
++  const { user, organisation, team } = await seedUser({ isPersonalOrganisation: false });
++  const token = await createTeamApiToken(user.id, team.id);
++
++  await prisma.organisationGlobalSettings.update({
++    where: { id: organisation.organisationGlobalSettingsId },
++    data: {
++      emailDocumentSettings: {
++        ...ALL_EMAIL_SETTINGS_ENABLED,
++        recipientSigned: false,
++        ownerDocumentCreated: false,
++      },
++    },
++  });
++
++  // 1. POST /api/v2/template/use with a partial override: omitted keys keep the inherited values.
++  const template = await seedTemplate({
++    title: 'Partial override template use',
++    userId: user.id,
++    teamId: team.id,
++  });
++
++  const templateUseRes = await request.post(`${WEBAPP_BASE_URL}/api/v2/template/use`, {
++    headers: { Authorization: `Bearer ${token}` },
++    data: {
++      templateId: mapSecondaryIdToTemplateId(template.secondaryId),
++      recipients: [
++        {
++          id: template.recipients[0].id,
++          email: seedTestEmail(),
++          name: 'Template Use Recipient',
++        },
++      ],
++      override: {
++        emailSettings: { documentDeleted: false },
++      },
++    },
++  });
++  expect(templateUseRes.status()).toBe(200);
++
++  const createdFromTemplateUse = await prisma.envelope.findFirstOrThrow({
++    where: { teamId: team.id, type: EnvelopeType.DOCUMENT },
++    orderBy: { createdAt: 'desc' },
++  });
++
++  const templateUseSettings = await derivedEmailSettingsOf(createdFromTemplateUse.id);
++  expect(templateUseSettings.documentDeleted).toBe(false);
++  expect(templateUseSettings.ownerDocumentCreated).toBe(false);
++  expect(templateUseSettings.recipientSigned).toBe(false);
++  expect(templateUseSettings.recipientSigningRequest).toBe(true);
++  expect(templateUseSettings.documentCompleted).toBe(true);
++
++  // 2. POST /api/v2/envelope/use with a partial override: explicit keys win, omitted keys inherit.
++  const envelopeTemplate = await seedTemplate({
++    title: 'Partial override envelope use',
++    userId: user.id,
++    teamId: team.id,
++    internalVersion: 2,
++  });
++
++  const formData = new FormData();
++  formData.append(
++    'payload',
++    JSON.stringify({
++      envelopeId: envelopeTemplate.id,
++      recipients: [
++        {
++          id: envelopeTemplate.recipients[0].id,
++          email: seedTestEmail(),
++          name: 'Envelope Use Recipient',
++        },
++      ],
++      override: {
++        emailSettings: { ownerDocumentCreated: true },
++      },
++    }),
++  );
++
++  const envelopeUseRes = await request.post(`${WEBAPP_BASE_URL}/api/v2/envelope/use`, {
++    headers: { Authorization: `Bearer ${token}` },
++    multipart: formData,
++  });
++  expect(envelopeUseRes.status()).toBe(200);
++
++  const { id: envelopeUseId } = await envelopeUseRes.json();
++  const envelopeUseSettings = await derivedEmailSettingsOf(envelopeUseId);
++  expect(envelopeUseSettings.ownerDocumentCreated).toBe(true);
++  expect(envelopeUseSettings.recipientSigned).toBe(false);
++  expect(envelopeUseSettings.documentDeleted).toBe(true);
++  expect(envelopeUseSettings.documentCompleted).toBe(true);
++});
++
++test('test_H6_api_update_email_settings_is_partial_update_PRVerify', async ({
++  page,
++  request,
++}) => {
++  test.setTimeout(180000);
++  const { user, organisation, team } = await seedUser({ isPersonalOrganisation: false });
++  const token = await createTeamApiToken(user.id, team.id);
++  const ownerNotificationCount = () => ownerNotificationCountFor(user.email);
++
++  // 1. A client that only knows the older keys updates a template through POST /api/v2/template/update.
++  // The template's stored ownerDocumentCreated=false must survive because the client never sent it.
++  const legacyClientTemplate = await seedDirectTemplate({
++    title: 'Template updated by a legacy API client',
++    userId: user.id,
++    teamId: team.id,
++  });
++  await prisma.documentMeta.update({
++    where: { id: legacyClientTemplate.documentMetaId },
++    data: { emailSettings: { ownerDocumentCreated: false } },
++  });
++
++  const templateUpdateRes = await request.post(`${WEBAPP_BASE_URL}/api/v2/template/update`, {
++    headers: { Authorization: `Bearer ${token}` },
++    data: {
++      templateId: mapSecondaryIdToTemplateId(legacyClientTemplate.secondaryId),
++      meta: {
++        emailSettings: {
++          recipientSigningRequest: true,
++          recipientRemoved: true,
++          recipientSigned: false,
++          documentPending: true,
++          documentCompleted: true,
++          documentDeleted: true,
++          ownerDocumentCompleted: true,
++          ownerRecipientExpired: true,
++        },
++      },
++    },
++  });
++  expect(templateUpdateRes.status()).toBe(200);
++
++  const legacyClientStored = await storedEmailSettingsOf(legacyClientTemplate.documentMetaId);
++  expect(legacyClientStored?.recipientSigned).toBe(false);
++  expect(legacyClientStored?.ownerDocumentCreated).toBe(false);
++
++  const countBeforeLegacyClient = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Template updated by a legacy API client',
++    userId: user.id,
++    teamId: team.id,
++    existingTemplate: legacyClientTemplate,
++  });
++  await page.waitForTimeout(5000);
++  expect(ownerNotificationCount()).toBe(countBeforeLegacyClient);
++
++  // 2. The organisation disables the owner email. A template that never stored the key is updated through
++  // POST /api/v2/envelope/update with an unrelated key, so it must keep inheriting the organisation value.
++  await prisma.organisationGlobalSettings.update({
++    where: { id: organisation.organisationGlobalSettingsId },
++    data: {
++      emailDocumentSettings: { ...ALL_EMAIL_SETTINGS_ENABLED, ownerDocumentCreated: false },
++    },
++  });
++
++  const inheritingTemplate = await seedDirectTemplate({
++    title: 'Template keeps inheriting after partial update',
++    userId: user.id,
++    teamId: team.id,
++  });
++
++  const unrelatedUpdateRes = await request.post(`${WEBAPP_BASE_URL}/api/v2/envelope/update`, {
++    headers: { Authorization: `Bearer ${token}` },
++    data: {
++      envelopeId: inheritingTemplate.id,
++      meta: { emailSettings: { recipientSigned: false } },
++    },
++  });
++  expect(unrelatedUpdateRes.status()).toBe(200);
++  expect((await storedEmailSettingsOf(inheritingTemplate.documentMetaId))?.recipientSigned).toBe(
++    false,
++  );
++
++  const countBeforeInheriting = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Template keeps inheriting after partial update',
++    userId: user.id,
++    teamId: team.id,
++    existingTemplate: inheritingTemplate,
++  });
++  await page.waitForTimeout(5000);
++  expect(ownerNotificationCount()).toBe(countBeforeInheriting);
++
++  // 3. Explicitly enabling the key through the same endpoint takes effect and keeps the earlier change.
++  const enableUpdateRes = await request.post(`${WEBAPP_BASE_URL}/api/v2/envelope/update`, {
++    headers: { Authorization: `Bearer ${token}` },
++    data: {
++      envelopeId: inheritingTemplate.id,
++      meta: { emailSettings: { ownerDocumentCreated: true } },
++    },
++  });
++  expect(enableUpdateRes.status()).toBe(200);
++
++  const enabledStored = await storedEmailSettingsOf(inheritingTemplate.documentMetaId);
++  expect(enabledStored?.ownerDocumentCreated).toBe(true);
++  expect(enabledStored?.recipientSigned).toBe(false);
++
++  const countBeforeEnabled = ownerNotificationCount();
++  await createSignedDirectTemplateDocument({
++    title: 'Template keeps inheriting after partial update',
++    userId: user.id,
++    teamId: team.id,
++    existingTemplate: inheritingTemplate,
++  });
++  await expect
++    .poll(ownerNotificationCount, { timeout: 60000, intervals: [1000] })
++    .toBe(countBeforeEnabled + 1);
++});
++
++test('test_H8_document_editor_hides_direct_template_owner_email_option_PRVerify', async ({
++  page,
++}) => {
++  test.setTimeout(180000);
++  const { user, team } = await seedUser({ isPersonalOrganisation: false });
++
++  const document = await seedBlankDocument(user, team.id, { internalVersion: 2 });
++  const template = await seedBlankTemplate(user, team.id, {
++    createTemplateOptions: {
++      title: `Template editor email options ${Date.now()}`,
++      userId: user.id,
++      teamId: team.id,
++      internalVersion: 2,
++    },
++  });
++
++  const openEmailSettings = async () => {
++    const settingsTrigger = page.locator('button[title="Settings"]');
++    await expect(settingsTrigger).toBeVisible({ timeout: 60000 });
++    await settingsTrigger.click();
++    await page.getByRole('button', { name: 'Email' }).click();
++    await expect(page.getByRole('checkbox', { name: RECIPIENT_SIGNED_CHECKBOX_NAME })).toBeVisible(
++      { timeout: 30000 },
++    );
++  };
++
++  // Template editor still offers the direct-template owner email option.
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/templates/${template.id}/edit?step=uploadAndRecipients`,
++  });
++  await openEmailSettings();
++  await expect(page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME })).toBeVisible({
++    timeout: 30000,
++  });
++
++  // Document editor does not offer it: a document is never created from a direct template link.
++  await page.goto(
++    `${WEBAPP_BASE_URL}/t/${team.url}/documents/${document.id}/edit?step=uploadAndRecipients`,
++  );
++  await openEmailSettings();
++  await expect(page.getByRole('checkbox', { name: OWNER_CREATED_CHECKBOX_NAME })).toHaveCount(0);
++});
++
++test.describe('Template API V2 regression', () => {
++  let userA: User, teamA: Team, userB: User, teamB: Team, tokenA: string, tokenB: string;
++
++  test.beforeEach(async () => {
++    ({ user: userA, team: teamA } = await seedUser());
++    ({ token: tokenA } = await createApiToken({
++      userId: userA.id,
++      teamId: teamA.id,
++      tokenName: 'userA',
++      expiresIn: null,
++    }));
++
++    ({ user: userB, team: teamB } = await seedUser());
++    ({ token: tokenB } = await createApiToken({
++      userId: userB.id,
++      teamId: teamB.id,
++      tokenName: 'userB',
++      expiresIn: null,
++    }));
++  });
++
++  // P2P from packages/app-tests/e2e/api/v2/test-unauthorized-api-access.spec.ts:2398
++  test('should allow authorized access to template update endpoint_PRVerify', async ({ request }) => {
++    const template = await seedBlankTemplate(userA, teamA.id);
++
++    const res = await request.post(`${WEBAPP_BASE_URL}/api/v2-beta/template/update`, {
++      headers: { Authorization: `Bearer ${tokenA}` },
++      data: {
++        templateId: mapSecondaryIdToTemplateId(template.secondaryId),
++        data: {
++          title: 'Updated template title',
++          visibility: DocumentVisibility.MANAGER_AND_ABOVE,
++        },
++      },
++    });
++
++    expect(res.ok()).toBeTruthy();
++    expect(res.status()).toBe(200);
++  });
++
++  // P2P from packages/app-tests/e2e/api/v2/test-unauthorized-api-access.spec.ts:2541
++  test('should allow authorized access to template use endpoint_PRVerify', async ({ request }) => {
++    const template = await seedBlankTemplate(userA, teamA.id);
++
++    const { user: firstRecipientUser } = await seedUser();
++    const { user: secondRecipientUser } = await seedUser();
++
++    const updatedTemplate = await prisma.envelope.update({
++      where: { id: template.id },
++      data: {
++        recipients: {
++          create: [
++            {
++              name: firstRecipientUser.name || '',
++              email: firstRecipientUser.email,
++              token: nanoid(12),
++              readStatus: ReadStatus.NOT_OPENED,
++              sendStatus: SendStatus.NOT_SENT,
++              signingStatus: SigningStatus.NOT_SIGNED,
++            },
++            {
++              name: secondRecipientUser.name || '',
++              email: secondRecipientUser.email,
++              token: nanoid(12),
++              readStatus: ReadStatus.NOT_OPENED,
++              sendStatus: SendStatus.NOT_SENT,
++              signingStatus: SigningStatus.NOT_SIGNED,
++            },
++          ],
++        },
++      },
++      include: {
++        recipients: true,
++      },
++    });
++
++    const recipientAId = updatedTemplate.recipients.find(
++      (recipient) => recipient.email === firstRecipientUser.email,
++    )?.id;
++    const recipientBId = updatedTemplate.recipients.find(
++      (recipient) => recipient.email === secondRecipientUser.email,
++    )?.id;
++
++    if (!recipientAId || !recipientBId) {
++      throw new Error('Recipient IDs not found');
++    }
++
++    const res = await request.post(`${WEBAPP_BASE_URL}/api/v2-beta/template/use`, {
++      headers: { Authorization: `Bearer ${tokenA}` },
++      data: {
++        templateId: mapSecondaryIdToTemplateId(template.secondaryId),
++        recipients: [
++          {
++            id: recipientAId,
++            name: firstRecipientUser.name,
++            email: firstRecipientUser.email,
++            role: RecipientRole.SIGNER,
++          },
++          {
++            id: recipientBId,
++            name: secondRecipientUser.name,
++            email: secondRecipientUser.email,
++            role: RecipientRole.SIGNER,
++          },
++        ],
++      },
++    });
++
++    expect(res.ok()).toBeTruthy();
++    expect(res.status()).toBe(200);
++  });
++});
+diff --git a/packages/app-tests/smtp-capture.PRVerify.mjs b/packages/app-tests/smtp-capture.PRVerify.mjs
+new file mode 100644
+index 0000000..cbf80a5
+--- /dev/null
++++ b/packages/app-tests/smtp-capture.PRVerify.mjs
+@@ -0,0 +1,25 @@
++import net from 'node:net';
++import fs from 'node:fs';
++const server = net.createServer((socket) => {
++  socket.setEncoding('utf8');
++  socket.write('220 localhost PRVerify SMTP ready\r\n');
++  let buffer = '', data = false, message = [], recipients = [];
++  socket.on('data', chunk => {
++    buffer += chunk;
++    let offset;
++    while ((offset = buffer.indexOf('\n')) !== -1) {
++      const line = buffer.slice(0, offset).replace(/\r$/, ''); buffer = buffer.slice(offset + 1);
++      if (data) {
++        if (line === '.') {
++          fs.appendFileSync('/logs/verifier/smtp.jsonl', JSON.stringify({ recipients, message: message.join('\n') }) + '\n');
++          data = false; message = []; recipients = []; socket.write('250 accepted\r\n');
++        } else message.push(line.replace(/^\.\./, '.'));
++      } else if (/^(EHLO|HELO)/i.test(line)) socket.write('250-localhost\r\n250 AUTH PLAIN\r\n');
++      else if (/^AUTH PLAIN/i.test(line)) socket.write('235 authenticated\r\n');
++      else if (/^DATA/i.test(line)) { data = true; socket.write('354 end with dot\r\n'); }
++      else if (/^QUIT/i.test(line)) socket.end('221 bye\r\n');
++      else { if (/^RCPT TO:/i.test(line)) recipients.push(line.slice(8)); socket.write('250 OK\r\n'); }
++    }
++  });
++});
++server.listen(2500, '127.0.0.1', () => fs.writeFileSync('/tmp/prverify-smtp-ready', 'ready'));

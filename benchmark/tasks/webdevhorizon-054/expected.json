@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_returns_album_location_marker_fields_PRVerify",
+    "test_C2_hides_album_location_markers_for_hidden_exif_shared_link_PRVerify",
+    "test_C3_returns_filtered_sorted_album_markers_and_hides_shared_link_exif_PRVerify",
+    "test_H1_filters_by_visibility_favorite_type_and_capture_time_range",
+    "test_H2_filters_by_geographic_bounding_box_antimeridian_and_place_names",
+    "test_H3_supports_asc_desc_ordering_with_deterministic_id_tiebreaker",
+    "test_H4_validates_query_and_path_params_even_on_hidden_exif_shared_links",
+    "test_H5_enforces_album_access_control_roles_api_keys_and_shared_links",
+    "test_H6_validates_album_map_markers_route_params_and_query_filters"
+  ],
+  "instance_id": "t-5fbd5418a43d5e420482",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should be an authenticated route_PRVerify",
+    "should reject an invalid shared param_PRVerify",
+    "should reject an invalid assetId param_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/src/controllers/album-map-markers.controller.spec.ts",
+    "e2e/src/specs/server/api/album-map-markers.e2e-spec.ts"
+  ]
+}

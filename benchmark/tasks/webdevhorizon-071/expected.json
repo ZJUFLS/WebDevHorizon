@@ -1,0 +1,35 @@
+{
+  "fail_to_pass": [
+    "test_C1_lifecycle_actions_return_only_dates_PRVerify",
+    "test_C2_lifecycle_actions_update_list_entry_without_reload_PRVerify",
+    "test_C3_batch_actions_update_batch_list_without_reload_PRVerify",
+    "test_C4_rendered_quiz_list_shows_updated_dates_status_and_hides_lifecycle_button_PRVerify",
+    "test_C5_server_set_visible_returns_only_dates_PRVerify",
+    "test_C6_server_start_now_returns_only_dates_PRVerify",
+    "test_C7_server_end_now_returns_only_dates_PRVerify",
+    "test_C8_end_now_is_rejected_before_release_and_after_end_without_trace_PRVerify",
+    "test_C9_start_batch_is_rejected_for_started_batch_and_keeps_its_start_time_PRVerify",
+    "test_C10_add_batch_is_rejected_for_quiz_without_batched_mode_PRVerify",
+    "test_R1_rejected_action_shows_error_and_rereads_only_that_quiz_PRVerify",
+    "test_R2_second_action_for_same_quiz_is_not_sent_while_first_is_pending_PRVerify",
+    "test_R3_failed_action_keeps_row_until_server_state_known_and_can_be_retried_PRVerify",
+    "test_R4_ended_quiz_row_matches_reloaded_state_and_leaves_other_rows_alone_PRVerify",
+    "test_R5_first_batch_of_batched_quiz_updates_batch_list_and_edit_state_PRVerify",
+    "test_R6_updated_row_keeps_the_position_of_the_current_sort_order_PRVerify",
+    "test_R7_detail_page_applies_start_now_in_place_PRVerify",
+    "test_R8_detail_page_applies_end_now_in_place_PRVerify",
+    "test_R9_detail_page_applies_batch_actions_in_place_PRVerify",
+    "test_R10_detail_page_rejected_action_shows_error_and_reloads_that_quiz_PRVerify"
+  ],
+  "instance_id": "t-0a5c58c32258c163ac02",
+  "log_parser": "composite_gradle_jest",
+  "pass_to_pass": [
+    "should start quiz_PRVerify",
+    "should return quiz id_PRVerify",
+    "should show all exercises_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/main/webapp/app/quiz/manage/lifecyle-buttons/quiz-exercise-lifecycle-buttons.pr-verify.spec.ts",
+    "src/test/java/de/tum/cit/aet/artemis/quiz/QuizExerciseActionResponseContractPRVerifyTest.java"
+  ]
+}

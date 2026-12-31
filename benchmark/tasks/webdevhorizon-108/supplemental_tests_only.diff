@@ -1,0 +1,1721 @@
+diff --git a/packages/core/upload/admin/src/ai/components/tests/AIAssetCard.PRVerify.test.tsx b/packages/core/upload/admin/src/ai/components/tests/AIAssetCard.PRVerify.test.tsx
+new file mode 100644
+index 0000000..96b3b05
+--- /dev/null
++++ b/packages/core/upload/admin/src/ai/components/tests/AIAssetCard.PRVerify.test.tsx
+@@ -0,0 +1,144 @@
++import { render, screen } from '@tests/utils';
++
++import { AIAssetCard } from '../AIAssetCard';
++import fileService from '../../../../../server/src/services/file';
++import type { File } from '../../../../../shared/contracts/files';
++
++jest.mock('@strapi/types', () => ({}), { virtual: true });
++jest.mock(
++  '@strapi/utils',
++  () => {
++    const mod = jest.requireActual('../../../../../../utils/src/index');
++    return { ...mod, default: mod };
++  },
++  { virtual: true }
++);
++
++// Only action/service contexts unrelated to thumbnail rendering are stubbed.
++// Keep AIAssetCard, its Asset branch, CardAsset and the DOM renderer real.
++jest.mock('../AIUploadModal', () => ({
++  useAIUploadModalContext: (_label: string, select: (value: unknown) => unknown) =>
++    select({ dispatch: jest.fn(), state: { uploadedAssets: [] }, onClose: jest.fn() }),
++}));
++jest.mock('../../../hooks/useMediaLibraryPermissions', () => ({
++  useMediaLibraryPermissions: () => ({
++    canUpdate: true, canCopyLink: true, canDownload: true,
++  }),
++}));
++jest.mock('../../../hooks/useRemoveAsset', () => ({
++  useRemoveAsset: () => ({ removeAsset: jest.fn() }),
++}));
++
++// The edit modal remains closed in this thumbnail-only contract. Isolate its
++// unrelated editor module so PreviewBox's raw CSS import is not eagerly loaded.
++jest.mock('../../../components/EditAssetDialog/EditAssetContent', () => ({
++  EditAssetContent: () => null,
++}));
++
++describe('AI upload thumbnail contract', () => {
++  it('test_C1_ai_card_signed_remote_thumbnail_uses_anonymous_only_PRVerify', () => {
++    for (const isUrlSigned of [true, false]) {
++      const asset = {
++        id: 1, name: 'ai-photo.jpg', hash: 'ai-photo', ext: '.jpg',
++        mime: 'image/jpeg', alternativeText: 'AI upload preview',
++        url: 'https://assets.example.com/ai-photo.jpg?token=example',
++        formats: null, isUrlSigned, provider: 'aws-s3',
++        createdAt: '2024-01-01T00:00:00.000Z',
++        updatedAt: '2024-01-02T00:00:00.000Z',
++      } as File;
++      const view = render(
++        <AIAssetCard asset={asset} onCaptionChange={jest.fn()} onAltTextChange={jest.fn()}
++          wasCaptionChanged={false} wasAltTextChanged={false} />
++      );
++      const image = screen.getByAltText('AI upload preview');
++      expect(image.tagName).toBe('IMG');
++      expect(image).toHaveAttribute('src', asset.url);
++      if (isUrlSigned) {
++        expect(image).toHaveAttribute('crossorigin', 'anonymous');
++      } else {
++        expect(image).not.toHaveAttribute('crossorigin');
++      }
++      view.unmount();
++    }
++  });
++
++  it('test_C5_ai_card_local_overlay_and_server_signed_file_PRVerify', async () => {
++    const originalStrapi = (global as any).strapi;
++    const backendURL = originalStrapi?.backendURL ?? 'http://localhost:1337';
++    const provider = {
++      isPrivate: jest.fn(async () => true),
++      getSignedUrl: jest.fn(async (entry: { url?: string; hash?: string }) => ({
++        url: `${entry.url}?X-Amz-Signature=ai-sig-${entry.hash}`,
++      })),
++    };
++    (global as any).strapi = {
++      backendURL,
++      plugins: { upload: { provider } },
++      config: {
++        get: jest.fn((key: string) => (key === 'plugin::upload' ? { provider: 'aws-s3' } : undefined)),
++      },
++    };
++
++    let signedFromServer: File;
++    try {
++      const rawAsset: any = {
++        id: 501,
++        name: 'ai-private.jpg',
++        hash: 'ai_private',
++        ext: '.jpg',
++        mime: 'image/jpeg',
++        alternativeText: 'AI private preview',
++        provider: 'aws-s3',
++        url: 'https://private-bucket.s3.amazonaws.com/ai-private.jpg',
++        formats: {
++          thumbnail: {
++            hash: 'ai_private_thumb',
++            url: 'https://private-bucket.s3.amazonaws.com/thumb_ai-private.jpg',
++          },
++        },
++        createdAt: '2024-01-01T00:00:00.000Z',
++        updatedAt: '2024-01-02T00:00:00.000Z',
++      };
++      signedFromServer = (await fileService.signFileUrls(rawAsset)) as unknown as File;
++      // Input must not be mutated
++      expect(rawAsset.isUrlSigned).toBeUndefined();
++    } finally {
++      (global as any).strapi = originalStrapi;
++    }
++
++    // Remote signed file from server renders with anonymous crossOrigin & exact signed thumbnail
++    const remoteView = render(
++      <AIAssetCard
++        asset={signedFromServer}
++        onCaptionChange={jest.fn()}
++        onAltTextChange={jest.fn()}
++        wasCaptionChanged={false}
++        wasAltTextChanged={false}
++      />
++    );
++    const remoteImg = screen.getByAltText('AI private preview');
++    expect(remoteImg).toHaveAttribute('crossorigin', 'anonymous');
++    expect(remoteImg).toHaveAttribute('src', (signedFromServer.formats as any).thumbnail.url);
++    remoteView.unmount();
++
++    // Pending local overlay on a previously signed asset must omit crossOrigin
++    const localOverlayView = render(
++      <AIAssetCard
++        asset={{
++          ...signedFromServer,
++          isLocal: true,
++          url: 'blob:http://localhost:1337/ai-local-preview',
++          formats: null,
++        }}
++        onCaptionChange={jest.fn()}
++        onAltTextChange={jest.fn()}
++        wasCaptionChanged={false}
++        wasAltTextChanged={false}
++      />
++    );
++    const localImg = screen.getByAltText('AI private preview');
++    expect(localImg).not.toHaveAttribute('crossorigin');
++    expect(localImg).toHaveAttribute('src', 'blob:http://localhost:1337/ai-local-preview');
++    localOverlayView.unmount();
++  });
++});
+diff --git a/packages/core/upload/admin/src/components/TableList/tests/PreviewCell.test.tsx b/packages/core/upload/admin/src/components/TableList/tests/PreviewCell.test.tsx
+new file mode 100644
+index 0000000..58ec3e9
+--- /dev/null
++++ b/packages/core/upload/admin/src/components/TableList/tests/PreviewCell.test.tsx
+@@ -0,0 +1,77 @@
++import type * as React from 'react';
++
++import { render as renderTL, screen, waitFor } from '@testing-library/react';
++import { DesignSystemProvider, lightTheme } from '@strapi/design-system';
++import { IntlProvider } from 'react-intl';
++
++import { PreviewCell } from '../PreviewCell';
++
++import type { File } from '../../../../../shared/contracts/files';
++
++// jsdom has no image network decoder. Trigger only the detached Image load
++// event used by the real Avatar loading state machine; do not replace Avatar,
++// its hooks, provider, DOM renderer, or the rendered image props.
++const NativeImage = window.Image;
++let imageSpy: jest.SpyInstance;
++beforeEach(() => {
++  imageSpy = jest.spyOn(window, 'Image').mockImplementation(function (width?: number, height?: number) {
++    const image = new NativeImage(width, height);
++    const descriptor = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')!;
++    Object.defineProperty(image, 'src', {
++      configurable: true,
++      get() { return descriptor.get!.call(image); },
++      set(value: string) {
++        descriptor.set!.call(image, value);
++        queueMicrotask(() => image.dispatchEvent(new Event('load')));
++      },
++    });
++    return image;
++  });
++});
++afterEach(() => imageSpy.mockRestore());
++
++const baseImage: File = {
++  id: 1,
++  name: 'hello.png',
++  hash: 'hello_hash',
++  ext: '.png',
++  mime: 'image/png',
++  alternativeText: 'Alternative text',
++  url: 'http://somewhere.com/hello.png',
++} as File;
++
++const render = (content: File) => renderTL(
++  <IntlProvider locale="en">
++    <DesignSystemProvider theme={lightTheme} locale="en">
++      <PreviewCell content={content} />
++    </DesignSystemProvider>
++  </IntlProvider>
++);
++
++describe('PreviewCell', () => {
++  it('test_C3_table_signed_remote_thumbnail_uses_anonymous_only_PRVerify', async () => {
++    const cases = [
++      { label: 'signed remote', asset: { isUrlSigned: true }, expected: 'anonymous' },
++      { label: 'unsigned remote', asset: { isUrlSigned: false }, expected: undefined },
++      { label: 'local provider', asset: { provider: 'local', isUrlSigned: false }, expected: undefined },
++      {
++        label: 'local blob preview',
++        asset: { isLocal: true, isUrlSigned: false },
++        expected: undefined,
++      },
++    ] as const;
++
++    for (const testCase of cases) {
++      const view = render({ ...baseImage, ...testCase.asset });
++      const image = await waitFor(() => screen.getByAltText('Alternative text'));
++      expect(image.tagName).toBe('IMG');
++      expect(image).toHaveAttribute('src', 'http://somewhere.com/hello.png');
++      if (testCase.expected) {
++        expect(image).toHaveAttribute('crossorigin', testCase.expected);
++      } else {
++        expect(image).not.toHaveAttribute('crossorigin');
++      }
++      view.unmount();
++    }
++  });
++});
+diff --git a/packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.PRVerify.test.tsx b/packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.PRVerify.test.tsx
+new file mode 100644
+index 0000000..97d26d6
+--- /dev/null
++++ b/packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.PRVerify.test.tsx
+@@ -0,0 +1,1404 @@
++import { render, screen, waitFor } from '@tests/utils';
++
++import { AssetCard } from '../../../../components/AssetCard/AssetCard';
++import { CarouselAssets } from '../../../../components/MediaLibraryInput/Carousel/CarouselAssets';
++import { PreviewCell } from '../../../../components/TableList/PreviewCell';
++import { AssetCropEditor } from '../components/AssetDetails/AssetCropEditor';
++import { AssetPreview } from '../components/AssetDetails/AssetPreview';
++import { AssetsGrid } from '../components/AssetsGrid';
++
++import fileService from '../../../../../../server/src/services/file';
++import createUploadService from '../../../../../../server/src/services/upload';
++import adminFileController from '../../../../../../server/src/controllers/admin-file';
++import adminFolderFileController from '../../../../../../server/src/controllers/admin-folder-file';
++import createContentApiController from '../../../../../../server/src/controllers/content-api';
++import { FILE_MODEL_UID, FOLDER_MODEL_UID } from '../../../../../../server/src/constants';
++
++import type { CarouselAssetsProps } from '../../../../components/MediaLibraryInput/Carousel/CarouselAssets';
++import type { File } from '../../../../../../shared/contracts/files';
++
++jest.mock('@strapi/types', () => ({}), { virtual: true });
++jest.mock(
++  '@strapi/utils',
++  () => {
++    const mod = jest.requireActual('../../../../../../../utils/src/index');
++    return { ...mod, default: mod };
++  },
++  { virtual: true }
++);
++
++jest.mock('cropperjs/dist/cropper.css?raw', () => '', {
++  virtual: true,
++});
++
++jest.mock('../hooks/useFolderNavigation', () => ({
++  useFolderNavigation: () => ({
++    currentFolderId: null,
++    navigateToFolder: jest.fn(),
++  }),
++}));
++
++jest.mock('../components/Dnd/useAssetDnd', () => ({
++  useFileDraggable: () => ({
++    attributes: {},
++    listeners: {},
++    setNodeRef: jest.fn(),
++    isDragging: false,
++  }),
++  useFolderDraggableDroppable: () => ({
++    draggable: {
++      attributes: {},
++      listeners: {},
++      setNodeRef: jest.fn(),
++      isDragging: false,
++    },
++    droppable: { setNodeRef: jest.fn() },
++    showValidDropHighlight: false,
++    showInvalidDropCursor: false,
++  }),
++}));
++
++const ASSET_FIXTURES = [
++  {
++    alternativeText: 'alternative text',
++    createdAt: '2021-10-01T08:04:56.326Z',
++    ext: '.jpeg',
++    formats: {
++      thumbnail: {
++        url: 'https://assets.example.com/thumbnail.jpg?X-Amz-Signature=thumbnail-signature',
++      },
++    },
++    id: 1,
++    mime: 'image/jpeg',
++    name: 'michka',
++    size: 11.79,
++    updatedAt: '2021-10-18T08:04:56.326Z',
++    url: 'https://assets.example.com/michka.jpg?X-Amz-Signature=asset-signature',
++    hash: 'hash',
++  },
++];
++
++const setup = (props?: Partial<CarouselAssetsProps>) =>
++  render(
++    <CarouselAssets
++      assets={ASSET_FIXTURES}
++      label="Carousel"
++      onAddAsset={jest.fn()}
++      onDeleteAsset={jest.fn()}
++      onDeleteAssetFromMediaLibrary={jest.fn()}
++      onEditAsset={jest.fn()}
++      onNext={jest.fn()}
++      onPrevious={jest.fn()}
++      onDoubleClickAsset={jest.fn()}
++      selectedAssetIndex={0}
++      {...props}
++    />
++  );
++
++const createImageAsset = (overrides: Partial<File> = {}): File => ({
++  id: 1,
++  name: 'photo.jpg',
++  hash: 'hash_1',
++  alternativeText: 'A photo',
++  ext: '.jpg',
++  mime: 'image/jpeg',
++  url: 'https://assets.example.com/photo.jpg',
++  formats: null,
++  createdAt: '2024-01-01T00:00:00.000Z',
++  updatedAt: '2024-01-02T00:00:00.000Z',
++  ...overrides,
++});
++
++const withAutoLoadingImage = async <T,>(fn: () => Promise<T>): Promise<T> => {
++  const NativeImage = window.Image;
++  const imageSpy = jest.spyOn(window, 'Image').mockImplementation(function (
++    width?: number,
++    height?: number
++  ) {
++    const image = new NativeImage(width, height);
++    const descriptor = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')!;
++    Object.defineProperty(image, 'src', {
++      configurable: true,
++      get() {
++        return descriptor.get!.call(image);
++      },
++      set(value: string) {
++        descriptor.set!.call(image, value);
++        queueMicrotask(() => image.dispatchEvent(new Event('load')));
++      },
++    });
++    return image;
++  });
++
++  try {
++    return await fn();
++  } finally {
++    imageSpy.mockRestore();
++  }
++};
++
++interface ServerHarnessOptions {
++  activeProvider: string;
++  isPrivate: boolean;
++  dbFiles: any[];
++  destinationFolder?: { id: number; path: string };
++}
++
++const createServerHarness = ({
++  activeProvider,
++  isPrivate,
++  dbFiles,
++  destinationFolder = { id: 2, path: '/2' },
++}: ServerHarnessOptions) => {
++  const originalStrapi = (global as any).strapi;
++  const backendURL = originalStrapi?.backendURL ?? 'http://localhost:1337';
++
++  let signCallSeq = 0;
++  const provider = {
++    isPrivate: jest.fn(async () => isPrivate),
++    getSignedUrl: jest.fn(async (entry: { url?: string; hash?: string }) => {
++      signCallSeq += 1;
++      const base = entry.url ?? '';
++      const sep = base.includes('?') ? '&' : '?';
++      return {
++        url: `${base}${sep}X-Amz-Signature=sig-${entry.hash ?? 'file'}-${signCallSeq}`,
++      };
++    }),
++  };
++
++  const services: Record<string, any> = {
++    file: fileService,
++    folder: {
++      exists: jest.fn(async () => true),
++    },
++    metrics: {
++      trackUsage: jest.fn(async () => undefined),
++    },
++  };
++
++  const trxObj = {
++    get: () => ({}),
++    commit: jest.fn(async () => undefined),
++    rollback: jest.fn(async () => undefined),
++  };
++
++  const strapiMock: any = {
++    backendURL,
++    plugins: {
++      upload: {
++        provider,
++      },
++    },
++    plugin: jest.fn((name: string) => {
++      if (name === 'upload') {
++        return {
++          provider,
++          service: (serviceName: string) => services[serviceName],
++        };
++      }
++      return undefined;
++    }),
++    config: {
++      get: jest.fn((key: string, defaultValue?: unknown) => {
++        if (key === 'plugin::upload') {
++          return { provider: activeProvider };
++        }
++        return defaultValue;
++      }),
++    },
++    get: jest.fn((key: string) => {
++      if (key === 'query-params') {
++        return {
++          transform: (_uid: string, query: any) => query,
++        };
++      }
++      return undefined;
++    }),
++    getModel: jest.fn((uid: string) => {
++      if (uid === FILE_MODEL_UID) {
++        return { collectionName: 'files' };
++      }
++      if (uid === FOLDER_MODEL_UID) {
++        return { collectionName: 'upload_folders' };
++      }
++      return { collectionName: uid };
++    }),
++    service: jest.fn((uid: string) => {
++      if (uid === 'admin::permission') {
++        return {
++          createPermissionsManager: jest.fn(() => ({
++            isAllowed: true,
++            validateQuery: jest.fn(async () => undefined),
++            sanitizeQuery: jest.fn(async (q: any) => q),
++            addPermissionsQueryTo: jest.fn(async (q: any) => q),
++            sanitizeOutput: jest.fn(async (data: any) => data),
++          })),
++        };
++      }
++      return undefined;
++    }),
++    contentAPI: {
++      validate: {
++        query: jest.fn(async () => undefined),
++      },
++      sanitize: {
++        query: jest.fn(async (q: any) => q),
++        output: jest.fn(async (data: any) => data),
++      },
++    },
++    db: {
++      transaction: jest.fn(async () => trxObj),
++      metadata: {
++        get: jest.fn((uid: string) => {
++          if (uid === FILE_MODEL_UID) {
++            return {
++              attributes: {
++                folderPath: { columnName: 'folder_path' },
++                folder: {
++                  joinTable: {
++                    name: 'files_folder_lnk',
++                    joinColumn: { name: 'file_id' },
++                    inverseJoinColumn: { name: 'folder_id' },
++                  },
++                },
++              },
++            };
++          }
++          return {
++            attributes: {
++              path: { columnName: 'path' },
++              parent: {
++                joinTable: {
++                  name: 'upload_folders_parent_lnk',
++                  joinColumn: { name: 'folder_id' },
++                  inverseJoinColumn: { name: 'inv_folder_id' },
++                },
++              },
++            },
++          };
++        }),
++      },
++      getConnection: jest.fn(() => {
++        const conn: any = {
++          transacting: () => conn,
++          whereIn: () => conn,
++          update: jest.fn(async () => dbFiles.length),
++        };
++        return conn;
++      }),
++      queryBuilder: jest.fn((target: string) => {
++        let isFirst = false;
++        const qb: any = {
++          select: () => qb,
++          where: () => qb,
++          delete: () => qb,
++          insert: () => qb,
++          transacting: () => qb,
++          forUpdate: () => qb,
++          first: () => {
++            isFirst = true;
++            return qb;
++          },
++          execute: jest.fn(async () => {
++            if (target === FOLDER_MODEL_UID) {
++              return isFirst ? destinationFolder : [];
++            }
++            if (target === FILE_MODEL_UID) {
++              return dbFiles.map((f) => ({ id: f.id }));
++            }
++            return undefined;
++          }),
++        };
++        return qb;
++      }),
++      query: jest.fn((uid: string) => {
++        if (uid === FILE_MODEL_UID) {
++          return {
++            findMany: jest.fn(async () => dbFiles),
++            findOne: jest.fn(async ({ where }: any) =>
++              dbFiles.find((f) => String(f.id) === String(where?.id))
++            ),
++            findPage: jest.fn(async () => ({
++              results: dbFiles,
++              pagination: {
++                page: 1,
++                pageSize: 25,
++                pageCount: 1,
++                total: dbFiles.length,
++              },
++            })),
++          };
++        }
++        return {
++          findMany: jest.fn(async () => []),
++          findOne: jest.fn(async () => destinationFolder),
++        };
++      }),
++    },
++  };
++
++  (global as any).strapi = strapiMock;
++  services.upload = createUploadService({ strapi: strapiMock });
++
++  return {
++    strapi: strapiMock,
++    provider,
++    restore: () => {
++      (global as any).strapi = originalStrapi;
++    },
++  };
++};
++
++describe('signed remote asset previews PR verification', () => {
++  it('test_C1_carousel_signed_remote_thumbnail_uses_anonymous_only_PRVerify', () => {
++    const signed = setup({
++      assets: [{ ...ASSET_FIXTURES[0], isLocal: false, isUrlSigned: true }],
++    });
++
++    expect(signed.getByRole('img', { name: 'alternative text' })).toHaveAttribute(
++      'crossorigin',
++      'anonymous'
++    );
++    signed.unmount();
++
++    const unsigned = setup({
++      assets: [{ ...ASSET_FIXTURES[0], isLocal: false, isUrlSigned: false }],
++    });
++
++    expect(unsigned.getByRole('img', { name: 'alternative text' })).not.toHaveAttribute(
++      'crossorigin'
++    );
++    unsigned.unmount();
++
++    const local = setup({
++      assets: [{ ...ASSET_FIXTURES[0], isLocal: true, isUrlSigned: false }],
++    });
++
++    expect(local.getByRole('img', { name: 'alternative text' })).not.toHaveAttribute(
++      'crossorigin'
++    );
++    local.unmount();
++
++    const localProvider = setup({
++      assets: [{ ...ASSET_FIXTURES[0], provider: 'local', isUrlSigned: false }],
++    });
++    expect(localProvider.getByRole('img', { name: 'alternative text' })).not.toHaveAttribute(
++      'crossorigin'
++    );
++  });
++
++  it('test_C1_asset_detail_signed_remote_preview_uses_anonymous_only_PRVerify', () => {
++    const signed = render(
++      <AssetPreview
++        asset={createImageAsset({
++          isLocal: false,
++          isUrlSigned: true,
++          url: 'https://assets.example.com/photo.jpg?X-Amz-Signature=abc',
++        })}
++      />
++    );
++
++    expect(screen.getByRole('img', { name: 'A photo' })).toHaveAttribute(
++      'crossorigin',
++      'anonymous'
++    );
++    signed.unmount();
++
++    const unsigned = render(
++      <AssetPreview asset={createImageAsset({ isLocal: false, isUrlSigned: false })} />
++    );
++
++    expect(screen.getByRole('img', { name: 'A photo' })).not.toHaveAttribute('crossorigin');
++    unsigned.unmount();
++
++    const local = render(
++      <AssetPreview asset={createImageAsset({ isLocal: true, isUrlSigned: false })} />
++    );
++
++    expect(screen.getByRole('img', { name: 'A photo' })).not.toHaveAttribute('crossorigin');
++    local.unmount();
++
++    render(<AssetPreview asset={createImageAsset({ provider: 'local', isUrlSigned: false })} />);
++    expect(screen.getByRole('img', { name: 'A photo' })).not.toHaveAttribute('crossorigin');
++  });
++
++  it('test_C2_asset_detail_preserves_signed_url_and_busts_unsigned_url_PRVerify', () => {
++    const signedUrl =
++      'https://assets.example.com/photo.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc';
++    const signed = render(
++      <AssetPreview
++        asset={createImageAsset({
++          isLocal: false,
++          isUrlSigned: true,
++          url: signedUrl,
++        })}
++      />
++    );
++
++    expect(screen.getByRole('img', { name: 'A photo' })).toHaveAttribute('src', signedUrl);
++    signed.unmount();
++
++    const unsignedUrl = 'https://assets.example.com/photo.jpg?variant=large';
++    render(
++      <AssetPreview
++        asset={createImageAsset({
++          isLocal: false,
++          isUrlSigned: false,
++          url: unsignedUrl,
++        })}
++      />
++    );
++
++    expect(screen.getByRole('img', { name: 'A photo' })).toHaveAttribute(
++      'src',
++      expect.stringMatching(/^https:\/\/assets\.example\.com\/photo\.jpg\?variant=large&v=\d+$/)
++    );
++  });
++
++  // P2P from packages/core/upload/admin/src/components/MediaLibraryInput/Carousel/tests/CarouselAssets.test.tsx:62
++  it('should render with an asset_PRVerify', () => {
++    const { getByRole } = setup();
++
++    expect(getByRole('img', { name: 'alternative text' })).toBeInTheDocument();
++  });
++
++  it('test_C4_server_sign_file_urls_is_immutable_handles_formats_and_skips_unsigned_providers_PRVerify', async () => {
++    const privateHarness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: true,
++      dbFiles: [],
++    });
++
++    try {
++      const privateInput: any = {
++        id: 101,
++        name: 'banner.png',
++        hash: 'banner_hash',
++        provider: 'aws-s3',
++        url: 'https://private-bucket.s3.amazonaws.com/banner.png',
++        formats: {
++          thumbnail: {
++            hash: 'banner_thumb',
++            url: 'https://private-bucket.s3.amazonaws.com/thumbnail_banner.png',
++          },
++          small: {
++            hash: 'banner_small',
++            url: 'https://private-bucket.s3.amazonaws.com/small_banner.png',
++          },
++          medium: null,
++        },
++      };
++
++      const signed = (await fileService.signFileUrls(privateInput)) as any;
++
++      expect(signed).not.toBe(privateInput);
++      expect(signed.isUrlSigned).toBe(true);
++      expect(signed.url).toContain('X-Amz-Signature=sig-banner_hash-');
++      expect(signed.formats.thumbnail.isUrlSigned).toBe(true);
++      expect(signed.formats.thumbnail.url).toContain('X-Amz-Signature=sig-banner_thumb-');
++      expect(signed.formats.small.isUrlSigned).toBe(true);
++      expect(signed.formats.small.url).toContain('X-Amz-Signature=sig-banner_small-');
++      expect(signed.formats.medium).toBeNull();
++      expect(privateHarness.provider.getSignedUrl).toHaveBeenCalledTimes(3);
++
++      // Caller input must never be mutated
++      expect(privateInput.isUrlSigned).toBeUndefined();
++      expect(privateInput.url).toBe('https://private-bucket.s3.amazonaws.com/banner.png');
++      expect(privateInput.formats.thumbnail.isUrlSigned).toBeUndefined();
++      expect(privateInput.formats.thumbnail.url).toBe(
++        'https://private-bucket.s3.amazonaws.com/thumbnail_banner.png'
++      );
++
++      // Legacy local asset while active provider is private aws-s3
++      privateHarness.provider.getSignedUrl.mockClear();
++      const localInput: any = {
++        id: 102,
++        name: 'legacy.png',
++        hash: 'legacy_hash',
++        provider: 'local',
++        url: '/uploads/legacy.png',
++        formats: {
++          thumbnail: {
++            hash: 'legacy_thumb',
++            url: '/uploads/thumbnail_legacy.png',
++          },
++        },
++      };
++      const unsignedLocal = (await fileService.signFileUrls(localInput)) as any;
++      expect(privateHarness.provider.getSignedUrl).not.toHaveBeenCalled();
++      expect(unsignedLocal).not.toBe(localInput);
++      expect(unsignedLocal.isUrlSigned).toBe(false);
++      expect(unsignedLocal.url).toBe('/uploads/legacy.png');
++      expect(unsignedLocal.formats.thumbnail.isUrlSigned).toBe(false);
++      expect(unsignedLocal.formats.thumbnail.url).toBe('/uploads/thumbnail_legacy.png');
++      expect(localInput.isUrlSigned).toBeUndefined();
++    } finally {
++      privateHarness.restore();
++    }
++
++    const publicHarness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: false,
++      dbFiles: [],
++    });
++
++    try {
++      const staleInput: any = {
++        id: 103,
++        name: 'public.png',
++        hash: 'public_hash',
++        provider: 'aws-s3',
++        isUrlSigned: true,
++        url: 'https://public-bucket.s3.amazonaws.com/public.png',
++        formats: {
++          thumbnail: {
++            hash: 'public_thumb',
++            isUrlSigned: true,
++            url: 'https://public-bucket.s3.amazonaws.com/thumbnail_public.png',
++          },
++        },
++      };
++
++      const result = (await fileService.signFileUrls(staleInput)) as any;
++      expect(publicHarness.provider.getSignedUrl).not.toHaveBeenCalled();
++      expect(result).not.toBe(staleInput);
++      expect(result.isUrlSigned).toBe(false);
++      expect(result.url).toBe('https://public-bucket.s3.amazonaws.com/public.png');
++      expect(result.formats.thumbnail.isUrlSigned).toBe(false);
++      expect(result.formats.thumbnail.url).toBe(
++        'https://public-bucket.s3.amazonaws.com/thumbnail_public.png'
++      );
++      // Stale input object must remain untouched
++      expect(staleInput.isUrlSigned).toBe(true);
++      expect(staleInput.formats.thumbnail.isUrlSigned).toBe(true);
++    } finally {
++      publicHarness.restore();
++    }
++  });
++
++  it('test_C4_server_sign_file_urls_is_idempotent_across_repeated_and_list_calls_PRVerify', async () => {
++    const privateFile: any = {
++      id: 201,
++      name: 'hero.jpg',
++      hash: 'hero_hash',
++      provider: 'aws-s3',
++      mime: 'image/jpeg',
++      ext: '.jpg',
++      url: 'https://private-bucket.s3.amazonaws.com/hero.jpg',
++      formats: {
++        thumbnail: {
++          hash: 'hero_thumb',
++          url: 'https://private-bucket.s3.amazonaws.com/thumbnail_hero.jpg',
++        },
++      },
++    };
++    const localFile: any = {
++      id: 202,
++      name: 'local.jpg',
++      hash: 'local_hash',
++      provider: 'local',
++      mime: 'image/jpeg',
++      ext: '.jpg',
++      url: '/uploads/local.jpg',
++      formats: {
++        thumbnail: {
++          hash: 'local_thumb',
++          url: '/uploads/thumbnail_local.jpg',
++        },
++      },
++    };
++
++    const harness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: true,
++      dbFiles: [privateFile, localFile],
++    });
++
++    try {
++      // Direct repeated calls must sign each URL only once
++      const once = (await fileService.signFileUrls(privateFile)) as any;
++      const twice = (await fileService.signFileUrls(once)) as any;
++
++      expect(harness.provider.getSignedUrl).toHaveBeenCalledTimes(2);
++      expect(twice.url).toBe(once.url);
++      expect(twice.formats.thumbnail.url).toBe(once.formats.thumbnail.url);
++      expect(twice.isUrlSigned).toBe(true);
++      expect(twice.formats.thumbnail.isUrlSigned).toBe(true);
++
++      // Full admin-file.find (which delegates to upload.findPage + file.signFileUrls) must not double-sign
++      harness.provider.getSignedUrl.mockClear();
++      const ctx: any = {
++        state: { userAbility: {} },
++        query: {},
++        forbidden: jest.fn(),
++      };
++      const response: any = await adminFileController.find(ctx);
++
++      expect(harness.provider.getSignedUrl).toHaveBeenCalledTimes(2);
++      expect(response.results).toHaveLength(2);
++
++      const [returnedPrivate, returnedLocal] = response.results;
++      expect(returnedPrivate.isUrlSigned).toBe(true);
++      expect(returnedPrivate.url.match(/X-Amz-Signature=/g)).toHaveLength(1);
++      expect(returnedPrivate.formats.thumbnail.isUrlSigned).toBe(true);
++      expect(returnedPrivate.formats.thumbnail.url.match(/X-Amz-Signature=/g)).toHaveLength(1);
++
++      expect(returnedLocal.isUrlSigned).toBe(false);
++      expect(returnedLocal.url).toBe('/uploads/local.jpg');
++      expect(returnedLocal.formats.thumbnail.isUrlSigned).toBe(false);
++      expect(returnedLocal.formats.thumbnail.url).toBe('/uploads/thumbnail_local.jpg');
++    } finally {
++      harness.restore();
++    }
++  });
++
++  it('test_C4_server_bulk_move_signs_private_files_and_preserves_non_private_files_PRVerify', async () => {
++    const movedPrivate: any = {
++      id: 301,
++      name: 'moved-private.png',
++      hash: 'moved_private',
++      provider: 'aws-s3',
++      mime: 'image/png',
++      ext: '.png',
++      url: 'https://private-bucket.s3.amazonaws.com/moved-private.png',
++      formats: {
++        thumbnail: {
++          hash: 'moved_private_thumb',
++          url: 'https://private-bucket.s3.amazonaws.com/thumb_moved-private.png',
++        },
++        small: {
++          hash: 'moved_private_small',
++          url: 'https://private-bucket.s3.amazonaws.com/small_moved-private.png',
++        },
++      },
++    };
++    const movedLocal: any = {
++      id: 302,
++      name: 'moved-local.png',
++      hash: 'moved_local',
++      provider: 'local',
++      mime: 'image/png',
++      ext: '.png',
++      url: '/uploads/moved-local.png',
++      formats: {
++        thumbnail: {
++          hash: 'moved_local_thumb',
++          url: '/uploads/thumb_moved-local.png',
++        },
++      },
++    };
++
++    const privateHarness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: true,
++      dbFiles: [movedPrivate, movedLocal],
++    });
++
++    try {
++      const ctx: any = {
++        state: { userAbility: {} },
++        request: {
++          body: {
++            destinationFolderId: 2,
++            fileIds: [301, 302],
++            folderIds: [],
++          },
++        },
++      };
++
++      await adminFolderFileController.moveMany(ctx);
++
++      expect(privateHarness.provider.getSignedUrl).toHaveBeenCalledTimes(3);
++      const returnedFiles = ctx.body?.data?.files;
++      expect(returnedFiles).toHaveLength(2);
++
++      const privateOut = returnedFiles.find((f: any) => f.id === 301);
++      const localOut = returnedFiles.find((f: any) => f.id === 302);
++
++      expect(privateOut.isUrlSigned).toBe(true);
++      expect(privateOut.url).toContain('X-Amz-Signature=sig-moved_private-');
++      expect(privateOut.formats.thumbnail.isUrlSigned).toBe(true);
++      expect(privateOut.formats.thumbnail.url).toContain('X-Amz-Signature=sig-moved_private_thumb-');
++      expect(privateOut.formats.small.isUrlSigned).toBe(true);
++      expect(privateOut.formats.small.url).toContain('X-Amz-Signature=sig-moved_private_small-');
++
++      expect(localOut.isUrlSigned).toBe(false);
++      expect(localOut.url).toBe('/uploads/moved-local.png');
++      expect(localOut.formats.thumbnail.isUrlSigned).toBe(false);
++      expect(localOut.formats.thumbnail.url).toBe('/uploads/thumb_moved-local.png');
++    } finally {
++      privateHarness.restore();
++    }
++
++    const publicHarness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: false,
++      dbFiles: [movedPrivate],
++    });
++
++    try {
++      const ctx: any = {
++        state: { userAbility: {} },
++        request: {
++          body: {
++            destinationFolderId: 2,
++            fileIds: [301],
++            folderIds: [],
++          },
++        },
++      };
++
++      await adminFolderFileController.moveMany(ctx);
++
++      expect(publicHarness.provider.getSignedUrl).not.toHaveBeenCalled();
++      expect(ctx.body.data.files[0].isUrlSigned).toBe(false);
++      expect(ctx.body.data.files[0].url).toBe(
++        'https://private-bucket.s3.amazonaws.com/moved-private.png'
++      );
++      expect(ctx.body.data.files[0].formats.thumbnail.isUrlSigned).toBe(false);
++    } finally {
++      publicHarness.restore();
++    }
++  });
++
++  it('test_C4_server_content_api_find_and_find_one_sign_idempotently_PRVerify', async () => {
++    const privateFile: any = {
++      id: 401,
++      name: 'api-asset.jpg',
++      hash: 'api_asset',
++      provider: 'aws-s3',
++      mime: 'image/jpeg',
++      ext: '.jpg',
++      url: 'https://private-bucket.s3.amazonaws.com/api-asset.jpg',
++      formats: {
++        thumbnail: {
++          hash: 'api_asset_thumb',
++          url: 'https://private-bucket.s3.amazonaws.com/thumb_api-asset.jpg',
++        },
++      },
++    };
++    const otherProviderFile: any = {
++      id: 402,
++      name: 'other.jpg',
++      hash: 'other_asset',
++      provider: 'cloudinary',
++      mime: 'image/jpeg',
++      ext: '.jpg',
++      url: 'https://res.cloudinary.com/demo/other.jpg',
++    };
++
++    const harness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: true,
++      dbFiles: [privateFile, otherProviderFile],
++    });
++
++    try {
++      const controller = createContentApiController({ strapi: harness.strapi });
++
++      const findCtx: any = { state: { auth: {}, route: {} }, query: {} };
++      await controller.find(findCtx);
++
++      // Only the private aws-s3 file (main + thumbnail) should be signed, once each
++      expect(harness.provider.getSignedUrl).toHaveBeenCalledTimes(2);
++      expect(findCtx.body).toHaveLength(2);
++      expect(findCtx.body[0].isUrlSigned).toBe(true);
++      expect(findCtx.body[0].url.match(/X-Amz-Signature=/g)).toHaveLength(1);
++      expect(findCtx.body[0].formats.thumbnail.isUrlSigned).toBe(true);
++      expect(findCtx.body[0].formats.thumbnail.url.match(/X-Amz-Signature=/g)).toHaveLength(1);
++      expect(findCtx.body[1].isUrlSigned).toBe(false);
++      expect(findCtx.body[1].url).toBe('https://res.cloudinary.com/demo/other.jpg');
++
++      harness.provider.getSignedUrl.mockClear();
++      const findOneCtx: any = {
++        state: { auth: {}, route: {} },
++        params: { id: 401 },
++        query: {},
++        notFound: jest.fn(),
++      };
++      await controller.findOne(findOneCtx);
++
++      expect(harness.provider.getSignedUrl).toHaveBeenCalledTimes(2);
++      expect(findOneCtx.body.isUrlSigned).toBe(true);
++      expect(findOneCtx.body.url.match(/X-Amz-Signature=/g)).toHaveLength(1);
++      expect(findOneCtx.body.formats.thumbnail.isUrlSigned).toBe(true);
++      expect(findOneCtx.body.formats.thumbnail.url.match(/X-Amz-Signature=/g)).toHaveLength(1);
++    } finally {
++      harness.restore();
++    }
++  });
++
++  it('test_C5_crop_editor_preserves_signed_and_local_urls_and_busts_unsigned_urls_PRVerify', () => {
++    const signedUrl =
++      'https://assets.example.com/crop-photo.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=cropsig';
++    const signedView = render(
++      <AssetCropEditor
++        asset={
++          createImageAsset({
++            name: 'crop-signed.jpg',
++            url: signedUrl,
++            isUrlSigned: true,
++            isLocal: false,
++          }) as any
++        }
++        onClose={jest.fn()}
++        onApply={jest.fn()}
++        onSaveAsCopy={jest.fn()}
++      />
++    );
++    const signedImg = screen.getByAltText('crop-signed.jpg');
++    expect(signedImg).toHaveAttribute('src', signedUrl);
++    signedView.unmount();
++
++    const unsignedUrl = 'https://assets.example.com/crop-photo.jpg?tier=hi';
++    const unsignedView = render(
++      <AssetCropEditor
++        asset={
++          createImageAsset({
++            name: 'crop-unsigned.jpg',
++            url: unsignedUrl,
++            isUrlSigned: false,
++            isLocal: false,
++          }) as any
++        }
++        onClose={jest.fn()}
++        onApply={jest.fn()}
++        onSaveAsCopy={jest.fn()}
++      />
++    );
++    const unsignedImg = screen.getByAltText('crop-unsigned.jpg');
++    expect(unsignedImg).toHaveAttribute(
++      'src',
++      expect.stringMatching(/^https:\/\/assets\.example\.com\/crop-photo\.jpg\?tier=hi&v=\d+$/)
++    );
++    unsignedView.unmount();
++
++    const blobUrl = 'blob:http://localhost:1337/local-crop-preview-1';
++    const localView = render(
++      <AssetCropEditor
++        asset={
++          createImageAsset({
++            name: 'crop-local.jpg',
++            url: blobUrl,
++            isUrlSigned: true,
++            isLocal: true,
++          }) as any
++        }
++        onClose={jest.fn()}
++        onApply={jest.fn()}
++        onSaveAsCopy={jest.fn()}
++      />
++    );
++    const localImg = screen.getByAltText('crop-local.jpg');
++    expect(localImg).toHaveAttribute('src', blobUrl);
++    expect(localImg).not.toHaveAttribute('crossorigin');
++    localView.unmount();
++  });
++
++  it('test_C5_asset_detail_preserves_signed_urls_for_video_audio_and_pdf_PRVerify', () => {
++    // Video: signed vs unsigned
++    const signedVideoUrl = 'https://assets.example.com/clip.mp4?X-Amz-Signature=vid1';
++    const signedVideo = render(
++      <AssetPreview
++        asset={createImageAsset({
++          name: 'clip.mp4',
++          ext: '.mp4',
++          mime: 'video/mp4',
++          url: signedVideoUrl,
++          isUrlSigned: true,
++          isLocal: false,
++        })}
++      />
++    );
++    expect(signedVideo.container.querySelector('video')).toHaveAttribute('src', signedVideoUrl);
++    signedVideo.unmount();
++
++    const unsignedVideo = render(
++      <AssetPreview
++        asset={createImageAsset({
++          name: 'clip.mp4',
++          ext: '.mp4',
++          mime: 'video/mp4',
++          url: 'https://assets.example.com/clip.mp4',
++          isUrlSigned: false,
++          isLocal: false,
++        })}
++      />
++    );
++    expect(unsignedVideo.container.querySelector('video')).toHaveAttribute(
++      'src',
++      expect.stringMatching(/^https:\/\/assets\.example\.com\/clip\.mp4\?v=\d+$/)
++    );
++    unsignedVideo.unmount();
++
++    // Audio: signed vs unsigned
++    const signedAudioUrl = 'https://assets.example.com/song.mp3?X-Amz-Signature=aud1';
++    const signedAudio = render(
++      <AssetPreview
++        asset={createImageAsset({
++          name: 'song.mp3',
++          ext: '.mp3',
++          mime: 'audio/mpeg',
++          url: signedAudioUrl,
++          isUrlSigned: true,
++          isLocal: false,
++        })}
++      />
++    );
++    expect(signedAudio.container.querySelector('audio')).toHaveAttribute('src', signedAudioUrl);
++    signedAudio.unmount();
++
++    const unsignedAudio = render(
++      <AssetPreview
++        asset={createImageAsset({
++          name: 'song.mp3',
++          ext: '.mp3',
++          mime: 'audio/mpeg',
++          url: 'https://assets.example.com/song.mp3',
++          isUrlSigned: false,
++          isLocal: false,
++        })}
++      />
++    );
++    expect(unsignedAudio.container.querySelector('audio')).toHaveAttribute(
++      'src',
++      expect.stringMatching(/^https:\/\/assets\.example\.com\/song\.mp3\?v=\d+$/)
++    );
++    unsignedAudio.unmount();
++
++    // PDF iframe: signed preserves signature before #toolbar=0; unsigned appends cache-buster
++    const signedPdfUrl = 'https://assets.example.com/doc.pdf?X-Amz-Signature=pdf1';
++    const signedPdf = render(
++      <AssetPreview
++        asset={createImageAsset({
++          name: 'doc.pdf',
++          ext: '.pdf',
++          mime: 'application/pdf',
++          url: signedPdfUrl,
++          isUrlSigned: true,
++          isLocal: false,
++        })}
++      />
++    );
++    expect(signedPdf.container.querySelector('iframe')).toHaveAttribute(
++      'src',
++      `${signedPdfUrl}#toolbar=0`
++    );
++    signedPdf.unmount();
++
++    const unsignedPdf = render(
++      <AssetPreview
++        asset={createImageAsset({
++          name: 'doc.pdf',
++          ext: '.pdf',
++          mime: 'application/pdf',
++          url: 'https://assets.example.com/doc.pdf?lang=en',
++          isUrlSigned: false,
++          isLocal: false,
++        })}
++      />
++    );
++    expect(unsignedPdf.container.querySelector('iframe')).toHaveAttribute(
++      'src',
++      expect.stringMatching(/^https:\/\/assets\.example\.com\/doc\.pdf\?lang=en&v=\d+#toolbar=0$/)
++    );
++    unsignedPdf.unmount();
++
++    // Local blob preview for image must not append ?v=
++    const localBlobUrl = 'blob:http://localhost:1337/preview-local-blob';
++    const localImage = render(
++      <AssetPreview
++        asset={createImageAsset({
++          url: localBlobUrl,
++          isLocal: true,
++          isUrlSigned: false,
++        })}
++      />
++    );
++    expect(screen.getByRole('img', { name: 'A photo' })).toHaveAttribute('src', localBlobUrl);
++    localImage.unmount();
++  });
++
++  it('test_C5_local_replacement_overlay_omits_crossorigin_even_when_asset_was_signed_PRVerify', async () => {
++    const remoteSignedAsset = createImageAsset({
++      alternativeText: 'Overlay target',
++      url: 'https://assets.example.com/signed.jpg?X-Amz-Signature=remote-sig',
++      formats: {
++        thumbnail: {
++          url: 'https://assets.example.com/thumb.jpg?X-Amz-Signature=thumb-sig',
++        },
++      },
++      isLocal: false,
++      isUrlSigned: true,
++    });
++    const localOverlayAsset = createImageAsset({
++      alternativeText: 'Overlay target',
++      url: 'blob:http://localhost:1337/pending-replacement-blob',
++      formats: {
++        thumbnail: {
++          url: 'https://assets.example.com/thumb.jpg?X-Amz-Signature=thumb-sig',
++        },
++      },
++      isLocal: true,
++      isUrlSigned: true,
++    });
++
++    // 1. AssetCard: remote signed gets anonymous; local={true} OR asset.isLocal=true omits crossorigin & preserves blob URL
++    const remoteCard = render(<AssetCard asset={remoteSignedAsset} local={false} />);
++    expect(screen.getByAltText('Overlay target')).toHaveAttribute('crossorigin', 'anonymous');
++    remoteCard.unmount();
++
++    const localPropCard = render(<AssetCard asset={{ ...localOverlayAsset, isLocal: false }} local={true} />);
++    const localPropImg = screen.getByAltText('Overlay target');
++    expect(localPropImg).not.toHaveAttribute('crossorigin');
++    expect(localPropImg).toHaveAttribute('src', localOverlayAsset.url);
++    localPropCard.unmount();
++
++    const isLocalCard = render(<AssetCard asset={localOverlayAsset} local={false} />);
++    const isLocalCardImg = screen.getByAltText('Overlay target');
++    expect(isLocalCardImg).not.toHaveAttribute('crossorigin');
++    expect(isLocalCardImg).toHaveAttribute('src', localOverlayAsset.url);
++    isLocalCard.unmount();
++
++    // 2. CarouselAssets: remote signed gets anonymous; local overlay omits crossorigin and keeps blob URL verbatim
++    const remoteCarousel = setup({ assets: [remoteSignedAsset] });
++    expect(remoteCarousel.getByRole('img', { name: 'Overlay target' })).toHaveAttribute(
++      'crossorigin',
++      'anonymous'
++    );
++    remoteCarousel.unmount();
++
++    const localCarousel = setup({ assets: [localOverlayAsset] });
++    const localCarouselImg = localCarousel.getByRole('img', { name: 'Overlay target' });
++    expect(localCarouselImg).not.toHaveAttribute('crossorigin');
++    expect(localCarouselImg).toHaveAttribute('src', localOverlayAsset.url);
++    localCarousel.unmount();
++
++    // 3. PreviewCell: remote signed gets anonymous; local overlay omits crossorigin
++    await withAutoLoadingImage(async () => {
++      const remoteCell = render(<PreviewCell content={remoteSignedAsset} />);
++      const remoteCellImg = await waitFor(() => screen.getByAltText('Overlay target'));
++      expect(remoteCellImg).toHaveAttribute('crossorigin', 'anonymous');
++      remoteCell.unmount();
++
++      const localCell = render(<PreviewCell content={localOverlayAsset} />);
++      const localCellImg = await waitFor(() => screen.getByAltText('Overlay target'));
++      expect(localCellImg).not.toHaveAttribute('crossorigin');
++      expect(localCellImg).toHaveAttribute('src', localOverlayAsset.url);
++      localCell.unmount();
++    });
++
++    // 4. AssetsGrid: remote signed gets anonymous; local overlay omits crossorigin
++    const remoteGrid = render(
++      <AssetsGrid assets={[remoteSignedAsset]} onAssetItemClick={jest.fn()} />
++    );
++    expect(screen.getByRole('img', { name: 'Overlay target' })).toHaveAttribute(
++      'crossorigin',
++      'anonymous'
++    );
++    remoteGrid.unmount();
++
++    const localGrid = render(
++      <AssetsGrid assets={[localOverlayAsset]} onAssetItemClick={jest.fn()} />
++    );
++    const localGridImg = screen.getByRole('img', { name: 'Overlay target' });
++    expect(localGridImg).not.toHaveAttribute('crossorigin');
++    expect(localGridImg).toHaveAttribute('src', localOverlayAsset.url);
++    localGrid.unmount();
++
++    // 5. AssetPreview: remote signed gets anonymous; local overlay omits crossorigin and keeps blob URL verbatim
++    const remoteDetail = render(<AssetPreview asset={remoteSignedAsset} />);
++    expect(screen.getByRole('img', { name: 'Overlay target' })).toHaveAttribute(
++      'crossorigin',
++      'anonymous'
++    );
++    remoteDetail.unmount();
++
++    const localDetail = render(<AssetPreview asset={localOverlayAsset} />);
++    const localDetailImg = screen.getByRole('img', { name: 'Overlay target' });
++    expect(localDetailImg).not.toHaveAttribute('crossorigin');
++    expect(localDetailImg).toHaveAttribute('src', localOverlayAsset.url);
++    localDetail.unmount();
++  });
++
++  it('test_C6_e2e_bulk_move_private_and_local_files_render_correctly_across_admin_views_PRVerify', async () => {
++    const dbPrivate: any = {
++      id: 601,
++      name: 's3-moved.jpg',
++      hash: 's3_moved',
++      alternativeText: 'Moved S3 image',
++      ext: '.jpg',
++      mime: 'image/jpeg',
++      provider: 'aws-s3',
++      url: 'https://private-bucket.s3.amazonaws.com/s3-moved.jpg',
++      formats: {
++        thumbnail: {
++          hash: 's3_moved_thumb',
++          url: 'https://private-bucket.s3.amazonaws.com/thumb_s3-moved.jpg',
++        },
++      },
++      createdAt: '2024-01-01T00:00:00.000Z',
++      updatedAt: '2024-01-02T00:00:00.000Z',
++    };
++    const dbLocal: any = {
++      id: 602,
++      name: 'local-moved.jpg',
++      hash: 'local_moved',
++      alternativeText: 'Moved local image',
++      ext: '.jpg',
++      mime: 'image/jpeg',
++      provider: 'local',
++      url: '/uploads/local-moved.jpg',
++      formats: {
++        thumbnail: {
++          hash: 'local_moved_thumb',
++          url: '/uploads/thumb_local-moved.jpg',
++        },
++      },
++      createdAt: '2024-01-01T00:00:00.000Z',
++      updatedAt: '2024-01-02T00:00:00.000Z',
++    };
++
++    const harness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: true,
++      dbFiles: [dbPrivate, dbLocal],
++    });
++
++    let movedS3: File;
++    let movedLocal: File;
++    try {
++      const ctx: any = {
++        state: { userAbility: {} },
++        request: {
++          body: {
++            destinationFolderId: 2,
++            fileIds: [601, 602],
++            folderIds: [],
++          },
++        },
++      };
++
++      await adminFolderFileController.moveMany(ctx);
++      expect(harness.provider.getSignedUrl).toHaveBeenCalledTimes(2);
++      movedS3 = ctx.body.data.files.find((f: any) => f.id === 601);
++      movedLocal = ctx.body.data.files.find((f: any) => f.id === 602);
++    } finally {
++      harness.restore();
++    }
++
++    // Feed exact server-returned records directly into admin UI views
++    const expectedS3Thumb = (movedS3.formats as any).thumbnail.url;
++    expect(expectedS3Thumb).toContain('X-Amz-Signature=');
++
++    // AssetsGrid
++    const gridView = render(
++      <AssetsGrid assets={[movedS3, movedLocal]} onAssetItemClick={jest.fn()} />
++    );
++    const gridS3 = screen.getByRole('img', { name: 'Moved S3 image' });
++    const gridLocal = screen.getByRole('img', { name: 'Moved local image' });
++    expect(gridS3).toHaveAttribute('src', expectedS3Thumb);
++    expect(gridS3).toHaveAttribute('crossorigin', 'anonymous');
++    expect(gridLocal).not.toHaveAttribute('crossorigin');
++    gridView.unmount();
++
++    // AssetCard
++    const s3Card = render(<AssetCard asset={movedS3} local={false} />);
++    const s3CardImg = screen.getByAltText('Moved S3 image');
++    expect(s3CardImg).toHaveAttribute('src', expectedS3Thumb);
++    expect(s3CardImg).toHaveAttribute('crossorigin', 'anonymous');
++    s3Card.unmount();
++
++    const localCard = render(<AssetCard asset={movedLocal} local={false} />);
++    const localCardImg = screen.getByAltText('Moved local image');
++    expect(localCardImg).not.toHaveAttribute('crossorigin');
++    expect(localCardImg).toHaveAttribute('src', expect.stringContaining('updatedAt='));
++    localCard.unmount();
++
++    // PreviewCell
++    await withAutoLoadingImage(async () => {
++      const s3Cell = render(<PreviewCell content={movedS3} />);
++      const s3CellImg = await waitFor(() => screen.getByAltText('Moved S3 image'));
++      expect(s3CellImg).toHaveAttribute('src', expectedS3Thumb);
++      expect(s3CellImg).toHaveAttribute('crossorigin', 'anonymous');
++      s3Cell.unmount();
++
++      const localCell = render(<PreviewCell content={movedLocal} />);
++      const localCellImg = await waitFor(() => screen.getByAltText('Moved local image'));
++      expect(localCellImg).not.toHaveAttribute('crossorigin');
++      localCell.unmount();
++    });
++
++    // AssetPreview + AssetCropEditor
++    const s3Detail = render(<AssetPreview asset={movedS3} />);
++    const s3DetailImg = screen.getByRole('img', { name: 'Moved S3 image' });
++    expect(s3DetailImg).toHaveAttribute('src', movedS3.url!);
++    expect(s3DetailImg).toHaveAttribute('crossorigin', 'anonymous');
++    s3Detail.unmount();
++
++    const s3Crop = render(
++      <AssetCropEditor
++        asset={movedS3 as any}
++        onClose={jest.fn()}
++        onApply={jest.fn()}
++        onSaveAsCopy={jest.fn()}
++      />
++    );
++    expect(screen.getByAltText('s3-moved.jpg')).toHaveAttribute('src', movedS3.url!);
++    s3Crop.unmount();
++
++    const localDetail = render(<AssetPreview asset={movedLocal} />);
++    const localDetailImg = screen.getByRole('img', { name: 'Moved local image' });
++    expect(localDetailImg).not.toHaveAttribute('crossorigin');
++    expect(localDetailImg).toHaveAttribute('src', expect.stringMatching(/[?&]v=\d+$/));
++    localDetail.unmount();
++  });
++
++  it('test_C6_e2e_admin_list_and_public_provider_responses_render_consistently_PRVerify', async () => {
++    const dbPrivateImage: any = {
++      id: 701,
++      name: 'listed-private.jpg',
++      hash: 'listed_private',
++      alternativeText: 'Listed private image',
++      ext: '.jpg',
++      mime: 'image/jpeg',
++      provider: 'aws-s3',
++      url: 'https://private-bucket.s3.amazonaws.com/listed-private.jpg',
++      formats: {
++        thumbnail: {
++          hash: 'listed_private_thumb',
++          url: 'https://private-bucket.s3.amazonaws.com/thumb_listed-private.jpg',
++        },
++      },
++      createdAt: '2024-01-01T00:00:00.000Z',
++      updatedAt: '2024-01-02T00:00:00.000Z',
++    };
++    const dbPrivatePdf: any = {
++      id: 702,
++      name: 'brochure.pdf',
++      hash: 'brochure_pdf',
++      ext: '.pdf',
++      mime: 'application/pdf',
++      provider: 'aws-s3',
++      url: 'https://private-bucket.s3.amazonaws.com/brochure.pdf',
++      formats: null,
++      createdAt: '2024-01-01T00:00:00.000Z',
++      updatedAt: '2024-01-02T00:00:00.000Z',
++    };
++
++    // Part 1: Private provider admin list -> signed once -> CORS & intact signatures across views
++    const privateHarness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: true,
++      dbFiles: [dbPrivateImage, dbPrivatePdf],
++    });
++    let listedImage: File;
++    let listedPdf: File;
++    try {
++      const res: any = await adminFileController.find({
++        state: { userAbility: {} },
++        query: {},
++        forbidden: jest.fn(),
++      } as any);
++      // 2 calls for image (main + thumbnail) + 1 call for PDF = 3 total (no double-signing)
++      expect(privateHarness.provider.getSignedUrl).toHaveBeenCalledTimes(3);
++      listedImage = res.results[0];
++      listedPdf = res.results[1];
++    } finally {
++      privateHarness.restore();
++    }
++
++    const carouselView = setup({ assets: [listedImage] });
++    const carouselImg = carouselView.getByRole('img', { name: 'Listed private image' });
++    expect(carouselImg).toHaveAttribute('src', (listedImage.formats as any).thumbnail.url);
++    expect(carouselImg).toHaveAttribute('crossorigin', 'anonymous');
++    carouselView.unmount();
++
++    const pdfView = render(<AssetPreview asset={listedPdf} />);
++    expect(pdfView.container.querySelector('iframe')).toHaveAttribute(
++      'src',
++      `${listedPdf.url}#toolbar=0`
++    );
++    pdfView.unmount();
++
++    const cropView = render(
++      <AssetCropEditor
++        asset={listedImage as any}
++        onClose={jest.fn()}
++        onApply={jest.fn()}
++        onSaveAsCopy={jest.fn()}
++      />
++    );
++    expect(screen.getByAltText('listed-private.jpg')).toHaveAttribute('src', listedImage.url!);
++    cropView.unmount();
++
++    // Part 2: Public provider admin list (even with stale isUrlSigned: true on input) -> no CORS & cache-busted
++    const stalePublicImage: any = {
++      ...dbPrivateImage,
++      id: 703,
++      name: 'public-bucket.jpg',
++      alternativeText: 'Public bucket image',
++      isUrlSigned: true,
++      url: 'https://public-bucket.s3.amazonaws.com/public-bucket.jpg',
++      formats: {
++        thumbnail: {
++          hash: 'public_thumb',
++          isUrlSigned: true,
++          url: 'https://public-bucket.s3.amazonaws.com/thumb_public-bucket.jpg',
++        },
++      },
++    };
++
++    const publicHarness = createServerHarness({
++      activeProvider: 'aws-s3',
++      isPrivate: false,
++      dbFiles: [stalePublicImage],
++    });
++    let listedPublic: File;
++    try {
++      const res: any = await adminFileController.find({
++        state: { userAbility: {} },
++        query: {},
++        forbidden: jest.fn(),
++      } as any);
++      expect(publicHarness.provider.getSignedUrl).not.toHaveBeenCalled();
++      listedPublic = res.results[0];
++      expect(listedPublic.isUrlSigned).toBe(false);
++      expect((listedPublic.formats as any).thumbnail.isUrlSigned).toBe(false);
++    } finally {
++      publicHarness.restore();
++    }
++
++    const pubGrid = render(<AssetsGrid assets={[listedPublic]} onAssetItemClick={jest.fn()} />);
++    expect(screen.getByRole('img', { name: 'Public bucket image' })).not.toHaveAttribute(
++      'crossorigin'
++    );
++    pubGrid.unmount();
++
++    const pubCarousel = setup({ assets: [listedPublic] });
++    const pubCarouselImg = pubCarousel.getByRole('img', { name: 'Public bucket image' });
++    expect(pubCarouselImg).not.toHaveAttribute('crossorigin');
++    expect(pubCarouselImg).toHaveAttribute('src', expect.stringContaining('updatedAt='));
++    pubCarousel.unmount();
++
++    const pubDetail = render(<AssetPreview asset={listedPublic} />);
++    const pubDetailImg = screen.getByRole('img', { name: 'Public bucket image' });
++    expect(pubDetailImg).not.toHaveAttribute('crossorigin');
++    expect(pubDetailImg).toHaveAttribute('src', expect.stringMatching(/[?&]v=\d+$/));
++    pubDetail.unmount();
++
++    const pubCrop = render(
++      <AssetCropEditor
++        asset={listedPublic as any}
++        onClose={jest.fn()}
++        onApply={jest.fn()}
++        onSaveAsCopy={jest.fn()}
++      />
++    );
++    expect(screen.getByAltText('public-bucket.jpg')).toHaveAttribute(
++      'src',
++      expect.stringMatching(/[?&]v=\d+$/)
++    );
++    pubCrop.unmount();
++  });
++});
+diff --git a/packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.test.tsx b/packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.test.tsx
+new file mode 100644
+index 0000000..e875230
+--- /dev/null
++++ b/packages/core/upload/admin/src/future/pages/Assets/tests/AssetPreview.test.tsx
+@@ -0,0 +1,72 @@
++import { render, screen } from '@tests/utils';
++
++import { AssetPreview } from '../components/AssetDetails/AssetPreview';
++
++import type { File } from '../../../../../../shared/contracts/files';
++
++const createImageAsset = (overrides: Partial<File> = {}): File => ({
++  id: 1,
++  name: 'photo.jpg',
++  hash: 'hash_1',
++  alternativeText: 'A photo',
++  ext: '.jpg',
++  mime: 'image/jpeg',
++  url: 'http://example.com/photo.jpg',
++  formats: null,
++  createdAt: '2024-01-01T00:00:00.000Z',
++  updatedAt: '2024-01-02T00:00:00.000Z',
++  ...overrides,
++});
++
++describe('future | AssetPreview', () => {
++  // #26581: a signed URL's query string is part of the SigV4
++  // signature, so appending a cache-buster invalidates it (403). The preview
++  // must leave signed URLs untouched.
++  it('does not append a cache-buster to signed URLs', () => {
++    render(
++      <AssetPreview
++        asset={createImageAsset({
++          url: 'http://example.com/photo.jpg?X-Amz-Signature=abc',
++          isUrlSigned: true,
++        })}
++      />
++    );
++
++    const img = screen.getByRole('img', { name: 'A photo' });
++    // The signed URL is used verbatim — no `v=` cache-buster appended.
++    expect(img).toHaveAttribute('src', 'http://example.com/photo.jpg?X-Amz-Signature=abc');
++  });
++
++  it('appends a cache-buster to unsigned URLs', () => {
++    render(<AssetPreview asset={createImageAsset({ isUrlSigned: false })} />);
++
++    // updatedAt (2024-01-02) -> epoch ms appended as ?v=
++    expect(screen.getByRole('img', { name: 'A photo' })).toHaveAttribute(
++      'src',
++      expect.stringMatching(/[?&]v=\d+$/)
++    );
++  });
++
++  it('loads signed remote images with crossOrigin="anonymous"', () => {
++    render(<AssetPreview asset={createImageAsset({ isUrlSigned: true })} />);
++
++    expect(screen.getByRole('img', { name: 'A photo' })).toHaveAttribute(
++      'crossorigin',
++      'anonymous'
++    );
++  });
++
++  it('does not set crossOrigin for unsigned remote assets (#26581 regression)', () => {
++    // Public/unsigned remote images are cache-busted, so they must render
++    // without requiring a bucket CORS rule.
++    render(<AssetPreview asset={createImageAsset({ isUrlSigned: false })} />);
++
++    expect(screen.getByRole('img', { name: 'A photo' })).not.toHaveAttribute('crossorigin');
++  });
++
++  it('does not set crossOrigin for local assets', () => {
++    render(<AssetPreview asset={createImageAsset({ isLocal: true, isUrlSigned: false })} />);
++
++    expect(screen.getByRole('img', { name: 'A photo' })).not.toHaveAttribute('crossorigin');
++  });
++});

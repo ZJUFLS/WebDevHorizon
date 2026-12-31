@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "test_C1_enables_test_and_opens_provider_tab_PRVerify",
+    "test_C1_disables_test_until_required_settings_are_present_PRVerify",
+    "test_C1_shows_notification_when_authorization_request_fails_PRVerify",
+    "test_C2_renders_returned_identity_without_session_or_login_PRVerify",
+    "test_C2_renders_exchange_failure_without_session_or_login_PRVerify",
+    "test_C3_disables_test_while_form_has_unsaved_changes_PRVerify",
+    "test_C3_disables_test_while_request_is_pending_PRVerify",
+    "test_C3_notifies_when_provider_tab_is_blocked_PRVerify",
+    "test_C4_test_authorization_request_matches_sign_in_PRVerify",
+    "test_C4_renders_provider_error_response_without_session_or_login_PRVerify",
+    "test_C4_renders_provider_values_as_text_PRVerify"
+  ],
+  "instance_id": "t-8f84febe0d6bc4a3984d",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "Should redirect to generated authorization URL_PRVerify",
+    "Should propagate errors from OIDC service during URL generation_PRVerify",
+    "should render button if the store returns true for the conditions_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/cli/src/modules/sso-oidc/__tests__/oidc.callback.PRVerify.test.ts",
+    "packages/frontend/editor-ui/src/features/settings/sso/components/OidcSettingsForm.PRVerify.test.ts"
+  ]
+}

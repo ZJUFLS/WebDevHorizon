@@ -1,0 +1,46 @@
+{
+  "fail_to_pass": [
+    "test_C1_production_runtime_namespace_fresh_resolve_PRVerify",
+    "test_C2_authenticated_admin_ai_http_returns_data_PRVerify",
+    "test_C2_config_and_license_disabled_admin_ai_http_404_PRVerify",
+    "test_C3_disabled_plugin_ai_http_endpoints_404_PRVerify",
+    "test_C4_disabled_upload_background_does_not_register_cron_PRVerify",
+    "test_C5_admin_ai_service_refuses_ai_calls_while_disabled_PRVerify",
+    "test_C6_ai_endpoints_follow_runtime_license_and_config_changes_PRVerify",
+    "test_C7_plugin_ai_job_endpoints_404_when_plugin_ai_setting_off_PRVerify",
+    "test_C8_ai_feature_config_matches_plugin_ai_settings_PRVerify",
+    "test_C9_upload_ai_job_cleanup_follows_runtime_ai_state_PRVerify",
+    "test_C10_ai_token_reuse_is_per_admin_shared_in_flight_and_skips_failures_PRVerify",
+    "test_R5_1a_token_reply_arriving_after_ai_turned_off_is_discarded_PRVerify",
+    "test_R5_1b_usage_reply_arriving_after_ai_turned_off_is_not_served_PRVerify",
+    "test_R5_1c_feature_config_finishing_after_ai_turned_off_reports_off_PRVerify",
+    "test_R5_1d_media_metadata_job_running_when_ai_turned_off_fails_without_writing_PRVerify",
+    "test_R5_1e_document_localization_running_when_ai_turned_off_fails_without_writing_PRVerify",
+    "test_R5_2a_tokens_obtained_before_ai_was_off_are_not_reused_PRVerify",
+    "test_R5_2b_ai_off_seen_by_a_plugin_endpoint_or_service_call_discards_tokens_PRVerify",
+    "test_R5_2c_token_requested_just_before_ai_went_off_is_not_reused_afterwards_PRVerify",
+    "test_R5_3a_ai_server_failure_for_usage_is_an_internal_error_without_data_PRVerify",
+    "test_R5_3b_shared_token_request_failure_reaches_every_sharer_PRVerify",
+    "test_R5_3c_media_metadata_job_fails_cleanly_when_ai_server_fails_PRVerify",
+    "test_R5_3d_document_localization_fails_cleanly_when_ai_server_fails_PRVerify",
+    "test_R5_4a_project_type_reports_live_ai_state_on_every_request_PRVerify",
+    "test_R5_4b_panel_ai_availability_follows_the_server_when_ai_is_turned_off_PRVerify",
+    "test_R5_4c_panel_ai_availability_follows_the_server_when_ai_is_turned_on_PRVerify"
+  ],
+  "instance_id": "t-f74dfb0976a4ed8a8802",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_P1_enabled_plugin_ai_http_endpoints_use_service_path_PRVerify",
+    "test_P1_enabled_background_registers_once_PRVerify",
+    "test_C4_disabled_i18n_background_does_not_install_middleware_PRVerify",
+    "test_P2_upload_bootstrap_sets_default_config_PRVerify",
+    "test_P3_i18n_ai_localization_follows_runtime_ai_state_PRVerify",
+    "should preserve media fields from source document_PRVerify",
+    "should preserve boolean fields from source document_PRVerify",
+    "should preserve multiple unsupported fields at once_PRVerify",
+    "should preserve unsupported fields in single component_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/core/core/src/services/__tests__/ai-runtime-http-background.test.ts"
+  ]
+}

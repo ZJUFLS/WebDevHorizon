@@ -1,0 +1,872 @@
+diff --git a/pkg/app/swedish_prverify_test.go b/pkg/app/swedish_prverify_test.go
+new file mode 100644
+index 0000000..36c7adc
+--- /dev/null
++++ b/pkg/app/swedish_prverify_test.go
+@@ -0,0 +1,866 @@
++package app
++
++import (
++	"encoding/json"
++	"html"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/cookiejar"
++	"net/http/httptest"
++	"net/url"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/fsouza/slognil"
++
++	"github.com/invopop/ctxi18n"
++	"github.com/jovandeginste/workout-tracker/v2/pkg/database"
++	session "github.com/spazzymoto/echo-scs-session"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestApp_NewApp_PRVerify(t *testing.T) {
++	a := defaultApp(t)
++	require.NotNil(t, a.rawLogger)
++	require.NotNil(t, a.logger)
++	require.IsType(t, slognil.Handler{}, a.logger.Handler())
++	require.Equal(t, "test", a.Version.RefName)
++}
++
++func TestApp_NewLogger_PRVerify(t *testing.T) {
++	l := newLogger(false)
++	require.IsType(t, slognil.Handler{}, l.Handler())
++
++	l = newLogger(true)
++	require.IsType(t, &slog.JSONHandler{}, l.Handler())
++}
++
++// Translation keys that the login page (GET /user/signin) renders as
++// user-visible text. They exist at the base commit in translations/en.yaml
++// and are used by views/user/login.templ.
++var signinTextKeys = []string{
++	"translation.Welcome",
++	"translation.Sign_in",
++	"translation.Username_email",
++	"translation.Password",
++	"translation.Create_a_new_account",
++	"translation.Name",
++	"translation.Register",
++}
++
++// assertSwedishSignin checks that the rendered login page body uses the
++// Swedish locale that the application loaded: every visible text equals the
++// value that locale resolves (own translation or the existing English
++// fallback), and the Welcome text is really translated (differs from English)
++// and shown. The wording is read from the loaded locale, so any valid Swedish
++// translation resource is accepted.
++func assertSwedishSignin(t *testing.T, body string) {
++	t.Helper()
++
++	sv := ctxi18n.Match("sv")
++	require.NotNil(t, sv, "Swedish locale must be loaded")
++	require.Equal(t, "sv", sv.Code().String())
++
++	en := ctxi18n.Match("en")
++	require.NotNil(t, en)
++
++	for _, key := range signinTextKeys {
++		require.True(t, sv.Has(key), "selected locale must provide %s through translation or fallback", key)
++
++		label := sv.T(key)
++		require.NotEmpty(t, label)
++		require.NotEqual(t, key, label)
++		assert.Contains(t, body, html.EscapeString(label), key)
++	}
++
++	assert.NotEqual(t, en.T("translation.Welcome"), sv.T("translation.Welcome"), "Swedish locale must translate the Welcome text")
++}
++
++func newCookieClient(t *testing.T) *http.Client {
++	t.Helper()
++	jar, err := cookiejar.New(nil)
++	require.NoError(t, err)
++	return &http.Client{Jar: jar}
++}
++
++func createActiveUserAndSignIn(t *testing.T, a *App, ts *httptest.Server, username, password, initialLang string) (*http.Client, *database.User) {
++	t.Helper()
++
++	u := &database.User{
++		UserData: database.UserData{
++			Username: username,
++			Name:     "Test Runner",
++			Active:   true,
++		},
++	}
++	require.NoError(t, u.SetPassword(password))
++	u.Profile.Language = initialLang
++	u.Profile.Theme = "browser"
++	u.Profile.TotalsShow = database.WorkoutTypeRunning
++	u.Profile.APIActive = true
++	require.NoError(t, u.Create(a.db))
++
++	client := newCookieClient(t)
++	form := url.Values{
++		"username": {username},
++		"password": {password},
++	}
++	req, err := http.NewRequest(http.MethodPost, ts.URL+"/user/signin", strings.NewReader(form.Encode()))
++	require.NoError(t, err)
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	req.Header.Set("Accept-Language", "en")
++
++	resp, err := client.Do(req)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	_, _ = io.ReadAll(resp.Body)
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++
++	saved, err := database.GetUser(a.db, username)
++	require.NoError(t, err)
++	return client, saved
++}
++
++var htmlLangRe = regexp.MustCompile(`<html\b[^>]*\blang="([^"]*)"`)
++
++// htmlLang returns the lang attribute of the page's <html> element.
++func htmlLang(body string) string {
++	m := htmlLangRe.FindStringSubmatch(body)
++	if m == nil {
++		return ""
++	}
++
++	return m[1]
++}
++
++// fetchPage performs a GET request (following redirects) and returns the
++// final response together with its body.
++func fetchPage(t *testing.T, client *http.Client, target, acceptLanguage string) (*http.Response, string) {
++	t.Helper()
++
++	req, err := http.NewRequest(http.MethodGet, target, nil)
++	require.NoError(t, err)
++	req.Header.Set("Accept-Language", acceptLanguage)
++
++	resp, err := client.Do(req)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++
++	return resp, string(body)
++}
++
++// centersDetailsText returns the visible text of the first feature's
++// properties.details of a /api/v1/workouts/centers response.
++func centersDetailsText(t *testing.T, resp *http.Response) string {
++	t.Helper()
++	defer resp.Body.Close()
++
++	raw, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
++
++	var payload struct {
++		Results struct {
++			Features []struct {
++				Properties map[string]any `json:"properties"`
++			} `json:"features"`
++		} `json:"results"`
++	}
++	require.NoError(t, json.Unmarshal(raw, &payload))
++	require.NotEmpty(t, payload.Results.Features, "expected at least one GeoJSON feature")
++
++	details, ok := payload.Results.Features[0].Properties["details"].(string)
++	require.True(t, ok, "expected string details property")
++
++	return html.UnescapeString(regexp.MustCompile(`<[^>]*>`).ReplaceAllString(details, " "))
++}
++
++type selectorOption struct {
++	value    string
++	selected bool
++}
++
++var (
++	selectRe         = regexp.MustCompile(`(?s)<select\b[^>]*>(.*?)</select>`)
++	optionRe         = regexp.MustCompile(`<option\b([^>]*)>`)
++	optionValueRe    = regexp.MustCompile(`\bvalue="([^"]*)"`)
++	optionSelectedRe = regexp.MustCompile(`(?:^|\s)selected(?:\s|=|$)`)
++)
++
++// languageSelectorOptions returns the options of the page's interface
++// language selector (the select offering Swedish).
++func languageSelectorOptions(t *testing.T, body string) []selectorOption {
++	t.Helper()
++
++	for _, m := range selectRe.FindAllStringSubmatch(body, -1) {
++		if !strings.Contains(m[1], `value="sv"`) {
++			continue
++		}
++
++		opts := []selectorOption{}
++
++		for _, o := range optionRe.FindAllStringSubmatch(m[1], -1) {
++			v := optionValueRe.FindStringSubmatch(o[1])
++			if v == nil {
++				continue
++			}
++
++			opts = append(opts, selectorOption{value: v[1], selected: optionSelectedRe.MatchString(o[1])})
++		}
++
++		return opts
++	}
++
++	require.Fail(t, "page must contain the interface language selector")
++
++	return nil
++}
++
++func optionValues(opts []selectorOption) []string {
++	res := []string{}
++	for _, o := range opts {
++		res = append(res, o.value)
++	}
++
++	return res
++}
++
++func selectedOptionValues(opts []selectorOption) []string {
++	res := []string{}
++	for _, o := range opts {
++		if o.selected {
++			res = append(res, o.value)
++		}
++	}
++
++	return res
++}
++
++// C1: requesting the Swedish locale renders Swedish interface text.
++// User-visible observable (public HTTP): a real TCP listener serves
++// GET /user/signin; with Accept-Language: sv the body contains the
++// Swedish translation of "Welcome" (from translations/sv.yaml). At base
++// there is no sv.yaml, so ctxi18n falls back to English and this
++// assertion fails.
++func TestC1SwedishTranslations_PRVerify(t *testing.T) {
++	t.Run("test_C1_selects_swedish_translations_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		req, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin", nil)
++		require.NoError(t, err)
++		req.Header.Set("Accept-Language", "sv")
++
++		resp, err := http.DefaultClient.Do(req)
++		require.NoError(t, err)
++		defer resp.Body.Close()
++
++		body, err := io.ReadAll(resp.Body)
++		require.NoError(t, err)
++
++		assert.Equal(t, http.StatusOK, resp.StatusCode)
++		assertSwedishSignin(t, string(body))
++	})
++
++	t.Run("test_C1_renders_swedish_flag_emoji_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		req, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin", nil)
++		require.NoError(t, err)
++		req.Header.Set("Accept-Language", "en")
++
++		resp, err := http.DefaultClient.Do(req)
++		require.NoError(t, err)
++		defer resp.Body.Close()
++
++		bodyBytes, err := io.ReadAll(resp.Body)
++		require.NoError(t, err)
++		body := string(bodyBytes)
++
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++
++		optRe := regexp.MustCompile(`(?s)<option\b[^>]*value="sv"[^>]*>(.*?)</option>`)
++		match := optRe.FindStringSubmatch(body)
++		require.Len(t, match, 2, "expected <option value=\"sv\"> in language selector")
++		assert.Contains(t, match[1], "🇸🇪", "Swedish option must display Sweden flag emoji (🇸🇪)")
++		assert.NotContains(t, match[1], "🇸🇻", "Swedish option must not display El Salvador flag emoji (🇸🇻)")
++	})
++
++	t.Run("test_C1_api_centers_respects_user_locale_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		sv := ctxi18n.Match("sv")
++		require.NotNil(t, sv, "Swedish locale must be loaded")
++		require.Equal(t, "sv", sv.Code().String())
++		en := ctxi18n.Match("en")
++		require.NotNil(t, en)
++		require.True(t, sv.Has("sports.running"), "Swedish locale must have sports.running")
++		svRunning := sv.T("sports.running")
++		enRunning := en.T("sports.running")
++		require.NotEqual(t, enRunning, svRunning, "Swedish locale must translate sports.running")
++
++		client, u := createActiveUserAndSignIn(t, a, ts, "api-locale-user", "secret123", "sv")
++
++		w := &database.Workout{
++			Date:   time.Date(2025, 6, 15, 9, 0, 0, 0, time.UTC),
++			UserID: u.ID,
++			Name:   "Stockholm Run",
++			Type:   database.WorkoutTypeRunning,
++			Data: &database.MapData{
++				Center: database.MapCenter{
++					Lat: 59.3293,
++					Lng: 18.0686,
++				},
++			},
++		}
++		require.NoError(t, a.db.Create(w).Error)
++
++		extractDetails := func(resp *http.Response) string {
++			t.Helper()
++			defer resp.Body.Close()
++			raw, err := io.ReadAll(resp.Body)
++			require.NoError(t, err)
++			require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
++
++			var payload struct {
++				Results struct {
++					Features []struct {
++						Properties map[string]any `json:"properties"`
++					} `json:"features"`
++				} `json:"results"`
++			}
++			require.NoError(t, json.Unmarshal(raw, &payload))
++			require.NotEmpty(t, payload.Results.Features, "expected at least one GeoJSON feature")
++			details, ok := payload.Results.Features[0].Properties["details"].(string)
++			require.True(t, ok, "expected string details property")
++			return details
++		}
++
++		htmlTagRe := regexp.MustCompile(`<[^>]*>`)
++		visibleText := func(rawHTML string) string {
++			return html.UnescapeString(htmlTagRe.ReplaceAllString(rawHTML, " "))
++		}
++
++		// 1. API key auth with Accept-Language: en must still use user's Swedish profile language.
++		apiReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/workouts/centers", nil)
++		require.NoError(t, err)
++		apiReq.Header.Set("Authorization", "Bearer "+u.APIKey)
++		apiReq.Header.Set("Accept-Language", "en")
++		apiResp, err := http.DefaultClient.Do(apiReq)
++		require.NoError(t, err)
++		apiText := visibleText(extractDetails(apiResp))
++		assert.Contains(t, apiText, svRunning)
++		assert.NotContains(t, apiText, enRunning)
++
++		// 2. JWT cookie auth with Accept-Language: en must also use user's Swedish profile language.
++		jwtReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/workouts/centers", nil)
++		require.NoError(t, err)
++		jwtReq.Header.Set("Accept-Language", "en")
++		jwtResp, err := client.Do(jwtReq)
++		require.NoError(t, err)
++		jwtText := visibleText(extractDetails(jwtResp))
++		assert.Contains(t, jwtText, svRunning)
++		assert.NotContains(t, jwtText, enRunning)
++
++		// 3. Explicit ?lang=en query parameter overrides user's saved Swedish language for that request.
++		overrideReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/workouts/centers?lang=en", nil)
++		require.NoError(t, err)
++		overrideReq.Header.Set("Authorization", "Bearer "+u.APIKey)
++		overrideReq.Header.Set("Accept-Language", "sv")
++		overrideResp, err := http.DefaultClient.Do(overrideReq)
++		require.NoError(t, err)
++		overrideText := visibleText(extractDetails(overrideResp))
++		assert.Contains(t, overrideText, enRunning)
++		assert.NotContains(t, overrideText, svRunning)
++	})
++
++	t.Run("test_C1_content_language_header_matches_resolved_language_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		// Anonymous page, language from ?lang= (regional variant).
++		resp, body := fetchPage(t, http.DefaultClient, ts.URL+"/user/signin?lang=sv-SE", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "sv", htmlLang(body))
++		assert.Equal(t, "sv", resp.Header.Get("Content-Language"))
++
++		// Anonymous pages, language from Accept-Language.
++		resp, body = fetchPage(t, http.DefaultClient, ts.URL+"/user/signin", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "en", htmlLang(body))
++		assert.Equal(t, "en", resp.Header.Get("Content-Language"))
++
++		resp, body = fetchPage(t, http.DefaultClient, ts.URL+"/user/signin", "nl")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "nl", htmlLang(body))
++		assert.Equal(t, "nl", resp.Header.Get("Content-Language"))
++
++		// Signed-in page: the explicit profile language wins over Accept-Language.
++		client, u := createActiveUserAndSignIn(t, a, ts, "content-language-user", "secret123", "sv")
++		resp, body = fetchPage(t, client, ts.URL+"/statistics", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "sv", htmlLang(body))
++		assert.Equal(t, "sv", resp.Header.Get("Content-Language"))
++
++		// Authenticated API requests.
++		apiReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/workouts/centers", nil)
++		require.NoError(t, err)
++		apiReq.Header.Set("Authorization", "Bearer "+u.APIKey)
++		apiReq.Header.Set("Accept-Language", "en")
++		apiResp, err := http.DefaultClient.Do(apiReq)
++		require.NoError(t, err)
++		_, _ = io.ReadAll(apiResp.Body)
++		apiResp.Body.Close()
++		require.Equal(t, http.StatusOK, apiResp.StatusCode)
++		assert.Equal(t, "sv", apiResp.Header.Get("Content-Language"), "bearer API key request")
++
++		resp, _ = fetchPage(t, http.DefaultClient, ts.URL+"/api/v1/workouts/centers?lang=en&api-key="+url.QueryEscape(u.APIKey), "sv")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "en", resp.Header.Get("Content-Language"), "api-key query request with ?lang=en")
++
++		resp, _ = fetchPage(t, client, ts.URL+"/api/v1/workouts/centers", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "sv", resp.Header.Get("Content-Language"), "JWT cookie API request")
++	})
++
++	// P2P from pkg/app/routes_test.go:157
++	t.Run("TestRoute_NoUserAccessLoginLang_PRVerify", func(t *testing.T) {
++		langTests := map[string]string{
++			"en": "Sign in",
++			"nl": "Aanmelden",
++		}
++
++		for lang, expected := range langTests {
++			t.Run("should render login page in "+lang, func(t *testing.T) {
++				a := configuredApp(t)
++
++				e := a.echo
++
++				req := httptest.NewRequest(http.MethodGet, e.Reverse("user-login"), nil)
++				rec := httptest.NewRecorder()
++
++				req.Header.Set("Accept-Language", lang)
++
++				c := contextValue{e.NewContext(req, rec)}
++				a.setContext(c)
++
++				s := session.LoadAndSave(a.sessionManager)
++				h := s(a.userLoginHandler)
++
++				require.NoError(t, h(c))
++				assert.Empty(t, c.Get("errors"))
++				assert.Equal(t, http.StatusOK, rec.Code)
++				assert.Contains(t, rec.Body.String(), expected)
++			})
++		}
++	})
++
++	// P2P from pkg/app/routes_test.go:83
++	t.Run("TestRoute_UserRenderLang_PRVerify", func(t *testing.T) {
++		langTests := map[string]string{
++			"en": "Dashboard for",
++			"nl": "Dashboard voor",
++		}
++
++		for lang, expected := range langTests {
++			t.Run("should render in "+lang+" for the user", func(t *testing.T) {
++				a := configuredApp(t)
++
++				e := a.echo
++
++				req := httptest.NewRequest(http.MethodGet, e.Reverse("dashboard"), nil)
++				rec := httptest.NewRecorder()
++
++				req.Header.Set("Accept-Language", lang)
++
++				c := contextValue{e.NewContext(req, rec)}
++				a.setContext(c)
++				c.Set("user_info", defaultUser(a.db))
++
++				s := session.LoadAndSave(a.sessionManager)
++				h := s(a.dashboardHandler)
++
++				require.NoError(t, h(c))
++				assert.Empty(t, c.Get("errors"))
++				assert.Equal(t, http.StatusOK, rec.Code)
++				assert.Contains(t, rec.Body.String(), expected+" my-name")
++			})
++		}
++	})
++}
++
++// C1: Swedish is offered as a selectable interface language.
++// User-visible observable (public HTTP): the login page's header language
++// dropdown renders an <option value="sv"> element. At base,
++// language.Swedish is absent from the supported-languages list, so no such
++// option exists.
++func TestC1SwedishLanguageSelection_PRVerify(t *testing.T) {
++	t.Run("test_C1_offers_swedish_as_interface_language_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		req, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin", nil)
++		require.NoError(t, err)
++		req.Header.Set("Accept-Language", "en")
++
++		resp, err := http.DefaultClient.Do(req)
++		require.NoError(t, err)
++		defer resp.Body.Close()
++
++		body, err := io.ReadAll(resp.Body)
++		require.NoError(t, err)
++
++		assert.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Contains(t, string(body), "value=\"sv\"")
++
++		// The real language selector navigates to ?lang=<selected locale>.
++		// Explicit selection must win over the browser's English preference.
++		selected, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin?lang=sv", nil)
++		require.NoError(t, err)
++		selected.Header.Set("Accept-Language", "en")
++		selectedResponse, err := http.DefaultClient.Do(selected)
++		require.NoError(t, err)
++		defer selectedResponse.Body.Close()
++		selectedBody, err := io.ReadAll(selectedResponse.Body)
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, selectedResponse.StatusCode)
++		assertSwedishSignin(t, string(selectedBody))
++		assert.Regexp(t, `<option\b[^>]*(?:value="sv"[^>]*selected|selected[^>]*value="sv")[^>]*>`, string(selectedBody))
++
++		// Password has no Swedish entry in the supplied initial resource, so
++		// the existing locale loader fills it from English. Resolve through
++		// the real loaded locale to also accept a valid additional translation.
++		locale := ctxi18n.Match("sv")
++		require.NotNil(t, locale)
++		require.True(t, locale.Has("translation.Password"), "selected locale must provide the label through translation or fallback")
++		label := locale.T("translation.Password")
++		require.NotEmpty(t, label)
++		require.NotEqual(t, "translation.Password", label)
++		assert.Regexp(t, `(?s)<label\b[^>]*for="password"[^>]*>\s*`+regexp.QuoteMeta(html.EscapeString(label))+`\s*</label>`, string(selectedBody))
++	})
++
++	t.Run("test_C1_persists_query_language_in_session_and_resets_with_browser_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		client := newCookieClient(t)
++		en := ctxi18n.Match("en")
++		require.NotNil(t, en)
++
++		// 1. Select Swedish using a regional tag (?lang=sv-SE); must normalize and persist in session.
++		req1, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin?lang=sv-SE", nil)
++		require.NoError(t, err)
++		req1.Header.Set("Accept-Language", "en")
++		resp1, err := client.Do(req1)
++		require.NoError(t, err)
++		body1, err := io.ReadAll(resp1.Body)
++		resp1.Body.Close()
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, resp1.StatusCode)
++		assertSwedishSignin(t, string(body1))
++		assert.Contains(t, string(body1), `<html lang="sv">`)
++
++		// 2. Subsequent request WITHOUT ?lang= must remember Swedish from the session over Accept-Language: en.
++		req2, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin", nil)
++		require.NoError(t, err)
++		req2.Header.Set("Accept-Language", "en")
++		resp2, err := client.Do(req2)
++		require.NoError(t, err)
++		body2, err := io.ReadAll(resp2.Body)
++		resp2.Body.Close()
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, resp2.StatusCode)
++		assertSwedishSignin(t, string(body2))
++		assert.Contains(t, string(body2), `<html lang="sv">`)
++
++		// 3. Invalid ?lang=xx-invalid must be ignored and MUST NOT clobber the persisted Swedish session locale.
++		req3, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin?lang=xx-invalid", nil)
++		require.NoError(t, err)
++		req3.Header.Set("Accept-Language", "en")
++		resp3, err := client.Do(req3)
++		require.NoError(t, err)
++		body3, err := io.ReadAll(resp3.Body)
++		resp3.Body.Close()
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, resp3.StatusCode)
++		assertSwedishSignin(t, string(body3))
++
++		// 4. ?lang=browser clears the session override and falls back to Accept-Language: en.
++		req4, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin?lang=browser", nil)
++		require.NoError(t, err)
++		req4.Header.Set("Accept-Language", "en")
++		resp4, err := client.Do(req4)
++		require.NoError(t, err)
++		body4, err := io.ReadAll(resp4.Body)
++		resp4.Body.Close()
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, resp4.StatusCode)
++		assert.Contains(t, string(body4), `<html lang="en">`)
++		assert.Contains(t, string(body4), html.EscapeString(en.T("translation.Welcome")))
++
++		// 5. Following request without ?lang= continues using Accept-Language: en.
++		req5, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin", nil)
++		require.NoError(t, err)
++		req5.Header.Set("Accept-Language", "en")
++		resp5, err := client.Do(req5)
++		require.NoError(t, err)
++		body5, err := io.ReadAll(resp5.Body)
++		resp5.Body.Close()
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, resp5.StatusCode)
++		assert.Contains(t, string(body5), `<html lang="en">`)
++	})
++
++	t.Run("test_C1_profile_language_validation_and_immediate_notice_refresh_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		sv := ctxi18n.Match("sv")
++		require.NotNil(t, sv, "Swedish locale must be loaded")
++		require.Equal(t, "sv", sv.Code().String())
++		en := ctxi18n.Match("en")
++		require.NotNil(t, en)
++		require.True(t, sv.Has("translation.Profile_updated"))
++		svUpdated := sv.T("translation.Profile_updated")
++		enUpdated := en.T("translation.Profile_updated")
++		require.NotEqual(t, enUpdated, svUpdated, "Swedish locale must translate translation.Profile_updated")
++
++		client, _ := createActiveUserAndSignIn(t, a, ts, "profile-lang-user", "secret123", "en")
++
++		// 1. Submitting an unsupported language must NOT overwrite the saved profile language and must display an error alert.
++		badForm := url.Values{
++			"language": {"xx-invalid"},
++			"theme":    {"browser"},
++		}
++		badReq, err := http.NewRequest(http.MethodPost, ts.URL+"/user/profile", strings.NewReader(badForm.Encode()))
++		require.NoError(t, err)
++		badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++		badReq.Header.Set("Accept-Language", "en")
++		badResp, err := client.Do(badReq)
++		require.NoError(t, err)
++		badBodyBytes, err := io.ReadAll(badResp.Body)
++		badResp.Body.Close()
++		require.NoError(t, err)
++		badBody := string(badBodyBytes)
++		require.Equal(t, http.StatusOK, badResp.StatusCode)
++		assert.Contains(t, badBody, `class="alert"`)
++		assert.NotContains(t, badBody, html.EscapeString(enUpdated))
++
++		uAfterBad, err := database.GetUser(a.db, "profile-lang-user")
++		require.NoError(t, err)
++		assert.Equal(t, "en", uAfterBad.Profile.Language, "invalid language must not overwrite saved profile language")
++
++		// 2. Submitting a valid Swedish regional tag ("sv-SE") normalizes to "sv", persists it,
++		//    and translates the confirmation notice immediately into Swedish on the redirected profile page.
++		goodForm := url.Values{
++			"language": {"sv-SE"},
++			"theme":    {"browser"},
++		}
++		goodReq, err := http.NewRequest(http.MethodPost, ts.URL+"/user/profile", strings.NewReader(goodForm.Encode()))
++		require.NoError(t, err)
++		goodReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++		goodReq.Header.Set("Accept-Language", "en")
++		goodResp, err := client.Do(goodReq)
++		require.NoError(t, err)
++		goodBodyBytes, err := io.ReadAll(goodResp.Body)
++		goodResp.Body.Close()
++		require.NoError(t, err)
++		goodBody := string(goodBodyBytes)
++		require.Equal(t, http.StatusOK, goodResp.StatusCode)
++
++		assert.Contains(t, goodBody, `<html lang="sv">`)
++		assert.Contains(t, goodBody, html.EscapeString(svUpdated), "Profile updated flash notice must be localized in the newly saved Swedish language")
++		assert.NotContains(t, goodBody, html.EscapeString(enUpdated), "Profile updated flash notice must not stay in English after switching to Swedish")
++		assert.Regexp(t, `<option\b[^>]*(?:value="sv"[^>]*selected|selected[^>]*value="sv")[^>]*>`, goodBody)
++
++		uAfterGood, err := database.GetUser(a.db, "profile-lang-user")
++		require.NoError(t, err)
++		assert.Equal(t, "sv", uAfterGood.Profile.Language, "normalized canonical Swedish locale must be saved in DB")
++	})
++
++	t.Run("test_C1_accept_language_quality_values_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		cases := []struct {
++			header string
++			want   string
++		}{
++			{"en;q=0.2, sv;q=0.9", "sv"},
++			{"sv;q=0, de", "de"},
++			{"xx-YY, sv-FI;q=0.4, de;q=0.3", "sv"},
++			{"*, sv;q=0.5", "sv"},
++			{"fr;q=0.5, SV;q=0.5", "fr"},
++			{"xx, yy;q=0.8", "en"},
++		}
++
++		for _, tc := range cases {
++			resp, body := fetchPage(t, http.DefaultClient, ts.URL+"/user/signin", tc.header)
++			require.Equal(t, http.StatusOK, resp.StatusCode)
++			assert.Equal(t, tc.want, htmlLang(body), "Accept-Language: %s", tc.header)
++		}
++
++		// Authenticated API request of a user who follows the browser language.
++		sv := ctxi18n.Match("sv")
++		require.NotNil(t, sv, "Swedish locale must be loaded")
++		en := ctxi18n.Match("en")
++		require.NotNil(t, en)
++		svRunning := sv.T("sports.running")
++		enRunning := en.T("sports.running")
++		require.NotEqual(t, enRunning, svRunning, "Swedish locale must translate sports.running")
++
++		_, u := createActiveUserAndSignIn(t, a, ts, "quality-user", "secret123", "browser")
++		w := &database.Workout{
++			Date:   time.Date(2025, 6, 15, 9, 0, 0, 0, time.UTC),
++			UserID: u.ID,
++			Name:   "Uppsala Run",
++			Type:   database.WorkoutTypeRunning,
++			Data: &database.MapData{
++				Center: database.MapCenter{Lat: 59.8586, Lng: 17.6389},
++			},
++		}
++		require.NoError(t, a.db.Create(w).Error)
++
++		for header, want := range map[string]string{
++			"en;q=0.3, sv;q=0.8": svRunning,
++			"sv;q=0, en":         enRunning,
++		} {
++			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/workouts/centers", nil)
++			require.NoError(t, err)
++			req.Header.Set("Authorization", "Bearer "+u.APIKey)
++			req.Header.Set("Accept-Language", header)
++			resp, err := http.DefaultClient.Do(req)
++			require.NoError(t, err)
++			assert.Contains(t, centersDetailsText(t, resp), want, "Accept-Language: %s", header)
++		}
++	})
++
++	t.Run("test_C1_header_selector_offers_browser_choice_and_marks_session_selection_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		client := newCookieClient(t)
++
++		// 1. No selection yet: the page follows the browser (Swedish), the
++		//    selector shows the browser-language choice as selected.
++		resp, body := fetchPage(t, client, ts.URL+"/user/signin", "sv")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "sv", htmlLang(body))
++		opts := languageSelectorOptions(t, body)
++		assert.Contains(t, optionValues(opts), "browser", "header selector must offer the browser language")
++		assert.Contains(t, optionValues(opts), "sv")
++		assert.Equal(t, []string{"browser"}, selectedOptionValues(opts))
++
++		// 2. Selecting Swedish (regional tag) marks Swedish as selected.
++		resp, body = fetchPage(t, client, ts.URL+"/user/signin?lang=sv-SE", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, []string{"sv"}, selectedOptionValues(languageSelectorOptions(t, body)))
++
++		// 3. The selection is remembered on the next page.
++		resp, body = fetchPage(t, client, ts.URL+"/user/signin", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "sv", htmlLang(body))
++		assert.Equal(t, []string{"sv"}, selectedOptionValues(languageSelectorOptions(t, body)))
++
++		// 4. Choosing the browser language clears the selection again.
++		resp, body = fetchPage(t, client, ts.URL+"/user/signin?lang=browser", "de")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "de", htmlLang(body))
++		assert.Equal(t, []string{"browser"}, selectedOptionValues(languageSelectorOptions(t, body)))
++	})
++
++	t.Run("test_C1_session_language_survives_sign_in_and_sign_out_PRVerify", func(t *testing.T) {
++		a := configuredApp(t)
++		ts := httptest.NewServer(a.echo)
++		defer ts.Close()
++
++		u := &database.User{
++			UserData: database.UserData{
++				Username: "visitor-lang-user",
++				Name:     "Visitor Runner",
++				Active:   true,
++			},
++		}
++		require.NoError(t, u.SetPassword("secret123"))
++		u.Profile.Language = "browser"
++		u.Profile.Theme = "browser"
++		u.Profile.TotalsShow = database.WorkoutTypeRunning
++		require.NoError(t, u.Create(a.db))
++
++		client := newCookieClient(t)
++
++		// 1. The visitor selects Swedish on the sign-in page.
++		resp, body := fetchPage(t, client, ts.URL+"/user/signin?lang=sv", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		require.Equal(t, "sv", htmlLang(body))
++
++		// 2. Signing in keeps the selection (profile follows the browser).
++		form := url.Values{"username": {"visitor-lang-user"}, "password": {"secret123"}}
++		req, err := http.NewRequest(http.MethodPost, ts.URL+"/user/signin", strings.NewReader(form.Encode()))
++		require.NoError(t, err)
++		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++		req.Header.Set("Accept-Language", "en")
++		resp, err = client.Do(req)
++		require.NoError(t, err)
++		raw, err := io.ReadAll(resp.Body)
++		resp.Body.Close()
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		require.NotEqual(t, "/user/signin", resp.Request.URL.Path, "sign-in must succeed")
++		assert.Equal(t, "sv", htmlLang(string(raw)), "selection must stay in effect after signing in")
++
++		// 3. Signing out ends the sign-in but keeps the selection.
++		resp, body = fetchPage(t, client, ts.URL+"/user/signout", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "/user/signin", resp.Request.URL.Path)
++		assert.Equal(t, "sv", htmlLang(body), "selection must stay in effect after signing out")
++
++		resp, _ = fetchPage(t, client, ts.URL+"/statistics", "en")
++		assert.Equal(t, "/user/signin", resp.Request.URL.Path, "signing out must end the signed-in session")
++
++		resp, body = fetchPage(t, client, ts.URL+"/user/signin", "en")
++		require.Equal(t, http.StatusOK, resp.StatusCode)
++		assert.Equal(t, "sv", htmlLang(body))
++	})
++}
++
++// P2P: no-regression guard. The login page must still render in the
++// baseline English locale and return a successful response through the real
++// HTTP listener. Passes on both legs.
++func TestEmbedded_PRVerify(t *testing.T) {
++	a := configuredApp(t)
++	ts := httptest.NewServer(a.echo)
++	defer ts.Close()
++
++	req, err := http.NewRequest(http.MethodGet, ts.URL+"/user/signin", nil)
++	require.NoError(t, err)
++	req.Header.Set("Accept-Language", "en")
++
++	resp, err := http.DefaultClient.Do(req)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++
++	assert.Equal(t, http.StatusOK, resp.StatusCode)
++	assert.Contains(t, string(body), "Welcome!")
++}

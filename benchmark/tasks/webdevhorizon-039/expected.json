@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_persists_rotated_refresh_token_PRVerify",
+    "test_C1_forwards_rotated_refresh_token_from_proxy_PRVerify",
+    "test_C2_background_refresh_persists_rotated_refresh_token_PRVerify",
+    "test_C3_registration_persists_rotated_refresh_token_PRVerify",
+    "test_C4_actual_proxy_returns_rotated_cookie_on_continue_and_redirect_PRVerify"
+  ],
+  "instance_id": "t-b335ee8ca21b8e3a3c09",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "keeps the existing refresh request and response contract_PRVerify",
+    "background_refresh_keeps_existing_token_without_rotation_PRVerify",
+    "registration_falls_back_to_login_refresh_token_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/core/services/client/api/auth/auth.service.prverify.spec.ts",
+    "apps/web/app/api/auth/refresh/route.prverify.spec.ts",
+    "apps/web/core/hooks/auth/use-proactive-token-refresh.prverify.spec.tsx",
+    "apps/web/core/services/client/api/auth/register.service.prverify.spec.ts",
+    "apps/web/proxy.prverify.spec.ts"
+  ]
+}

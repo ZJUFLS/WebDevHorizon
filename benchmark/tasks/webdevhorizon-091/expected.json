@@ -1,0 +1,27 @@
+{
+  "fail_to_pass": [
+    "test_C1_rejects_malformed_scope_when_saving_an_api_key_or_oauth_authentication_PRVerify",
+    "test_C2_denies_malformed_scope_but_honors_valid_scope_PRVerify",
+    "test_C3_rejects_unrestricted_oauth_scopes_and_accepts_single_dimension_wildcards_PRVerify",
+    "test_C4_describes_and_deduplicates_requested_scopes_PRVerify",
+    "test_C5_labels_namespaced_and_route_create_scopes_as_create_PRVerify",
+    "test_C6_stored_credentials_without_a_valid_scope_get_no_mcp_access_PRVerify",
+    "test_C7_oauth_authorize_reports_rejected_scopes_as_invalid_scope_PRVerify",
+    "test_C8_api_key_create_rejects_malformed_scopes_with_validation_error_PRVerify",
+    "test_C9_api_key_create_keeps_explicit_scopes_and_rejects_empty_list_PRVerify"
+  ],
+  "instance_id": "t-9732c5ab18039179acf6",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should allow MCP access for scoped tokens_PRVerify",
+    "should deny MCP access for tokens with empty scope_PRVerify",
+    "should allow creating an api key with scopes_PRVerify"
+  ],
+  "scoped_test_files": [
+    "app/scenes/Login/OAuthScopeHelper.test.ts",
+    "app/scenes/Login/OAuthScopeHelper.prverify.test.ts",
+    "server/utils/oauth/OAuthInterface.test.ts",
+    "server/utils/scopeValidation.prverify.test.ts",
+    "shared/helpers/AuthenticationHelper.test.ts"
+  ]
+}

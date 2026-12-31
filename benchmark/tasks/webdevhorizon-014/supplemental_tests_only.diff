@@ -1,0 +1,1708 @@
+diff --git a/apps/web/playwright/wrong-assignment-report.e2e.ts b/apps/web/playwright/wrong-assignment-report.e2e.ts
+new file mode 100644
+index 0000000000..7d61d0fb40
+--- /dev/null
++++ b/apps/web/playwright/wrong-assignment-report.e2e.ts
+@@ -0,0 +1,1192 @@
++import { randomUUID } from "node:crypto";
++import { createServer } from "node:http";
++import type { AddressInfo } from "node:net";
++
++import { expect } from "@playwright/test";
++import type { APIRequestContext, Browser, Locator, Page } from "@playwright/test";
++
++import prisma from "@calcom/prisma";
++import { WebhookTriggerEvents } from "@calcom/prisma/enums";
++
++import { test } from "./lib/fixtures";
++
++let webhookServer: ReturnType<typeof createServer>;
++let webhookUrl = "";
++let deliveries: Array<{ body: string }> = [];
++let teamBookingUid = "";
++let teamBookingTeamId = 0;
++let reporterEmail = "";
++let assignedHostName = "";
++let assignedHostEmail = "";
++let alternateAssignee: { name: string | null; username: string | null; email: string } = {
++  name: null,
++  username: null,
++  email: "",
++};
++
++async function seedRoutingFormBooking(userId: number, userEmail: string, personalTitle?: string) {
++  const eventType = personalTitle
++    ? await prisma.eventType.create({ data: {
++        title: personalTitle, slug: `personal-routing-${randomUUID()}`, length: 30,
++        teamId: null, users: { connect: { id: userId } },
++      } })
++    : await prisma.eventType.findFirst({
++        where: { teamId: { not: null }, users: { some: { id: userId } } },
++      });
++
++  expect(eventType, "seed requires the requested valid event type").not.toBeNull();
++  if (!eventType) return;
++
++  const routingForm = await prisma.app_RoutingForms_Form.create({
++    data: {
++      name: `Wrong assignment routing form ${randomUUID()}`,
++      description: "Routes enterprise guests to the appropriate host",
++      fields: [],
++      routes: [],
++      userId,
++    },
++  });
++
++  const bookingUid = `wrong-assignment-${randomUUID()}`;
++  const startTime = new Date(Date.now() + 24 * 60 * 60 * 1000);
++  const endTime = new Date(startTime.getTime() + 30 * 60 * 1000);
++
++  const booking = await prisma.booking.create({
++    data: {
++      uid: bookingUid,
++      title: personalTitle ?? "Enterprise routing consultation",
++      startTime,
++      endTime,
++      status: "ACCEPTED",
++      userId,
++      userPrimaryEmail: userEmail,
++      eventTypeId: eventType.id,
++      attendees: {
++        create: {
++          email: "enterprise-guest@example.com",
++          name: "Enterprise Guest",
++          timeZone: "UTC",
++          locale: "en",
++        },
++      },
++      assignmentReason: {
++        create: {
++          reasonString: "Matched enterprise territory owner",
++          reasonEnum: "ROUTING_FORM_ROUTING",
++        },
++      },
++      routedFromRoutingFormReponse: {
++        create: {
++          formId: routingForm.id,
++          response: {},
++        },
++      },
++    },
++  } as never);
++  return {
++    bookingUid,
++    bookingId: booking.id,
++    eventTypeId: eventType.id,
++    teamId: eventType.teamId,
++    formId: routingForm.id,
++  };
++}
++
++test.beforeAll(async () => {
++  webhookServer = createServer((request, response) => {
++    let body = "";
++    request.setEncoding("utf8");
++    request.on("data", (chunk) => {
++      body += chunk;
++    });
++    request.on("end", () => {
++      deliveries.push({ body });
++      response.writeHead(200, { "content-type": "application/json" });
++      response.end(JSON.stringify({ received: true }));
++    });
++  });
++
++  await new Promise<void>((resolve) => webhookServer.listen(0, "127.0.0.1", resolve));
++  const address = webhookServer.address() as AddressInfo;
++  webhookUrl = `http://127.0.0.1:${address.port}/wrong-assignment`;
++});
++
++test.beforeEach(async ({ users }) => {
++  deliveries = [];
++  const user = await users.create({ role: "ADMIN" }, { hasTeam: true });
++  const seededHostName = `Routing Host ${randomUUID()}`;
++  await prisma.user.update({ where: { id: user.id }, data: { name: seededHostName } });
++  await user.apiLogin();
++  const seeded = await seedRoutingFormBooking(user.id, user.email);
++  if (!seeded) throw new Error("team routing booking fixture was not created");
++  teamBookingUid = seeded.bookingUid;
++  expect(seeded.teamId, "team routing fixture must have a team").not.toBeNull();
++  teamBookingTeamId = seeded.teamId ?? 0;
++  reporterEmail = user.email;
++  assignedHostName = seededHostName;
++  assignedHostEmail = user.email;
++  const alternate = await users.create({ role: "ADMIN" });
++  alternateAssignee = {
++    name: alternate.name ?? null,
++    username: alternate.username ?? null,
++    email: alternate.email,
++  };
++  await prisma.membership.create({
++    data: {
++      teamId: teamBookingTeamId,
++      userId: alternate.id,
++      role: "MEMBER",
++      accepted: true,
++    },
++  } as never);
++});
++
++test.afterAll(async () => {
++  if (!webhookServer) return;
++  await new Promise<void>((resolve, reject) => {
++    webhookServer.close((error) => (error ? reject(error) : resolve()));
++  });
++});
++
++async function openBookingRowDropdown(page: Page, title = "Enterprise routing consultation"): Promise<Locator> {
++  await page.goto("/bookings/upcoming");
++  await expect(page).not.toHaveURL(/\/auth\/login/);
++
++  const bookingsGet = page.waitForResponse((r) => /\/api\/trpc\/bookings\/get.*/.test(r.url()), {
++    timeout: 30_000,
++  });
++  await page.goto("/bookings/upcoming", { waitUntil: "domcontentloaded" });
++  await bookingsGet;
++
++  const row = page
++    .locator('[data-testid="booking-item"]')
++    .filter({ hasText: title })
++    .first();
++  await expect(row).toBeVisible({ timeout: 30_000 });
++
++  await row.locator('[data-testid="booking-actions-dropdown"]').click();
++  // The request names the action "report wrong assignment" in the booking actions menu.
++  const actionName = /report wrong assignment/i;
++  const reportAction = page.getByRole("menuitem", { name: actionName }).or(page.getByText(actionName)).first();
++  await expect(reportAction).toBeVisible();
++  await reportAction.click();
++
++  // ===== DIAGNOSTIC BLOCK (kept short for oracle forensics) =====
++  const diagDialogs = page.locator('[role="dialog"]');
++  const diagCount = await diagDialogs.count();
++  console.log("DIAG role=dialog count:", diagCount);
++  for (let i = 0; i < diagCount; i++) {
++    const ariaHidden = await diagDialogs.nth(i).getAttribute("aria-hidden").catch(() => null);
++    const t = await diagDialogs.nth(i).innerText().catch(() => "");
++    console.log("DIAG dialog[" + i + "] aria-hidden=" + ariaHidden + " text:", t.slice(0, 300));
++  }
++  // ===== END DIAGNOSTIC BLOCK =====
++
++  // r5: the gold fix mounts WrongAssignmentDialog in BOTH BookingListItem and
++  // BookingActionsDropdown, so two [role="dialog"] portals render when open. Radix
++  // marks the first (lower) one aria-hidden; getByRole()/clicks only work on the LAST.
++  const dialog = page.locator('[role="dialog"]').filter({ hasText: /wrong assignment/i }).last();
++  await expect(dialog).toBeVisible();
++  return dialog;
++}
++
++async function chooseTeamAssignee(
++  dialog: Locator,
++  page: Page
++): Promise<{ name: string | null; email: string }> {
++  // Team bookings let the reporter pick a team member. Any picker with the standard combobox
++  // role (the base Select, a native select, or a button-style combobox) is accepted.
++  const picker = dialog.locator('input[role="combobox"], button[role="combobox"], select').first();
++  await expect(picker).toBeAttached({ timeout: 10_000 });
++  const isNativeSelect = (await picker.evaluate((el) => el.tagName)) === "SELECT";
++  if (isNativeSelect) {
++    const labels = await picker.locator("option").allTextContents();
++    const index = labels.findIndex(
++      (label) =>
++        label.includes(alternateAssignee.email) ||
++        label.trim() === alternateAssignee.name ||
++        label.trim() === alternateAssignee.username
++    );
++    expect(index, `real alternate team member was not rendered: ${alternateAssignee.email}`).toBeGreaterThanOrEqual(0);
++    await picker.selectOption({ index });
++    return alternateAssignee;
++  }
++  if ((await picker.evaluate((el) => el.tagName)) === "INPUT") {
++    await picker.focus();
++    await picker.press("ArrowDown");
++  } else {
++    await picker.click();
++  }
++
++  // Visible menu options may be excluded from accessibility-role queries. Use
++  // the public role attribute and explicitly restrict the locator to visible nodes.
++  const options = page.locator('[role="option"]:visible');
++  await expect(options.first()).toBeVisible({ timeout: 10_000 });
++  let selectedOption: Locator | null = null;
++  await expect
++    .poll(
++      async () => {
++        for (let index = 0; index < (await options.count()); index += 1) {
++          const option = options.nth(index);
++          const displayed = ((await option.textContent()) ?? "").trim();
++          if (
++            displayed.includes(alternateAssignee.email) ||
++            displayed === alternateAssignee.name ||
++            displayed === alternateAssignee.username
++          ) {
++            selectedOption = option;
++            return true;
++          }
++        }
++        return false;
++      },
++      { timeout: 10_000, message: `real alternate team member was not rendered: ${alternateAssignee.email}` }
++    )
++    .toBe(true);
++  if (!selectedOption) throw new Error("alternate team member could not be selected");
++  await (selectedOption as Locator).click();
++  return alternateAssignee;
++}
++
++function normalizeKey(key: string): string {
++  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
++}
++
++function findSemanticValue(root: unknown, aliases: string[]): unknown {
++  const wanted = new Set(aliases.map(normalizeKey));
++  const queue: unknown[] = [root];
++  const seen = new Set<object>();
++  while (queue.length) {
++    const value = queue.shift();
++    if (!value || typeof value !== "object") continue;
++    if (seen.has(value)) continue;
++    seen.add(value);
++    if (Array.isArray(value)) {
++      queue.push(...value);
++      continue;
++    }
++    const record = value as Record<string, unknown>;
++    for (const [key, nested] of Object.entries(record)) {
++      if (wanted.has(normalizeKey(key))) return nested;
++      queue.push(nested);
++    }
++  }
++  return undefined;
++}
++
++function semanticText(value: unknown): string {
++  return typeof value === "string" ? value : (JSON.stringify(value) ?? "");
++}
++
++function requireSemanticValue(root: unknown, aliases: string[]): unknown {
++  const value = findSemanticValue(root, aliases);
++  expect(value, `missing semantic field: ${aliases.join("|")}`).not.toBeUndefined();
++  expect(value, `null semantic field: ${aliases.join("|")}`).not.toBeNull();
++  return value;
++}
++
++// Personal bookings: the reporter types an email for who should have received the booking.
++async function emailAssignee(dialog: Locator): Promise<Locator> {
++  const specific = dialog.locator(
++    'input[type="email"], input[name*="email" i], input[placeholder*="email" i], input[name*="assignee" i]'
++  );
++  if ((await specific.count()) > 0) return specific.first();
++  return dialog
++    .locator('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([role="combobox"])')
++    .first();
++}
++
++function notesField(dialog: Locator): Locator {
++  return dialog.getByLabel(/notes/i).or(dialog.locator("textarea")).first();
++}
++
++function submitButton(dialog: Locator): Locator {
++  return dialog
++    .locator('button[type="submit"]')
++    .or(dialog.getByRole("button", { name: /^(submit|send|report)\b/i }))
++    .first();
++}
++
++// A success message: it says "success", or says the report was reported/submitted. Unrelated
++// toasts such as "Email sent" or "Thanks" do not count.
++const CONFIRMATION_TEXT =
++  /\bsuccess(?:ful(?:ly)?)?\b|\b(?:wrong assignment|report)\b.*\b(?:reported|submitted)\b|\b(?:reported|submitted)\b.*\b(?:wrong assignment|report)\b/i;
++const FAILURE_TEXT = /\b(fail(?:ed|ure)?|error|invalid|unable|could not|couldn't|cannot|can't|required)\b/i;
++
++// Texts that currently look like a success confirmation. A toast or an in-dialog message both count;
++// the caller subtracts what was already on screen before submitting.
++async function visibleConfirmationTexts(page: Page): Promise<string[]> {
++  const texts = await page
++    .getByText(CONFIRMATION_TEXT)
++    .evaluateAll((elements) =>
++      elements
++        .filter((element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden")
++        .map((element) => (element.textContent ?? "").trim())
++    );
++  return texts.filter((text) => !FAILURE_TEXT.test(text));
++}
++
++async function expectSuccessConfirmation(page: Page, before: string[]): Promise<void> {
++  await expect
++    .poll(async () => (await visibleConfirmationTexts(page)).filter((text) => !before.includes(text)).length, {
++      timeout: 15_000,
++      message: "a success message must be shown once the report is submitted",
++    })
++    .toBeGreaterThan(0);
++}
++
++// The webhook form lists the available triggers in a multi-select. New webhooks start with the
++// default trigger set; if the wrong assignment report trigger is not already among the selected
++// ones, pick it from the list so the administrator really subscribes to it.
++async function ensureWrongAssignmentTriggerSelected(page: Page): Promise<void> {
++  const triggerLabel = /wrong assignment/i;
++  const selected = page.getByText(triggerLabel).first();
++  const alreadySelected = await expect(selected)
++    .toBeVisible({ timeout: 5_000 })
++    .then(() => true)
++    .catch(() => false);
++  if (alreadySelected) return;
++
++  const pickers = page.locator('input[role="combobox"]');
++  for (let index = 0; index < (await pickers.count()); index += 1) {
++    const picker = pickers.nth(index);
++    await picker.focus();
++    await picker.press("ArrowDown");
++    const option = page.locator('[role="option"]:visible').filter({ hasText: triggerLabel }).first();
++    const offered = await expect(option)
++      .toBeVisible({ timeout: 2_000 })
++      .then(() => true)
++      .catch(() => false);
++    if (offered) {
++      await option.click();
++      await expect(page.getByText(triggerLabel).first()).toBeVisible();
++      return;
++    }
++    await picker.press("Escape");
++  }
++  expect(false, "the webhook form must offer a wrong assignment report trigger").toBe(true);
++}
++
++test("test_C1_opens_dialog_with_routing_guest_copy_and_host_PRVerify", async ({ page }) => {
++  const dialog = await openBookingRowDropdown(page);
++
++  await expect(dialog.getByText("Matched enterprise territory owner").first()).toBeVisible();
++
++  // Guest email with a copy-to-clipboard control next to it. The control is found by its
++  // accessible name when it has one, otherwise as the first button in the nearest container
++  // that holds both the guest email and a button.
++  const guestEmailText = dialog.getByText("enterprise-guest@example.com").first();
++  await expect(guestEmailText).toBeVisible();
++  const namedCopy = dialog.getByRole("button", { name: /copy/i }).first();
++  const copyGuestEmail =
++    (await namedCopy.count()) > 0
++      ? namedCopy
++      : guestEmailText.locator("xpath=ancestor::*[.//button][1]").locator("button").first();
++  await expect(copyGuestEmail).toBeVisible();
++  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
++  await copyGuestEmail.click();
++  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("enterprise-guest@example.com");
++
++  // Assigned host: name and email shown in the dialog.
++  expect(assignedHostName, "seeded host must have a display name").not.toBe("");
++  await expect(dialog).toContainText(assignedHostName);
++  await expect(dialog).toContainText(assignedHostEmail);
++
++  // The badge is an independent public entry point into the same dialog.
++  // Reuse this booking and content checks; do not repeat submission/webhook E2E.
++  await page.keyboard.press("Escape");
++  await expect(dialog).not.toBeVisible();
++  const bookingRow = page.locator('[data-testid="booking-item"]')
++    .filter({ hasText: "Enterprise routing consultation" }).first();
++  const routingBadge = bookingRow.getByText(/^routed$/i, { exact: true });
++  await expect(routingBadge).toBeVisible();
++  await routingBadge.click();
++  const badgeDialog = page.locator('[role="dialog"]')
++    .filter({ hasText: /wrong assignment/i }).last();
++  await expect(badgeDialog).toBeVisible();
++  await expect(badgeDialog.getByText("Matched enterprise territory owner").first()).toBeVisible();
++});
++
++test("test_C2_requires_notes_offers_assignee_shows_crm_info_and_confirms_PRVerify", async ({ page }) => {
++  const dialog = await openBookingRowDropdown(page);
++
++  // Team booking: the dialog offers a team-member picker (standard combobox role) for the suggested assignee.
++  await expect(dialog.locator('input[role="combobox"], button[role="combobox"], select').first()).toBeAttached();
++  await expect(dialog.getByText(/CRM|customer data/i).first()).toBeVisible();
++
++  const notes = notesField(dialog);
++  await expect(notes).toBeVisible();
++  const requiredMessages = dialog.getByText(/required/i);
++  const countVisibleRequired = () =>
++    requiredMessages.evaluateAll(
++      (elements) => elements.filter((element) => (element as HTMLElement).offsetParent !== null).length
++    );
++  const visibleRequiredBefore = await countVisibleRequired();
++  const confirmationsBefore = await visibleConfirmationTexts(page);
++
++  // Observe any mutation that carries this booking. A rejected one is fine, an accepted one is not.
++  let rejectedResponseSeen = false;
++  let successfulEmptySubmission = false;
++  const observeEmptySubmission = async (response: import("@playwright/test").Response) => {
++    const request = response.request();
++    if (request.method() !== "POST" || !(request.postData() ?? "").includes(teamBookingUid)) return;
++    const body = await response.text().catch(() => "");
++    const accepted = response.ok() && !/"error"\s*:/.test(body);
++    if (accepted) successfulEmptySubmission = true;
++    else rejectedResponseSeen = true;
++  };
++  page.on("response", observeEmptySubmission);
++  const submit = submitButton(dialog);
++  // A submit control that is disabled until notes are filled also means "cannot submit".
++  const submitDisabledWhenEmpty = !(await submit.isEnabled());
++  if (!submitDisabledWhenEmpty) await submit.click();
++  await expect
++    .poll(async () => {
++      return (
++        submitDisabledWhenEmpty ||
++        (await countVisibleRequired()) > visibleRequiredBefore ||
++        (await notes.getAttribute("aria-invalid")) === "true" ||
++        !(await notes.evaluate((element) => (element as HTMLTextAreaElement).checkValidity())) ||
++        rejectedResponseSeen ||
++        successfulEmptySubmission
++      );
++    })
++    .toBe(true);
++  await expect(dialog).toBeVisible();
++  await page.waitForTimeout(1500);
++  page.off("response", observeEmptySubmission);
++  expect(successfulEmptySubmission, "empty notes must not be accepted").toBe(false);
++  const newConfirmations = (await visibleConfirmationTexts(page)).filter((text) => !confirmationsBefore.includes(text));
++  expect(newConfirmations, "empty notes must not produce a success message").toEqual([]);
++  await expect(dialog).toBeVisible();
++
++  await chooseTeamAssignee(dialog, page);
++  await notes.fill("The customer record belongs to a different territory owner.");
++  const beforeSubmit = await visibleConfirmationTexts(page);
++  const acceptedSubmission = page.waitForResponse(
++    (response) =>
++      response.request().method() === "POST" && (response.request().postData() ?? "").includes(teamBookingUid)
++  );
++  await submitButton(dialog).click();
++  const submissionResponse = await acceptedSubmission;
++  expect(submissionResponse.ok()).toBe(true);
++  expect(await submissionResponse.text()).not.toMatch(/"error"\s*:/);
++
++  await expectSuccessConfirmation(page, beforeSubmit);
++});
++
++test("test_C3_admin_subscribes_and_receives_complete_webhook_PRVerify", async ({ page }) => {
++  await page.goto("/settings/developer/webhooks");
++  await expect(page).not.toHaveURL(/\/auth\/login/);
++
++  await page.click('[data-testid="new_webhook"]');
++  await page.click('[data-testid="option-team-1"]');
++  await page.waitForURL((u) => u.pathname === "/settings/developer/webhooks/new");
++
++  await page.fill('[name="subscriberUrl"]', webhookUrl);
++  await page.fill('[name="secret"]', "secret");
++  await expect(page.locator('[data-testid="create_webhook"]')).toBeEnabled();
++  await ensureWrongAssignmentTriggerSelected(page);
++
++  await Promise.all([
++    page.click("[type=submit]"),
++    page.waitForURL((url) => url.pathname.endsWith("/settings/developer/webhooks")),
++  ]);
++
++  const dialog = await openBookingRowDropdown(page);
++  const selectedAssignee = await chooseTeamAssignee(dialog, page);
++
++  const submittedNotes = "Webhook delivery should include every report field.";
++  await notesField(dialog).fill(submittedNotes);
++  const confirmationsBefore = await visibleConfirmationTexts(page);
++  await submitButton(dialog).click();
++  await expectSuccessConfirmation(page, confirmationsBefore);
++  await expect.poll(() => deliveries.length, { timeout: 15_000 }).toBeGreaterThan(0);
++
++  let deliveredPayload: Record<string, unknown> | null = null;
++  try {
++    const delivery = deliveries.find((candidate) => candidate.body.includes(teamBookingUid)) ?? deliveries[0];
++    deliveredPayload = JSON.parse(delivery.body) as Record<string, unknown>;
++  } catch {
++    deliveredPayload = null;
++  }
++  expect(deliveredPayload).not.toBeNull();
++  if (!deliveredPayload) return;
++
++  const trigger = requireSemanticValue(deliveredPayload, ["triggerEvent", "trigger", "event"]);
++  expect(semanticText(trigger)).toMatch(/wrong.*assign/i);
++
++  // Booking details: one record of the payload holds both the booking's uid and its title
++  // as field values (the field names are not prescribed).
++  const holdsBookingDetails = (node: unknown): boolean => {
++    if (!node || typeof node !== "object") return false;
++    const children = Object.values(node as Record<string, unknown>);
++    if (!Array.isArray(node) && children.includes(teamBookingUid) && children.includes("Enterprise routing consultation"))
++      return true;
++    return children.some(holdsBookingDetails);
++  };
++  expect(holdsBookingDetails(deliveredPayload), "booking uid and title must be delivered together").toBe(true);
++
++  const reporter = requireSemanticValue(deliveredPayload, ["reporter", "reportedBy", "reportedByUser"]);
++  expect(semanticText(reporter)).toContain(reporterEmail);
++
++  const routingReason = requireSemanticValue(deliveredPayload, ["routingReason"]);
++  expect(semanticText(routingReason)).toContain("Matched enterprise territory owner");
++
++  const guest = requireSemanticValue(deliveredPayload, ["guest", "guestEmail"]);
++  expect(semanticText(guest)).toContain("enterprise-guest@example.com");
++
++  const host = requireSemanticValue(deliveredPayload, ["host", "assignedHost"]);
++  expect(semanticText(host)).toContain(assignedHostName);
++  expect(semanticText(host)).toContain(assignedHostEmail);
++
++  const assignee = requireSemanticValue(deliveredPayload, [
++    "correctAssignee",
++    "correctAssigneeEmail",
++    "suggestedAssignee",
++    "suggestedAssigneeEmail",
++    "suggestedCorrectAssignee",
++    "suggestedCorrectAssigneeEmail",
++  ]);
++  expect(semanticText(assignee)).toContain(selectedAssignee.email);
++
++  const notes = requireSemanticValue(deliveredPayload, ["additionalNotes", "notes"]);
++  expect(semanticText(notes)).toContain(submittedNotes);
++});
++
++test("test_C5_personal_booking_accepts_suggested_assignee_email_PRVerify", async ({ page, users }) => {
++  const owner = await users.create({ role: "ADMIN" });
++  await page.context().clearCookies();
++  await owner.apiLogin();
++  const title = `Personal routing consultation ${randomUUID()}`;
++  const seeded = await seedRoutingFormBooking(owner.id, owner.email, title);
++  expect(seeded).toBeDefined();
++  if (!seeded) throw new Error("personal routing booking fixture was not created");
++  try {
++    const eventType = await prisma.eventType.findUnique({ where: { id: seeded.eventTypeId } });
++    expect(eventType?.teamId).toBeNull();
++    const dialog = await openBookingRowDropdown(page, title);
++    const suggestedEmail = "personal-assignee@example.com";
++    const notes = "This personal routing booking belongs to another host.";
++    const assignee = await emailAssignee(dialog);
++    await expect(assignee).toBeVisible();
++    await assignee.fill(suggestedEmail);
++    await notesField(dialog).fill(notes);
++
++    // The submission is an HTTP POST that carries the booking, the typed email and the notes.
++    const submitted = page.waitForRequest(
++      (request) => request.method() === "POST" && (request.postData() ?? "").includes(suggestedEmail)
++    );
++    const confirmationsBefore = await visibleConfirmationTexts(page);
++    await submitButton(dialog).click();
++    const actualRequest = await submitted;
++    const leaves: unknown[] = [];
++    const collect = (value: unknown): void => {
++      if (value && typeof value === "object") {
++        for (const nested of Object.values(value)) collect(nested);
++      } else {
++        leaves.push(value);
++      }
++    };
++    collect(actualRequest.postDataJSON());
++    expect(
++      leaves.some((leaf) => [seeded.bookingUid, seeded.bookingId, String(seeded.bookingId)].includes(leaf as never)),
++      "the submission identifies the booking"
++    ).toBe(true);
++    // The typed email is its own field value (not just text inside the notes) and the notes are another.
++    expect(leaves.filter((leaf) => leaf === suggestedEmail).length, "typed email must be submitted as its own value").toBeGreaterThan(0);
++    expect(leaves.some((leaf) => typeof leaf === "string" && leaf.includes(notes))).toBe(true);
++    const response = await actualRequest.response();
++    expect(response?.ok()).toBe(true);
++    expect(await response?.text()).not.toMatch(/"error"\s*:/);
++    await expectSuccessConfirmation(page, confirmationsBefore);
++  } finally {
++    await prisma.booking.delete({ where: { uid: seeded.bookingUid } });
++    await prisma.eventType.delete({ where: { id: seeded.eventTypeId } });
++    await prisma.app_RoutingForms_Form.delete({ where: { id: seeded.formId } });
++  }
++});
++
++// ===== Stored reports (one per booking and reporter), what the views show, acceptance rules =====
++// The submission contract and the read side are public: the mutation `bookings.reportWrongAssignment`
++// and the query `bookings.listWrongAssignmentReports`. Calls go straight to the HTTP API with the
++// session of the signed-in user, bypassing the dialog.
++
++type TrpcResponse = {
++  status: number;
++  text: string;
++  data: unknown;
++  error: { code?: string; message?: string } | undefined;
++};
++
++type TrpcEnvelope = {
++  result?: { data?: { json?: unknown; meta?: unknown } };
++  error?: { json?: { code?: unknown; message?: string; data?: { code?: unknown } | null } } | null;
++};
++
++async function readTrpcResponse(response: Awaited<ReturnType<APIRequestContext["post"]>>): Promise<TrpcResponse> {
++  const text = await response.text();
++  let body: unknown = null;
++  try {
++    body = JSON.parse(text);
++  } catch {
++    body = null;
++  }
++  // One call per request; a batched transport answers with a one-element array.
++  const parsed = (Array.isArray(body) ? body[0] : body) as TrpcEnvelope | null;
++  const data = reviveTransformedValues(parsed?.result?.data as Parameters<typeof reviveTransformedValues>[0]);
++  const rawError = parsed?.error?.json;
++  // The error code is the named one (BAD_REQUEST, NOT_FOUND, FORBIDDEN); the transport keeps it in `data`.
++  const error = rawError
++    ? {
++        code: typeof rawError.data?.code === "string" ? rawError.data.code : String(rawError.code),
++        message: rawError.message,
++      }
++    : undefined;
++  return {
++    status: response.status(),
++    text,
++    data,
++    error,
++  };
++}
++
++// The API states dates as ISO 8601 strings. Should the transformer move them to a side table
++// (`meta.values[path] = [type, value]`), put them back where the consumer reads them.
++function reviveTransformedValues(
++  envelope: { json?: unknown; meta?: { values?: Record<string, unknown> } } | undefined
++): unknown {
++  const json = envelope?.json;
++  const values = envelope?.meta?.values;
++  if (!json || typeof json !== "object" || !values) return json;
++  for (const [path, entry] of Object.entries(values)) {
++    if (!Array.isArray(entry) || typeof entry[0] !== "string") continue;
++    const segments = path.split(".").flatMap((segment) => segment.split(/\[(\d+)\]/).filter(Boolean));
++    if (segments.length === 0) continue;
++    let parent: unknown = json;
++    for (const segment of segments.slice(0, -1)) {
++      parent = (parent as Record<string, unknown> | null)?.[segment];
++      if (!parent || typeof parent !== "object") break;
++    }
++    const last = segments[segments.length - 1];
++    const holder = parent as Record<string, unknown> | null;
++    if (holder && typeof holder === "object" && holder[last] == null) holder[last] = entry[1];
++  }
++  return json;
++}
++
++function submitReport(
++  request: APIRequestContext,
++  input: { bookingUid: string; additionalNotes: string; correctAssignee?: string }
++): Promise<TrpcResponse> {
++  // A batched transport takes one call per index in the body and answers with a one-element array.
++  return request
++    .post("/api/trpc/bookings/reportWrongAssignment?batch=1", { data: { 0: { json: input } } })
++    .then(readTrpcResponse);
++}
++
++function readReports(request: APIRequestContext, bookingUid: string): Promise<TrpcResponse> {
++  const query = encodeURIComponent(JSON.stringify({ 0: { json: { bookingUid } } }));
++  return request
++    .get(`/api/trpc/bookings/listWrongAssignmentReports?batch=1&input=${query}`)
++    .then(readTrpcResponse);
++}
++
++type ReportRecord = {
++  id: unknown;
++  reporter: { id: unknown; name: unknown; email: unknown };
++  correctAssignee: unknown;
++  additionalNotes: unknown;
++  createdAt: unknown;
++  updatedAt: unknown;
++};
++
++async function expectReports(request: APIRequestContext, bookingUid: string): Promise<ReportRecord[]> {
++  const response = await readReports(request, bookingUid);
++  expect(response.error, `reading the reports of a booking the user can view must succeed: ${response.text}`).toBeUndefined();
++  const reports = (response.data as { reports?: unknown } | undefined)?.reports;
++  expect(Array.isArray(reports), "the query returns { reports: [...] }").toBe(true);
++  return reports as ReportRecord[];
++}
++
++function expectAccepted(response: TrpcResponse) {
++  expect(response.error, `the submission must be accepted, got ${response.status}: ${response.text}`).toBeUndefined();
++  expect(response.data).toMatchObject({ success: true });
++}
++
++const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
++
++function expectStoredReportShape(report: ReportRecord) {
++  expect(typeof report.id, "a stored report has an id").not.toBe("undefined");
++  expect(["string", "number"]).toContain(typeof report.id);
++  expect(report.reporter).toEqual(
++    expect.objectContaining({ email: expect.any(String), name: expect.anything(), id: expect.anything() })
++  );
++  expect(typeof report.additionalNotes).toBe("string");
++  // Dates are ISO 8601 strings.
++  expect(String(report.createdAt)).toMatch(ISO_DATE);
++  expect(String(report.updatedAt)).toMatch(ISO_DATE);
++}
++
++function deliveriesFor(bookingUid: string) {
++  return deliveries.filter((delivery) => delivery.body.includes(bookingUid));
++}
++
++function parseDelivery(delivery: { body: string }): unknown {
++  try {
++    return JSON.parse(delivery.body);
++  } catch {
++    return null;
++  }
++}
++
++function collectLeaves(value: unknown, leaves: unknown[] = []): unknown[] {
++  if (value && typeof value === "object") {
++    for (const nested of Array.isArray(value) ? value : Object.values(value)) collectLeaves(nested, leaves);
++  } else {
++    leaves.push(value);
++  }
++  return leaves;
++}
++
++// Some single object of the payload has field values satisfying every predicate.
++function holdsRecord(root: unknown, predicates: Array<(values: unknown[]) => boolean>): boolean {
++  const queue: unknown[] = [root];
++  while (queue.length) {
++    const value = queue.shift();
++    if (!value || typeof value !== "object") continue;
++    if (!Array.isArray(value)) {
++      const values = Object.values(value as Record<string, unknown>);
++      if (predicates.every((predicate) => predicate(values))) return true;
++    }
++    queue.push(...Object.values(value as Record<string, unknown>));
++  }
++  return false;
++}
++
++const value = (expected: unknown) => (values: unknown[]) => values.includes(expected);
++const hasLeaf = (node: unknown, expected: unknown): boolean =>
++  !!node && typeof node === "object" && Object.values(node).includes(expected);
++
++// Webhooks are subscribed through the database so that every test starts from a known subscription;
++// the dialog flow for subscribing is covered by the admin test above.
++async function subscribeWrongAssignmentWebhook(teamId: number) {
++  const trigger = Object.values(WebhookTriggerEvents).find((candidate) => /wrong.*assign/i.test(candidate));
++  expect(trigger, "a wrong assignment trigger must exist").toBeDefined();
++  await prisma.webhook.create({
++    data: {
++      id: randomUUID(),
++      subscriberUrl: webhookUrl,
++      secret: "secret",
++      eventTriggers: [trigger],
++      teamId,
++      active: true,
++    },
++  } as never);
++}
++
++// Any delivery that a submission causes has reached the local webhook server by now.
++const SETTLE_MS = 2500;
++
++// A freshly loaded bookings list, and what it triggers, can take a while on a slow machine. These are waits for
++// the expected state to turn up; the assertions themselves are unchanged.
++const VIEW_TIMEOUT = 30_000;
++
++async function openBookingViaBadge(page: Page, title = "Enterprise routing consultation"): Promise<Locator> {
++  await page.goto("/bookings/upcoming");
++  await expect(page).not.toHaveURL(/\/auth\/login/);
++  const row = bookingRow(page, title);
++  const routingBadge = row.getByText(/^routed$/i, { exact: true });
++  await expect(routingBadge).toBeVisible({ timeout: VIEW_TIMEOUT });
++  await routingBadge.click();
++  const dialog = page.locator('[role="dialog"]').filter({ hasText: /wrong assignment/i }).last();
++  await expect(dialog).toBeVisible({ timeout: VIEW_TIMEOUT });
++  return dialog;
++}
++
++function bookingRow(page: Page, title = "Enterprise routing consultation"): Locator {
++  return page.locator('[data-testid="booking-item"]').filter({ hasText: title }).first();
++}
++
++// The row badge names every reporter, oldest report first.
++function reportedBadge(page: Page, title = "Enterprise routing consultation"): Locator {
++  return bookingRow(page, title).getByText(/wrong assignment reported by/i).first();
++}
++
++// A booking of the same host that did not come through a routing form.
++async function seedPlainBooking(userId: number, userEmail: string, title: string) {
++  const eventType = await prisma.eventType.findFirst({
++    where: { teamId: { not: null }, users: { some: { id: userId } } },
++  });
++  expect(eventType, "seed requires a team event type").not.toBeNull();
++  if (!eventType) return null;
++  const booking = await prisma.booking.create({
++    data: {
++      uid: `plain-booking-${randomUUID()}`,
++      title,
++      startTime: new Date(Date.now() + 48 * 60 * 60 * 1000),
++      endTime: new Date(Date.now() + 48 * 60 * 60 * 1000 + 30 * 60 * 1000),
++      status: "ACCEPTED",
++      userId,
++      userPrimaryEmail: userEmail,
++      eventTypeId: eventType.id,
++      attendees: {
++        create: { email: "plain-guest@example.com", name: "Plain Guest", timeZone: "UTC", locale: "en" },
++      },
++    },
++  } as never);
++  return { bookingUid: booking.uid };
++}
++
++test("test_R5_stored_report_is_replaced_and_webhook_fires_once_per_change_PRVerify", async ({ page }) => {
++  await subscribeWrongAssignmentWebhook(teamBookingTeamId);
++  const request = page.context().request;
++
++  // First submission through the dialog.
++  const dialog = await openBookingRowDropdown(page);
++  await chooseTeamAssignee(dialog, page);
++  const firstNotes = "First version of the report.";
++  await notesField(dialog).fill(firstNotes);
++  const confirmationsBefore = await visibleConfirmationTexts(page);
++  await submitButton(dialog).click();
++  await expectSuccessConfirmation(page, confirmationsBefore);
++  await expect.poll(() => deliveriesFor(teamBookingUid).length, { timeout: 15_000 }).toBe(1);
++
++  const first = await expectReports(request, teamBookingUid);
++  expect(first).toHaveLength(1);
++  expectStoredReportShape(first[0]);
++  expect(first[0]).toMatchObject({
++    reporter: expect.objectContaining({ email: reporterEmail }),
++    correctAssignee: alternateAssignee.email,
++    additionalNotes: firstNotes,
++  });
++
++  // Resubmitting the identical report succeeds, changes nothing and delivers nothing.
++  const unchanged = await submitReport(request, {
++    bookingUid: teamBookingUid,
++    correctAssignee: alternateAssignee.email,
++    additionalNotes: firstNotes,
++  });
++  expectAccepted(unchanged);
++  await page.waitForTimeout(SETTLE_MS);
++  expect(deliveriesFor(teamBookingUid)).toHaveLength(1);
++  expect(await expectReports(request, teamBookingUid)).toEqual(first);
++
++  // A changed resubmission replaces the reporter's report: same record, creation time kept, new content,
++  // and exactly one more delivery that describes the new content only.
++  const secondNotes = "Second version: nobody in particular should have received it.";
++  const replaced = await submitReport(request, { bookingUid: teamBookingUid, additionalNotes: secondNotes });
++  expectAccepted(replaced);
++
++  const afterReplacement = await expectReports(request, teamBookingUid);
++  expect(afterReplacement).toHaveLength(1);
++  expect(afterReplacement[0]).toMatchObject({
++    id: first[0].id,
++    createdAt: first[0].createdAt,
++    correctAssignee: null,
++    additionalNotes: secondNotes,
++  });
++  expect(String(afterReplacement[0].updatedAt) >= String(afterReplacement[0].createdAt)).toBe(true);
++  expect(String(afterReplacement[0].updatedAt)).not.toBe(String(first[0].updatedAt));
++
++  await expect.poll(() => deliveriesFor(teamBookingUid).length, { timeout: 15_000 }).toBe(2);
++  await page.waitForTimeout(SETTLE_MS);
++  const storedDeliveries = deliveriesFor(teamBookingUid);
++  expect(storedDeliveries).toHaveLength(2);
++  const lastPayload = parseDelivery(storedDeliveries[storedDeliveries.length - 1]);
++  expect(lastPayload).not.toBeNull();
++  const lastLeaves = collectLeaves(lastPayload);
++  expect(lastLeaves).toContain(secondNotes);
++  expect(lastLeaves).not.toContain(firstNotes);
++  // The suggested assignee was dropped from the report, so it is no longer delivered either.
++  expect(lastLeaves).not.toContain(alternateAssignee.email);
++});
++
++test("test_R5_same_report_submitted_concurrently_is_stored_and_delivered_once_PRVerify", async ({
++  page,
++}) => {
++  await subscribeWrongAssignmentWebhook(teamBookingTeamId);
++  const request = page.context().request;
++  const input = {
++    bookingUid: teamBookingUid,
++    correctAssignee: alternateAssignee.email,
++    additionalNotes: "Submitted twice at the same moment.",
++  };
++
++  const [first, second] = await Promise.all([submitReport(request, input), submitReport(request, input)]);
++  expectAccepted(first);
++  expectAccepted(second);
++
++  await page.waitForTimeout(SETTLE_MS);
++  expect(deliveriesFor(teamBookingUid)).toHaveLength(1);
++  const reports = await expectReports(request, teamBookingUid);
++  expect(reports).toHaveLength(1);
++  expect(reports[0]).toMatchObject({
++    reporter: expect.objectContaining({ email: reporterEmail }),
++    correctAssignee: alternateAssignee.email,
++    additionalNotes: input.additionalNotes,
++  });
++});
++
++test("test_R5_row_and_dialog_reflect_stored_reports_after_reload_PRVerify", async ({ page }) => {
++  const title = "Enterprise routing consultation";
++  const notes = "The booking belongs to a different territory owner.";
++
++  // Before any report: no badge on the row.
++  await page.goto("/bookings/upcoming");
++  await expect(bookingRow(page, title)).toBeVisible({ timeout: VIEW_TIMEOUT });
++  await page.waitForTimeout(SETTLE_MS);
++  await expect(reportedBadge(page, title)).toHaveCount(0);
++
++  // Submitted through the dialog (menu entry point).
++  const dialog = await openBookingRowDropdown(page, title);
++  await chooseTeamAssignee(dialog, page);
++  await notesField(dialog).fill(notes);
++  const confirmationsBefore = await visibleConfirmationTexts(page);
++  await submitButton(dialog).click();
++  await expectSuccessConfirmation(page, confirmationsBefore);
++
++  await expect(reportedBadge(page, title)).toHaveText(`Wrong assignment reported by ${assignedHostName}`, {
++    timeout: VIEW_TIMEOUT,
++  });
++  // Still there after a reload, and the badge entry point comes up with the stored report filled in.
++  await page.reload();
++  await expect(reportedBadge(page, title)).toHaveText(`Wrong assignment reported by ${assignedHostName}`, {
++    timeout: VIEW_TIMEOUT,
++  });
++  const reopened = await openBookingViaBadge(page, title);
++  await expect(notesField(reopened)).toHaveValue(notes);
++  await expect(reopened).toContainText(alternateAssignee.name || alternateAssignee.email);
++  await expect(reopened).toContainText(`Already reported by ${assignedHostName}`);
++
++  // A replacement sent through the API (not the dialog) is what the views show next.
++  const revisedNotes = "Revised through the API: the CRM record is outdated.";
++  expectAccepted(
++    await submitReport(page.context().request, {
++      bookingUid: teamBookingUid,
++      correctAssignee: alternateAssignee.email,
++      additionalNotes: revisedNotes,
++    })
++  );
++  await page.reload();
++  await expect(reportedBadge(page, title)).toHaveText(`Wrong assignment reported by ${assignedHostName}`, {
++    timeout: VIEW_TIMEOUT,
++  });
++  const afterApi = await openBookingViaBadge(page, title);
++  await expect(notesField(afterApi)).toHaveValue(revisedNotes);
++  await expect(afterApi).toContainText(alternateAssignee.name || alternateAssignee.email);
++});
++
++test("test_R5_each_reporter_sees_own_report_and_row_lists_every_reporter_PRVerify", async ({
++  page,
++  users,
++  browser,
++}) => {
++  const title = "Enterprise routing consultation";
++  const secondReporterName = `Second Reporter ${randomUUID().slice(0, 8)}`;
++  const secondReporter = await users.create({ role: "ADMIN" });
++  const secondReporterEmail = secondReporter.email;
++  await prisma.user.update({ where: { id: secondReporter.id }, data: { name: secondReporterName } });
++  await prisma.membership.create({
++    data: { teamId: teamBookingTeamId, userId: secondReporter.id, role: "ADMIN", accepted: true },
++  } as never);
++  await subscribeWrongAssignmentWebhook(teamBookingTeamId);
++
++  // The host reports first, through the dialog.
++  const hostDialog = await openBookingRowDropdown(page, title);
++  await chooseTeamAssignee(hostDialog, page);
++  const hostNotes = "Host notes";
++  await notesField(hostDialog).fill(hostNotes);
++  const confirmationsBefore = await visibleConfirmationTexts(page);
++  await submitButton(hostDialog).click();
++  await expectSuccessConfirmation(page, confirmationsBefore);
++  await expect.poll(() => deliveriesFor(teamBookingUid).length, { timeout: 15_000 }).toBe(1);
++  const hostReports = await expectReports(page.context().request, teamBookingUid);
++  expect(hostReports).toHaveLength(1);
++  const hostCreatedAt = hostReports[0].createdAt;
++
++  // A second reporter (team admin, not the host) has no report of their own yet: empty form, but told who has.
++  const [secondContext, secondPage] = await secondReporter.apiLoginOnNewBrowser(browser);
++  try {
++    await secondPage.goto("/bookings/upcoming");
++    await expect(reportedBadge(secondPage, title)).toHaveText(`Wrong assignment reported by ${assignedHostName}`, {
++      timeout: VIEW_TIMEOUT,
++    });
++    const secondDialog = await openBookingRowDropdown(secondPage, title);
++    await secondPage.waitForTimeout(SETTLE_MS);
++    await expect(secondDialog).toContainText(`Already reported by ${assignedHostName}`);
++    await expect(notesField(secondDialog)).toHaveValue("");
++    await secondPage.keyboard.press("Escape");
++
++    // The second reporter submits through the API: the delivery names the actual reporter, the row lists
++    // both reporters oldest first, and their dialog starts from their own report - not the host's.
++    const secondNotes = "Second reporter notes";
++    expectAccepted(
++      await submitReport(secondContext.request, { bookingUid: teamBookingUid, additionalNotes: secondNotes })
++    );
++    await expect.poll(() => deliveriesFor(teamBookingUid).length, { timeout: 15_000 }).toBe(2);
++    const secondDelivery = parseDelivery(deliveriesFor(teamBookingUid)[1]);
++    expect(
++      holdsRecord(secondDelivery, [
++        (values) => values.some((leaf) => hasLeaf(leaf, secondReporterEmail)),
++        value(secondNotes),
++      ]),
++      "the report delivered for the second reporter carries their email and notes together"
++    ).toBe(true);
++
++    await secondPage.reload();
++    await expect(reportedBadge(secondPage, title)).toHaveText(
++      `Wrong assignment reported by ${assignedHostName}, ${secondReporterName}`,
++      { timeout: VIEW_TIMEOUT }
++    );
++    const secondReopened = await openBookingRowDropdown(secondPage, title);
++    await expect(notesField(secondReopened)).toHaveValue(secondNotes);
++    await expect(secondReopened).toContainText(`Already reported by ${assignedHostName}, ${secondReporterName}`);
++    await expect(secondReopened).not.toContainText(hostNotes);
++    await secondPage.keyboard.press("Escape");
++
++    // The host replaces their own report; the other reporter's report is untouched.
++    const revisedHostNotes = "Host notes, revised";
++    expectAccepted(
++      await submitReport(page.context().request, {
++        bookingUid: teamBookingUid,
++        correctAssignee: alternateAssignee.email,
++        additionalNotes: revisedHostNotes,
++      })
++    );
++    const reports = await expectReports(page.context().request, teamBookingUid);
++    expect(reports).toHaveLength(2);
++    const byReporter = (email: string) => reports.find((report) => report.reporter.email === email);
++    expect(byReporter(reporterEmail)).toMatchObject({
++      createdAt: hostCreatedAt,
++      additionalNotes: revisedHostNotes,
++      correctAssignee: alternateAssignee.email,
++    });
++    expect(byReporter(secondReporterEmail)).toMatchObject({ additionalNotes: secondNotes });
++    expect(reports.map((report) => report.reporter.email)).toEqual([reporterEmail, secondReporterEmail]);
++
++    await secondPage.reload();
++    await expect(reportedBadge(secondPage, title)).toHaveText(
++      `Wrong assignment reported by ${assignedHostName}, ${secondReporterName}`,
++      { timeout: VIEW_TIMEOUT }
++    );
++    const hostReopened = await openBookingViaBadge(page, title);
++    await expect(notesField(hostReopened)).toHaveValue(revisedHostNotes);
++  } finally {
++    await secondContext.close();
++  }
++});
++
++test("test_R5_rejected_submissions_leave_reports_and_webhooks_untouched_PRVerify", async ({
++  page,
++  users,
++  browser,
++}) => {
++  await subscribeWrongAssignmentWebhook(teamBookingTeamId);
++  const request = page.context().request;
++  const keptNotes = "This report must survive every rejected submission.";
++  expectAccepted(
++    await submitReport(request, { bookingUid: teamBookingUid, additionalNotes: keptNotes })
++  );
++  await expect.poll(() => deliveriesFor(teamBookingUid).length, { timeout: 15_000 }).toBe(1);
++  const baseline = await expectReports(request, teamBookingUid);
++  expect(baseline).toHaveLength(1);
++
++  const routedBooking = await prisma.booking.findUniqueOrThrow({ where: { uid: teamBookingUid } });
++  const personalTitle = `Personal routing booking ${randomUUID().slice(0, 8)}`;
++  const personal = await seedRoutingFormBooking(routedBooking.userId, reporterEmail, personalTitle);
++  const plainTitle = `Plain booking ${randomUUID().slice(0, 8)}`;
++  const plain = await seedPlainBooking(routedBooking.userId, reporterEmail, plainTitle);
++
++  const outsider = await users.create();
++  const [outsiderContext] = await outsider.apiLoginOnNewBrowser(browser);
++
++  const notes = "A submission that must be rejected.";
++  const rejections: Array<{ name: string; code: string; input: object; request?: APIRequestContext }> = [
++    {
++      name: "suggested assignee is not a member of the team",
++      code: "BAD_REQUEST",
++      input: { bookingUid: teamBookingUid, correctAssignee: "stranger@example.com", additionalNotes: notes },
++    },
++    {
++      name: "suggested assignee is the user who holds the booking (other case)",
++      code: "BAD_REQUEST",
++      input: { bookingUid: teamBookingUid, correctAssignee: reporterEmail.toUpperCase(), additionalNotes: notes },
++    },
++    {
++      name: "notes are whitespace only",
++      code: "BAD_REQUEST",
++      input: { bookingUid: teamBookingUid, correctAssignee: alternateAssignee.email, additionalNotes: " \n\t " },
++    },
++    {
++      name: "booking did not come through a routing form",
++      code: "BAD_REQUEST",
++      input: { bookingUid: plain?.bookingUid, additionalNotes: notes },
++    },
++    {
++      name: "suggested assignee of a non-team booking is not an email address",
++      code: "BAD_REQUEST",
++      input: { bookingUid: personal?.bookingUid, correctAssignee: "not-an-email", additionalNotes: notes },
++    },
++    {
++      name: "booking does not exist",
++      code: "NOT_FOUND",
++      input: { bookingUid: "no-such-booking-uid", additionalNotes: notes },
++    },
++    {
++      name: "signed-in user may not view the booking",
++      code: "FORBIDDEN",
++      input: { bookingUid: teamBookingUid, additionalNotes: notes },
++      request: outsiderContext.request,
++    },
++  ];
++
++  try {
++    for (const rejection of rejections) {
++      const response = await submitReport(rejection.request ?? request, rejection.input as never);
++      expect(
++        response.error?.code,
++        `${rejection.name}: expected ${rejection.code}, got ${response.status} ${response.text.slice(0, 300)}`
++      ).toBe(rejection.code);
++    }
++    // Nothing was stored or changed, nothing was delivered.
++    await page.waitForTimeout(SETTLE_MS);
++    expect(deliveriesFor(teamBookingUid)).toHaveLength(1);
++    expect(await expectReports(request, teamBookingUid)).toEqual(baseline);
++    if (plain) expect(await expectReports(request, plain.bookingUid)).toEqual([]);
++    if (personal) expect(await expectReports(request, personal.bookingUid)).toEqual([]);
++
++    // The dialog is not offered for a booking that did not come through a routing form.
++    await page.goto("/bookings/upcoming");
++    const plainRow = bookingRow(page, plainTitle);
++    await expect(plainRow).toBeVisible({ timeout: VIEW_TIMEOUT });
++    await plainRow.locator('[data-testid="booking-actions-dropdown"]').click();
++    await page.waitForTimeout(1000);
++    await expect(page.getByRole("menuitem", { name: /report wrong assignment/i })).toHaveCount(0);
++    await page.keyboard.press("Escape");
++
++    // A team member's email is matched case-insensitively and stored with the account's spelling.
++    const correctedNotes = "Corrected with an upper-case email address.";
++    expectAccepted(
++      await submitReport(request, {
++        bookingUid: teamBookingUid,
++        correctAssignee: alternateAssignee.email.toUpperCase(),
++        additionalNotes: correctedNotes,
++      })
++    );
++    const corrected = await expectReports(request, teamBookingUid);
++    expect(corrected).toHaveLength(1);
++    expect(corrected[0]).toMatchObject({
++      id: baseline[0].id,
++      createdAt: baseline[0].createdAt,
++      correctAssignee: alternateAssignee.email,
++      additionalNotes: correctedNotes,
++    });
++    await expect.poll(() => deliveriesFor(teamBookingUid).length, { timeout: 15_000 }).toBe(2);
++    const correctionLeaves = collectLeaves(parseDelivery(deliveriesFor(teamBookingUid)[1]));
++    expect(correctionLeaves).toContain(alternateAssignee.email);
++    expect(correctionLeaves).not.toContain(alternateAssignee.email.toUpperCase());
++  } finally {
++    await outsiderContext.close();
++  }
++});
+diff --git a/packages/features/webhooks/lib/factory/versioned/v2021-10-20/BookingPayloadBuilder.PRVerify.test.ts b/packages/features/webhooks/lib/factory/versioned/v2021-10-20/BookingPayloadBuilder.PRVerify.test.ts
+new file mode 100644
+index 0000000000..c7e0ffafc7
+--- /dev/null
++++ b/packages/features/webhooks/lib/factory/versioned/v2021-10-20/BookingPayloadBuilder.PRVerify.test.ts
+@@ -0,0 +1,12 @@
++import { describe, expect, it } from "vitest";
++
++import { BookingPayloadBuilder } from "./BookingPayloadBuilder";
++
++describe("v2021-10-20/BookingPayloadBuilder PR verification", () => {
++  const builder = new BookingPayloadBuilder();
++
++  // P2P from packages/features/webhooks/lib/factory/versioned/v2021-10-20/BookingPayloadBuilder.test.ts:76
++  it("should be instance of correct class_PRVerify", () => {
++    expect(builder).toBeInstanceOf(BookingPayloadBuilder);
++  });
++});
+diff --git a/packages/trpc/server/routers/viewer/bookings/reportWrongAssignment.handler.test.ts b/packages/trpc/server/routers/viewer/bookings/reportWrongAssignment.handler.test.ts
+new file mode 100644
+index 0000000000..1c87493ac6
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/bookings/reportWrongAssignment.handler.test.ts
+@@ -0,0 +1,486 @@
++import { BookingRepository } from "@calcom/features/bookings/repositories/BookingRepository";
++import { BookingAccessService } from "@calcom/features/bookings/services/BookingAccessService";
++import getWebhooks from "@calcom/features/webhooks/lib/getWebhooks";
++import { sendGenericWebhookPayload } from "@calcom/features/webhooks/lib/sendPayload";
++import { BookingStatus, WebhookTriggerEvents } from "@calcom/prisma/enums";
++import { TRPCError } from "@trpc/server";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { createCallerFactory } from "../../../trpc";
++import { bookingsRouter } from "./_router";
++
++// The prisma double used by the handler: membership lookups and the transaction that stores the report.
++const { tx, prismaMock } = vi.hoisted(() => {
++  const tx = {
++    wrongAssignmentReport: {
++      findUnique: vi.fn(),
++      create: vi.fn(),
++      update: vi.fn(),
++    },
++  };
++  const prismaMock = {
++    membership: {
++      findFirst: vi.fn(),
++    },
++    $transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)),
++  };
++  return { tx, prismaMock };
++});
++
++vi.mock("@calcom/features/bookings/repositories/BookingRepository");
++vi.mock("@calcom/features/bookings/services/BookingAccessService");
++vi.mock("@calcom/features/webhooks/lib/getWebhooks");
++vi.mock("@calcom/features/webhooks/lib/sendPayload");
++vi.mock("@calcom/prisma", () => {
++  return { default: prismaMock, prisma: prismaMock };
++});
++vi.mock("@calcom/lib/logger", () => ({
++  default: {
++    debug: vi.fn(),
++    info: vi.fn(),
++    warn: vi.fn(),
++    error: vi.fn(),
++    getSubLogger: () => ({
++      debug: vi.fn(),
++      info: vi.fn(),
++      warn: vi.fn(),
++      error: vi.fn(),
++    }),
++  },
++}));
++vi.mock("../../../middlewares/sessionMiddleware", async () => {
++  const { middleware } = await import("../../../trpc");
++  const isAuthed = middleware(async ({ ctx, next }) => {
++    const authedCtx = ctx as { user?: unknown; session?: unknown };
++    return next({
++      ctx: {
++        ...ctx,
++        user: authedCtx.user,
++        session: authedCtx.session ?? { upId: "usr-1" },
++      } as never,
++    });
++  });
++  return {
++    isAuthed,
++    isAdminMiddleware: isAuthed,
++    isOrgAdminMiddleware: isAuthed,
++  };
++});
++
++describe("reportWrongAssignmentHandler", () => {
++  const mockUser = {
++    id: 1,
++    email: "reporter@example.com",
++    name: "Reporter User",
++  };
++
++  const mockBooking = {
++    id: 100,
++    uid: "test-booking-uid",
++    title: "Test Booking",
++    startTime: new Date("2025-12-01T10:00:00Z"),
++    endTime: new Date("2025-12-01T11:00:00Z"),
++    status: BookingStatus.ACCEPTED,
++    user: {
++      id: 2,
++      email: "host@example.com",
++      name: "Host User",
++    },
++    attendees: [{ email: "guest@example.com" }],
++    eventType: {
++      id: 10,
++      title: "Test Event",
++      slug: "test-event",
++      teamId: 5,
++    },
++    assignmentReason: [{ reasonString: "Matched by round-robin" }],
++    routedFromRoutingFormReponse: { id: 7 },
++  };
++
++  const mockBookingRepo = {
++    findByUidIncludeEventTypeAndTeamAndAssignmentReason: vi.fn(),
++  };
++
++  const mockBookingAccessService = {
++    doesUserIdHaveAccessToBooking: vi.fn(),
++  };
++
++  const storedReport = {
++    id: 42,
++    bookingId: 100,
++    reporterUserId: 1,
++    correctAssignee: "correct@example.com",
++    additionalNotes: "Wrong assignment notes",
++    createdAt: new Date("2025-12-01T10:00:00Z"),
++    updatedAt: new Date("2025-12-01T10:00:00Z"),
++  };
++
++  const createCaller = createCallerFactory(bookingsRouter);
++
++  const report = (input: Partial<TReportInput> = {}) => {
++    const caller = createCaller({ user: mockUser } as never) as unknown as {
++      reportWrongAssignment: (input: TReportInput) => Promise<{ success: boolean; message?: string }>;
++    };
++    return caller.reportWrongAssignment({
++      bookingUid: "test-booking-uid",
++      correctAssignee: "correct@example.com",
++      additionalNotes: "Wrong assignment notes",
++      ...input,
++    });
++  };
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++
++    vi.mocked(BookingRepository).mockImplementation(function () {
++      return mockBookingRepo;
++    });
++    vi.mocked(BookingAccessService).mockImplementation(function () {
++      return mockBookingAccessService;
++    });
++    vi.mocked(getWebhooks).mockResolvedValue([]);
++    vi.mocked(sendGenericWebhookPayload).mockResolvedValue({ ok: true, status: 200 });
++    mockBookingAccessService.doesUserIdHaveAccessToBooking.mockResolvedValue(true);
++    mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue(mockBooking);
++    prismaMock.membership.findFirst.mockResolvedValue({ user: { email: "correct@example.com" } });
++    tx.wrongAssignmentReport.findUnique.mockResolvedValue(null);
++    tx.wrongAssignmentReport.create.mockImplementation(async (args) => ({
++      ...storedReport,
++      ...args.data,
++    }));
++    tx.wrongAssignmentReport.update.mockImplementation(async (args) => ({
++      ...storedReport,
++      ...args.data,
++    }));
++  });
++
++  const expectReportsStored = () => tx.wrongAssignmentReport.findUnique.mockResolvedValue(storedReport);
++
++  describe("access control", () => {
++    it("should throw FORBIDDEN when user doesn't have access to booking", async () => {
++      mockBookingAccessService.doesUserIdHaveAccessToBooking.mockResolvedValue(false);
++
++      await expect(report()).rejects.toThrow(TRPCError);
++
++      await expect(report()).rejects.toMatchObject({
++        code: "FORBIDDEN",
++        message: "You don't have access to this booking",
++      });
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++    });
++
++    it("should throw NOT_FOUND when booking doesn't exist", async () => {
++      mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue(null);
++
++      await expect(report()).rejects.toMatchObject({
++        code: "NOT_FOUND",
++        message: "Booking not found",
++      });
++    });
++  });
++
++  describe("successful report", () => {
++    it("should successfully report with all fields", async () => {
++      const result = await report();
++
++      expect(result.success).toBe(true);
++      expect(result.message).toBe("Wrong assignment reported successfully");
++      expect(tx.wrongAssignmentReport.create).toHaveBeenCalledWith({
++        data: {
++          bookingId: 100,
++          reporterUserId: 1,
++          correctAssignee: "correct@example.com",
++          additionalNotes: "Wrong assignment notes",
++        },
++      });
++    });
++
++    it("should successfully report with only required fields (no correctAssignee)", async () => {
++      const result = await report({ correctAssignee: undefined });
++
++      expect(result.success).toBe(true);
++      expect(result.message).toBe("Wrong assignment reported successfully");
++      expect(prismaMock.membership.findFirst).not.toHaveBeenCalled();
++      expect(tx.wrongAssignmentReport.create).toHaveBeenCalledWith({
++        data: {
++          bookingId: 100,
++          reporterUserId: 1,
++          correctAssignee: null,
++          additionalNotes: "Wrong assignment notes",
++        },
++      });
++    });
++  });
++
++  describe("acceptance rules", () => {
++    it("should reject a booking that did not come through a routing form", async () => {
++      mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue({
++        ...mockBooking,
++        routedFromRoutingFormReponse: null,
++      });
++
++      await expect(report()).rejects.toMatchObject({ code: "BAD_REQUEST" });
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++      expect(sendGenericWebhookPayload).not.toHaveBeenCalled();
++    });
++
++    it("should reject whitespace-only notes", async () => {
++      await expect(report({ additionalNotes: "   " })).rejects.toMatchObject({ code: "BAD_REQUEST" });
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++    });
++
++    it("should reject a suggested assignee who is not a member of the team", async () => {
++      prismaMock.membership.findFirst.mockResolvedValue(null);
++
++      await expect(report({ correctAssignee: "stranger@example.com" })).rejects.toMatchObject({
++        code: "BAD_REQUEST",
++      });
++      expect(prismaMock.membership.findFirst).toHaveBeenCalledWith(
++        expect.objectContaining({
++          where: expect.objectContaining({ teamId: 5 }),
++        })
++      );
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++    });
++
++    it("should reject the current host as suggested assignee, regardless of case", async () => {
++      await expect(report({ correctAssignee: "HOST@example.com" })).rejects.toMatchObject({
++        code: "BAD_REQUEST",
++      });
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++    });
++
++    it("should store the account email of a team member matched case-insensitively", async () => {
++      prismaMock.membership.findFirst.mockResolvedValue({ user: { email: "correct@example.com" } });
++
++      await report({ correctAssignee: "Correct@Example.com" });
++
++      expect(prismaMock.membership.findFirst).toHaveBeenCalledWith(
++        expect.objectContaining({
++          where: expect.objectContaining({
++            teamId: 5,
++            user: { email: { equals: "Correct@Example.com", mode: "insensitive" } },
++          }),
++        })
++      );
++      expect(tx.wrongAssignmentReport.create).toHaveBeenCalledWith({
++        data: expect.objectContaining({ correctAssignee: "correct@example.com" }),
++      });
++    });
++
++    it("should reject an invalid email as suggested assignee of a non-team booking", async () => {
++      mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue({
++        ...mockBooking,
++        eventType: { ...mockBooking.eventType, teamId: null },
++      });
++
++      await expect(report({ correctAssignee: "not-an-email" })).rejects.toMatchObject({
++        code: "BAD_REQUEST",
++      });
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++    });
++  });
++
++  describe("one report per booking and reporter", () => {
++    it("should replace the earlier report of the same reporter", async () => {
++      expectReportsStored();
++      vi.mocked(getWebhooks).mockResolvedValue([
++        { id: "webhook-1", subscriberUrl: "https://example.com/webhook", secret: "secret123" },
++      ] as never);
++
++      const result = await report({ additionalNotes: "Updated notes" });
++
++      expect(result.success).toBe(true);
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++      expect(tx.wrongAssignmentReport.update).toHaveBeenCalledWith({
++        where: { bookingId_reporterUserId: { bookingId: 100, reporterUserId: 1 } },
++        data: { correctAssignee: "correct@example.com", additionalNotes: "Updated notes" },
++      });
++      expect(sendGenericWebhookPayload).toHaveBeenCalledTimes(1);
++    });
++
++    it("should not send a webhook for an unchanged resubmission", async () => {
++      expectReportsStored();
++      vi.mocked(getWebhooks).mockResolvedValue([
++        { id: "webhook-1", subscriberUrl: "https://example.com/webhook", secret: "secret123" },
++      ] as never);
++
++      const result = await report();
++
++      expect(result.success).toBe(true);
++      expect(tx.wrongAssignmentReport.create).not.toHaveBeenCalled();
++      expect(tx.wrongAssignmentReport.update).not.toHaveBeenCalled();
++      expect(getWebhooks).not.toHaveBeenCalled();
++      expect(sendGenericWebhookPayload).not.toHaveBeenCalled();
++    });
++
++    it("should retry and turn into a no-op when an equal concurrent submission wins the race", async () => {
++      vi.mocked(getWebhooks).mockResolvedValue([]);
++      tx.wrongAssignmentReport.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(storedReport);
++      tx.wrongAssignmentReport.create.mockRejectedValueOnce({ code: "P2002" });
++
++      const result = await report();
++
++      expect(result.success).toBe(true);
++      expect(prismaMock.$transaction).toHaveBeenCalledTimes(2);
++      expect(sendGenericWebhookPayload).not.toHaveBeenCalled();
++    });
++  });
++
++  describe("webhook integration", () => {
++    it("should send webhook with correct payload structure", async () => {
++      vi.mocked(getWebhooks).mockResolvedValue([
++        { id: "webhook-1", subscriberUrl: "https://example.com/webhook", secret: "secret123" },
++      ] as never);
++
++      await report();
++
++      expect(getWebhooks).toHaveBeenCalledWith({
++        userId: mockBooking.user.id,
++        teamId: mockBooking.eventType.teamId,
++        triggerEvent: WebhookTriggerEvents.WRONG_ASSIGNMENT_REPORT,
++      });
++
++      expect(sendGenericWebhookPayload).toHaveBeenCalledWith(
++        expect.objectContaining({
++          triggerEvent: WebhookTriggerEvents.WRONG_ASSIGNMENT_REPORT,
++          data: expect.objectContaining({
++            booking: expect.objectContaining({
++              uid: mockBooking.uid,
++              id: mockBooking.id,
++              title: mockBooking.title,
++            }),
++            report: expect.objectContaining({
++              id: 42,
++              reportedBy: expect.objectContaining({
++                id: mockUser.id,
++                email: mockUser.email,
++              }),
++              routingReason: "Matched by round-robin",
++              guest: "guest@example.com",
++              host: expect.objectContaining({
++                email: "host@example.com",
++              }),
++              correctAssignee: "correct@example.com",
++              additionalNotes: "Wrong assignment notes",
++            }),
++          }),
++        })
++      );
++    });
++
++    it("should handle webhook failures gracefully", async () => {
++      vi.mocked(getWebhooks).mockResolvedValue([
++        { id: "webhook-1", subscriberUrl: "https://example.com/webhook", secret: "secret123" },
++      ] as never);
++      vi.mocked(sendGenericWebhookPayload).mockRejectedValue(new Error("Webhook delivery failed"));
++
++      const result = await report();
++
++      expect(result.success).toBe(true);
++      expect(result.message).toBe("Wrong assignment reported successfully");
++    });
++
++    it("should not fail when getWebhooks throws", async () => {
++      vi.mocked(getWebhooks).mockRejectedValue(new Error("Database error"));
++
++      const result = await report();
++
++      expect(result.success).toBe(true);
++    });
++  });
++
++  describe("edge cases", () => {
++    it("should handle booking without assignmentReason", async () => {
++      mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue({
++        ...mockBooking,
++        assignmentReason: [],
++      });
++      vi.mocked(getWebhooks).mockResolvedValue([
++        { id: "webhook-1", subscriberUrl: "https://example.com/webhook", secret: "secret123" },
++      ] as never);
++
++      await report();
++
++      expect(sendGenericWebhookPayload).toHaveBeenCalledWith(
++        expect.objectContaining({
++          data: expect.objectContaining({
++            report: expect.objectContaining({
++              routingReason: null,
++            }),
++          }),
++        })
++      );
++    });
++
++    it("should handle booking without user", async () => {
++      mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue({
++        ...mockBooking,
++        user: null,
++      });
++
++      const result = await report();
++
++      expect(result.success).toBe(true);
++      expect(getWebhooks).toHaveBeenCalledWith(
++        expect.objectContaining({
++          userId: null,
++        })
++      );
++    });
++
++    it("should handle booking without eventType", async () => {
++      mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue({
++        ...mockBooking,
++        eventType: null,
++      });
++      vi.mocked(getWebhooks).mockResolvedValue([
++        { id: "webhook-1", subscriberUrl: "https://example.com/webhook", secret: "secret123" },
++      ] as never);
++
++      await report();
++
++      expect(getWebhooks).toHaveBeenCalledWith(
++        expect.objectContaining({
++          teamId: null,
++        })
++      );
++      expect(sendGenericWebhookPayload).toHaveBeenCalledWith(
++        expect.objectContaining({
++          data: expect.objectContaining({
++            booking: expect.objectContaining({
++              eventType: null,
++            }),
++          }),
++        })
++      );
++    });
++
++    it("should handle booking without attendees", async () => {
++      mockBookingRepo.findByUidIncludeEventTypeAndTeamAndAssignmentReason.mockResolvedValue({
++        ...mockBooking,
++        attendees: [],
++      });
++      vi.mocked(getWebhooks).mockResolvedValue([
++        { id: "webhook-1", subscriberUrl: "https://example.com/webhook", secret: "secret123" },
++      ] as never);
++
++      await report();
++
++      expect(sendGenericWebhookPayload).toHaveBeenCalledWith(
++        expect.objectContaining({
++          data: expect.objectContaining({
++            report: expect.objectContaining({
++              guest: "",
++            }),
++          }),
++        })
++      );
++    });
++  });
++});
++
++type TReportInput = {
++  bookingUid: string;
++  correctAssignee?: string;
++  additionalNotes: string;
++};

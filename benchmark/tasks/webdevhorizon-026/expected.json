@@ -1,0 +1,23 @@
+{
+  "fail_to_pass": [
+    "test_C1_admin_can_disable_direct_template_owner_email_PRVerify",
+    "test_C2_direct_template_owner_email_outbox_respects_preference_PRVerify",
+    "test_H1_team_email_override_seeding_inheritance_and_reset_PRVerify",
+    "test_H2_legacy_partial_email_settings_ui_hydration_and_field_merge_PRVerify",
+    "test_H3_template_override_and_distribution_none_parity_PRVerify",
+    "test_H4_direct_template_owner_email_job_handler_enforces_preference_PRVerify",
+    "test_H5_api_use_override_email_settings_are_partial_PRVerify",
+    "test_H6_api_update_email_settings_is_partial_update_PRVerify",
+    "test_H8_document_editor_hides_direct_template_owner_email_option_PRVerify"
+  ],
+  "instance_id": "t-8ab95dd2cc22d9ac45d5",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "createEmbeddingPresignToken: should create a token with default expiration_PRVerify",
+    "should allow authorized access to template update endpoint_PRVerify",
+    "should allow authorized access to template use endpoint_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/organisations/direct-template-email-preference.spec.ts"
+  ]
+}

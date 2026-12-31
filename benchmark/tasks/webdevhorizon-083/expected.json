@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_returns_only_shared_tree_backlinks_with_children_PRVerify",
+    "returns backlinkIds on shares.info and documents.info v1/v2 for nested shared tree and omits it for non-share requests",
+    "returns empty backlinkIds when includeChildDocuments is false",
+    "excludes self-links, non-backlink relationships, duplicates, and inactive documents from backlinkIds",
+    "scopes backlinkIds to the shared collection for collection shares",
+    "test_C2_public_share_footer_tabs_filter_tree_backlinks_PRVerify",
+    "uses button tabs with accessible role and aria-selected without hash navigation or extra fetchBacklinks calls",
+    "renders backlinks in sharedTree order while deduplicating and excluding self and out-of-tree IDs",
+    "handles children-only, empty/no-sharedTree states, and resets tab selection when document changes"
+  ],
+  "instance_id": "t-cd4d06ba580b25b25dba",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should return document from shareId without token_PRVerify",
+    "should return document associated with shareId_PRVerify",
+    "should return document available in shareId_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/routes/api/documents/documents.backlinks.test.ts",
+    "app/scenes/Document/components/References.PRVerify.test.tsx"
+  ]
+}

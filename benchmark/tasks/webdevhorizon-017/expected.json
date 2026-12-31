@@ -1,0 +1,18 @@
+{
+  "fail_to_pass": [
+    "test_C1_toolbar_mode_urls_preserve_query_state_PRVerify"
+  ],
+  "instance_id": "t-63a1f8a046f4d59874fd",
+  "log_parser": "unittest",
+  "pass_to_pass": [
+    "test_find_item_PRVerify",
+    "test_P1_real_browser_structure_toggle_PRVerify",
+    "test_C2_structure_toggle_address_bar_query_state_PRVerify"
+  ],
+  "scoped_test_files": [
+    "cms/tests/test_toolbar.py",
+    "cms/tests/test_toolbar_query_state.py",
+    "cms/tests/frontend/integration/toolbarQueryStateBrowser.js",
+    "testserver.py"
+  ]
+}

@@ -1,0 +1,1446 @@
+diff --git a/app/scenes/Document/components/Comments/CommentEditor.codeBlocks.test.tsx b/app/scenes/Document/components/Comments/CommentEditor.codeBlocks.test.tsx
+new file mode 100644
+index 0000000..d33cf28
+--- /dev/null
++++ b/app/scenes/Document/components/Comments/CommentEditor.codeBlocks.test.tsx
+@@ -0,0 +1,1201 @@
++import { Provider } from "mobx-react";
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { MemoryRouter } from "react-router-dom";
++import { vi, type Mock } from "vitest";
++import { ThemeProvider } from "styled-components";
++import { light as theme } from "@shared/styles/theme";
++import type { ProsemirrorData } from "@shared/types";
++import Comment from "~/models/Comment";
++import RootStore from "~/stores/RootStore";
++import { DocumentContextProvider } from "~/components/DocumentContext";
++import { ActionContextProvider } from "~/hooks/useActionContext";
++import { client } from "~/utils/ApiClient";
++import CommentForm from "./CommentForm";
++
++if (typeof globalThis.SVGAElement === "undefined") {
++  (globalThis as unknown as { SVGAElement: typeof SVGElement }).SVGAElement =
++    globalThis.SVGElement;
++}
++
++vi.mock("react/jsx-runtime", async () => {
++  const ReactActual = await vi.importActual<typeof React>("react");
++  const jsx = (
++    type: React.ElementType,
++    props: Record<string, unknown> | null,
++    key?: React.Key
++  ) =>
++    ReactActual.createElement(
++      type,
++      key === undefined ? props : { ...(props ?? {}), key }
++    );
++
++  return {
++    Fragment: ReactActual.Fragment,
++    jsx,
++    jsxs: jsx,
++  };
++});
++
++vi.mock("~/utils/developer", () => ({
++  deleteAllDatabases: vi.fn(),
++}));
++
++vi.mock("~/components/Lightbox", () => ({
++  default: () => null,
++}));
++
++vi.mock("@shared/editor/plugins/UploadPlugin", async () => {
++  const { Plugin } = await vi.importActual<typeof import("prosemirror-state")>(
++    "prosemirror-state"
++  );
++
++  return {
++    UploadPlugin: class UploadPlugin extends Plugin {
++      constructor() {
++        super({
++          props: {
++            handleDOMEvents: {
++              drop: () => false,
++              paste: () => false,
++            },
++          },
++        });
++      }
++    },
++  };
++});
++
++vi.mock("prosemirror-codemark", async () => {
++  const { Plugin } = await vi.importActual<typeof import("prosemirror-state")>(
++    "prosemirror-state"
++  );
++
++  return {
++    default: () => [new Plugin({})],
++  };
++});
++
++vi.mock("@shared/editor/extensions/CodeHighlighting", async () => {
++  const { Plugin } = await vi.importActual<typeof import("prosemirror-state")>(
++    "prosemirror-state"
++  );
++
++  return {
++    CodeHighlighting: () => new Plugin({}),
++  };
++});
++
++vi.mock("~/components/Collapsible", () => ({
++  Collapsible: ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  ),
++}));
++
++vi.mock("~/components/InputSelect", () => ({
++  InputSelect: React.forwardRef<
++    HTMLButtonElement,
++    React.ButtonHTMLAttributes<HTMLButtonElement> & {
++      label?: React.ReactNode;
++    }
++  >(({ children, label, ...props }, ref) => (
++    <button ref={ref} type="button" {...props}>
++      {children ?? label}
++    </button>
++  )),
++}));
++
++vi.mock("~/components/primitives/InputSelect", () => {
++  const Content = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement>
++  >(({ children, ...props }, ref) => (
++    <div ref={ref} {...props}>
++      {children}
++    </div>
++  ));
++  const Button = React.forwardRef<
++    HTMLButtonElement,
++    React.ButtonHTMLAttributes<HTMLButtonElement>
++  >(({ children, ...props }, ref) => (
++    <button ref={ref} type="button" {...props}>
++      {children}
++    </button>
++  ));
++  const Passthrough = ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  );
++
++  return {
++    InputSelectContent: Content,
++    InputSelectHeading: Passthrough,
++    InputSelectItem: Passthrough,
++    InputSelectRoot: Passthrough,
++    InputSelectSeparator: () => null,
++    InputSelectTrigger: Button,
++  };
++});
++
++vi.mock("~/components/primitives/Drawer", () => {
++  const Content = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement>
++  >(({ children, ...props }, ref) => (
++    <div ref={ref} {...props}>
++      {children}
++    </div>
++  ));
++  const Passthrough = ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  );
++
++  return {
++    Drawer: Passthrough,
++    DrawerContent: Content,
++    DrawerHandle: Passthrough,
++    DrawerTitle: Passthrough,
++    DrawerTrigger: Passthrough,
++  };
++});
++
++vi.mock("~/components/primitives/Menu/MenuContext", () => ({
++  MenuProvider: ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  ),
++  useMenuContext: () => ({ variant: "dropdown" }),
++}));
++
++vi.mock("~/components/primitives/Menu", () => {
++  const MenuStateContext = React.createContext<{
++    open: boolean;
++    setOpen: (next: boolean) => void;
++  }>({
++    open: false,
++    setOpen: () => {},
++  });
++
++  const Menu = ({
++    children,
++    open,
++    onOpenChange,
++  }: {
++    children: React.ReactNode;
++    open?: boolean;
++    onOpenChange?: (next: boolean) => void;
++  }) => {
++    const [internalOpen, setInternalOpen] = React.useState(false);
++    const isControlled = open !== undefined;
++    const isOpen = isControlled ? open : internalOpen;
++    const setOpen = React.useCallback(
++      (next: boolean) => {
++        if (!isControlled) {
++          setInternalOpen(next);
++        }
++        onOpenChange?.(next);
++      },
++      [isControlled, onOpenChange]
++    );
++    return (
++      <MenuStateContext.Provider value={{ open: isOpen, setOpen }}>
++        {children}
++      </MenuStateContext.Provider>
++    );
++  };
++
++  const MenuTrigger = ({ children }: { children: React.ReactNode }) => {
++    const { open, setOpen } = React.useContext(MenuStateContext);
++    if (React.isValidElement(children)) {
++      const childProps = children.props as {
++        onClick?: (event: React.MouseEvent) => void;
++      };
++      return React.cloneElement(children as React.ReactElement, {
++        onClick: (event: React.MouseEvent) => {
++          childProps.onClick?.(event);
++          setOpen(!open);
++        },
++      });
++    }
++    return (
++      <button type="button" onClick={() => setOpen(!open)}>
++        {children}
++      </button>
++    );
++  };
++
++  const Content = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement>
++  >(({ children, ...props }, ref) => (
++    <div ref={ref} {...props}>
++      {children}
++    </div>
++  ));
++  const Button = React.forwardRef<
++    HTMLButtonElement,
++    React.ButtonHTMLAttributes<HTMLButtonElement> & {
++      label?: React.ReactNode;
++    }
++  >(({ children, label, onClick, ...props }, ref) => {
++    const { setOpen } = React.useContext(MenuStateContext);
++    return (
++      <button
++        ref={ref}
++        type="button"
++        onClick={(event) => {
++          onClick?.(event);
++          setOpen(false);
++        }}
++        {...props}
++      >
++        {children ?? label}
++      </button>
++    );
++  });
++  const Passthrough = ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  );
++
++  return {
++    Menu,
++    MenuButton: Button,
++    MenuContent: Content,
++    MenuExternalLink: Button,
++    MenuGroup: Passthrough,
++    MenuInternalLink: Button,
++    MenuLabel: Passthrough,
++    MenuSeparator: () => null,
++    MenuTrigger,
++    SubMenu: Passthrough,
++    SubMenuContent: Content,
++    SubMenuTrigger: Button,
++  };
++});
++
++vi.mock("@radix-ui/react-visually-hidden", () => ({
++  Root: ({ children }: { children: React.ReactNode }) => (
++    <span>{children}</span>
++  ),
++  VisuallyHidden: ({ children }: { children: React.ReactNode }) => (
++    <span>{children}</span>
++  ),
++}));
++
++vi.mock("@radix-ui/react-popover", () => {
++  const Content = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement>
++  >(({ children, ...props }, ref) => (
++    <div ref={ref} {...props}>
++      {children}
++    </div>
++  ));
++  const Passthrough = ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  );
++
++  return {
++    Anchor: Passthrough,
++    Content,
++    Portal: Passthrough,
++    Root: Passthrough,
++    Trigger: React.forwardRef<
++      HTMLElement,
++      React.HTMLAttributes<HTMLElement> & { asChild?: boolean }
++    >(({ children }, ref) =>
++      React.isValidElement(children)
++        ? React.cloneElement(children, { ref } as never)
++        : React.createElement("span", { ref }, children)
++    ),
++  };
++});
++
++vi.mock("@radix-ui/react-tooltip", () => {
++  const Content = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement>
++  >(({ children, ...props }, ref) => (
++    <div ref={ref} {...props}>
++      {children}
++    </div>
++  ));
++  const Passthrough = ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  );
++
++  return {
++    Content,
++    Portal: Passthrough,
++    Provider: Passthrough,
++    Root: Passthrough,
++    Trigger: ({ children }: { children: React.ReactNode }) => (
++      <>{children}</>
++    ),
++  };
++});
++
++vi.mock("@radix-ui/react-dialog", () => {
++  const Content = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement>
++  >(({ children, ...props }, ref) => (
++    <div ref={ref} {...props}>
++      {children}
++    </div>
++  ));
++  const Passthrough = ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  );
++
++  return {
++    Close: Passthrough,
++    Content,
++    Description: Passthrough,
++    Overlay: Content,
++    Portal: Passthrough,
++    Root: Passthrough,
++    Title: Passthrough,
++    Trigger: Passthrough,
++  };
++});
++
++vi.mock("@radix-ui/react-tabs", () => {
++  const Content = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement>
++  >(({ children, ...props }, ref) => (
++    <div ref={ref} {...props}>
++      {children}
++    </div>
++  ));
++  const Button = React.forwardRef<
++    HTMLButtonElement,
++    React.ButtonHTMLAttributes<HTMLButtonElement> & {
++      value?: string;
++    }
++  >(({ children, ...props }, ref) => (
++    <button ref={ref} type="button" {...props}>
++      {children}
++    </button>
++  ));
++  const Passthrough = ({ children }: { children: React.ReactNode }) => (
++    <>{children}</>
++  );
++
++  return {
++    Content,
++    List: Content,
++    Root: Passthrough,
++    Trigger: Button,
++  };
++});
++
++vi.mock("@radix-ui/react-switch", () => {
++  const Root = React.forwardRef<
++    HTMLButtonElement,
++    React.ButtonHTMLAttributes<HTMLButtonElement> & {
++      checked?: boolean;
++      onCheckedChange?: (checked: boolean) => void;
++    }
++  >(({ children, checked, onCheckedChange, onClick, ...props }, ref) => (
++    <button
++      ref={ref}
++      type="button"
++      role="switch"
++      aria-checked={checked ?? false}
++      data-state={checked ? "checked" : "unchecked"}
++      onClick={(event) => {
++        onClick?.(event);
++        onCheckedChange?.(!checked);
++      }}
++      {...props}
++    >
++      {children}
++    </button>
++  ));
++
++  const Thumb = React.forwardRef<
++    HTMLSpanElement,
++    React.HTMLAttributes<HTMLSpanElement>
++  >((props, ref) => <span ref={ref} {...props} />);
++
++  return { Root, Thumb };
++});
++
++vi.mock("@radix-ui/react-toolbar", () => {
++  const Root = React.forwardRef<
++    HTMLDivElement,
++    React.HTMLAttributes<HTMLDivElement> & { asChild?: boolean }
++  >(({ children, asChild, ...props }, ref) =>
++    asChild && React.isValidElement(children) ? (
++      React.cloneElement(children as React.ReactElement, {
++        ...props,
++        ref,
++      })
++    ) : (
++      <div ref={ref} role="toolbar" {...props}>
++        {children}
++      </div>
++    )
++  );
++  const Button = React.forwardRef<
++    HTMLButtonElement,
++    React.ButtonHTMLAttributes<HTMLButtonElement> & { asChild?: boolean }
++  >(({ children, asChild, ...props }, ref) =>
++    asChild && React.isValidElement(children) ? (
++      React.cloneElement(children as React.ReactElement, {
++        ...props,
++        ref,
++      })
++    ) : (
++      <button ref={ref} type="button" {...props}>
++        {children}
++      </button>
++    )
++  );
++  return {
++    Root,
++    Button,
++    Separator: () => <hr />,
++    Link: React.forwardRef<
++      HTMLAnchorElement,
++      React.AnchorHTMLAttributes<HTMLAnchorElement>
++    >(({ children, ...props }, ref) => (
++      <a ref={ref} {...props}>
++        {children}
++      </a>
++    )),
++    ToggleGroup: ({ children }: { children?: React.ReactNode }) => (
++      <>{children}</>
++    ),
++    ToggleItem: Button,
++  };
++});
++
++const documentId = "document-id";
++const userData = {
++  id: "user-id",
++  name: "Comment User",
++  email: "comment@example.com",
++  avatarUrl: "",
++  color: "#224466",
++  language: "en_US",
++  timezone: "UTC",
++  preferences: {
++    codeBlockLineNumbers: true,
++  },
++  notificationSettings: {},
++};
++const teamData = {
++  id: "team-id",
++  name: "Team",
++  avatarUrl: "",
++  preferences: null,
++};
++
++const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
++
++const text = (element: Element) =>
++  element.textContent?.replace(/\s+/g, " ").trim() ?? "";
++
++const initialCommentDoc: ProsemirrorData = {
++  type: "doc",
++  content: [
++    {
++      type: "paragraph",
++      content: [{ type: "text", text: "Comment with pasted code:" }],
++    },
++  ],
++};
++
++const waitFor = async <T,>(assertion: () => T) => {
++  let error: unknown;
++  for (let i = 0; i < 300; i += 1) {
++    try {
++      return assertion();
++    } catch (err) {
++      error = err;
++      await act(async () => {
++        await flush();
++      });
++    }
++  }
++  throw error;
++};
++
++const getEditable = async (container: HTMLElement) =>
++  (await waitFor(() => {
++    const editor = container.querySelector(".ProseMirror") as HTMLElement | null;
++    if (!editor) {
++      throw new Error(
++        `Editable ProseMirror editor not rendered; DOM: ${container.innerHTML.slice(
++          0,
++          500
++        )}`
++      );
++    }
++    if (editor.getAttribute("contenteditable") === "false") {
++      throw new Error("ProseMirror editor rendered read-only");
++    }
++    return editor;
++  })) as HTMLElement;
++
++const getButton = (container: HTMLElement, label: string) => {
++  const button = Array.from(container.querySelectorAll("button")).find(
++    (element) => text(element).includes(label)
++  ) as HTMLButtonElement | undefined;
++
++  if (!button) {
++    throw new Error(`Button not found: ${label}`);
++  }
++  return button;
++};
++
++const getButtonByAriaLabel = (root: ParentNode, label: string) => {
++  const button = Array.from(root.querySelectorAll("button")).find(
++    (element) => element.getAttribute("aria-label") === label
++  ) as HTMLButtonElement | undefined;
++
++  if (!button) {
++    throw new Error(`Button with aria-label not found: ${label}`);
++  }
++  return button;
++};
++
++const getExactButton = (root: ParentNode, label: string) => {
++  const button = Array.from(root.querySelectorAll("button")).find(
++    (element) => text(element) === label
++  ) as HTMLButtonElement | undefined;
++
++  if (!button) {
++    throw new Error(`Button with exact text not found: ${label}`);
++  }
++  return button;
++};
++
++const click = async (element: HTMLElement) => {
++  await act(async () => {
++    element.dispatchEvent(
++      new MouseEvent("mousedown", { bubbles: true, cancelable: true })
++    );
++    element.dispatchEvent(
++      new MouseEvent("mouseup", { bubbles: true, cancelable: true })
++    );
++    element.dispatchEvent(
++      new MouseEvent("click", { bubbles: true, cancelable: true })
++    );
++  });
++  await flush();
++};
++
++const pasteTextIntoEditable = async (
++  editable: HTMLElement,
++  value: string
++) => {
++  await act(async () => {
++    editable.focus();
++    const clipboardData = {
++      getData: (type: string) => {
++        if (type === "text/plain") {
++          return value;
++        }
++        if (type === "text/html") {
++          return "";
++        }
++        return "";
++      },
++      files: [],
++      items: [],
++      types: ["text/plain"],
++    };
++    const event = new Event("paste", {
++      bubbles: true,
++      cancelable: true,
++    }) as ClipboardEvent;
++    Object.defineProperty(event, "clipboardData", {
++      configurable: true,
++      value: clipboardData,
++    });
++    editable.dispatchEvent(event);
++  });
++  await flush();
++};
++
++const getCodeBlockElement = async (container: HTMLElement) =>
++  (await waitFor(() => {
++    const block = container.querySelector(
++      ".ProseMirror .code-block"
++    ) as HTMLElement | null;
++    if (!block) {
++      throw new Error(
++        `Code block was not rendered; DOM: ${container.innerHTML.slice(0, 800)}`
++      );
++    }
++    return block;
++  })) as HTMLElement;
++
++const selectInsideCodeBlock = async (codeBlock: HTMLElement) => {
++  const codeEl = codeBlock.querySelector("code") ?? codeBlock;
++  const textNode = codeEl.firstChild;
++  await act(async () => {
++    const selection = window.getSelection();
++    if (selection) {
++      const range = document.createRange();
++      if (textNode && textNode.nodeType === Node.TEXT_NODE) {
++        const offset = Math.min(1, textNode.textContent?.length ?? 0);
++        range.setStart(textNode, offset);
++        range.setEnd(textNode, offset);
++      } else {
++        range.setStart(codeEl, 0);
++        range.setEnd(codeEl, 0);
++      }
++      selection.removeAllRanges();
++      selection.addRange(range);
++      document.dispatchEvent(new Event("selectionchange"));
++    }
++    codeEl.dispatchEvent(
++      new MouseEvent("mousedown", { bubbles: true, cancelable: true })
++    );
++    codeEl.dispatchEvent(
++      new MouseEvent("mouseup", { bubbles: true, cancelable: true })
++    );
++    codeEl.dispatchEvent(
++      new MouseEvent("click", { bubbles: true, cancelable: true })
++    );
++  });
++  await flush();
++};
++
++const renderReadOnlyComment = async (
++  rootStore: RootStore,
++  comment: Comment
++) => {
++  const { default: LoadedCommentEditor } = await import("./CommentEditor");
++
++  return render(
++    rootStore,
++    <React.Suspense fallback={<div />}>
++      <LoadedCommentEditor readOnly value={comment.data} />
++    </React.Suspense>
++  );
++};
++
++const RealCommentComposer = ({
++  initialDraft = initialCommentDoc,
++  onDraftChange,
++  onSubmit,
++}: {
++  initialDraft?: ProsemirrorData | undefined;
++  onDraftChange?: (draft: ProsemirrorData | undefined) => void;
++  onSubmit: () => void;
++}) => {
++  const [draft, updateDraft] = React.useState<ProsemirrorData | undefined>(
++    initialDraft
++  );
++  const handleSaveDraft = React.useCallback(
++    (nextDraft: ProsemirrorData | undefined) => {
++      updateDraft(nextDraft);
++      onDraftChange?.(nextDraft);
++    },
++    [onDraftChange]
++  );
++
++  return (
++    <CommentForm
++      autoFocus
++      documentId={documentId}
++      draft={draft}
++      onSaveDraft={handleSaveDraft}
++      onSubmit={onSubmit}
++      standalone
++    />
++  );
++};
++
++const installBrowserMocks = () => {
++  Object.defineProperty(window, "ResizeObserver", {
++    configurable: true,
++    value: class {
++      observe() {}
++      unobserve() {}
++      disconnect() {}
++    },
++  });
++
++  Object.defineProperty(window, "matchMedia", {
++    configurable: true,
++    value: vi.fn((query: string) => ({
++      matches: false,
++      media: query,
++      onchange: null,
++      addListener: vi.fn(),
++      removeListener: vi.fn(),
++      addEventListener: vi.fn(),
++      removeEventListener: vi.fn(),
++      dispatchEvent: vi.fn(),
++    })),
++  });
++
++  Object.defineProperty(HTMLCanvasElement.prototype, "getContext", {
++    configurable: true,
++    value: vi.fn(() => ({
++      clearRect: vi.fn(),
++      fillText: vi.fn(),
++      getImageData: vi.fn(() => ({ data: [0, 0, 0, 0] })),
++      measureText: vi.fn(() => ({ width: 0 })),
++    })),
++  });
++
++  HTMLElement.prototype.scrollIntoView = vi.fn();
++  HTMLElement.prototype.hasPointerCapture = vi.fn(() => false);
++  HTMLElement.prototype.setPointerCapture = vi.fn();
++  HTMLElement.prototype.releasePointerCapture = vi.fn();
++  HTMLElement.prototype.getBoundingClientRect = vi.fn(() => ({
++    bottom: 0,
++    height: 0,
++    left: 0,
++    right: 0,
++    top: 0,
++    width: 0,
++    x: 0,
++    y: 0,
++    toJSON: () => ({}),
++  }));
++  document.elementFromPoint = vi.fn(() => null);
++  Range.prototype.getClientRects = vi.fn(() => [] as unknown as DOMRectList);
++  Range.prototype.getBoundingClientRect = vi.fn(() => ({
++    bottom: 0,
++    height: 0,
++    left: 0,
++    right: 0,
++    top: 0,
++    width: 0,
++    x: 0,
++    y: 0,
++    toJSON: () => ({}),
++  }));
++};
++
++const createRootStore = () => {
++  const rootStore = new RootStore();
++  rootStore.auth.rehydrate({
++    user: userData,
++    team: teamData,
++  } as never);
++  return rootStore;
++};
++
++const preloadEditor = async () => {
++  await import("~/editor");
++  await import("./CommentEditor");
++};
++
++const render = async (rootStore: RootStore, element: React.ReactElement) => {
++  const container = document.createElement("div");
++  document.body.appendChild(container);
++
++  await act(async () => {
++    ReactDOM.render(
++      <Provider rootStore={rootStore}>
++        <MemoryRouter>
++          <ThemeProvider theme={theme}>
++            <ActionContextProvider>
++              <DocumentContextProvider>{element}</DocumentContextProvider>
++            </ActionContextProvider>
++          </ThemeProvider>
++        </MemoryRouter>
++      </Provider>,
++      container
++    );
++  });
++  await flush();
++
++  return container;
++};
++
++const findNode = (
++  node: ProsemirrorData | undefined,
++  type: string
++): ProsemirrorData | undefined => {
++  if (!node) {
++    return undefined;
++  }
++  if (node.type === type) {
++    return node;
++  }
++  return node.content?.reduce<ProsemirrorData | undefined>(
++    (found, child) => found ?? findNode(child, type),
++    undefined
++  );
++};
++
++const findCodeBlockNode = (
++  node: ProsemirrorData | undefined
++): ProsemirrorData | undefined =>
++  findNode(node, "code_block") ?? findNode(node, "code_fence");
++
++const hasText = (
++  node: ProsemirrorData | undefined,
++  expected: string
++): boolean =>
++  Boolean(
++    node?.text?.includes(expected) ||
++      node?.content?.some((child) => hasText(child, expected))
++  );
++
++describe("comment editor code blocks", () => {
++  beforeAll(installBrowserMocks);
++
++  let container: HTMLDivElement;
++  let rootStore: RootStore;
++  let savedRequests: Array<{ path: string; body: Record<string, unknown> }>;
++
++  beforeEach(() => {
++    savedRequests = [];
++    const post = client.post as unknown as Mock;
++    post.mockImplementation(
++      async (path: string, body?: Record<string, unknown>) => {
++        if (path === "/auth.info") {
++          return {
++            data: {
++              availableTeams: [],
++              collaborationToken: "token",
++              groups: [],
++              groupUsers: [],
++              team: teamData,
++              user: userData,
++            },
++            policies: [],
++          };
++        }
++
++        if (path === "/comments.create") {
++          savedRequests.push({ path, body: body ?? {} });
++          return {
++            data: {
++              id: "submitted-comment-id",
++              createdAt: new Date("2026-08-25T00:00:00.000Z").toISOString(),
++              createdBy: userData,
++              createdById: userData.id,
++              documentId,
++              parentCommentId: null,
++              data: body?.data,
++              reactions: [],
++            },
++            policies: [],
++          };
++        }
++
++        if (path.endsWith(".list")) {
++          return {
++            data: [],
++            pagination: {
++              limit: body?.limit ?? 100,
++              offset: body?.offset ?? 0,
++              total: 0,
++            },
++            policies: [],
++          };
++        }
++
++        if (path === "/suggestions.mention") {
++          return { data: [], policies: [] };
++        }
++
++        return { data: {}, policies: [] };
++      }
++    );
++
++    rootStore = createRootStore();
++  });
++
++  afterEach(() => {
++    if (container) {
++      ReactDOM.unmountComponentAtNode(container);
++      container.remove();
++    }
++    document.body.innerHTML = "";
++    vi.clearAllMocks();
++  });
++
++  test(
++    "test_C2_user_creates_and_submits_code_block_comment_in_real_editor_PRVerify",
++    async () => {
++      const onSubmit = vi.fn();
++      let latestDraft: ProsemirrorData | undefined;
++      const code = "const answer = 42;";
++      const language = "javascript";
++      const pastedMarkdown = `Paragraph before code block\n\n\`\`\`${language}\n${code}\n\`\`\`\n`;
++
++      await preloadEditor();
++      container = (await render(
++        rootStore,
++        <RealCommentComposer
++          onDraftChange={(draft) => {
++            latestDraft = draft;
++          }}
++          onSubmit={onSubmit}
++        />
++      )) as HTMLDivElement;
++
++      const editable = await getEditable(container);
++      await pasteTextIntoEditable(editable, pastedMarkdown);
++
++      const draftCodeBlock = await waitFor(() => {
++        const codeBlock = findNode(latestDraft, "code_block");
++        if (
++          !codeBlock ||
++          !hasText(codeBlock, code) ||
++          codeBlock.attrs?.language !== language
++        ) {
++          throw new Error(
++            `Expected pasted code block draft; received ${JSON.stringify(
++              latestDraft
++            )}`
++          );
++        }
++        return codeBlock;
++      });
++      expect(draftCodeBlock).toBeTruthy();
++
++      const editableCodeBlock = await getCodeBlockElement(container);
++      expect(editableCodeBlock.textContent).toContain(code);
++      expect(editableCodeBlock.getAttribute("data-language")).toBe(language);
++      expect(text(container)).toContain("Paragraph before code block");
++      expect(text(container)).toContain("Comment with pasted code:");
++
++      await click(getButton(container, "Post"));
++
++      await waitFor(() => {
++        expect(onSubmit).toHaveBeenCalledTimes(1);
++        expect(savedRequests).toHaveLength(1);
++      });
++
++      const request = savedRequests[0];
++      const data = request.body.data as ProsemirrorData;
++      const codeBlock = findNode(data, "code_block");
++      expect(request.path).toBe("/comments.create");
++      expect(hasText(codeBlock, code)).toBe(true);
++      expect(codeBlock?.attrs?.language).toBe(language);
++      expect(hasText(data, "Paragraph before code block")).toBe(true);
++      expect(hasText(data, "Comment with pasted code:")).toBe(true);
++
++      const submitted = rootStore.comments.get("submitted-comment-id");
++      expect(submitted).toBeTruthy();
++
++      ReactDOM.unmountComponentAtNode(container);
++      container.remove();
++      container = (await renderReadOnlyComment(
++        rootStore,
++        submitted!
++      )) as HTMLDivElement;
++
++      const rerenderedBlock = await getCodeBlockElement(container);
++      expect(rerenderedBlock.textContent).toContain(code);
++      expect(rerenderedBlock.getAttribute("data-language")).toBe(language);
++      expect(text(container)).toContain("Paragraph before code block");
++      expect(text(container)).toContain("Comment with pasted code:");
++    },
++    20000
++  );
++
++  test(
++    "test_C6_composer_code_block_button_toggles_code_block_and_submits",
++    async () => {
++      const onSubmit = vi.fn();
++      const initialDoc: ProsemirrorData = {
++        type: "doc",
++        content: [
++          {
++            type: "paragraph",
++            content: [{ type: "text", text: "const toggled = true;" }],
++          },
++        ],
++      };
++
++      await preloadEditor();
++      container = (await render(
++        rootStore,
++        <RealCommentComposer initialDraft={initialDoc} onSubmit={onSubmit} />
++      )) as HTMLDivElement;
++
++      await getEditable(container);
++      const codeBlockButton = await waitFor(() =>
++        getButtonByAriaLabel(container, "Code block")
++      );
++      await click(codeBlockButton);
++
++      const block = await getCodeBlockElement(container);
++      expect(block.textContent).toContain("const toggled = true;");
++
++      await click(getButton(container, "Post"));
++
++      await waitFor(() => {
++        expect(onSubmit).toHaveBeenCalledTimes(1);
++        expect(savedRequests).toHaveLength(1);
++      });
++
++      const data = savedRequests[0].body.data as ProsemirrorData;
++      const submittedCodeBlock = findCodeBlockNode(data);
++      expect(submittedCodeBlock).toBeTruthy();
++      expect(hasText(submittedCodeBlock, "const toggled = true;")).toBe(true);
++    },
++    20000
++  );
++
++  test(
++    "test_C7_pasted_markdown_normalizes_aliased_code_block_languages",
++    async () => {
++      const onSubmit = vi.fn();
++      const pastedMarkdown =
++        "```TS filename=app.ts\nconst typed: number = 7;\n```\n";
++
++      await preloadEditor();
++      container = (await render(
++        rootStore,
++        <RealCommentComposer onSubmit={onSubmit} />
++      )) as HTMLDivElement;
++
++      const editable = await getEditable(container);
++      await pasteTextIntoEditable(editable, pastedMarkdown);
++
++      const block = await getCodeBlockElement(container);
++      expect(block.textContent).toContain("const typed: number = 7;");
++      expect(block.getAttribute("data-language")).toBe("typescript");
++
++      await click(getButton(container, "Post"));
++
++      await waitFor(() => {
++        expect(onSubmit).toHaveBeenCalledTimes(1);
++        expect(savedRequests).toHaveLength(1);
++      });
++
++      const data = savedRequests[0].body.data as ProsemirrorData;
++      const submittedCodeBlock = findCodeBlockNode(data);
++      expect(submittedCodeBlock?.attrs?.language).toBe("typescript");
++    },
++    20000
++  );
++
++  test(
++    "test_C8_code_block_toolbar_changes_language_and_wrap_and_shows_in_read_only",
++    async () => {
++      const onSubmit = vi.fn();
++      const code = "print('hello from toolbar')";
++      const initialCodeDoc: ProsemirrorData = {
++        type: "doc",
++        content: [
++          {
++            type: "code_block",
++            attrs: { language: "javascript", wrap: false },
++            content: [{ type: "text", text: code }],
++          },
++        ],
++      };
++
++      await preloadEditor();
++      container = (await render(
++        rootStore,
++        <RealCommentComposer
++          initialDraft={initialCodeDoc}
++          onSubmit={onSubmit}
++        />
++      )) as HTMLDivElement;
++
++      await getEditable(container);
++      const editableBlock = await getCodeBlockElement(container);
++      expect(editableBlock.getAttribute("data-language")).toBe("javascript");
++
++      await selectInsideCodeBlock(editableBlock);
++
++      // Verify Copy toolbar button appears and change language via the floating toolbar dropdown
++      await waitFor(() => getButtonByAriaLabel(document.body, "Copy"));
++      const languageTrigger = await waitFor(() =>
++        getExactButton(document.body, "JavaScript")
++      );
++      await click(languageTrigger);
++
++      const pythonOption = await waitFor(() =>
++        getExactButton(document.body, "Python")
++      );
++      await click(pythonOption);
++
++      await waitFor(() => {
++        const updatedBlock = container.querySelector(
++          ".ProseMirror .code-block"
++        ) as HTMLElement | null;
++        expect(updatedBlock?.getAttribute("data-language")).toBe("python");
++      });
++
++      // Toggle line wrapping via Wrap text toolbar button
++      const wrapButton = await waitFor(() =>
++        getButtonByAriaLabel(document.body, "Wrap text")
++      );
++      await click(wrapButton);
++
++
++      await click(getButton(container, "Post"));
++
++      await waitFor(() => {
++        expect(onSubmit).toHaveBeenCalledTimes(1);
++        expect(savedRequests).toHaveLength(1);
++      });
++
++      const submittedData = savedRequests[0].body.data as ProsemirrorData;
++      const submittedBlock = findCodeBlockNode(submittedData);
++      expect(submittedBlock?.attrs?.language).toBe("python");
++      expect(submittedBlock?.attrs?.wrap).toBe(true);
++
++      // Verify read-only comment view displays the code block toolbar with language label
++      const submitted = rootStore.comments.get("submitted-comment-id");
++      expect(submitted).toBeTruthy();
++
++      ReactDOM.unmountComponentAtNode(container);
++      container.remove();
++      container = (await renderReadOnlyComment(
++        rootStore,
++        submitted!
++      )) as HTMLDivElement;
++
++      const readOnlyBlock = await getCodeBlockElement(container);
++      expect(readOnlyBlock.getAttribute("data-language")).toBe("python");
++      await selectInsideCodeBlock(readOnlyBlock);
++
++      const readOnlyLanguageButton = await waitFor(() =>
++        getExactButton(document.body, "Python")
++      );
++      expect(readOnlyLanguageButton).toBeTruthy();
++    },
++    20000
++  );
++
++  test(
++    "test_P1_plain_text_comment_still_submits_PRVerify",
++    async () => {
++      const onSubmit = vi.fn();
++      await preloadEditor();
++      container = (await render(
++        rootStore,
++        <RealCommentComposer onSubmit={onSubmit} />
++      )) as HTMLDivElement;
++
++      const editable = await getEditable(container);
++      await pasteTextIntoEditable(editable, "Plain comment remains");
++      await waitFor(() => {
++        expect(text(container)).toContain("Plain comment remains");
++      });
++
++      await click(getButton(container, "Post"));
++
++      await waitFor(() => {
++        expect(onSubmit).toHaveBeenCalledTimes(1);
++        expect(savedRequests).toHaveLength(1);
++      });
++
++      const data = savedRequests[0].body.data as ProsemirrorData;
++      expect(hasText(data, "Plain comment remains")).toBe(true);
++      expect(findNode(data, "code_block")).toBeUndefined();
++    },
++    10000
++  );
++});
+diff --git a/server/routes/api/comments/codeBlocks.test.ts b/server/routes/api/comments/codeBlocks.test.ts
+new file mode 100644
+index 0000000..3aff436
+--- /dev/null
++++ b/server/routes/api/comments/codeBlocks.test.ts
+@@ -0,0 +1,233 @@
++import { parser } from "@server/editor";
++import {
++  buildComment,
++  buildDocument,
++  buildUser,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++const findCodeBlockNode = (
++  node: { type?: string; attrs?: Record<string, unknown>; content?: unknown[] }
++): { type?: string; attrs?: Record<string, unknown>; content?: unknown[] } | undefined => {
++  if (!node) {
++    return undefined;
++  }
++  if (node.type === "code_block" || node.type === "code_fence") {
++    return node;
++  }
++  if (Array.isArray(node.content)) {
++    for (const child of node.content) {
++      const found = findCodeBlockNode(
++        child as {
++          type?: string;
++          attrs?: Record<string, unknown>;
++          content?: unknown[];
++        }
++      );
++      if (found) {
++        return found;
++      }
++    }
++  }
++  return undefined;
++};
++
++test("test_C1_accepts_code_block_comment_via_api_PRVerify", async () => {
++  const user = await buildUser();
++  const document = await buildDocument({
++    teamId: user.teamId,
++    userId: user.id,
++  });
++
++  const data = {
++    type: "doc",
++    content: [
++      {
++        type: "code_block",
++        content: [{ type: "text", text: "const answer = 42;" }],
++      },
++    ],
++  };
++  const res = await server.post("/api/comments.create", user, {
++    body: {
++      documentId: document.id,
++      data,
++    },
++  });
++  const body = await res.json();
++
++  expect(res.status).toEqual(200);
++  expect(body.data.data).toEqual(data);
++});
++
++test("test_C3_normalizes_fenced_code_block_languages_in_markdown_comments", async () => {
++  const user = await buildUser();
++  const document = await buildDocument({
++    teamId: user.teamId,
++    userId: user.id,
++  });
++
++  const cases: Array<[string, string, string]> = [
++    ["JS filename=app.js", "javascript", "const a = 1;"],
++    ["  py  {1}", "python", "print('hi')"],
++    ["SH", "bash", "echo ok"],
++    ["yml", "yaml", "key: value"],
++    ["HTML", "markup", "<div>hi</div>"],
++    ["C++", "cpp", "int main() { return 0; }"],
++    ["dockerfile", "docker", "FROM node:20"],
++    ["plaintext", "none", "just text"],
++    ["unknownlang", "none", "raw snippet"],
++    ["", "none", "no language"],
++    ["typescript", "typescript", "const x: number = 1;"],
++  ];
++
++  for (const [info, expectedLanguage, snippet] of cases) {
++    const res = await server.post("/api/comments.create", user, {
++      body: {
++        documentId: document.id,
++        text: `\`\`\`${info}\n${snippet}\n\`\`\``,
++      },
++    });
++    const body = await res.json();
++
++    expect(res.status).toEqual(200);
++    const codeBlock = findCodeBlockNode(body.data.data);
++    expect(codeBlock).toBeDefined();
++    expect(codeBlock?.attrs?.language).toEqual(expectedLanguage);
++  }
++});
++
++test("test_C4_updates_comment_with_code_block_via_data_and_markdown_text", async () => {
++  const user = await buildUser();
++  const document = await buildDocument({
++    teamId: user.teamId,
++    userId: user.id,
++  });
++  const comment = await buildComment({
++    userId: user.id,
++    documentId: document.id,
++  });
++
++  // Update via structured ProseMirror data containing a code_block
++  const structuredData = {
++    type: "doc",
++    content: [
++      {
++        type: "code_block",
++        attrs: { language: "python", wrap: true },
++        content: [{ type: "text", text: "def solve():\n  return 42" }],
++      },
++    ],
++  };
++  const dataRes = await server.post("/api/comments.update", user, {
++    body: {
++      id: comment.id,
++      data: structuredData,
++    },
++  });
++  const dataBody = await dataRes.json();
++
++  expect(dataRes.status).toEqual(200);
++  expect(dataBody.data.data).toEqual(structuredData);
++
++  // Update via markdown text with an aliased language fence
++  const textRes = await server.post("/api/comments.update", user, {
++    body: {
++      id: comment.id,
++      text: "Updated snippet:\n\n```TS filename=index.ts\nexport const ok = true;\n```",
++    },
++  });
++  const textBody = await textRes.json();
++
++  expect(textRes.status).toEqual(200);
++  const codeBlock = findCodeBlockNode(textBody.data.data);
++  expect(codeBlock).toBeDefined();
++  expect(codeBlock?.attrs?.language).toEqual("typescript");
++
++  // Reject update with neither data nor text
++  const missingRes = await server.post("/api/comments.update", user, {
++    body: {
++      id: comment.id,
++    },
++  });
++  expect(missingRes.status).toEqual(400);
++});
++
++test("test_C5_rejects_empty_and_whitespace_code_block_comments", async () => {
++  const user = await buildUser();
++  const document = await buildDocument({
++    teamId: user.teamId,
++    userId: user.id,
++  });
++  const comment = await buildComment({
++    userId: user.id,
++    documentId: document.id,
++  });
++
++  const emptyCodeBlockData = {
++    type: "doc",
++    content: [
++      {
++        type: "code_block",
++        attrs: { language: "javascript" },
++        content: [{ type: "text", text: "   \n\t  " }],
++      },
++    ],
++  };
++
++  const createEmptyDataRes = await server.post("/api/comments.create", user, {
++    body: {
++      documentId: document.id,
++      data: emptyCodeBlockData,
++    },
++  });
++  expect(createEmptyDataRes.status).toEqual(400);
++
++  const createEmptyTextRes = await server.post("/api/comments.create", user, {
++    body: {
++      documentId: document.id,
++      text: "```ts\n   \n\t\n```",
++    },
++  });
++  expect(createEmptyTextRes.status).toEqual(400);
++
++  const createWhitespaceTextRes = await server.post(
++    "/api/comments.create",
++    user,
++    {
++      body: {
++        documentId: document.id,
++        text: "   \n  ",
++      },
++    }
++  );
++  expect(createWhitespaceTextRes.status).toEqual(400);
++
++  const updateEmptyDataRes = await server.post("/api/comments.update", user, {
++    body: {
++      id: comment.id,
++      data: emptyCodeBlockData,
++    },
++  });
++  expect(updateEmptyDataRes.status).toEqual(400);
++
++  const updateEmptyTextRes = await server.post("/api/comments.update", user, {
++    body: {
++      id: comment.id,
++      text: "```python\n   \n```",
++    },
++  });
++  expect(updateEmptyTextRes.status).toEqual(400);
++});
++
++// P2P from server/editor/index.test.ts:3
++test("renders an empty doc_PRVerify", () => {
++  const ast = parser.parse("");
++
++  expect(ast?.toJSON()).toEqual({
++    content: [{ type: "paragraph" }],
++    type: "doc",
++  });
++});

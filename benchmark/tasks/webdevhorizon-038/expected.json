@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_keeps_visible_members_through_team_refetch_PRVerify",
+    "test_C2_shows_production_role_badges_on_role_only_update_PRVerify",
+    "test_C3_keeps_production_list_positions_after_promotion_with_ties_PRVerify",
+    "test_R5_api_team_routes_use_route_id_and_return_fresh_post_write_state",
+    "test_R5_api_rejects_malformed_team_and_member_requests_with_400",
+    "test_R5_api_propagates_upstream_errors_without_followup_refetch",
+    "test_R5_api_serializes_concurrent_writes_per_entity_and_releases_lock_on_failure",
+    "test_R5_api_and_state_deduplicate_teams_and_merge_richer_duplicate_members",
+    "test_R5_role_derivation_consistent_across_hooks_store_and_views",
+    "test_R5_deterministic_ordering_handles_numeric_zero_ties_and_block_view_immutably",
+    "test_R5_stale_updatedAt_and_failed_refetches_never_revert_or_wipe_members",
+    "test_R5_team_switch_isolates_members_without_cross_team_leakage",
+    "test_R5_concurrent_role_mutations_compose_cleanly_and_isolate_failures"
+  ],
+  "instance_id": "t-82116bfe1af8385b525d",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should render_PRVerify"
+  ],
+  "scoped_test_files": [
+    "apps/web/core/components/pages/teams/team/team-members.prverify.spec.tsx"
+  ]
+}

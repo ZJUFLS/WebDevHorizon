@@ -1,0 +1,1123 @@
+diff --git a/packages/app-store/salesforce/components/EventTypeAppCardInterface.spec.tsx b/packages/app-store/salesforce/components/EventTypeAppCardInterface.spec.tsx
+new file mode 100644
+index 0000000..7b0987b
+--- /dev/null
++++ b/packages/app-store/salesforce/components/EventTypeAppCardInterface.spec.tsx
+@@ -0,0 +1,835 @@
++import { projectGraphQL, salesforceConnection, salesforceFetch } from "./SalesforceWire.PRVerify";
++import type { Org } from "./SalesforceWire.PRVerify";
++import React, { useState } from "react";
++import { ruleRows, editable, editableRule, ruleRowFor, controlsOf, buttonsIn } from "./RuleControls.PRVerify";
++import EventTypeAppCard from "./EventTypeAppCardInterface";
++import en from "../../../../apps/web/public/static/locales/en/common.json";
++import {
++  cleanup,
++  fireEvent,
++  render,
++  screen,
++  within,
++} from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it as vitestIt, vi } from "vitest";
++
++import type { CredentialPayload } from "@calcom/types/Credential";
++
++import { createSalesforceCrmServiceWithSalesforceType } from "../lib/CrmService";
++import { SalesforceRecordEnum } from "../lib/enums";
++import { SalesforceGraphQLClient } from "../lib/graphql/SalesforceGraphQLClient";
++import {
++  mockValueOfAccountOwnershipQueryMatchingContact,
++  mockValueOfAccountOwnershipQueryMatchingAccountWebsite,
++  mockValueOfAccountOwnershipQueryMatchingRelatedContacts,
++} from "../lib/graphql/__tests__/urqlMock";
++
++// The repository unit-test setup substitutes the static production query with {}.
++// Restore its actual generated Document for provider field projection and P2P.
++vi.unmock("@calcom/app-store/salesforce/lib/graphql/documents/queries");
++const mockUrqlQuery = vi.fn();
++
++const appState = vi.hoisted(() => ({ value: { roundRobinLeadSkip: true } as Record<string, unknown>, listeners: new Set<() => void>() }));
++vi.mock("next/navigation", () => ({ usePathname: () => "/event-types/1" }));
++vi.mock("@calcom/app-store/_utils/useIsAppEnabled", () => ({ default: () => ({ enabled: true, updateEnabled: vi.fn() }) }));
++vi.mock("@calcom/app-store/_components/AppCard", async () => {
++  const ReactModule = await import("react");
++  return { default: ({ children }: any) => ReactModule.createElement("div", null, children) };
++});
++vi.mock("@calcom/app-store/EventTypeAppContext", async () => {
++  const ReactModule = await import("react");
++  return { useAppContextWithSchema: () => {
++    const data = ReactModule.useSyncExternalStore((listener) => {
++      appState.listeners.add(listener); return () => { appState.listeners.delete(listener); };
++    }, () => appState.value, () => appState.value);
++    return { disabled: false, getAppData: (key: string) => data[key],
++      setAppData: (key: string, value: unknown) => { appState.value = { ...appState.value, [key]: value }; for (const listener of appState.listeners) listener(); } };
++  }};
++});
++
++vi.mock("@urql/core", () => ({
++  Client: class {
++    // urql returns a promise-like result source; support both `await client.query()` and `.toPromise()`.
++    query = (document: any, ...args: any[]) => {
++      const result = (async () => projectGraphQL(document, await mockUrqlQuery(document, ...args)))();
++      return Object.assign(result, { toPromise: () => result });
++    };
++  },
++  cacheExchange: vi.fn(),
++  fetchExchange: vi.fn(),
++}));
++
++vi.mock("@calcom/lib/hooks/useLocale", () => ({
++  useLocale: () => ({
++    t: (key: string) => key.split(".").reduce((value: any, part: string) => value?.[part], en as any) ?? key,
++  }),
++}));
++
++vi.mock("@calcom/ui/components/button", async () => {
++  const ReactModule = await import("react");
++  return {
++    Button: ({
++      StartIcon: _startIcon,
++      EndIcon: _endIcon,
++      CustomStartIcon: _customStartIcon,
++      tooltip: _tooltip,
++      loading: _loading,
++      shortcut: _shortcut,
++      href: _href,
++      children,
++      color: _color,
++      size: _size,
++      variant: _variant,
++      ...props
++    }: any) =>
++      ReactModule.createElement(
++        "button",
++        {
++          ...props,
++          type: props.type ?? "button",
++        },
++        children
++      ),
++  };
++});
++
++vi.mock("@calcom/ui/components/form", async () => {
++  const ReactModule = await import("react");
++  return {
++    Label: ({ children, ...props }: any) => ReactModule.createElement("label", props, children),
++    Switch: ({ checked, onCheckedChange, ...props }: any) => ReactModule.createElement("input", {
++      type: "checkbox", checked: Boolean(checked), onChange: (event: any) => onCheckedChange?.(event.target.checked),
++      id: props.id, "aria-label": props["aria-label"], disabled: props.disabled,
++    }),
++    InputField: ({
++      size: _size, label, noLabel, labelProps: _lp, labelClassName: _lc, LockedIcon: _li, addOnLeading: _al,
++      addOnSuffix: _as, addOnClassname: _ac, inputIsFullWidth: _fw, hint: _h, hintErrors: _he, labelSrOnly: _ls,
++      containerClassName: _cc, showAsteriskIndicator: _sa, onClickAddon: _oa, t: _t, dataTestid: _dt, error: _e,
++      ...props
++    }: any) => {
++      const text = label ?? props.name;
++      const id = props.id ?? props.name;
++      const input = ReactModule.createElement("input", { ...props, id });
++      if (noLabel || !text) return input;
++      return ReactModule.createElement("div", null, ReactModule.createElement("label", { htmlFor: id }, text), input);
++    },
++    Select: ({
++      options = [],
++      value,
++      onChange,
++      isDisabled,
++      size: _size,
++      inputId,
++      ...props
++    }: {
++      options?: Array<{ label: string; value: string }>;
++      value?: { label: string; value: string };
++      onChange?: (option: { label: string; value: string } | null) => void;
++      isDisabled?: boolean;
++      size?: string;
++      className?: string;
++    }) =>
++      ReactModule.createElement(
++        "select",
++        {
++          ...props,
++          id: inputId ?? (props as any).id,
++          disabled: isDisabled,
++          value: value?.value ?? "",
++          onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
++            onChange?.(options.find((option) => option.value === event.target.value) ?? null),
++        },
++        options.map((option) =>
++          ReactModule.createElement("option", { key: option.value, value: option.value }, option.label)
++        )
++      ),
++  };
++});
++
++vi.mock("@calcom/ui/components/section", async () => {
++  const ReactModule = await import("react");
++  const Container = ({ children }: { children?: React.ReactNode }) =>
++    ReactModule.createElement("section", null, children);
++  const Header = ({ title, children }: { title?: string; children?: React.ReactNode }) =>
++    ReactModule.createElement("header", null, title, children);
++  return {
++    Section: {
++      Content: Container,
++      SubSection: Container,
++      SubSectionHeader: Header,
++      SubSectionContent: Container,
++      SubSectionNested: Container,
++    },
++  };
++});
++
++const it = (title: string, fn: () => void | Promise<void>) =>
++  vitestIt(title.endsWith("_PRVerify") ? title : `${title}_PRVerify`, fn, 60000);
++
++const generateResponse = (children: Record<string, unknown>) => ({
++  data: {
++    uiapi: {
++      query: children,
++    },
++  },
++});
++
++const credential: CredentialPayload = {
++  id: 1, type: "salesforce_crm", key: { access_token: "mock_token", refresh_token: "mock_refresh", instance_url: "https://mock.salesforce.com" },
++  userId: 1, appId: "salesforce", teamId: null, invalid: false,
++  user: { email: "test-user@example.com" }, delegationCredentialId: null, encryptedKey: null,
++};
++type Rule = { field: string; value: string; action: string };
++
++const renderSettings = (settings: Record<string, unknown>) => {
++  cleanup(); appState.value = JSON.parse(JSON.stringify(settings));
++  render(<EventTypeAppCard app={{ slug: "salesforce", name: "Salesforce" } as any}
++    eventType={{ id: 1, schedulingType: "ROUND_ROBIN", team: { id: 1 } } as any}
++    onAppInstallSuccess={() => undefined} />);
++};
++const snapshot = () => JSON.parse(JSON.stringify(appState.value));
++const lc = (text: unknown) => String(text ?? "").trim().toLowerCase();
++const clickVisible = (element: HTMLElement) => {
++  expect(editable(element), "Click target must be visible and enabled").toBe(true);
++  fireEvent.click(element);
++};
++const chooseAction = (select: HTMLSelectElement, action: string) => {
++  expect(editable(select), "Action select must be visible and enabled").toBe(true);
++  const label = action === "ignore" ? /^Ignore$/i : /^Must include$/i;
++  const option = Array.from(select.options).find((item) => label.test(item.text.trim()));
++  expect(option).toBeDefined();
++  expect(option!.disabled || option!.parentElement?.matches("optgroup:disabled")).toBeFalsy();
++  fireEvent.change(select, { target: { value: option!.value } });
++};
++
++// Persistence oracle. A rule counts as saved when the event type's app data holds one
++// object carrying both its field name and its value (case-insensitive), or a
++// field-name key mapping to the value. No application key or shape is assumed.
++const persistsRule = (state: unknown, field: string, value: string): boolean => {
++  const own = (node: any) => Object.values(node).filter((item) => typeof item === "string").map(lc);
++  const holdsValue = (node: any, wanted: string): boolean =>
++    typeof node === "string" ? lc(node) === wanted
++      : Array.isArray(node) ? node.some((item) => holdsValue(item, wanted))
++      : node && typeof node === "object" ? Object.values(node).some((item) => holdsValue(item, wanted)) : false;
++  const visit = (node: any): boolean => {
++    if (Array.isArray(node)) return node.some(visit);
++    if (!node || typeof node !== "object") return false;
++    const strings = own(node);
++    if (strings.includes(lc(field)) && strings.includes(lc(value))) return true;
++    for (const [key, item] of Object.entries(node)) {
++      if (lc(key) === lc(field) && holdsValue(item, lc(value))) return true;
++    }
++    return Object.values(node).some(visit);
++  };
++  return visit(state);
++};
++const retainsAll = (rules: Rule[]) => rules.every((rule) => persistsRule(appState.value, rule.field, rule.value));
++const rowEditing = (field: string, value: string) =>
++  ruleRows(document.body).find((row) => editableRule(row) && lc(row.field.value) === lc(field) && lc(row.value.value) === lc(value));
++const attempt = (flow: () => boolean) => {
++  try { return flow(); } catch { return false; }
++};
++
++// Add a rule the way a user would. The editor may show an empty rule form right away or
++// behind an opener button, and may persist on change or on a commit button. Each candidate
++// opener/commit control is replayed from the same starting state; the one that really
++// persists the new rule (keeping the earlier ones) is the control a user would use.
++const addRuleThroughUI = (rule: Rule, prior: Rule[]) => {
++  const original = snapshot();
++  const saved = () => persistsRule(appState.value, rule.field, rule.value) && retainsAll(prior);
++  const prepare = (opener: number) => {
++    renderSettings(original);
++    if (opener >= 0) {
++      const buttons = buttonsIn(document.body);
++      if (opener >= buttons.length) return false;
++      clickVisible(buttons[opener] as HTMLElement);
++    }
++    const empty = ruleRows(document.body).filter((row) => editableRule(row) && row.field.value === "" && row.value.value === "");
++    if (empty.length !== 1) return false;
++    fireEvent.change(empty[0].field, { target: { value: rule.field } });
++    const withField = rowEditing(rule.field, "");
++    if (!withField) return false;
++    fireEvent.change(withField.value, { target: { value: rule.value } });
++    const complete = rowEditing(rule.field, rule.value);
++    if (!complete) return false;
++    chooseAction(complete.select, rule.action);
++    return true;
++  };
++  renderSettings(original);
++  const openers = buttonsIn(document.body).length;
++  for (let opener = -1; opener < openers; opener++) {
++    if (!attempt(() => prepare(opener))) continue;
++    if (saved()) break;
++    const commits = buttonsIn(document.body).length;
++    let done = false;
++    for (let commit = 0; commit < commits && !done; commit++) {
++      done = attempt(() => {
++        if (!prepare(opener)) return false;
++        const buttons = buttonsIn(document.body);
++        if (commit >= buttons.length) return false;
++        clickVisible(buttons[commit] as HTMLElement);
++        return saved();
++      });
++    }
++    if (done) break;
++    if (opener === openers - 1) throw new Error(`No real control persisted the new ${rule.field} rule`);
++  }
++  expect(saved(), `The ${rule.field} rule must be saved with the earlier rules kept`).toBe(true);
++  renderSettings(snapshot());
++  expect(ruleRowFor(document.body, rule.field, rule.value), `Saved ${rule.field} rule must be shown`).not.toBeNull();
++};
++
++// Edit an existing rule (field, value and action) in place through its own controls.
++const editRuleThroughUI = (from: Rule, to: Rule, retained: Rule[]) => {
++  const original = snapshot();
++  const saved = () => persistsRule(appState.value, to.field, to.value) && !persistsRule(appState.value, from.field, from.value) && retainsAll(retained);
++  const commitControls = () => {
++    const own = controlsOf(document.body, to.field, to.value);
++    return [...own, ...buttonsIn(document.body).filter((button) => !own.includes(button))];
++  };
++  const prepare = (opener: number) => {
++    renderSettings(original);
++    if (opener >= 0) {
++      const own = controlsOf(document.body, from.field, from.value);
++      if (opener >= own.length) return false;
++      clickVisible(own[opener] as HTMLElement);
++    }
++    let row = rowEditing(from.field, from.value);
++    if (!row) return false;
++    fireEvent.change(row.field, { target: { value: to.field } });
++    row = rowEditing(to.field, from.value);
++    if (!row) return false;
++    fireEvent.change(row.value, { target: { value: to.value } });
++    row = rowEditing(to.field, to.value);
++    if (!row) return false;
++    chooseAction(row.select, to.action);
++    return true;
++  };
++  renderSettings(original);
++  const openers = controlsOf(document.body, from.field, from.value).length;
++  let done = false;
++  for (let opener = -1; opener < openers && !done; opener++) {
++    if (!attempt(() => prepare(opener))) continue;
++    if (saved()) { done = true; break; }
++    const commits = commitControls().length;
++    for (let commit = 0; commit < commits && !done; commit++) {
++      done = attempt(() => {
++        if (!prepare(opener)) return false;
++        const controls = commitControls();
++        if (commit >= controls.length) return false;
++        clickVisible(controls[commit] as HTMLElement);
++        return saved();
++      });
++    }
++  }
++  if (!done) throw new Error(`No real edit control persisted the changed ${from.field} rule`);
++  renderSettings(snapshot());
++  expect(ruleRowFor(document.body, to.field, to.value), "Edited rule must be shown").not.toBeNull();
++  expect(ruleRowFor(document.body, from.field, from.value), "Old rule must be gone").toBeNull();
++};
++
++// Delete a rule through its own controls; an implementation may ask for a second step.
++const deleteRuleThroughUI = (rule: Rule, retained: Rule[]) => {
++  const original = snapshot();
++  const removed = () => !persistsRule(appState.value, rule.field, rule.value) && retainsAll(retained);
++  const own = () => controlsOf(document.body, rule.field, rule.value);
++  const next = () => {
++    const mine = own();
++    return [...mine, ...buttonsIn(document.body).filter((button) => !mine.includes(button))];
++  };
++  const press = (...steps: number[]) => attempt(() => {
++    renderSettings(original);
++    for (const [index, step] of steps.entries()) {
++      const controls = index === 0 ? own() : next();
++      if (step >= controls.length) return false;
++      clickVisible(controls[step] as HTMLElement);
++    }
++    return removed();
++  });
++  renderSettings(original);
++  const first = own().length;
++  let done = false;
++  for (let i = 0; i < first && !done; i++) done = press(i);
++  for (let i = 0; i < first && !done; i++) {
++    renderSettings(original);
++    clickVisible(own()[i] as HTMLElement);
++    const second = next().length;
++    for (let j = 0; j < second && !done; j++) done = press(i, j);
++  }
++  if (!done) throw new Error(`No real deletion control persisted removal of the ${rule.field} rule`);
++  renderSettings(snapshot());
++  expect(ruleRowFor(document.body, rule.field, rule.value), "Deleted rule must be gone").toBeNull();
++  for (const kept of retained) {
++    expect(ruleRowFor(document.body, kept.field, kept.value), `Rule ${kept.field} must remain`).not.toBeNull();
++  }
++};
++
++// Configure rules in the event-type app card and return the settings the app persisted.
++const configureRulesThroughApp = async (rules: Rule[]) => {
++  appState.value = { roundRobinLeadSkip: true };
++  const added: Rule[] = [];
++  for (const rule of rules) { addRuleThroughUI(rule, added); added.push(rule); }
++  const settings = snapshot();
++  cleanup();
++  return settings;
++};
++
++// True when any key or string value anywhere in the saved app data equals `text` (case-insensitive).
++const mentions = (node: unknown, text: string): boolean =>
++  typeof node === "string" ? lc(node) === lc(text)
++    : Array.isArray(node) ? node.some((item) => mentions(item, text))
++    : node && typeof node === "object" ? Object.entries(node).some(([key, item]) => lc(key) === lc(text) || mentions(item, text)) : false;
++const rowHolding = (field: string, value: string) =>
++  ruleRows(document.body).find((row) => editableRule(row) && row.field.value.trim() === field.trim() && row.value.value.trim() === value.trim());
++
++// Try every way a user could save what `fill` typed: right after typing, and after pressing
++// each visible, enabled button. `fill(opener)` starts from the saved state, optionally presses
++// opener button `opener`, and fills the form. Returns how many fills were possible and every
++// saved state that `violates` the requirement.
++const replaySaveAttempts = (fill: (opener: number) => boolean, openers: () => HTMLElement[], violates: () => boolean) => {
++  let filled = 0;
++  const violations: string[] = [];
++  const check = (how: string) => { if (violates()) violations.push(`${how}: ${JSON.stringify(appState.value)}`); };
++  const count = openers().length;
++  for (let opener = -1; opener < count; opener++) {
++    if (!attempt(() => fill(opener))) continue;
++    filled += 1;
++    check(`opener ${opener}, no commit`);
++    const commits = buttonsIn(document.body).length;
++    for (let commit = 0; commit < commits; commit++) {
++      attempt(() => {
++        if (!fill(opener)) return false;
++        const buttons = buttonsIn(document.body);
++        if (commit >= buttons.length || !editable(buttons[commit] as HTMLElement)) return false;
++        fireEvent.click(buttons[commit] as HTMLElement);
++        check(`opener ${opener}, button ${commit}`);
++        return true;
++      });
++    }
++  }
++  return { filled, violations };
++};
++
++// Try to add a rule whose field or value is blank through the new-rule form.
++const tryAddingBlankRule = (field: string, value: string) => {
++  const original = snapshot();
++  const fill = (opener: number) => {
++    renderSettings(original);
++    if (opener >= 0) {
++      const buttons = buttonsIn(document.body);
++      if (opener >= buttons.length) return false;
++      clickVisible(buttons[opener] as HTMLElement);
++    }
++    const empty = ruleRows(document.body).filter((row) => editableRule(row) && row.field.value === "" && row.value.value === "");
++    if (empty.length !== 1) return false;
++    fireEvent.change(empty[0].field, { target: { value: field } });
++    const withField = rowHolding(field, "");
++    if (!withField) return false;
++    fireEvent.change(withField.value, { target: { value } });
++    const complete = rowHolding(field, value);
++    if (!complete) return false;
++    chooseAction(complete.select, "ignore");
++    return true;
++  };
++  renderSettings(original);
++  const named = lc(field) ? field : value;
++  return replaySaveAttempts(fill, () => buttonsIn(document.body) as HTMLElement[], () => mentions(appState.value, named));
++};
++
++// Try to edit a saved rule so that its field or value becomes blank.
++const tryBlankingRule = (rule: Rule, change: { field?: string; value?: string }) => {
++  const original = snapshot();
++  const to = { field: change.field ?? rule.field, value: change.value ?? rule.value };
++  const fill = (opener: number) => {
++    renderSettings(original);
++    if (opener >= 0) {
++      const own = controlsOf(document.body, rule.field, rule.value);
++      if (opener >= own.length) return false;
++      clickVisible(own[opener] as HTMLElement);
++    }
++    let row = rowHolding(rule.field, rule.value);
++    if (!row) return false;
++    if (change.field !== undefined) fireEvent.change(row.field, { target: { value: to.field } });
++    row = rowHolding(to.field, rule.value);
++    if (!row) return false;
++    if (change.value !== undefined) fireEvent.change(row.value, { target: { value: to.value } });
++    return !!rowHolding(to.field, to.value);
++  };
++  renderSettings(original);
++  // The kept part of the rule may stay saved only as part of the unchanged rule (or the rule may be deleted).
++  const kept = lc(to.field) ? rule.field : rule.value;
++  return replaySaveAttempts(fill, () => controlsOf(document.body, rule.field, rule.value) as HTMLElement[],
++    () => mentions(appState.value, kept) && !persistsRule(appState.value, rule.field, rule.value));
++};
++
++// A small Salesforce org served through the same connection operations production uses.
++const orgOf = (accounts: Record<string, any>[], contacts: Record<string, any>[]): Org => ({
++  Account: { fields: ["Id", "Name", "OwnerId", "Industry", "Region"], records: accounts.map((record) => ({ ...record, attributes: { type: "Account" } })) },
++  Contact: { fields: ["Id", "Email", "OwnerId", "AccountId"], records: contacts.map((record) => ({ ...record, attributes: { type: "Contact" } })) },
++});
++// The GraphQL API answer for that org: custom fields are wrapped as { value }.
++// `contacts` are the contacts with the attendee's exact email, `accounts` the accounts whose
++// website matches the email domain (true = all, or a list of ids), and `related` the other
++// contacts with the same email domain.
++type GraphQLInclude = { contacts: boolean | string[]; accounts: boolean | string[]; related?: string[] };
++const graphqlOf = (org: Org, include: GraphQLInclude) => {
++  const byId = new Map(org.Account.records.map((account) => [account.Id, account]));
++  const picked = (records: Record<string, any>[], which: boolean | string[]) =>
++    which === true ? records : Array.isArray(which) ? which.map((id) => records.find((record) => record.Id === id)!) : [];
++  const accountNode = (account: any) => {
++    const node: Record<string, unknown> = { Id: account.Id, Owner: { Id: account.OwnerId, Email: { value: account.Owner?.Email } } };
++    for (const [key, value] of Object.entries(account)) {
++      if (!["Id", "OwnerId", "Owner", "attributes"].includes(key)) node[key] = { value };
++    }
++    return node;
++  };
++  const contactNode = (contact: any) => ({
++    Id: contact.Id, Email: { value: contact.Email }, AccountId: { value: contact.AccountId },
++    Account: accountNode(byId.get(contact.AccountId)),
++  });
++  return generateResponse({
++    Contact: { edges: picked(org.Contact.records, include.contacts).map((contact) => ({ node: contactNode(contact) })) },
++    Account: { edges: picked(org.Account.records, include.accounts).map((account) => ({ node: accountNode(account) })) },
++    ...(include.related ? { relatedContacts: { edges: picked(org.Contact.records, include.related).map((contact) => ({ node: contactNode(contact) })) } } : {}),
++  });
++};
++let orgCount = 0;
++const serviceFor = (settings: Record<string, unknown>, record: SalesforceRecordEnum, org: Org, options: Record<string, unknown> = {}) => {
++  // Every fake org gets its own instance URL, so nothing learned about one org applies to another.
++  orgCount += 1;
++  const orgCredential = { ...credential, key: { ...(credential.key as Record<string, unknown>), instance_url: `https://org${orgCount}.mock.salesforce.com` } };
++  const service = createSalesforceCrmServiceWithSalesforceType(orgCredential as CredentialPayload, {
++    ...settings, ...options, createEventOn: record, roundRobinSkipCheckRecordOn: record,
++  }, true);
++  // The external Salesforce connection is the only fake; routing and the GraphQL adapter are production code.
++  (service as unknown as { conn: Promise<unknown> }).conn = Promise.resolve(salesforceConnection(org));
++  // Code that talks to the instance URL directly (REST) reaches the same org.
++  vi.stubGlobal("fetch", salesforceFetch(org));
++  return service;
++};
++const lookupAccountsWithRules = async (rules: Rule[], org: Org, include: GraphQLInclude) => {
++  const settings = await configureRulesThroughApp(rules);
++  mockUrqlQuery.mockResolvedValue(graphqlOf(org, include));
++  return serviceFor(settings, SalesforceRecordEnum.ACCOUNT, org).getContacts({ emails: "person@example.com", forRoundRobinSkip: true });
++};
++
++describe("Salesforce round robin skip field rules", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mockUrqlQuery.mockReset(); // Discard unconsumed once-responses from failed prior tests.
++    appState.value = { roundRobinLeadSkip: true };
++  });
++
++  afterEach(() => {
++    cleanup();
++    vi.unstubAllGlobals();
++  });
++
++  it("test_C1_add_inline_edit_and_delete_rules_PRVerify", async () => {
++    const industry: Rule = { field: "Industry", value: "Finance", action: "ignore" };
++    const region: Rule = { field: "Region", value: "EMEA", action: "mustInclude" };
++    const sector: Rule = { field: "Sector", value: "Technology", action: "mustInclude" };
++    appState.value = { roundRobinLeadSkip: true };
++    renderSettings(appState.value);
++
++    addRuleThroughUI(industry, []);
++    addRuleThroughUI(region, [industry]);
++    editRuleThroughUI(industry, sector, [region]);
++    deleteRuleThroughUI(region, [sector]);
++    expect(persistsRule(appState.value, "Region", "EMEA")).toBe(false);
++
++    // Use the saved editor state in the production routing service. An ignored
++    // action edit would reverse both outcomes despite preserving field/value.
++    const contact = (Id: string, OwnerId: string, ownerEmail: string, Sector: string) => ({
++      Id, Email: "person@example.com", OwnerId, Owner: { Email: ownerEmail }, Sector, attributes: { type: "Contact" },
++    });
++    const org: Org = { Contact: { fields: ["Id", "Email", "OwnerId", "Sector"], records: [
++      contact("edited-mismatch", "wrong-owner", "wrong@example.com", "Finance"),
++      contact("edited-match", "right-owner", "right@example.com", "TECHNOLOGY"),
++    ] } };
++    const editedService = serviceFor(snapshot(), SalesforceRecordEnum.CONTACT, org);
++    expect(await editedService.getContacts({ emails: "person@example.com", forRoundRobinSkip: true }))
++      .toEqual([expect.objectContaining({ id: "edited-match", ownerId: "right-owner" })]);
++  });
++
++  it("test_C2_applies_all_rules_case_insensitively_PRVerify", async () => {
++    const org = orgOf([
++      { Id: "account-wrong-region", OwnerId: "owner-apac", Owner: { Email: "apac-owner@example.com" }, Industry: "Technology", Region: "APAC" },
++      { Id: "account1", OwnerId: "owner1", Owner: { Email: "owner1@example.com" }, Industry: "Finance", Region: "EMEA" },
++      { Id: "account2", OwnerId: "owner2", Owner: { Email: "owner2@example.com" }, Industry: "TECHNOLOGY", Region: "emea" },
++    ], [
++      { Id: "contact-wrong-region", Email: "apac@example.com", AccountId: "account-wrong-region" },
++      { Id: "contact1", Email: "first@example.com", AccountId: "account1" },
++      { Id: "contact2", Email: "second@example.com", AccountId: "account2" },
++    ]);
++
++    const result = await lookupAccountsWithRules([
++      { field: "Industry", value: "finance", action: "ignore" },
++      { field: "Region", value: "EMEA", action: "must_include" },
++    ], org, { contacts: true, accounts: false });
++
++    expect(result).toEqual([
++      {
++        id: "account2",
++        email: "second@example.com",
++        ownerId: "owner2",
++        ownerEmail: "owner2@example.com",
++        recordType: SalesforceRecordEnum.ACCOUNT,
++      },
++    ]);
++  });
++
++  it("test_C3_skips_unknown_fields_and_keeps_round_robin_working_PRVerify", async () => {
++    const saved = await configureRulesThroughApp([
++      { field: "UnknownField", value: "required", action: "must_include" },
++      { field: "Industry", value: "finance", action: "ignore" },
++    ]);
++    const contact = (Id: string, Industry: string) => ({
++      Id, Email: "person@example.com", OwnerId: "owner1", Owner: { Email: "owner@example.com" }, Industry, attributes: { type: "Contact" },
++    });
++    // The Contact object has no UnknownField column, so a query naming it would be rejected.
++    const org: Org = { Contact: { fields: ["Id", "Email", "OwnerId", "Industry"], records: [contact("contact1", "Finance")] } };
++    const service = serviceFor(saved, SalesforceRecordEnum.CONTACT, org);
++
++    const result = await service.getContacts({ emails: "person@example.com", forRoundRobinSkip: true });
++    expect(result).toEqual([]);
++
++    // Round robin keeps working: a contact that passes the known-field rule is returned.
++    org.Contact.records = [contact("survivor", "Technology")];
++    const survivor = await service.getContacts({ emails: "person@example.com", forRoundRobinSkip: true });
++    expect(survivor).toEqual([expect.objectContaining({ id: "survivor", ownerId: "owner1" })]);
++  });
++
++  it("test_C4_filters_accounts_uses_next_candidate_and_returns_no_owner_PRVerify", async () => {
++    const rules = [{ field: "Industry", value: "Finance", action: "ignore" }];
++    const first = orgOf([
++      { Id: "account1", OwnerId: "owner1", Owner: { Email: "owner1@example.com" }, Industry: "FINANCE" },
++      { Id: "account2", OwnerId: "owner2", Owner: { Email: "owner2@example.com" }, Industry: "Technology" },
++    ], []);
++
++    const nextCandidate = await lookupAccountsWithRules(rules, first, { contacts: false, accounts: true });
++
++    expect(nextCandidate).toEqual([
++      {
++        id: "account2",
++        email: "",
++        ownerId: "owner2",
++        ownerEmail: "owner2@example.com",
++        recordType: SalesforceRecordEnum.ACCOUNT,
++      },
++    ]);
++
++    const second = orgOf([
++      { Id: "account1", OwnerId: "owner1", Owner: { Email: "owner1@example.com" }, Industry: "finance" },
++    ], []);
++
++    const noCandidate = await lookupAccountsWithRules(rules, second, { contacts: false, accounts: true });
++
++    expect(noCandidate).toEqual([]);
++  });
++
++  it("test_C5_rejects_blank_field_or_value_when_adding_or_editing_PRVerify", async () => {
++    appState.value = { roundRobinLeadSkip: true };
++    // Adding: a rule with a blank value or a blank field name is never saved.
++    for (const [field, value] of [["Industry", "   "], ["Industry", ""], ["   ", "Finance"]]) {
++      const outcome = tryAddingBlankRule(field, value);
++      expect(outcome.filled, "The new-rule form must be fillable").toBeGreaterThan(0);
++      expect(outcome.violations, `A rule with field "${field}" and value "${value}" must not be saved`).toEqual([]);
++    }
++
++    // Editing: clearing the field or the value never saves a blank rule; the rule keeps its
++    // previous field, value and action.
++    const industry: Rule = { field: "Industry", value: "Finance", action: "ignore" };
++    appState.value = { roundRobinLeadSkip: true };
++    addRuleThroughUI(industry, []);
++    const saved = snapshot();
++    for (const change of [{ value: "" }, { value: "   " }, { field: "   " }]) {
++      renderSettings(saved);
++      const outcome = tryBlankingRule(industry, change);
++      expect(outcome.filled, "The saved rule must be editable").toBeGreaterThan(0);
++      expect(outcome.violations, `Editing the rule to ${JSON.stringify(change)} must not save a blank rule`).toEqual([]);
++    }
++
++    // The unchanged rule still applies with its action.
++    const contact = (Id: string, Industry: string) => ({
++      Id, Email: "person@example.com", OwnerId: `owner-${Id}`, Owner: { Email: `${Id}@example.com` }, Industry, attributes: { type: "Contact" },
++    });
++    const org: Org = { Contact: { fields: ["Id", "Email", "OwnerId", "Industry"], records: [contact("finance", "Finance"), contact("tech", "Technology")] } };
++    expect(await serviceFor(saved, SalesforceRecordEnum.CONTACT, org).getContacts({ emails: "person@example.com", forRoundRobinSkip: true }))
++      .toEqual([expect.objectContaining({ id: "tech", ownerId: "owner-tech" })]);
++  });
++
++  it("test_C6_matches_field_names_case_insensitively_PRVerify", async () => {
++    // Contact lookups: `industry` and `REGION` name the Industry and Region fields.
++    const saved = await configureRulesThroughApp([
++      { field: "industry", value: "Finance", action: "ignore" },
++      { field: "REGION", value: "emea", action: "must_include" },
++    ]);
++    const contact = (Id: string, Industry: string, Region: string) => ({
++      Id, Email: "person@example.com", OwnerId: `owner-${Id}`, Owner: { Email: `${Id}@example.com` }, Industry, Region, attributes: { type: "Contact" },
++    });
++    const contacts: Org = { Contact: { fields: ["Id", "Email", "OwnerId", "Industry", "Region"], records: [
++      contact("finance-emea", "Finance", "EMEA"),
++      contact("tech-apac", "Technology", "APAC"),
++      contact("tech-emea", "Technology", "Emea"),
++    ] } };
++    expect(await serviceFor(saved, SalesforceRecordEnum.CONTACT, contacts).getContacts({ emails: "person@example.com", forRoundRobinSkip: true }))
++      .toEqual([expect.objectContaining({ id: "tech-emea", ownerId: "owner-tech-emea" })]);
++
++    // Account lookups: `INDUSTRY` names the account's Industry field.
++    const accounts = orgOf([
++      { Id: "account1", OwnerId: "owner1", Owner: { Email: "owner1@example.com" }, Industry: "Finance" },
++      { Id: "account2", OwnerId: "owner2", Owner: { Email: "owner2@example.com" }, Industry: "Technology" },
++    ], []);
++    const result = await lookupAccountsWithRules([{ field: "INDUSTRY", value: "finance", action: "ignore" }], accounts, { contacts: false, accounts: true });
++    expect(result).toEqual([
++      { id: "account2", email: "", ownerId: "owner2", ownerEmail: "owner2@example.com", recordType: SalesforceRecordEnum.ACCOUNT },
++    ]);
++  });
++
++  it("test_C7_blank_field_values_match_no_rule_value_PRVerify", async () => {
++    // A record whose field has no value fails "Must include" and passes "Ignore".
++    const saved = await configureRulesThroughApp([
++      { field: "Region", value: "EMEA", action: "must_include" },
++      { field: "Industry", value: "Finance", action: "ignore" },
++    ]);
++    const contact = (Id: string, fields: Record<string, string>) => ({
++      Id, Email: "person@example.com", OwnerId: `owner-${Id}`, Owner: { Email: `${Id}@example.com` }, ...fields, attributes: { type: "Contact" },
++    });
++    const contacts: Org = { Contact: { fields: ["Id", "Email", "OwnerId", "Industry", "Region"], records: [
++      contact("no-region", { Industry: "Technology" }),
++      contact("no-industry", { Region: "EMEA" }),
++    ] } };
++    expect(await serviceFor(saved, SalesforceRecordEnum.CONTACT, contacts).getContacts({ emails: "person@example.com", forRoundRobinSkip: true }))
++      .toEqual([expect.objectContaining({ id: "no-industry", ownerId: "owner-no-industry" })]);
++
++    const accounts = orgOf([
++      { Id: "account-no-region", OwnerId: "owner1", Owner: { Email: "owner1@example.com" }, Industry: "Technology", Region: null },
++      { Id: "account-no-industry", OwnerId: "owner2", Owner: { Email: "owner2@example.com" }, Industry: null, Region: "EMEA" },
++    ], []);
++    const result = await lookupAccountsWithRules([
++      { field: "Region", value: "EMEA", action: "must_include" },
++      { field: "Industry", value: "Finance", action: "ignore" },
++    ], accounts, { contacts: false, accounts: true });
++    expect(result).toEqual([
++      { id: "account-no-industry", email: "", ownerId: "owner2", ownerEmail: "owner2@example.com", recordType: SalesforceRecordEnum.ACCOUNT },
++    ]);
++  });
++
++  it("test_C8_applies_rules_to_contact_or_lead_owner_fallback_PRVerify", async () => {
++    const saved = await configureRulesThroughApp([
++      { field: "Status", value: "Unqualified", action: "ignore" },
++      { field: "Industry", value: "Finance", action: "ignore" },
++    ]);
++    const person = (type: string, Id: string, fields: Record<string, string>) => ({
++      Id, Email: "person@example.com", OwnerId: `owner-${Id}`, Owner: { Email: `${Id}@example.com` }, ...fields, attributes: { type },
++    });
++    // Status exists only on Lead; Industry exists on both.
++    const orgWith = (contacts: Record<string, any>[], leads: Record<string, any>[]): Org => ({
++      Contact: { fields: ["Id", "Email", "OwnerId", "Industry"], records: contacts },
++      Lead: { fields: ["Id", "Email", "OwnerId", "Status", "Industry"], records: leads },
++    });
++    const lookup = (org: Org, forRoundRobinSkip = true) =>
++      serviceFor(saved, SalesforceRecordEnum.CONTACT, org, { roundRobinSkipFallbackToLeadOwner: true })
++        .getContacts({ emails: "person@example.com", forRoundRobinSkip });
++    const unqualifiedLead = person("Lead", "lead-unqualified", { Status: "Unqualified", Industry: "Technology" });
++    const workingLead = person("Lead", "lead-working", { Status: "Working", Industry: "Technology" });
++    const techContact = person("Contact", "contact-tech", { Industry: "Technology" });
++    const financeContact = person("Contact", "contact-finance", { Industry: "Finance" });
++
++    expect(await lookup(orgWith([], [unqualifiedLead])), "A lead failing a Lead-only rule gives no owner").toEqual([]);
++    expect(await lookup(orgWith([], [workingLead]))).toEqual([expect.objectContaining({ id: "lead-working", ownerId: "owner-lead-working" })]);
++    expect(await lookup(orgWith([techContact], [unqualifiedLead]))).toEqual([expect.objectContaining({ id: "contact-tech", ownerId: "owner-contact-tech" })]);
++    expect(await lookup(orgWith([financeContact], [workingLead])), "A filtered-out contact gives way to a passing lead")
++      .toEqual([expect.objectContaining({ id: "lead-working", ownerId: "owner-lead-working" })]);
++    expect(await lookup(orgWith([financeContact], [unqualifiedLead]))).toEqual([]);
++    // Rules only affect round robin skip lookups.
++    expect(await lookup(orgWith([financeContact], []), false)).toEqual([expect.objectContaining({ id: "contact-finance" })]);
++  });
++
++  it("test_C9_account_lookup_falls_through_tiers_by_contact_count_PRVerify", async () => {
++    const rules = [{ field: "Industry", value: "Finance", action: "ignore" }];
++    const account = (Id: string, Industry: string) => ({ Id, OwnerId: `owner-${Id}`, Owner: { Email: `${Id}@example.com` }, Industry });
++    const related = (Id: string, AccountId: string) => ({ Id, Email: `${Id}@example.com`, AccountId });
++    const orgFor = (websiteIndustry: string, relatedIndustry: string) => orgOf([
++      account("contact-account", "Finance"),
++      account("website-account", websiteIndustry),
++      account("one-contact", relatedIndustry),
++      account("three-contacts", "Finance"),
++      account("two-contacts", relatedIndustry),
++    ], [
++      { Id: "attendee", Email: "person@example.com", AccountId: "contact-account" },
++      related("a", "one-contact"), related("b", "three-contacts"), related("c", "two-contacts"),
++      related("d", "three-contacts"), related("e", "two-contacts"), related("f", "three-contacts"),
++    ]);
++    const include = { contacts: ["attendee"], accounts: ["website-account"], related: ["a", "b", "c", "d", "e", "f"] };
++    const owner = (Id: string) => [
++      { id: Id, email: "", ownerId: `owner-${Id}`, ownerEmail: `${Id}@example.com`, recordType: SalesforceRecordEnum.ACCOUNT },
++    ];
++
++    // Exact-email contact's account and the website account are filtered out; among the other
++    // same-domain contacts' accounts, the one with the most contacts that passes is used.
++    expect(await lookupAccountsWithRules(rules, orgFor("Finance", "Technology"), include)).toEqual(owner("two-contacts"));
++    // A passing website-matched account comes before the related-contact accounts.
++    expect(await lookupAccountsWithRules(rules, orgFor("Technology", "Technology"), include)).toEqual(owner("website-account"));
++    // Every candidate filtered out: no owner.
++    expect(await lookupAccountsWithRules(rules, orgFor("Finance", "Finance"), include)).toEqual([]);
++  });
++
++  // P2P from packages/app-store/salesforce/lib/graphql/__tests__/SalesforceGraphQLClient.test.ts:25
++  it("should return the account owner if a contact exists", async () => {
++    mockUrqlQuery.mockResolvedValue(mockValueOfAccountOwnershipQueryMatchingContact());
++
++    const client = new SalesforceGraphQLClient({ accessToken: "", instanceUrl: "" });
++
++    const owner = await client.GetAccountRecordsForRRSkip("test@example.com");
++
++    expect(owner).toEqual([
++      {
++        id: "accountId",
++        email: "contact@email.com",
++        ownerId: "ownerId",
++        ownerEmail: "owner@test.com",
++        recordType: SalesforceRecordEnum.ACCOUNT,
++      },
++    ]);
++  });
++
++  // P2P from packages/app-store/salesforce/lib/graphql/__tests__/SalesforceGraphQLClient.test.ts:44
++  it("should return the account owner if email domain matches account website", async () => {
++    mockUrqlQuery.mockResolvedValue(mockValueOfAccountOwnershipQueryMatchingAccountWebsite());
++
++    const client = new SalesforceGraphQLClient({ accessToken: "", instanceUrl: "" });
++
++    const owner = await client.GetAccountRecordsForRRSkip("test@example.com");
++
++    expect(owner).toEqual([
++      {
++        id: "accountId",
++        email: "",
++        ownerId: "ownerId",
++        ownerEmail: "owner@test.com",
++        recordType: SalesforceRecordEnum.ACCOUNT,
++      },
++    ]);
++  });
++
++  // P2P from packages/app-store/salesforce/lib/graphql/__tests__/SalesforceGraphQLClient.test.ts:61
++  it("should return the account owner based on related contacts", async () => {
++    mockUrqlQuery.mockResolvedValue(mockValueOfAccountOwnershipQueryMatchingRelatedContacts());
++
++    const client = new SalesforceGraphQLClient({ accessToken: "", instanceUrl: "" });
++
++    const owner = await client.GetAccountRecordsForRRSkip("test@example.com");
++
++    expect(owner).toEqual([
++      {
++        id: "accountId1",
++        email: "",
++        ownerId: "owner1",
++        ownerEmail: "owner1@test.com",
++        recordType: SalesforceRecordEnum.ACCOUNT,
++      },
++    ]);
++  });
++});
+diff --git a/packages/app-store/salesforce/components/RuleControls.PRVerify.js b/packages/app-store/salesforce/components/RuleControls.PRVerify.js
+new file mode 100644
+index 0000000..208b0dd
+--- /dev/null
++++ b/packages/app-store/salesforce/components/RuleControls.PRVerify.js
+@@ -0,0 +1,112 @@
++export function shown(element) {
++  if (!element || !element.isConnected) return false;
++  for (let current = element; current; current = current.parentElement) {
++    const style = current.ownerDocument.defaultView?.getComputedStyle(current);
++    if (current.hidden || current.getAttribute('aria-hidden') === 'true' ||
++        style?.display === 'none' || ['hidden', 'collapse'].includes(style?.visibility) || style?.opacity === '0') return false;
++  }
++  return true;
++}
++export function editable(element) {
++  if (!shown(element) || element.disabled || element.readOnly || element.matches(':disabled')) return false;
++  for (let current = element; current; current = current.parentElement) {
++    if (current.hasAttribute('inert') || current.getAttribute('aria-disabled') === 'true') return false;
++  }
++  return true;
++}
++export function editableRule(row) {
++  return !!row && [row.field, row.value, row.select].every(editable);
++}
++// Locate only real rule controls by rendered labels/options/column headings.
++// No application preference keys, enum names or component names are inspected.
++export function ruleRows(root) {
++  const text = value => (value ?? '').replace(/\s+/g, ' ').trim();
++  // Labels may carry a hint such as "Field name (e.g., Industry)" or a trailing colon / asterisk.
++  const label = value => text(value).replace(/\s*\([^)]*\)\s*$/, '').replace(/\s*[:*]+$/, '');
++  const kind = value => /^(?:Salesforce\s+)?field(?:\s+(?:API\s+)?name)?$/i.test(label(value)) ? 'field'
++    : /^(?:field\s+)?value$/i.test(label(value)) ? 'value' : /^action$/i.test(label(value)) ? 'action' : null;
++  const inputKind = input => {
++    const names = [input.getAttribute('aria-label'), input.getAttribute('placeholder'),
++      ...Array.from(input.labels ?? []).map(label => label.textContent)];
++    return names.map(kind).find(Boolean);
++  };
++  const rows = [];
++  for (const select of root.querySelectorAll('select')) {
++    if (!shown(select)) continue;
++    const options = Array.from(select.options);
++    if (!options.some(o => /^Ignore$/i.test(text(o.text))) || !options.some(o => /^Must include$/i.test(text(o.text)))) continue;
++    let row = select.parentElement;
++    while (row && row !== root) {
++      const inputs = Array.from(row.querySelectorAll('input')).filter(i => !i.type || ['text','search'].includes(i.type));
++      if (inputs.length === 2 && row.querySelectorAll('select').length === 1) {
++        let field = inputs.find(i => inputKind(i) === 'field');
++        let value = inputs.find(i => inputKind(i) === 'value');
++        if (!field || !value) {
++          // Column headings may be siblings of a nested list of rule rows.
++          // Require one unambiguous heading group, then follow its visible order.
++          let section = row.parentElement;
++          let headings;
++          while (section && !headings) {
++            const groups = Array.from(section.querySelectorAll('*')).filter(element => {
++              if (element.closest('select') || !shown(element)) return false;
++              const labels = Array.from(element.children).map(child => child.querySelector('input,select,button') ? null : kind(child.textContent));
++              return labels.filter(x => x === 'field').length === 1 && labels.filter(x => x === 'value').length === 1 && labels.filter(x => x === 'action').length === 1;
++            });
++            if (groups.length === 1) headings = Array.from(groups[0].children).map(child => kind(child.textContent)).filter(Boolean);
++            if (section === root) break;
++            section = section.parentElement;
++          }
++          if (headings) {
++            const order = headings.filter(k => k !== 'action');
++            field ??= inputs[order.indexOf('field')]; value ??= inputs[order.indexOf('value')];
++          }
++        }
++        if (field && value && field !== value && shown(field) && shown(value)) rows.push({ row, field, value, select });
++        break;
++      }
++      row = row.parentElement;
++    }
++  }
++  return rows;
++}
++export function newRuleControls(root) {
++  const rows = ruleRows(root).filter(r => editableRule(r) && r.field.value === '' && r.value.value === '');
++  if (rows.length !== 1) throw new Error('Expected one visible, editable Field/Value/Action rule form; found ' + rows.length);
++  return rows[0];
++}
++
++// ---- Locating saved rules and their controls without knowing the markup ----
++const norm = value => (value ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
++const ownText = element => norm(Array.from(element.childNodes).filter(node => node.nodeType === 3).map(node => node.textContent).join(' '));
++// Elements that display `text`: an input holding it as its value, or an element whose own text is exactly it.
++function holders(root, text) {
++  const found = [];
++  for (const element of root.querySelectorAll('*')) {
++    if (element.closest('option,script,style,select')) continue;
++    const displays = element.matches('input,textarea') ? norm(element.value) === norm(text) : ownText(element) === norm(text);
++    if (displays && shown(element)) found.push(element);
++  }
++  return found;
++}
++// The smallest element that displays both the field and the value of one rule (a saved rule row,
++// whether its parts are inputs or plain text, or a row currently being edited).
++export function ruleRowFor(root, field, value) {
++  let best = null, size = Infinity;
++  for (const f of holders(root, field)) for (const v of holders(root, value)) {
++    let common = f;
++    while (common && !common.contains(v)) common = common.parentElement;
++    if (!common || common === root) continue;
++    const count = common.querySelectorAll('*').length;
++    if (count < size) { best = common; size = count; }
++  }
++  return best;
++}
++export function buttonsIn(root) {
++  return Array.from(root.querySelectorAll('button,[role="button"]'));
++}
++// Buttons that belong to the rule row (the nearest ancestor of the rule's cells that has any).
++export function controlsOf(root, field, value) {
++  let row = ruleRowFor(root, field, value);
++  while (row && row !== root && !buttonsIn(row).length) row = row.parentElement;
++  return row && row !== root ? buttonsIn(row) : [];
++}
+diff --git a/packages/app-store/salesforce/components/SalesforceWire.PRVerify.ts b/packages/app-store/salesforce/components/SalesforceWire.PRVerify.ts
+new file mode 100644
+index 0000000..5844745
+--- /dev/null
++++ b/packages/app-store/salesforce/components/SalesforceWire.PRVerify.ts
+@@ -0,0 +1,158 @@
++import { parse } from "graphql";
++import { vi } from "vitest";
++
++// GraphQL boundary: answer an arbitrary production query document with the part of the
++// canned response the document actually selects (as the Salesforce GraphQL API would).
++export const projectGraphQL = (document: any, response: any) => {
++  const ast = typeof document === "string" ? parse(document) : document;
++  if (!ast?.definitions) throw new Error("HARNESS_PREREQUISITE: unsupported GraphQL document");
++  const fragments = new Map(ast.definitions.filter((d: any) => d.kind === "FragmentDefinition").map((d: any) => [d.name.value, d]));
++  const project = (value: any, selections: any[]): any => {
++    if (value == null) return value;
++    if (Array.isArray(value)) return value.map(item => project(item, selections));
++    const result: any = {};
++    for (const field of selections) {
++      if (field.kind === "FragmentSpread") {Object.assign(result, project(value, (fragments.get(field.name.value) as any).selectionSet.selections)); continue;}
++      if (field.kind === "InlineFragment") {Object.assign(result, project(value, field.selectionSet.selections)); continue;}
++      const name = field.name.value; const key = field.alias?.value ?? name;
++      if (name === "UnknownField") throw new Error("Salesforce schema: no UnknownField");
++      const item = value[key]; // the response is keyed by alias, as in the GraphQL API
++      if (item !== undefined) result[key] = field.selectionSet ? project(item, field.selectionSet.selections) : item;
++    }
++    return result;
++  };
++  const operations = ast.definitions.filter((d: any) => d.kind === "OperationDefinition");
++  if (operations.length !== 1) throw new Error("HARNESS_PREREQUISITE: ambiguous GraphQL operation");
++  return {...response, data: project(response.data, operations[0].selectionSet.selections)};
++};
++
++// SOQL/SOSL boundary. A tiny Salesforce org: every object has a schema (field names) and
++// records. The connection answers the same operations the base code already uses on
++// jsforce's Connection (query, search, sobject, describe) from that data, so an
++// implementation may look fields up in any of these ways.
++export type OrgObject = { fields: string[]; records: Record<string, any>[] };
++export type Org = Record<string, OrgObject>;
++
++const lower = (value: unknown) => String(value ?? "").toLowerCase();
++const relationshipNames = (fields: string[]) =>
++  fields.filter(field => field !== "Id" && /Id$/.test(field)).map(field => field.slice(0, -2));
++// Salesforce API names are case-insensitive: `industry` and `Industry` name the same field.
++const keyOf = (source: any, name: string) =>
++  source && typeof source === "object" ? Object.keys(source).find(key => lower(key) === lower(name)) : undefined;
++const pathOf = (record: any, path: string) => path.split(".").reduce((source: any, part) => {
++  const key = keyOf(source, part);
++  return key === undefined ? undefined : source[key];
++}, record);
++
++// Results use each field's own API name (whatever case the query used), and a field of the
++// object that has no value comes back as null, as from the Salesforce API.
++const project = (records: any[], fields: string[], known: string[] = []) => records.map((record: any) => {
++  const out: any = {attributes: record.attributes};
++  for (const field of fields) {
++    const parts = field.split('.'); let source: any = record; const names: string[] = [];
++    for (const [index, part] of parts.entries()) {
++      const name = keyOf(source, part) ?? (index === 0 ? known.find(item => lower(item) === lower(part)) : undefined) ?? part;
++      names.push(name);
++      source = source?.[name];
++    }
++    if (source === undefined) {
++      if (parts.length > 1) continue;
++      source = null;
++    }
++    let target = out;
++    for (const part of names.slice(0,-1)) target = target[part] ??= {};
++    target[names[names.length-1]] = source;
++  }
++  return out;
++});
++const knownFields = (org: Org, sobject: string, fields: string[]) => {
++  const known = [...org[sobject].fields, ...relationshipNames(org[sobject].fields)];
++  for (const field of fields) {
++    if (!known.map(lower).includes(lower(field.split(".")[0]))) throw new Error(`INVALID_FIELD: No such column '${field}' on entity '${sobject}'`);
++  }
++  return known;
++};
++
++const matches = (record: any, condition: string) => {
++  let found = /^\s*([\w.]+)\s*=\s*'([^']*)'\s*$/i.exec(condition);
++  if (found) return lower(pathOf(record, found[1])) === lower(found[2]);
++  found = /^\s*([\w.]+)\s+IN\s*\(([^)]*)\)\s*$/i.exec(condition);
++  if (found) {
++    const wanted = found[2].split(",").map(item => lower(item.trim().replace(/^'|'$/g, "")));
++    return wanted.includes(lower(pathOf(record, found[1])));
++  }
++  found = /^\s*([\w.]+)\s+NOT\s+IN\s*\(([^)]*)\)\s*$/i.exec(condition);
++  if (found) {
++    const unwanted = found[2].split(",").map(item => lower(item.trim().replace(/^'|'$/g, "")));
++    return !unwanted.includes(lower(pathOf(record, found[1])));
++  }
++  found = /^\s*([\w.]+)\s*(?:!=|<>)\s*'([^']*)'\s*$/i.exec(condition);
++  if (found) return lower(pathOf(record, found[1])) !== lower(found[2]);
++  found = /^\s*([\w.]+)\s*!=\s*null\s*$/i.exec(condition);
++  if (found) return pathOf(record, found[1]) != null;
++  return true;
++};
++
++export const runSOQL = (org: Org, query: string) => {
++  const match = /\bSELECT\s+([\s\S]+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+([\s\S]*?))?(?:\s+(?:ORDER|LIMIT|GROUP)\s[\s\S]*)?$/i.exec(query);
++  if (!match) throw new Error("HARNESS_PREREQUISITE: expected actual SOQL SELECT");
++  const fields = match[1].split(",").map(field => field.trim());
++  const sobject = Object.keys(org).find(name => lower(name) === lower(match[2]));
++  if (!sobject) throw new Error(`sObject type '${match[2]}' is not supported`);
++  const known = knownFields(org, sobject, fields);
++  const conditions = match[3] ? match[3].split(/\s+AND\s+/i) : [];
++  const records = org[sobject].records.filter(record => conditions.every(condition => matches(record, condition)));
++  return {totalSize: records.length, done: true, records: project(records, fields, known)};
++};
++
++const describeResult = (org: Org, name: string) => {
++  const sobject = Object.keys(org).find(item => lower(item) === lower(name));
++  if (!sobject) throw new Error(`NOT_FOUND: The requested resource does not exist (${name})`);
++  return {name: sobject, fields: org[sobject].fields.map(field => ({name: field, type: "string"}))};
++};
++
++const runSOSL = (org: Org, sosl: string) => {
++  const term = lower(/FIND \{([\s\S]*?)\}/i.exec(sosl)?.[1]?.replace(/\\(.)/g, "$1"));
++  const searchRecords: any[] = [];
++  for (const [, name, list] of sosl.matchAll(/(\w+)\(([^)]*)\)/g)) {
++    const sobject = Object.keys(org).find(item => lower(item) === lower(name));
++    if (!sobject) continue;
++    const fields = list.split(",").map(field => field.trim());
++    const known = knownFields(org, sobject, fields);
++    const found = org[sobject].records.filter(record => lower(record.Email) === term);
++    searchRecords.push(...project(found, fields, known));
++  }
++  return {searchRecords};
++};
++
++export const salesforceConnection = (org: Org) => ({
++  describe: vi.fn(async (name: string) => describeResult(org, name)),
++  sobject: vi.fn((name: string) => ({describe: async () => describeResult(org, name)})),
++  query: vi.fn(async (soql: string) => runSOQL(org, soql)),
++  search: vi.fn(async (sosl: string) => runSOSL(org, sosl)),
++});
++
++// The same org over Salesforce's REST API, for code that calls the instance URL with fetch.
++export const salesforceFetch = (org: Org) => vi.fn(async (input: any) => {
++  const url = new URL(typeof input === "string" ? input : input?.url ?? String(input));
++  const reply = (body: unknown, status = 200) => ({
++    ok: status < 400, status, statusText: String(status), headers: new Headers(),
++    json: async () => body, text: async () => JSON.stringify(body),
++  });
++  try {
++    const describe = /\/sobjects\/(\w+)\/describe\/?$/.exec(url.pathname);
++    if (describe) return reply(describeResult(org, describe[1]));
++    const record = /\/sobjects\/(\w+)\/(\w+)\/?$/.exec(url.pathname);
++    if (record) {
++      const sobject = Object.keys(org).find(item => lower(item) === lower(record[1]));
++      const found = sobject && org[sobject].records.find(item => item.Id === record[2]);
++      if (!found) return reply([{message: "The requested resource does not exist", errorCode: "NOT_FOUND"}], 404);
++      return reply(found);
++    }
++    if (/\/query(?:All)?\/?$/.test(url.pathname)) return reply(runSOQL(org, url.searchParams.get("q") ?? ""));
++    if (/\/search\/?$/.test(url.pathname)) return reply(runSOSL(org, url.searchParams.get("q") ?? ""));
++  } catch (error) {
++    return reply([{message: String((error as Error).message), errorCode: "INVALID_FIELD"}], 400);
++  }
++  return reply([{message: "The requested resource does not exist", errorCode: "NOT_FOUND"}], 404);
++});

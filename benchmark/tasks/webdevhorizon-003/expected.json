@@ -1,0 +1,26 @@
+{
+  "fail_to_pass": [
+    "TestPRVerifyOIDCConfigFlow/test_C1_oidc_config_keeps_state_and_pkce_server_side_PRVerify",
+    "TestPRVerifyOIDCConfigFlow/test_C2_oidc_config_errors_clear_stale_oidc_values_PRVerify",
+    "TestPRVerifyOIDCConfigFlow/test_C3_full_oidc_login_keeps_pkce_server_side_PRVerify",
+    "TestPRVerifyOIDCLoginHardening/test_C4_authorization_url_carries_fresh_nonce_and_login_succeeds_PRVerify",
+    "TestPRVerifyOIDCLoginHardening/test_C5_callback_rejects_id_token_with_wrong_or_missing_nonce_PRVerify",
+    "TestPRVerifyOIDCLoginHardening/test_C6_failed_state_check_consumes_pending_login_PRVerify",
+    "TestPRVerifyOIDCLoginHardening/test_C7_provider_error_response_is_reported_and_consumes_login_PRVerify",
+    "TestPRVerifyOIDCLoginHardening/test_C8_config_response_is_not_cacheable_PRVerify",
+    "TestPRVerifyOIDCFrontendFlow/test_C9_login_page_fetches_fresh_oidc_config_and_completes_e2e_PRVerify",
+    "TestPRVerifyOIDCFrontendFlow/test_C10_login_page_displays_oidc_config_and_callback_errors_PRVerify"
+  ],
+  "instance_id": "t-4d4e8f67991ab511cc55",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "TestApplicationHandler_GetInfo",
+    "TestPRVerifyOIDCCallbackSafety/test_oidc_callback_rejects_wrong_state_before_token_exchange_PRVerify",
+    "TestNewAuthHandlerFailsWhenOIDCInitFails_PRVerify",
+    "TestDiscoverOIDCProviderTrimsTrailingSlash_PRVerify"
+  ],
+  "scoped_test_files": [
+    "internal/api/handlers/oidc_test.go",
+    "internal/api/handlers/oidc_prverify_test.go"
+  ]
+}

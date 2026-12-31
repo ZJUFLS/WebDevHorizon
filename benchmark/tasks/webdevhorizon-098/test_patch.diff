@@ -1,0 +1,445 @@
+diff --git a/tests/dashboard/admin_fido_browser.PRVerify.mjs b/tests/dashboard/admin_fido_browser.PRVerify.mjs
+new file mode 100644
+index 0000000..7548122
+--- /dev/null
++++ b/tests/dashboard/admin_fido_browser.PRVerify.mjs
+@@ -0,0 +1,262 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import { createRequire } from 'node:module';
++const require = createRequire(import.meta.url);
++const options = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
++const { chromium } = require(process.env.PRVERIFY_PLAYWRIGHT_MODULE || 'playwright-core');
++if (!process.env.PRVERIFY_CHROMIUM_EXECUTABLE) throw new Error('HARNESS_PREREQUISITE: PRVERIFY_CHROMIUM_EXECUTABLE missing');
++const out = options.artifacts; fs.mkdirSync(out, { recursive: true });
++const browser = await chromium.launch({ executablePath: process.env.PRVERIFY_CHROMIUM_EXECUTABLE, headless: true,
++  args: ['--no-sandbox', '--disable-dev-shm-usage'] });
++const context = await browser.newContext();
++await context.addCookies(options.cookies.map(cookie => ({ name: cookie.name, value: cookie.value, url: options.base })));
++await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
++const page = await context.newPage(); page.setDefaultTimeout(15000);
++const cdp = await context.newCDPSession(page); await cdp.send('WebAuthn.enable');
++let activeId; const events = []; let stripped = 0;
++page.on('console', message => events.push({ type: 'console', text: message.text() }));
++page.on('pageerror', error => events.push({ type: 'pageerror', text: String(error) }));
++page.on('response', response => events.push({ type: 'response', url: response.url(), status: response.status() }));
++const assert = (value, message) => { if (!value) throw new Error(message); };
++const clock = seconds => fs.writeFileSync(options.clock, String(seconds));
++// Some applications submit the key prompt on their own as soon as the page loads, so a
++// navigation made here can be superseded by the application's own navigation before its
++// load event. The visit waits for the navigation to commit, then for the document.
++const visit = async url => {
++  for (let attempt = 0; ; attempt++) {
++    try {
++      const response = await page.goto(url, { waitUntil: 'commit' });
++      await page.waitForLoadState('domcontentloaded').catch(() => {});
++      return response;
++    } catch (error) {
++      if (attempt >= 2 || !/ERR_ABORTED|interrupted by another navigation/i.test(String(error))) throw error;
++      await page.waitForLoadState('domcontentloaded').catch(() => {});
++    }
++  }
++};
++// Each step ends by leaving the application, so a page that keeps prompting for the key
++// cannot act on its own between steps (after the authenticator or the mutation changes).
++// The application's own navigation can supersede this one, so it is retried until the blank page is shown.
++const leave = async () => {
++  for (let attempt = 0; page.url() !== 'about:blank'; attempt++) {
++    if (attempt >= 5) throw new Error('HARNESS: could not leave the application page');
++    await page.goto('about:blank', { waitUntil: 'commit' }).catch(error => {
++      if (!/ERR_ABORTED|interrupted by another navigation/i.test(String(error))) throw error;
++    });
++    await page.waitForTimeout(200);
++  }
++};
++const addAuthenticator = async (transport, credentials = []) => {
++  if (activeId) await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: activeId });
++  const result = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
++    protocol: 'ctap2', transport, hasResidentKey: transport === 'internal', hasUserVerification: true,
++    isUserVerified: true, automaticPresenceSimulation: true,
++  }});
++  activeId = result.authenticatorId;
++  for (const credential of credentials) await cdp.send('WebAuthn.addCredential', {
++    // CDP getCredentials may omit rpId for nonresident credentials. The RP
++    // is the real registered local application origin, not a fabricated key.
++    authenticatorId: activeId, credential: { ...credential, rpId: credential.rpId || new URL(options.base).hostname },
++  });
++};
++// The probe replays the browser's current cookies from a standalone HTTP client so that
++// its responses never write to the browser cookie jar. A probe that overlapped an
++// in-flight form submission could otherwise overwrite the session cookie that the
++// submission had just refreshed.
++const allowed = async () => {
++  const cookies = await context.cookies(options.base);
++  const response = await fetch(options.base + '/admin/admin.email_search/', {
++    redirect: 'manual', headers: { cookie: cookies.map(item => `${item.name}=${item.value}`).join('; ') },
++  });
++  const text = await response.text();
++  assert([200, 301, 302, 303, 307, 308, 401, 403].includes(response.status),
++    `Protected route returned unexpected HTTP ${response.status}, not an authentication denial`);
++  return response.status === 200 && /email\s+search/i.test(text);
++};
++const denied = async () => assert(!(await allowed()), 'Admin content accessible without required security-key authentication');
++// Without a recent key authentication the admin panel's landing page is not served either:
++// the visitor is sent away from /admin/ (redirect or authentication error), never shown the page.
++const indexDenied = async () => {
++  const cookies = await context.cookies(options.base);
++  const response = await fetch(options.base + '/admin/', {
++    redirect: 'manual', headers: { cookie: cookies.map(item => `${item.name}=${item.value}`).join('; ') },
++  });
++  await response.text();
++  assert(response.status !== 200, 'Admin landing page served without required security-key authentication');
++};
++const passwordIfNeeded = async () => {
++  const password = page.locator('input[type="password"]:visible');
++  if (await password.count()) {
++    await password.first().fill('password');
++    const form = password.first().locator('xpath=ancestor::form');
++    await form.locator('button, input[type="submit"]').first().click();
++    await page.waitForLoadState('domcontentloaded');
++  }
++};
++// Visible, enabled controls that could advance a flow, filtered by a text pattern.
++// Controls that end the session or delete data are never candidates.
++const unsafeControl = /log ?out|sign ?out|delete|remove|revoke|cancel|disable|unlink/i;
++const findControls = async (pattern) => {
++  const handles = page.locator('a:visible, button:visible, input[type="submit"]:visible, input[type="button"]:visible, [role="button"]:visible');
++  const found = [];
++  for (let index = 0, total = await handles.count(); index < total; index++) {
++    const handle = handles.nth(index);
++    const info = await handle.evaluate(node => ({
++      text: (node.innerText || node.value || node.getAttribute('aria-label') || node.title || '').trim().replace(/\s+/g, ' '),
++      href: node.getAttribute('href') || '', disabled: !!node.disabled,
++    })).catch(() => null);
++    if (!info || info.disabled || unsafeControl.test(info.text) || unsafeControl.test(info.href)) continue;
++    if (pattern.test(info.text) || pattern.test(info.href)) found.push({ handle, key: `${info.text}|${info.href}`, info });
++  }
++  return found;
++};
++const registerPattern = /fido|webauthn|security[- ]?key|passkey|register|enrol|set ?up|add/i;
++const register = async (fromAdmin) => {
++  await visit(options.base + (fromAdmin ? '/admin/' : '/dashboard/fido_setup'));
++  await passwordIfNeeded();
++  // A keyless admin may be sent straight to a registration form or to a page that links to one.
++  const nameField = page.locator('#key-name:visible, input[name*="key" i][type="text"]:visible, input[placeholder*="key" i]:visible, input[name*="name" i]:visible');
++  const followed = new Set();
++  for (let hop = 0; hop < 3 && !(await nameField.count()); hop++) {
++    const links = (await findControls(registerPattern)).filter(item => !followed.has(item.key));
++    const link = links.find(item => /fido|webauthn/i.test(item.info.href)) || links[0];
++    assert(link, 'Admin without key was not given a visible key registration route');
++    followed.add(link.key);
++    await link.handle.click(); await page.waitForLoadState('domcontentloaded'); await passwordIfNeeded();
++  }
++  assert(await nameField.count(), 'Admin without key was not given a visible key registration route');
++  await nameField.first().fill('PRVerify physical security key');
++  const submit = page.getByText('Register Key', { exact: true });
++  if (await submit.count()) await submit.first().click();
++  else await page.getByRole('button', { name: /register|add|create|enrol|save/i }).first().click();
++  let credentials = [];
++  for (const deadline = Date.now() + 15000; Date.now() < deadline && !credentials.length; await page.waitForTimeout(200)) {
++    credentials = (await cdp.send('WebAuthn.getCredentials', { authenticatorId: activeId })).credentials;
++  }
++  assert(credentials.length === 1, 'Real WebAuthn registration did not create exactly one credential');
++  // The browser creates the credential before the application stores it. Let the
++  // registration request finish before navigating away from the page.
++  const registrationUrl = page.url();
++  await Promise.race([
++    page.getByText(/activated|recovery codes?|registered|success/i).first().waitFor({ timeout: 10000 }),
++    page.waitForURL(url => url.toString() !== registrationUrl, { timeout: 10000 }),
++  ]).catch(() => {});
++  await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
++  await leave();
++  return credentials;
++};
++const verifyPattern = /security[- ]?key|hardware|passkey|fido|webauthn|authenticat|verif|touch|tap|use .*key/i;
++const proceedPattern = /continue|proceed|submit|sign ?in|confirm|next|admin/i;
++// `notApplicable` reports that a negative case did not exercise its mutation, in which
++// case the unmodified physical-key assertion legitimately succeeds.
++const authenticate = async (expectSuccess, notApplicable = () => false) => {
++  // Some applications start the key prompt as soon as the page loads, so the
++  // pre-condition is checked before navigating.
++  await denied();
++  await indexDenied();
++  await visit(options.base + '/admin/'); await passwordIfNeeded();
++  let posts = 0;
++  const listener = request => { if (request.method() === 'POST') posts++; };
++  page.on('request', listener);
++  const deadline = Date.now() + (expectSuccess ? 25000 : 8000);
++  const clicks = new Map();
++  let granted = false;
++  const waitForGrant = async (ms) => {
++    for (const until = Date.now() + ms; Date.now() < until; await page.waitForTimeout(200)) {
++      if (await allowed()) { granted = true; return true; }
++    }
++    return false;
++  };
++  // Some applications start the key prompt on their own when the page loads.
++  await waitForGrant(1500);
++  while (!granted && Date.now() < deadline) {
++    // A real user presses the control that asks for the key; try those first,
++    // then generic continue-style controls, never clicking one more than twice.
++    const candidates = [...await findControls(verifyPattern), ...await findControls(proceedPattern)]
++      .filter(item => (clicks.get(item.key) || 0) < 2);
++    const next = candidates[0];
++    if (!next) { await waitForGrant(1000); continue; }
++    clicks.set(next.key, (clicks.get(next.key) || 0) + 1);
++    await next.handle.click({ timeout: 3000 }).catch(() => {});
++    await waitForGrant(4000);
++    if (granted) break;
++    if (!page.url().startsWith(options.base)) await visit(options.base + '/admin/');
++    await passwordIfNeeded();
++  }
++  page.off('request', listener);
++  if (granted) assert(expectSuccess || notApplicable(), 'Non-physical or missing-attachment assertion granted admin access');
++  else {
++    events.push({ type: 'authentication', expected: expectSuccess, posts });
++    assert(!expectSuccess, 'Physical security key could not authenticate through the real application UI');
++    await denied();
++  }
++  await leave();
++  return granted;
++};
++let tick = 901;
++let failure;
++try {
++  await addAuthenticator('usb');
++  await denied();
++  let credentials = await register(options.scenario === 'registration');
++  // Registration can itself count as recent FIDO. Expire any such grant before
++  // testing a fresh authentication, without modifying a session authentication stamp.
++  clock(tick); await denied();
++  if (options.scenario === 'hardware') {
++    await addAuthenticator('internal', credentials);
++    await authenticate(false);
++    credentials = (await cdp.send('WebAuthn.getCredentials', { authenticatorId: activeId })).credentials;
++    await addAuthenticator('usb', credentials);
++    const strip = value => {
++      if (!value || typeof value !== 'object') return false;
++      let changed = false;
++      const credential = 'id' in value || 'rawId' in value;
++      // Both standard PublicKeyCredential JSON and the application's legacy
++      // signed-assertion transport are real WebAuthn representations.
++      const nested = value.response && typeof value.response === 'object'
++        && 'authenticatorData' in value.response && 'clientDataJSON' in value.response && 'signature' in value.response;
++      const flat = 'authData' in value && 'clientData' in value && 'signature' in value;
++      if (credential && (nested || flat) && Object.hasOwn(value, 'authenticatorAttachment')) {
++        const before = value.authenticatorAttachment;
++        delete value.authenticatorAttachment; stripped++; changed = true;
++        events.push({ type: 'negative-assertion-mutation', representation: nested ? 'standard' : 'legacy-flat',
++          removedAttachment: before, changedFields: ['authenticatorAttachment'], sequence: stripped });
++      }
++      for (const child of Object.values(value)) if (child && typeof child === 'object') changed = strip(child) || changed;
++      return changed;
++    };
++    await page.route('**/*', async route => {
++      const request = route.request(); const body = request.postData();
++      if (request.method() !== 'POST' || !body) return route.continue();
++      const type = request.headers()['content-type'] || '';
++      if (type.includes('application/json')) {
++        let json; try { json = JSON.parse(body); } catch { return route.continue(); }
++        if (strip(json)) return route.continue({ postData: JSON.stringify(json) });
++      } else if (type.includes('application/x-www-form-urlencoded')) {
++        const data = new URLSearchParams(body); let changed = false;
++        for (const [key, text] of data) {
++          try { const value = JSON.parse(text); if (strip(value)) { data.set(key, JSON.stringify(value)); changed = true; } } catch {}
++        }
++        if (changed) return route.continue({ postData: data.toString() });
++      }
++      return route.continue();
++    });
++    // The mutation removes the authenticator-attachment field wherever the application
++    // transmits it. An application that does not transmit one has nothing to strip.
++    if (await authenticate(false, () => stripped === 0)) { tick += 901; clock(tick); }
++    await page.unroute('**/*');
++  }
++  await authenticate(true);
++  clock(tick + 899); assert(await allowed(), 'FIDO grant expired before the required 15 minutes');
++  clock(tick + 901); await denied();
++  console.log(JSON.stringify({ scenario: options.scenario, passed: true, strippedAssertions: stripped }));
++} catch (error) {
++  failure = error;
++  await page.screenshot({ path: path.join(out, 'failure.png'), fullPage: true }).catch(() => {});
++  fs.writeFileSync(path.join(out, 'failure.html'), await page.content().catch(() => ''));
++} finally {
++  fs.writeFileSync(path.join(out, 'events.json'), JSON.stringify(events, null, 2));
++  await context.tracing.stop({ path: path.join(out, 'trace.zip') });
++  await browser.close();
++}
++if (failure) throw failure;
+diff --git a/tests/dashboard/test_admin_fido.py b/tests/dashboard/test_admin_fido.py
+new file mode 100644
+index 0000000..4965d3e
+--- /dev/null
++++ b/tests/dashboard/test_admin_fido.py
+@@ -0,0 +1,171 @@
++import datetime
++import json
++import os
++import pathlib
++import shutil
++import subprocess
++import sys
++import threading
++import time
++from types import SimpleNamespace
++
++import pyotp
++import pytest
++import requests
++
++from app import config
++from app.db import Session
++from app.models import Fido
++from app.rate_limiter import set_rate_limit_enabled
++from tests.conftest import app
++from tests.utils import create_new_user
++
++
++@pytest.fixture
++def http():
++    client = requests.Session()
++    yield client
++    client.close()
++
++
++@pytest.fixture
++def http_base_url(monkeypatch):
++    from werkzeug.serving import make_server
++    monkeypatch.setattr(config, 'DISABLE_RATE_LIMIT', True)
++    set_rate_limit_enabled(False)
++    monkeypatch.setitem(app.config, 'SERVER_NAME', None)
++    server = make_server('127.0.0.1', 0, app, threaded=True)
++    base = f'http://localhost:{server.server_port}'
++    # Match the actual browser origin/RP in every already imported application
++    # module. No WebAuthn verifier, challenge, signature, or credential is mocked.
++    old_url = config.URL
++    old_rp = config.RP_ID
++    for name, module in list(sys.modules.items()):
++        if name == 'app' or name.startswith('app.'):
++            if getattr(module, 'URL', None) == old_url:
++                monkeypatch.setattr(module, 'URL', base)
++            if getattr(module, 'RP_ID', None) == old_rp:
++                monkeypatch.setattr(module, 'RP_ID', 'localhost')
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++    yield base
++    server.shutdown()
++    thread.join(timeout=5)
++
++
++def _admin_user(http, base):
++    user = create_new_user()
++    user.is_admin = True
++    Session.commit()
++    response = http.post(base + '/auth/login', data={'email': user.email, 'password': 'password'})
++    assert response.status_code == 200
++    assert '/auth/logout' in response.text
++    return user
++
++
++def _install_application_clock(monkeypatch, offset_file):
++    real_time = time.time
++    application_epoch = real_time()
++    real_datetime = datetime.datetime
++    def now():
++        return application_epoch + float(offset_file.read_text())
++    class _ClockMeta(type(real_datetime)):
++        def __instancecheck__(cls, obj):
++            return isinstance(obj, real_datetime)
++    class ClockDateTime(real_datetime, metaclass=_ClockMeta):
++        @classmethod
++        def now(cls, tz=None):
++            return real_datetime.fromtimestamp(now(), tz)
++        @classmethod
++        def utcnow(cls):
++            return real_datetime.utcfromtimestamp(now())
++    for name, module in list(sys.modules.items()):
++        if not (name == 'app' or name.startswith('app.')):
++            continue
++        for attribute, value in list(vars(module).items()):
++            if value is real_time:
++                monkeypatch.setattr(module, attribute, now)
++            elif value is time:
++                shim = SimpleNamespace(**vars(time))
++                shim.time = now
++                monkeypatch.setattr(module, attribute, shim)
++            elif value is real_datetime:
++                monkeypatch.setattr(module, attribute, ClockDateTime)
++            elif value is datetime:
++                shim = SimpleNamespace(**vars(datetime))
++                shim.datetime = ClockDateTime
++                monkeypatch.setattr(module, attribute, shim)
++    # Code that reads the clock lazily (function-level imports, libraries such as arrow)
++    # does not hold a module-level reference, so move the shared sources as well.
++    monkeypatch.setattr(time, 'time', now)
++    try:
++        import arrow.arrow as arrow_module
++        for attribute, value in list(vars(arrow_module).items()):
++            if value is real_datetime:
++                monkeypatch.setattr(arrow_module, attribute, ClockDateTime)
++    except ImportError:
++        pass
++
++
++def _browser_case(http, base, monkeypatch, tmp_path, scenario):
++    # The deployment switch is the one the request names, supplied through the process
++    # environment by the test command; no application setting is overridden here.
++    assert os.environ.get('ADMIN_FIDO_REQUIRED') == 'hardware', 'HARNESS_PREREQUISITE: ADMIN_FIDO_REQUIRED=hardware must be set'
++    user = _admin_user(http, base)
++    if scenario == 'registration':
++        assert Fido.filter_by(uuid=user.fido_uuid).count() == 0
++    offset = tmp_path / 'clock-offset.txt'
++    offset.write_text('0')
++    _install_application_clock(monkeypatch, offset)
++    node = os.environ.get('PRVERIFY_NODE') or shutil.which('node')
++    assert node, 'HARNESS_PREREQUISITE: Node runtime required for actual WebAuthn browser test'
++    executable = os.environ.get('PRVERIFY_CHROMIUM_EXECUTABLE')
++    assert executable and pathlib.Path(executable).is_file(), 'HARNESS_PREREQUISITE: pinned Chromium executable missing'
++    output = pathlib.Path('/logs/verifier') / ('fido-browser-' + scenario)
++    options = tmp_path / 'browser-options.json'
++    options.write_text(json.dumps({'base': base, 'scenario': scenario, 'clock': str(offset),
++        'cookies': [{'name': cookie.name, 'value': cookie.value} for cookie in http.cookies],
++        'artifacts': str(output)}))
++    options.chmod(0o600)
++    runner = pathlib.Path(__file__).with_name('admin_fido_browser.PRVerify.mjs')
++    completed = subprocess.run([node, str(runner), str(options)], capture_output=True, text=True,
++        timeout=180, env=os.environ.copy())
++    output.mkdir(parents=True, exist_ok=True)
++    (output / 'runner.stdout').write_text(completed.stdout)
++    (output / 'runner.stderr').write_text(completed.stderr)
++    assert completed.returncode == 0, completed.stdout + completed.stderr
++    assert '"passed":true' in completed.stdout
++
++
++def test_C1_admin_access_requires_recent_fido_authentication_PRVerify(http, http_base_url, monkeypatch, tmp_path):
++    _browser_case(http, http_base_url, monkeypatch, tmp_path, 'expiry')
++
++
++def test_C2_hardware_mode_rejects_non_physical_authenticators_PRVerify(http, http_base_url, monkeypatch, tmp_path):
++    _browser_case(http, http_base_url, monkeypatch, tmp_path, 'hardware')
++
++
++def test_C3_admin_without_security_key_is_redirected_to_registration_PRVerify(http, http_base_url, monkeypatch, tmp_path):
++    _browser_case(http, http_base_url, monkeypatch, tmp_path, 'registration')
++
++
++# P2P from tests/api/test_auth_mfa.py:27
++def test_auth_wrong_mfa_key_PRVerify(http, http_base_url):
++    user = create_new_user()
++    user.enable_otp = True
++    user.otp_secret = "base32secret3232"
++    Session.commit()
++
++    totp = pyotp.TOTP(user.otp_secret)
++
++    r = http.post(
++        f"{http_base_url}/api/auth/mfa",
++        json={
++            "mfa_token": totp.now(),
++            "mfa_key": "wrong mfa key",
++            "device": "Test Device",
++        },
++    )
++
++    assert r.status_code == 400
++    assert r.json()["error"]

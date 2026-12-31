@@ -1,0 +1,1238 @@
+diff --git a/packages/twenty-front/src/modules/ai/components/__tests__/AiChatAssistantMessageRenderer.PRVerify.spec.tsx b/packages/twenty-front/src/modules/ai/components/__tests__/AiChatAssistantMessageRenderer.PRVerify.spec.tsx
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/packages/twenty-front/src/modules/ai/components/__tests__/AiChatAssistantMessageRenderer.PRVerify.spec.tsx
+@@ -0,0 +1,223 @@
++import { spawnSync } from 'child_process';
++import fs from 'fs';
++import path from 'path';
++
++import { render, screen } from '@testing-library/react';
++import { ThemeProvider } from 'twenty-ui/theme-constants';
++import { type ExtendedUIMessagePart } from 'twenty-shared/ai';
++
++import { AiChatAssistantMessageRenderer } from '@/ai/components/AiChatAssistantMessageRenderer';
++
++jest.mock('@/ai/components/ThinkingStepsDisplay', () => ({
++  ThinkingStepsDisplay: ({
++    hasAssistantTextResponseStarted,
++    parts,
++  }: {
++    parts: unknown[];
++    hasAssistantTextResponseStarted: boolean;
++  }) => (
++    <div data-testid="thinking-steps-display">
++      {`thinking-${parts.length}-${hasAssistantTextResponseStarted ? 'answer-started' : 'answer-pending'}`}
++    </div>
++  ),
++}));
++
++jest.mock('@/ai/components/ToolStepRenderer', () => ({
++  ToolStepRenderer: ({ toolPart }: { toolPart: { type: string } }) => (
++    <div data-testid="tool-step-renderer">{toolPart.type}</div>
++  ),
++}));
++
++jest.mock('@/ai/components/LazyMarkdownRenderer', () => ({
++  LazyMarkdownRenderer: ({ text }: { text: string }) => (
++    <div data-testid="markdown-renderer">{text}</div>
++  ),
++}));
++
++jest.mock('@/ai/components/RoutingStatusDisplay', () => ({
++  RoutingStatusDisplay: ({ data }: { data: { text: string } }) => (
++    <div data-testid="routing-status-display">{data.text}</div>
++  ),
++}));
++
++jest.mock('@/ai/components/CodeExecutionDisplay', () => ({
++  CodeExecutionDisplay: () => <div data-testid="code-execution-display" />,
++}));
++
++const renderAssistantRenderer = (messageParts: ExtendedUIMessagePart[]) => {
++  return render(
++    <ThemeProvider colorScheme="light">
++      <AiChatAssistantMessageRenderer
++        messageParts={messageParts}
++        isLastMessageStreaming={false}
++      />
++    </ThemeProvider>,
++  );
++};
++
++describe('AiChatAssistantMessageRenderer PR verification', () => {
++  // P2P from packages/twenty-front/src/modules/ai/components/__tests__/AiChatAssistantMessageRenderer.test.tsx:52
++  it('should group reasoning and tool steps into ThinkingStepsDisplay_PRVerify', () => {
++    const messageParts = [
++      {
++        type: 'reasoning',
++        text: 'Reasoning content',
++        state: 'done',
++      },
++      {
++        type: 'tool-web_search',
++        toolCallId: 'tool-1',
++        input: { query: 'crm software' },
++        output: { result: { ok: true } },
++        state: 'output-available',
++      },
++      {
++        type: 'text',
++        text: 'Final answer',
++      },
++    ] as ExtendedUIMessagePart[];
++
++    renderAssistantRenderer(messageParts);
++
++    expect(screen.getByTestId('thinking-steps-display')).toHaveTextContent(
++      'thinking-2-answer-started',
++    );
++    expect(screen.getByTestId('markdown-renderer')).toHaveTextContent(
++      'Final answer',
++    );
++  });
++});
++
++type ServerJestAssertionResult = {
++  title: string;
++  status: string;
++  failureMessages?: string[];
++};
++
++type ServerJestJsonReport = {
++  success: boolean;
++  testResults?: Array<{
++    status: string;
++    message?: string;
++    assertionResults?: ServerJestAssertionResult[];
++  }>;
++};
++
++describe('AI chat server record reference handling', () => {
++  const serverResultsByTitle = new Map<string, ServerJestAssertionResult>();
++  let serverSuiteError: string | null = null;
++
++  beforeAll(() => {
++    const serverDir = path.resolve(process.cwd(), '../twenty-server');
++    const jestCandidates = [
++      path.resolve(process.cwd(), '../../node_modules/.bin/jest'),
++      path.resolve(serverDir, 'node_modules/.bin/jest'),
++    ];
++    const jestBin = jestCandidates.find((candidate) =>
++      fs.existsSync(candidate),
++    );
++
++    if (!jestBin) {
++      serverSuiteError = 'Unable to locate local Jest binary for twenty-server';
++
++      return;
++    }
++
++    const specRelPath =
++      'src/engine/metadata-modules/ai/ai-chat/services/__tests__/agent-chat-record-references.prverify.spec.ts';
++
++    const run = spawnSync(
++      process.execPath,
++      [
++        jestBin,
++        '--config',
++        'jest.config.mjs',
++        '--no-coverage',
++        '--runInBand',
++        '--watchAll=false',
++        '--forceExit',
++        '--json',
++        specRelPath,
++      ],
++      {
++        cwd: serverDir,
++        encoding: 'utf8',
++        timeout: 60000,
++        maxBuffer: 10 * 1024 * 1024,
++      },
++    );
++
++    const rawStdout = run.stdout ?? '';
++    const jsonStart = rawStdout.indexOf('{');
++
++    if (jsonStart === -1) {
++      serverSuiteError = `twenty-server Jest produced no JSON output (status=${String(run.status)})`;
++
++      return;
++    }
++
++    try {
++      const parsed = JSON.parse(
++        rawStdout.slice(jsonStart),
++      ) as ServerJestJsonReport;
++      const suite = parsed.testResults?.[0];
++
++      if (!suite) {
++        serverSuiteError = 'twenty-server Jest returned empty testResults';
++
++        return;
++      }
++
++      const assertions = suite.assertionResults ?? [];
++
++      if (assertions.length === 0) {
++        serverSuiteError = `twenty-server test suite failed to execute assertions (status=${suite.status})`;
++
++        return;
++      }
++
++      for (const assertion of assertions) {
++        serverResultsByTitle.set(assertion.title, assertion);
++      }
++    } catch (error) {
++      serverSuiteError = `Failed to parse twenty-server Jest JSON report: ${error instanceof Error ? error.message : String(error)}`;
++    }
++  }, 60000);
++
++  const assertServerTestPassed = (testTitle: string) => {
++    expect(serverSuiteError).toBeNull();
++    const result = serverResultsByTitle.get(testTitle);
++
++    expect(result).toBeDefined();
++
++    if (result && result.status !== 'passed') {
++      const detail = (result.failureMessages ?? [])
++        .join('\n')
++        .slice(0, 1500);
++
++      throw new Error(
++        `twenty-server test "${testTitle}" failed:\n${detail || 'no failure details'}`,
++      );
++    }
++
++    expect(result?.status).toBe('passed');
++  };
++
++  it('test_H6_server_persist_normalizes_and_grounds_assistant_record_references', () => {
++    assertServerTestPassed(
++      'test_H6_server_persist_normalizes_and_grounds_assistant_record_references',
++    );
++  });
++
++  it('test_H7_server_preserves_code_contexts_and_user_messages_when_persisting', () => {
++    assertServerTestPassed(
++      'test_H7_server_preserves_code_contexts_and_user_messages_when_persisting',
++    );
++  });
++
++  it('test_H8_server_chat_history_reconciles_multi_turn_record_references', () => {
++    assertServerTestPassed(
++      'test_H8_server_chat_history_reconciles_multi_turn_record_references',
++    );
++  });
++});
+diff --git a/packages/twenty-front/src/modules/ai/components/__tests__/LazyMarkdownRenderer.spec.tsx b/packages/twenty-front/src/modules/ai/components/__tests__/LazyMarkdownRenderer.spec.tsx
+new file mode 100644
+index 0000000..6bb88cf
+--- /dev/null
++++ b/packages/twenty-front/src/modules/ai/components/__tests__/LazyMarkdownRenderer.spec.tsx
+@@ -0,0 +1,356 @@
++import { render, screen, waitFor, within } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++import { MemoryRouter, useLocation } from 'react-router-dom';
++import { ThemeProvider } from 'twenty-ui/theme-constants';
++
++import { LazyMarkdownRenderer } from '@/ai/components/LazyMarkdownRenderer';
++import {
++  parseRecordReference,
++  RECORD_REFERENCE_REGEX,
++  RecordLink,
++} from '@/ai/components/RecordLink';
++import { useAtomFamilySelectorValue } from '@/ui/utilities/state/jotai/hooks/useAtomFamilySelectorValue';
++
++jest.mock('@/ui/utilities/state/jotai/hooks/useAtomFamilySelectorValue', () => ({
++  useAtomFamilySelectorValue: jest.fn(),
++}));
++
++const mockUseAtomFamilySelectorValue = useAtomFamilySelectorValue as jest.Mock;
++
++const companyRecordId = '20202020-b21e-4ec2-873b-de4264d89021';
++const renewalRecordId = '30303030-b21e-4ec2-873b-de4264d89021';
++const uppercaseCompanyRecordId = '40404040-B21E-4EC2-873B-DE4264D89021';
++const personRecordId = '50505050-b21e-4ec2-873b-de4264d89021';
++const customObjectRecordId = '60606060-b21e-4ec2-873b-de4264d89021';
++const workspaceMemberRecordId = '70707070-b21e-4ec2-873b-de4264d89021';
++
++const expectedCompanyPath = `/object/company/${companyRecordId}`;
++const expectedRenewalPath = `/object/company/${renewalRecordId}`;
++const expectedUppercaseCompanyPath = `/object/company/${uppercaseCompanyRecordId}`;
++const expectedPersonPath = `/object/person/${personRecordId}`;
++const expectedCustomObjectPath = `/object/custom_object2/${customObjectRecordId}`;
++
++const LocationProbe = () => {
++  const location = useLocation();
++
++  return <div data-testid="location-path">{location.pathname}</div>;
++};
++
++const renderMarkdown = (text: string) => {
++  return render(
++    <MemoryRouter initialEntries={['/']}>
++      <ThemeProvider colorScheme="light">
++        <LazyMarkdownRenderer text={text} />
++        <LocationProbe />
++      </ThemeProvider>
++    </MemoryRouter>,
++  );
++};
++
++describe('LazyMarkdownRenderer record references', () => {
++  beforeEach(() => {
++    mockUseAtomFamilySelectorValue.mockReturnValue({
++      id: 'company-object-metadata-id',
++      nameSingular: 'company',
++      labelSingular: 'Company',
++    });
++  });
++
++  afterEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('test_C1_real_markdown_heading_renders_record_link_chip_PRVerify', async () => {
++    const user = userEvent.setup();
++
++    renderMarkdown(
++      `## Quarterly review [[record:company:${companyRecordId}:Acme Inc.]]`,
++    );
++
++    const heading = await screen.findByRole('heading', { level: 2 });
++
++    expect(heading.tagName).toBe('H2');
++    expect(heading).toHaveTextContent('Quarterly review');
++    expect(heading).toHaveTextContent('Acme Inc.');
++    expect(heading).not.toHaveTextContent('[[record:');
++
++    const recordLink = within(heading).getByRole('link', {
++      name: /Acme Inc\./i,
++    });
++
++    expect(recordLink).toHaveAttribute('href', expectedCompanyPath);
++
++    await user.click(recordLink);
++
++    await waitFor(() => {
++      expect(screen.getByTestId('location-path')).toHaveTextContent(
++        expectedCompanyPath,
++      );
++    });
++  });
++
++  it('test_C2_real_markdown_nested_heading_record_link_chip_navigates_to_record_PRVerify', async () => {
++    const user = userEvent.setup();
++
++    renderMarkdown(
++      `### Renewal blockers [[record:company:${renewalRecordId}:Globex LLC]]`,
++    );
++
++    const heading = await screen.findByRole('heading', { level: 3 });
++
++    expect(heading.tagName).toBe('H3');
++    expect(heading).toHaveTextContent('Renewal blockers');
++    expect(heading).toHaveTextContent('Globex LLC');
++    expect(heading).not.toHaveTextContent('[[record:');
++
++    const recordLink = within(heading).getByRole('link', {
++      name: /Globex LLC/i,
++    });
++
++    expect(recordLink).toHaveAttribute('href', expectedRenewalPath);
++
++    await user.click(recordLink);
++
++    await waitFor(() => {
++      expect(screen.getByTestId('location-path')).toHaveTextContent(
++        expectedRenewalPath,
++      );
++    });
++  });
++
++  it('test_P1_paragraph_record_reference_remains_clickable_PRVerify', async () => {
++    const user = userEvent.setup();
++
++    const { container } = renderMarkdown(
++      `Please review [[record:company:${companyRecordId}:Acme Inc.]] before closing.`,
++    );
++
++    const recordLink = await screen.findByRole('link', {
++      name: /Acme Inc\./i,
++    });
++
++    expect(container).toHaveTextContent('Please review');
++    expect(container).toHaveTextContent('before closing.');
++    expect(container).not.toHaveTextContent('[[record:');
++    expect(recordLink).toHaveAttribute('href', expectedCompanyPath);
++
++    await user.click(recordLink);
++
++    await waitFor(() => {
++      expect(screen.getByTestId('location-path')).toHaveTextContent(
++        expectedCompanyPath,
++      );
++    });
++  });
++
++  it('test_H1_all_heading_levels_inline_formatting_and_multiple_references', async () => {
++    renderMarkdown(
++      [
++        `# H1 **[[record:company:${companyRecordId}:Acme Inc.]]**`,
++        `#### H4 *[[record:person:${personRecordId}:Jane Doe]]* and ~~[[company:${renewalRecordId}:Globex LLC]]~~`,
++        `###### H6 [[record:company:${companyRecordId}:Acme Inc.]]`,
++      ].join('\n\n'),
++    );
++
++    const h1 = await screen.findByRole('heading', { level: 1 });
++    const h4 = screen.getByRole('heading', { level: 4 });
++    const h6 = screen.getByRole('heading', { level: 6 });
++
++    expect(h1.tagName).toBe('H1');
++    expect(h4.tagName).toBe('H4');
++    expect(h6.tagName).toBe('H6');
++
++    const h1Link = within(h1).getByRole('link', { name: /Acme Inc\./i });
++    expect(h1Link).toHaveAttribute('href', expectedCompanyPath);
++    expect(h1.querySelector('strong')).not.toBeNull();
++
++    const h4PersonLink = within(h4).getByRole('link', { name: /Jane Doe/i });
++    const h4CompanyLink = within(h4).getByRole('link', { name: /Globex LLC/i });
++    expect(h4PersonLink).toHaveAttribute('href', expectedPersonPath);
++    expect(h4CompanyLink).toHaveAttribute('href', expectedRenewalPath);
++    expect(h4.querySelector('em')).not.toBeNull();
++    expect(h4.querySelector('del')).not.toBeNull();
++
++    const h6Link = within(h6).getByRole('link', { name: /Acme Inc\./i });
++    expect(h6Link).toHaveAttribute('href', expectedCompanyPath);
++  });
++
++  it('test_H2_code_spans_and_code_blocks_preserve_raw_record_references', async () => {
++    const rawCompanyRef = `[[record:company:${companyRecordId}:Acme Inc.]]`;
++    const rawRenewalRef = `[[record:company:${renewalRecordId}:Globex LLC]]`;
++
++    const { container } = renderMarkdown(
++      [
++        `## Heading with \`${rawCompanyRef}\` literal and ${rawRenewalRef}`,
++        `Paragraph with \`${rawCompanyRef}\` inline code.`,
++        `- List item with \`${rawCompanyRef}\``,
++        '| Column |\n| --- |\n' + `| \`${rawCompanyRef}\` |`,
++        '```\n' + rawCompanyRef + '\n```',
++      ].join('\n\n'),
++    );
++
++    const heading = await screen.findByRole('heading', { level: 2 });
++
++    const headingLinks = within(heading).getAllByRole('link');
++    expect(headingLinks).toHaveLength(1);
++    expect(headingLinks[0]).toHaveAttribute('href', expectedRenewalPath);
++
++    const codeElements = container.querySelectorAll('code');
++    expect(codeElements.length).toBeGreaterThanOrEqual(5);
++
++    codeElements.forEach((codeEl) => {
++      expect(codeEl.textContent?.trim()).toBe(rawCompanyRef);
++      expect(codeEl.querySelector('a')).toBeNull();
++    });
++
++    const allLinks = screen.getAllByRole('link');
++    expect(allLinks).toHaveLength(1);
++    expect(allLinks[0]).toHaveAttribute('href', expectedRenewalPath);
++  });
++
++  it('test_H3_markdown_link_label_renders_plain_display_name_without_nested_anchors', async () => {
++    const rawCodeRef = `[[record:company:${renewalRecordId}:Globex LLC]]`;
++
++    const { container } = renderMarkdown(
++      [
++        `[Review [[record:company:${companyRecordId}:Acme Inc.]] and [[record:company:${renewalRecordId}:]]](https://example.com/deals)`,
++        `[Literal \`${rawCodeRef}\` ref](https://example.com/docs)`,
++      ].join('\n\n'),
++    );
++
++    const dealsLink = await screen.findByRole('link', {
++      name: /Review Acme Inc\. and Untitled/i,
++    });
++    expect(dealsLink).toHaveAttribute('href', 'https://example.com/deals');
++    expect(dealsLink).not.toHaveTextContent('[[record:');
++    expect(dealsLink.querySelector('a')).toBeNull();
++
++    const docsLink = screen.getByRole('link', {
++      name: /Literal \[\[record:company:/i,
++    });
++    expect(docsLink).toHaveAttribute('href', 'https://example.com/docs');
++    expect(docsLink.querySelector('code')).toHaveTextContent(rawCodeRef);
++    expect(docsLink.querySelector('a')).toBeNull();
++
++    expect(container.querySelectorAll('a a')).toHaveLength(0);
++  });
++
++  it('test_H4_uuid_validation_custom_object_names_and_empty_display_name', async () => {
++    expect(
++      parseRecordReference(
++        `[[record:company:${uppercaseCompanyRecordId}:Upper Corp]]`,
++      ),
++    ).toEqual({
++      objectNameSingular: 'company',
++      recordId: uppercaseCompanyRecordId,
++      displayName: 'Upper Corp',
++    });
++
++    expect(
++      parseRecordReference(
++        `[[record:custom_object2:${customObjectRecordId}:Deal #2]]`,
++      ),
++    ).toEqual({
++      objectNameSingular: 'custom_object2',
++      recordId: customObjectRecordId,
++      displayName: 'Deal #2',
++    });
++
++    expect(
++      parseRecordReference(`[[record:company:${companyRecordId}:]]`),
++    ).toEqual({
++      objectNameSingular: 'company',
++      recordId: companyRecordId,
++      displayName: '',
++    });
++
++    expect(
++      parseRecordReference('[[record:company:rec-person-1:Fake Person]]'),
++    ).toBeNull();
++    expect(
++      parseRecordReference('[[record:company:abc-123:Short ID]]'),
++    ).toBeNull();
++    expect(
++      parseRecordReference('[[record:company:---:Dashes Only]]'),
++    ).toBeNull();
++
++    RECORD_REFERENCE_REGEX.lastIndex = 0;
++    const regexMatches = Array.from(
++      `[[record:company:abc-123:Bad]] [[record:custom_object2:${customObjectRecordId}:Good]]`.matchAll(
++        new RegExp(RECORD_REFERENCE_REGEX.source, 'g'),
++      ),
++    );
++    expect(regexMatches).toHaveLength(1);
++    expect(regexMatches[0][1]).toBe('custom_object2');
++
++    const { container } = renderMarkdown(
++      [
++        `## [[record:company:${uppercaseCompanyRecordId}:Upper Corp]] and [[record:custom_object2:${customObjectRecordId}:Deal #2]]`,
++        `Untitled record: [[record:company:${companyRecordId}:]]`,
++        `Invalid placeholders: [[record:company:rec-person-1:Fake Person]] and [[record:company:abc-123:Short ID]]`,
++      ].join('\n\n'),
++    );
++
++    const heading = await screen.findByRole('heading', { level: 2 });
++    const upperLink = within(heading).getByRole('link', {
++      name: /Upper Corp/i,
++    });
++    expect(upperLink).toHaveAttribute('href', expectedUppercaseCompanyPath);
++
++    const customLink = within(heading).getByRole('link', {
++      name: /Deal #2/i,
++    });
++    expect(customLink).toHaveAttribute('href', expectedCustomObjectPath);
++
++    const untitledLink = screen.getByRole('link', { name: /Untitled/i });
++    expect(untitledLink).toHaveAttribute('href', expectedCompanyPath);
++
++    expect(container).toHaveTextContent(
++      '[[record:company:rec-person-1:Fake Person]]',
++    );
++    expect(container).toHaveTextContent('[[record:company:abc-123:Short ID]]');
++    expect(screen.getAllByRole('link')).toHaveLength(3);
++  });
++
++  it('test_H5_unlinked_or_unknown_object_renders_plain_text_fallback', async () => {
++    mockUseAtomFamilySelectorValue.mockImplementation(
++      (_selector: unknown, params: { objectName: string }) => {
++        if (params.objectName === 'workspaceMember') {
++          return {
++            id: 'workspace-member-metadata-id',
++            nameSingular: 'workspaceMember',
++            labelSingular: 'Workspace Member',
++          };
++        }
++        return undefined;
++      },
++    );
++
++    const { container } = render(
++      <MemoryRouter initialEntries={['/']}>
++        <ThemeProvider colorScheme="light">
++          <LazyMarkdownRenderer
++            text={[
++              `## Member [[record:workspaceMember:${workspaceMemberRecordId}:Alice Smith]]`,
++              `Unknown [[record:ghostObject:${companyRecordId}:Ghost Record]] and empty [[record:ghostObject:${renewalRecordId}:]]`,
++            ].join('\n\n')}
++          />
++          <RecordLink
++            objectNameSingular="workspaceMember"
++            recordId={workspaceMemberRecordId}
++            displayName=""
++          />
++        </ThemeProvider>
++      </MemoryRouter>,
++    );
++
++    const heading = await screen.findByRole('heading', { level: 2 });
++    expect(heading).toHaveTextContent('Member Alice Smith');
++    expect(heading).not.toHaveTextContent('[[record:');
++    expect(within(heading).queryByRole('link')).toBeNull();
++
++    expect(container).toHaveTextContent('Unknown Ghost Record');
++    expect(container).toHaveTextContent('and empty Untitled');
++    expect(container.querySelectorAll('a')).toHaveLength(0);
++  });
++});
+diff --git a/packages/twenty-server/src/engine/metadata-modules/ai/ai-chat/services/__tests__/agent-chat-record-references.prverify.spec.ts b/packages/twenty-server/src/engine/metadata-modules/ai/ai-chat/services/__tests__/agent-chat-record-references.prverify.spec.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/packages/twenty-server/src/engine/metadata-modules/ai/ai-chat/services/__tests__/agent-chat-record-references.prverify.spec.ts
+@@ -0,0 +1,641 @@
++jest.mock('bcrypt', () => ({
++  hash: jest.fn(),
++  compare: jest.fn(),
++  genSalt: jest.fn(),
++}));
++jest.mock(
++  'src/engine/metadata-modules/ai/ai-chat/services/system-prompt-builder.service',
++  () => ({
++    SystemPromptBuilderService: class SystemPromptBuilderService {},
++  }),
++);
++jest.mock(
++  'src/engine/metadata-modules/ai/ai-chat/services/agent-chat-streaming.service',
++  () => ({
++    AgentChatStreamingService: class AgentChatStreamingService {},
++  }),
++);
++jest.mock(
++  'src/engine/metadata-modules/ai/ai-chat/services/agent-chat-event-publisher.service',
++  () => ({
++    AgentChatEventPublisherService: class AgentChatEventPublisherService {},
++  }),
++);
++jest.mock(
++  'src/engine/core-modules/billing/services/billing-usage.service',
++  () => ({
++    BillingUsageService: class BillingUsageService {},
++  }),
++);
++jest.mock(
++  'src/engine/core-modules/twenty-config/twenty-config.service',
++  () => ({
++    TwentyConfigService: class TwentyConfigService {},
++  }),
++);
++jest.mock(
++  'src/engine/metadata-modules/ai/ai-models/services/ai-model-registry.service',
++  () => ({
++    AiModelRegistryService: class AiModelRegistryService {},
++  }),
++);
++jest.mock(
++  'src/engine/core-modules/redis-client/redis-client.service',
++  () => ({
++    RedisClientService: class RedisClientService {},
++  }),
++);
++jest.mock('src/engine/guards/workspace-auth.guard', () => ({
++  WorkspaceAuthGuard: class WorkspaceAuthGuard {
++    canActivate() {
++      return true;
++    }
++  },
++}));
++jest.mock('src/engine/guards/settings-permission.guard', () => ({
++  SettingsPermissionGuard: () =>
++    class SettingsPermissionGuard {
++      canActivate() {
++        return true;
++      }
++    },
++}));
++jest.mock(
++  'src/engine/metadata-modules/ai/interceptors/ai-graphql-api-exception.interceptor',
++  () => ({
++    AiGraphqlApiExceptionInterceptor: class AiGraphqlApiExceptionInterceptor {
++      intercept(_context: unknown, next: { handle: () => unknown }) {
++        return next.handle();
++      }
++    },
++  }),
++);
++
++import { Test, type TestingModule } from '@nestjs/testing';
++import { getRepositoryToken } from '@nestjs/typeorm';
++
++import { type ExtendedUIMessagePart } from 'twenty-shared/ai';
++
++import { BillingUsageService } from 'src/engine/core-modules/billing/services/billing-usage.service';
++import { FileEntity } from 'src/engine/core-modules/file/entities/file.entity';
++import { RedisClientService } from 'src/engine/core-modules/redis-client/redis-client.service';
++import { TwentyConfigService } from 'src/engine/core-modules/twenty-config/twenty-config.service';
++import { AgentMessagePartEntity } from 'src/engine/metadata-modules/ai/ai-agent-execution/entities/agent-message-part.entity';
++import {
++  AgentMessageEntity,
++  AgentMessageRole,
++  AgentMessageStatus,
++} from 'src/engine/metadata-modules/ai/ai-agent-execution/entities/agent-message.entity';
++import { AgentTurnEntity } from 'src/engine/metadata-modules/ai/ai-agent-execution/entities/agent-turn.entity';
++import { AiException } from 'src/engine/metadata-modules/ai/ai.exception';
++import { AgentChatThreadEntity } from 'src/engine/metadata-modules/ai/ai-chat/entities/agent-chat-thread.entity';
++import { AgentChatResolver } from 'src/engine/metadata-modules/ai/ai-chat/resolvers/agent-chat.resolver';
++import { AgentChatEventPublisherService } from 'src/engine/metadata-modules/ai/ai-chat/services/agent-chat-event-publisher.service';
++import { AgentChatStreamingService } from 'src/engine/metadata-modules/ai/ai-chat/services/agent-chat-streaming.service';
++import { AgentChatService } from 'src/engine/metadata-modules/ai/ai-chat/services/agent-chat.service';
++import { AgentTitleGenerationService } from 'src/engine/metadata-modules/ai/ai-chat/services/agent-title-generation.service';
++import { SystemPromptBuilderService } from 'src/engine/metadata-modules/ai/ai-chat/services/system-prompt-builder.service';
++import { AiModelRegistryService } from 'src/engine/metadata-modules/ai/ai-models/services/ai-model-registry.service';
++import { WorkspaceEventBroadcaster } from 'src/engine/subscriptions/workspace-event-broadcaster/workspace-event-broadcaster.service';
++
++const COMPANY_UUID_LOWER = '20202020-b21e-4ec2-873b-de4264d89021';
++const COMPANY_UUID_UPPER = '20202020-B21E-4EC2-873B-DE4264D89021';
++const CUSTOM_UUID_LOWER = '60606060-b21e-4ec2-873b-de4264d89021';
++const GHOST_COMPANY_UUID = '99999999-9999-4999-8999-999999999999';
++const GHOST_PERSON_UUID = '88888888-8888-4888-8888-888888888888';
++const FAKE_PERSON_UUID = '77777777-7777-4777-8777-777777777777';
++
++const THREAD_ID = '11111111-1111-4111-8111-111111111111';
++const WORKSPACE_ID = '22222222-2222-4222-8222-222222222222';
++const USER_WORKSPACE_ID = '33333333-3333-4333-8333-333333333333';
++
++const collectExtraInjectableProviders = (
++  rootClasses: Array<new (...args: never[]) => unknown>,
++  knownTokens: Set<unknown>,
++) => {
++  const extras: Array<new (...args: never[]) => unknown> = [];
++  const visited = new Set<unknown>(rootClasses);
++
++  const visit = (ctor: unknown) => {
++    if (typeof ctor !== 'function') {
++      return;
++    }
++
++    const paramTypes = (Reflect.getMetadata('design:paramtypes', ctor) ??
++      []) as unknown[];
++
++    for (const paramType of paramTypes) {
++      if (
++        typeof paramType !== 'function' ||
++        knownTokens.has(paramType) ||
++        visited.has(paramType) ||
++        paramType === Object ||
++        paramType === String ||
++        paramType === Number ||
++        paramType === Boolean ||
++        paramType === Array ||
++        paramType === Function
++      ) {
++        continue;
++      }
++
++      visited.add(paramType);
++      extras.push(paramType as new (...args: never[]) => unknown);
++      visit(paramType);
++    }
++  };
++
++  for (const rootClass of rootClasses) {
++    visit(rootClass);
++  }
++
++  return extras;
++};
++
++describe('AgentChat server record reference handling', () => {
++  let agentChatService: AgentChatService;
++  let agentChatResolver: AgentChatResolver;
++  let threadRepository: { findOne: jest.Mock; update: jest.Mock };
++  let turnRepository: { insert: jest.Mock };
++  let messageRepository: { insert: jest.Mock; find: jest.Mock };
++  let messagePartRepository: { insert: jest.Mock; save: jest.Mock };
++
++  beforeEach(async () => {
++    threadRepository = {
++      findOne: jest.fn(),
++      update: jest.fn(),
++    };
++    turnRepository = {
++      insert: jest.fn().mockResolvedValue({
++        identifiers: [{ id: '44444444-4444-4444-8444-444444444444' }],
++      }),
++    };
++    messageRepository = {
++      insert: jest.fn().mockResolvedValue({
++        identifiers: [{ id: '55555555-5555-4555-8555-555555555555' }],
++      }),
++      find: jest.fn().mockResolvedValue([]),
++    };
++    messagePartRepository = {
++      insert: jest.fn().mockResolvedValue({ identifiers: [] }),
++      save: jest.fn().mockResolvedValue([]),
++    };
++
++    const knownTokens = new Set<unknown>([
++      AgentTitleGenerationService,
++      WorkspaceEventBroadcaster,
++      AgentChatStreamingService,
++      AgentChatEventPublisherService,
++      SystemPromptBuilderService,
++      BillingUsageService,
++      TwentyConfigService,
++      AiModelRegistryService,
++      RedisClientService,
++    ]);
++
++    const extraProviders = collectExtraInjectableProviders(
++      [AgentChatService, AgentChatResolver],
++      knownTokens,
++    );
++
++    const module: TestingModule = await Test.createTestingModule({
++      providers: [
++        AgentChatService,
++        AgentChatResolver,
++        ...extraProviders,
++        {
++          provide: getRepositoryToken(AgentChatThreadEntity),
++          useValue: threadRepository,
++        },
++        {
++          provide: getRepositoryToken(AgentTurnEntity),
++          useValue: turnRepository,
++        },
++        {
++          provide: getRepositoryToken(AgentMessageEntity),
++          useValue: messageRepository,
++        },
++        {
++          provide: getRepositoryToken(AgentMessagePartEntity),
++          useValue: messagePartRepository,
++        },
++        {
++          provide: getRepositoryToken(FileEntity),
++          useValue: { find: jest.fn().mockResolvedValue([]) },
++        },
++        {
++          provide: AgentTitleGenerationService,
++          useValue: { generateThreadTitle: jest.fn() },
++        },
++        {
++          provide: WorkspaceEventBroadcaster,
++          useValue: { broadcast: jest.fn() },
++        },
++        {
++          provide: AgentChatStreamingService,
++          useValue: { streamAgentChat: jest.fn() },
++        },
++        {
++          provide: AgentChatEventPublisherService,
++          useValue: {
++            publish: jest.fn(),
++            getAccumulatedChunks: jest.fn(),
++          },
++        },
++        {
++          provide: SystemPromptBuilderService,
++          useValue: { buildPreview: jest.fn() },
++        },
++        {
++          provide: BillingUsageService,
++          useValue: { hasAvailableCredits: jest.fn() },
++        },
++        {
++          provide: TwentyConfigService,
++          useValue: { get: jest.fn() },
++        },
++        {
++          provide: AiModelRegistryService,
++          useValue: {
++            getAvailableModels: jest.fn().mockReturnValue([]),
++            validateModelAvailability: jest.fn(),
++          },
++        },
++        {
++          provide: RedisClientService,
++          useValue: { getClient: jest.fn() },
++        },
++      ],
++    }).compile();
++
++    agentChatService = module.get(AgentChatService);
++    agentChatResolver = module.get(AgentChatResolver);
++  });
++
++  const getLastPersistedParts = (): Array<Partial<AgentMessagePartEntity>> => {
++    const insertCalls = messagePartRepository.insert.mock.calls;
++
++    if (insertCalls.length > 0) {
++      return insertCalls[insertCalls.length - 1][0] as Array<
++        Partial<AgentMessagePartEntity>
++      >;
++    }
++
++    const saveCalls = messagePartRepository.save.mock.calls;
++
++    return (saveCalls[saveCalls.length - 1]?.[0] ?? []) as Array<
++      Partial<AgentMessagePartEntity>
++    >;
++  };
++
++  it('test_H6_server_persist_normalizes_and_grounds_assistant_record_references', async () => {
++    await agentChatService.addMessage({
++      threadId: THREAD_ID,
++      workspaceId: WORKSPACE_ID,
++      uiMessage: {
++        role: AgentMessageRole.ASSISTANT,
++        parts: [
++          {
++            type: 'tool-execute_tool',
++            toolCallId: 'call-1',
++            input: { toolName: 'find_many_companies', arguments: {} },
++            output: {
++              success: true,
++              message: 'Found 2 records',
++              result: { count: 2 },
++              recordReferences: [
++                {
++                  objectNameSingular: 'company',
++                  recordId: COMPANY_UUID_UPPER,
++                  displayName: 'Acme Inc.',
++                },
++                {
++                  objectNameSingular: 'custom_object2',
++                  recordId: CUSTOM_UUID_LOWER,
++                  displayName: 'Deal #2',
++                },
++              ],
++            },
++            state: 'output-available',
++          } as ExtendedUIMessagePart,
++          {
++            type: 'text',
++            text: [
++              `## [[company:${COMPANY_UUID_UPPER}:Stale Acme]]`,
++              `See [[record:custom_object2:${CUSTOM_UUID_LOWER}:]]`,
++              `Hallucinated [[record:company:${GHOST_COMPANY_UUID}:Ghost Corp]]`,
++              `Empty ghost [[record:person:${GHOST_PERSON_UUID}:]]`,
++              `Wrong type [[record:person:${COMPANY_UUID_LOWER}:Acme Person]]`,
++              'Placeholder [[record:company:rec-person-1:Fake]]',
++            ].join('\n'),
++          },
++        ],
++      },
++    });
++
++    const groundedTextPart = getLastPersistedParts().find(
++      (part) => part.type === 'text',
++    );
++
++    expect(groundedTextPart?.textContent).toBe(
++      [
++        `## [[record:company:${COMPANY_UUID_LOWER}:Acme Inc.]]`,
++        `See [[record:custom_object2:${CUSTOM_UUID_LOWER}:Deal #2]]`,
++        'Hallucinated Ghost Corp',
++        'Empty ghost Untitled',
++        'Wrong type Acme Person',
++        'Placeholder [[record:company:rec-person-1:Fake]]',
++      ].join('\n'),
++    );
++
++    // Tool returned an empty recordReferences array: hallucinated references must be downgraded
++    await agentChatService.addMessage({
++      threadId: THREAD_ID,
++      workspaceId: WORKSPACE_ID,
++      uiMessage: {
++        role: AgentMessageRole.ASSISTANT,
++        parts: [
++          {
++            type: 'tool-find_many_companies',
++            toolCallId: 'call-2',
++            input: {},
++            output: {
++              success: true,
++              message: 'Found 0 records',
++              result: { records: [], count: 0 },
++              recordReferences: [],
++            },
++            state: 'output-available',
++          } as ExtendedUIMessagePart,
++          {
++            type: 'text',
++            text: `Found [[record:company:${COMPANY_UUID_LOWER}:Imaginary Co]]`,
++          },
++        ],
++      },
++    });
++
++    const emptyToolTextPart = getLastPersistedParts().find(
++      (part) => part.type === 'text',
++    );
++
++    expect(emptyToolTextPart?.textContent).toBe('Found Imaginary Co');
++
++    // Assistant message without any tool recordReferences still canonicalizes valid references
++    await agentChatService.addMessage({
++      threadId: THREAD_ID,
++      workspaceId: WORKSPACE_ID,
++      uiMessage: {
++        role: AgentMessageRole.ASSISTANT,
++        parts: [
++          {
++            type: 'text',
++            text: `Follow-up on [[company:${COMPANY_UUID_UPPER}:Acme Inc.]]`,
++          },
++        ],
++      },
++    });
++
++    const noToolTextPart = getLastPersistedParts().find(
++      (part) => part.type === 'text',
++    );
++
++    expect(noToolTextPart?.textContent).toBe(
++      `Follow-up on [[record:company:${COMPANY_UUID_LOWER}:Acme Inc.]]`,
++    );
++  });
++
++  it('test_H7_server_preserves_code_contexts_and_user_messages_when_persisting', async () => {
++    const inlineKnownRef = `[[company:${COMPANY_UUID_UPPER}:Stale Acme]]`;
++    const inlineGhostRef = `[[record:company:${GHOST_COMPANY_UUID}:Ghost Corp]]`;
++
++    await agentChatService.addMessage({
++      threadId: THREAD_ID,
++      workspaceId: WORKSPACE_ID,
++      uiMessage: {
++        role: AgentMessageRole.ASSISTANT,
++        parts: [
++          {
++            type: 'tool-execute_tool',
++            toolCallId: 'call-code',
++            input: { toolName: 'find_many_companies', arguments: {} },
++            output: {
++              success: true,
++              message: 'Found 1 record',
++              recordReferences: [
++                {
++                  objectNameSingular: 'company',
++                  recordId: COMPANY_UUID_LOWER,
++                  displayName: 'Acme Inc.',
++                },
++              ],
++            },
++            state: 'output-available',
++          } as ExtendedUIMessagePart,
++          {
++            type: 'text',
++            text: [
++              `Inline \`${inlineKnownRef}\` and \`${inlineGhostRef}\` stay literal.`,
++              '```markdown',
++              inlineKnownRef,
++              inlineGhostRef,
++              '```',
++              `Live ${inlineKnownRef} and fake ${inlineGhostRef}`,
++            ].join('\n'),
++          },
++        ],
++      },
++    });
++
++    const assistantTextPart = getLastPersistedParts().find(
++      (part) => part.type === 'text',
++    );
++
++    expect(assistantTextPart?.textContent).toBe(
++      [
++        `Inline \`${inlineKnownRef}\` and \`${inlineGhostRef}\` stay literal.`,
++        '```markdown',
++        inlineKnownRef,
++        inlineGhostRef,
++        '```',
++        `Live [[record:company:${COMPANY_UUID_LOWER}:Acme Inc.]] and fake Ghost Corp`,
++      ].join('\n'),
++    );
++
++    const rawUserText = `User note [[company:${COMPANY_UUID_UPPER}:My Draft]] and [[record:company:${GHOST_COMPANY_UUID}:Unverified]]`;
++
++    await agentChatService.addMessage({
++      threadId: THREAD_ID,
++      workspaceId: WORKSPACE_ID,
++      uiMessage: {
++        role: AgentMessageRole.USER,
++        parts: [
++          {
++            type: 'text',
++            text: rawUserText,
++          },
++        ],
++      },
++    });
++
++    const userTextPart = getLastPersistedParts().find(
++      (part) => part.type === 'text',
++    );
++
++    expect(userTextPart?.textContent).toBe(rawUserText);
++  });
++
++  it('test_H8_server_chat_history_reconciles_multi_turn_record_references', async () => {
++    threadRepository.findOne.mockImplementation(
++      async ({ where }: { where: { id: string; userWorkspaceId: string } }) => {
++        if (
++          where.id === THREAD_ID &&
++          where.userWorkspaceId === USER_WORKSPACE_ID
++        ) {
++          return {
++            id: THREAD_ID,
++            userWorkspaceId: USER_WORKSPACE_ID,
++            workspaceId: WORKSPACE_ID,
++          };
++        }
++
++        return null;
++      },
++    );
++
++    const userRawText = `Rename [[company:${COMPANY_UUID_UPPER}:User Raw]]`;
++    const inlineCodeLiteral = `[[company:${COMPANY_UUID_UPPER}:RawCode]]`;
++
++    messageRepository.find.mockResolvedValue([
++      {
++        id: 'm-1',
++        threadId: THREAD_ID,
++        role: AgentMessageRole.USER,
++        status: AgentMessageStatus.SENT,
++        parts: [
++          {
++            id: 'p-1',
++            orderIndex: 0,
++            type: 'text',
++            textContent: 'Find Acme',
++          },
++        ],
++      },
++      {
++        id: 'm-2',
++        threadId: THREAD_ID,
++        role: AgentMessageRole.ASSISTANT,
++        status: AgentMessageStatus.SENT,
++        parts: [
++          {
++            id: 'p-2',
++            orderIndex: 0,
++            type: 'tool-find_many_companies',
++            toolCallId: 'tool-1',
++            toolOutput: {
++              success: true,
++              message: 'Found 1 company',
++              recordReferences: [
++                {
++                  objectNameSingular: 'company',
++                  recordId: COMPANY_UUID_LOWER,
++                  displayName: 'Acme Old',
++                },
++              ],
++            },
++          },
++          {
++            id: 'p-3',
++            orderIndex: 1,
++            type: 'text',
++            textContent: `## [[company:${COMPANY_UUID_UPPER}:Wrong]] and [[record:company:${GHOST_COMPANY_UUID}:Hallucinated]]`,
++          },
++        ],
++      },
++      {
++        id: 'm-3',
++        threadId: THREAD_ID,
++        role: AgentMessageRole.USER,
++        status: AgentMessageStatus.SENT,
++        parts: [
++          {
++            id: 'p-4',
++            orderIndex: 0,
++            type: 'text',
++            textContent: userRawText,
++          },
++        ],
++      },
++      {
++        id: 'm-4',
++        threadId: THREAD_ID,
++        role: AgentMessageRole.ASSISTANT,
++        status: AgentMessageStatus.SENT,
++        parts: [
++          {
++            id: 'p-5',
++            orderIndex: 0,
++            type: 'text',
++            textContent: `From earlier: [[company:${COMPANY_UUID_UPPER}:Stale]] and [[record:person:${FAKE_PERSON_UUID}:Fake Person]]`,
++          },
++        ],
++      },
++      {
++        id: 'm-5',
++        threadId: THREAD_ID,
++        role: AgentMessageRole.ASSISTANT,
++        status: AgentMessageStatus.SENT,
++        parts: [
++          {
++            id: 'p-6',
++            orderIndex: 0,
++            type: 'tool-update_record',
++            toolCallId: 'tool-2',
++            toolOutput: {
++              success: true,
++              message: 'Updated company',
++              recordReferences: [
++                {
++                  objectNameSingular: 'company',
++                  recordId: COMPANY_UUID_LOWER,
++                  displayName: 'Acme Renamed',
++                },
++              ],
++            },
++          },
++          {
++            id: 'p-7',
++            orderIndex: 1,
++            type: 'text',
++            textContent: `Updated [[company:${COMPANY_UUID_UPPER}:Acme Old]] with code \`${inlineCodeLiteral}\``,
++          },
++        ],
++      },
++    ]);
++
++    const messages = await agentChatResolver.chatMessages(
++      THREAD_ID,
++      USER_WORKSPACE_ID,
++    );
++
++    expect(messages).toHaveLength(5);
++    expect(messages[0].parts[0].textContent).toBe('Find Acme');
++    expect(messages[1].parts[1].textContent).toBe(
++      `## [[record:company:${COMPANY_UUID_LOWER}:Acme Old]] and Hallucinated`,
++    );
++    expect(messages[2].parts[0].textContent).toBe(userRawText);
++    expect(messages[3].parts[0].textContent).toBe(
++      `From earlier: [[record:company:${COMPANY_UUID_LOWER}:Acme Old]] and Fake Person`,
++    );
++    expect(messages[4].parts[1].textContent).toBe(
++      `Updated [[record:company:${COMPANY_UUID_LOWER}:Acme Renamed]] with code \`${inlineCodeLiteral}\``,
++    );
++
++    await expect(
++      agentChatResolver.chatMessages(
++        '00000000-0000-4000-8000-000000000000',
++        USER_WORKSPACE_ID,
++      ),
++    ).rejects.toThrow(AiException);
++  });
++});

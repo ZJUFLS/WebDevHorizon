@@ -1,0 +1,1296 @@
+diff --git a/packages/app-tests/e2e/documents/document-pdf-downloads.spec.ts b/packages/app-tests/e2e/documents/document-pdf-downloads.spec.ts
+new file mode 100644
+index 00000000..6a8fe74a
+--- /dev/null
++++ b/packages/app-tests/e2e/documents/document-pdf-downloads.spec.ts
+@@ -0,0 +1,943 @@
++import { PDFDocument } from '@cantoo/pdf-lib';
++import {
++  assertCurrentGenerator,
++  assertSealedDocumentEmbedsDownloads,
++  seedPublicPdfFacts,
++} from './prverify-pdf-loader';
++import { expect, test } from '@playwright/test';
++import type { Download, Page } from '@playwright/test';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
++import { mapSecondaryIdToDocumentId } from '@documenso/lib/utils/envelope';
++import { prisma } from '@documenso/prisma';
++import { DocumentVisibility, TeamMemberRole } from '@documenso/prisma/client';
++import {
++  seedBlankDocument,
++  seedCompletedDocument,
++  seedPendingDocument,
++} from '@documenso/prisma/seed/documents';
++import { seedTeamMember } from '@documenso/prisma/seed/teams';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin } from '../fixtures/authentication';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++const readDownload = async (download: Download): Promise<Buffer> => {
++  const stream = await download.createReadStream();
++
++  if (!stream) {
++    return Buffer.alloc(0);
++  }
++
++  const chunks: Buffer[] = [];
++
++  for await (const chunk of stream) {
++    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
++  }
++
++  return Buffer.concat(chunks);
++};
++
++const verifyPdfBytes = async (bytes: Buffer) => {
++  expect(bytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
++  const pdf = await PDFDocument.load(bytes);
++  expect(pdf.getPageCount()).toBeGreaterThan(0);
++};
++
++const clickAndCaptureDownload = async (
++  page: Page,
++  buttonName: RegExp,
++): Promise<Download | null> => {
++  const downloadPromise = page.waitForEvent('download', { timeout: 10_000 }).catch(() => null);
++
++  await page.getByRole('button', { name: buttonName }).click();
++
++  return downloadPromise;
++};
++
++const parseContentDispositionFilename = (header: string | undefined): string => {
++  expect(header, 'Content-Disposition header must be present').toBeTruthy();
++  const value = header ?? '';
++  expect(value.toLowerCase()).toContain('attachment');
++
++  const starMatch = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(value);
++  if (starMatch?.[1]) {
++    return decodeURIComponent(starMatch[1].trim());
++  }
++
++  const basicMatch = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(value);
++  if (basicMatch?.[1] || basicMatch?.[2]) {
++    return (basicMatch[1] || basicMatch[2]).trim();
++  }
++
++  return '';
++};
++
++test('test_C1_downloads_named_pdf_files_PRVerify', async ({ page, browserName }) => {
++  expect(browserName, 'Safari compatibility requires actual WebKit, not a Chrome user-agent').toBe('webkit');
++  const { user, team } = await seedUser();
++  const title = 'Safari Download Contract';
++  const document = await seedCompletedDocument(user, team.id, ['test@example.com'], {
++    createDocumentOptions: { title },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${mapSecondaryIdToDocumentId(document.secondaryId)}/logs`,
++  });
++
++  const certificateDownload = await clickAndCaptureDownload(page, /download certificate/i);
++
++  expect(certificateDownload, 'clicking Download Certificate should create a browser download').not.toBeNull();
++
++  if (certificateDownload) {
++    expect(certificateDownload.suggestedFilename()).toContain(title);
++    expect(certificateDownload.suggestedFilename()).toMatch(/\.pdf$/i);
++    const certificateBytes = await readDownload(certificateDownload);
++    expect(certificateBytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
++  }
++
++  const auditLogDownload = await clickAndCaptureDownload(page, /download audit logs/i);
++
++  expect(auditLogDownload, 'clicking Download Audit Logs should create a browser download').not.toBeNull();
++
++  if (auditLogDownload) {
++    expect(auditLogDownload.suggestedFilename()).toContain(title);
++    expect(auditLogDownload.suggestedFilename()).toMatch(/\.pdf$/i);
++    const auditLogBytes = await readDownload(auditLogDownload);
++    expect(auditLogBytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
++  }
++});
++
++test('test_C2_downloads_exact_server_generated_pdfs_PRVerify', async ({ page, browserName }) => {
++  expect(browserName, 'Safari compatibility requires actual WebKit, not a Chrome user-agent').toBe('webkit');
++  const { user, team } = await seedUser();
++  const title = 'Embedded PDF Source Contract';
++  const document = await seedCompletedDocument(user, team.id, ['test@example.com'], {
++    createDocumentOptions: { title },
++  });
++
++  const publicFacts = await seedPublicPdfFacts(document.id);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${mapSecondaryIdToDocumentId(document.secondaryId)}/logs`,
++  });
++
++  const certificateDownload = await clickAndCaptureDownload(page, /download certificate/i);
++
++  expect(
++    certificateDownload,
++    'the certificate PDF should be saved as a browser download',
++  ).not.toBeNull();
++
++  let downloadedCertificate: Buffer | null = null;
++
++  if (certificateDownload) {
++    downloadedCertificate = await readDownload(certificateDownload);
++    await verifyPdfBytes(downloadedCertificate);
++    await assertCurrentGenerator(document.id, 'certificate', downloadedCertificate, publicFacts);
++  }
++
++  const auditLogDownload = await clickAndCaptureDownload(page, /download audit logs/i);
++
++  expect(
++    auditLogDownload,
++    'the audit-log PDF should be saved as a browser download',
++  ).not.toBeNull();
++
++  let downloadedAuditLog: Buffer | null = null;
++
++  if (auditLogDownload) {
++    downloadedAuditLog = await readDownload(auditLogDownload);
++    await verifyPdfBytes(downloadedAuditLog);
++    await assertCurrentGenerator(document.id, 'audit-log', downloadedAuditLog, publicFacts);
++  }
++
++  // The same record is then sealed by the real job; its completed PDF must embed
++  // exactly these downloaded pages.
++  expect(downloadedCertificate && downloadedAuditLog).toBeTruthy();
++
++  if (downloadedCertificate && downloadedAuditLog) {
++    await assertSealedDocumentEmbedsDownloads(
++      document.id,
++      downloadedCertificate,
++      downloadedAuditLog,
++      publicFacts,
++    );
++  }
++});
++
++test('test_H1_sanitizes_filenames_for_special_chars_pdf_suffix_and_empty_titles', async ({
++  page,
++  browserName,
++}) => {
++  expect(browserName).toBe('webkit');
++  const { user, team } = await seedUser();
++
++  const dirtyTitle = '  Q4/2026: "Master\\Agreement"*?<>|   Contract.PDF  ';
++  const expectedSanitizedTitle = 'Q4 2026 Master Agreement Contract';
++
++  const docDirty = await seedCompletedDocument(user, team.id, ['signer1@example.com'], {
++    createDocumentOptions: { title: dirtyTitle },
++  });
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${mapSecondaryIdToDocumentId(docDirty.secondaryId)}/logs`,
++  });
++
++  const certDl = await clickAndCaptureDownload(page, /download certificate/i);
++  expect(certDl).not.toBeNull();
++  if (certDl) {
++    expect(certDl.suggestedFilename()).toBe(`${expectedSanitizedTitle} - Certificate.pdf`);
++    await verifyPdfBytes(await readDownload(certDl));
++  }
++
++  const auditDl = await clickAndCaptureDownload(page, /download audit logs/i);
++  expect(auditDl).not.toBeNull();
++  if (auditDl) {
++    expect(auditDl.suggestedFilename()).toBe(`${expectedSanitizedTitle} - Audit Logs.pdf`);
++    await verifyPdfBytes(await readDownload(auditDl));
++  }
++
++  // Fallback to "Document" when title contains only unsafe characters and .pdf suffix
++  const docFallback = await seedCompletedDocument(user, team.id, ['signer2@example.com'], {
++    createDocumentOptions: { title: '  ///:::***.pdf  ' },
++  });
++
++  await page.goto(
++    `${WEBAPP_BASE_URL}/t/${team.url}/documents/${mapSecondaryIdToDocumentId(docFallback.secondaryId)}/logs`,
++  );
++
++  const fallbackCertDl = await clickAndCaptureDownload(page, /download certificate/i);
++  expect(fallbackCertDl).not.toBeNull();
++  if (fallbackCertDl) {
++    expect(fallbackCertDl.suggestedFilename()).toBe('Document - Certificate.pdf');
++    await verifyPdfBytes(await readDownload(fallbackCertDl));
++  }
++
++  const fallbackAuditDl = await clickAndCaptureDownload(page, /download audit logs/i);
++  expect(fallbackAuditDl).not.toBeNull();
++  if (fallbackAuditDl) {
++    expect(fallbackAuditDl.suggestedFilename()).toBe('Document - Audit Logs.pdf');
++    await verifyPdfBytes(await readDownload(fallbackAuditDl));
++  }
++});
++
++test('test_H2_files_envelope_endpoints_auth_visibility_and_status_rules', async ({
++  page,
++  request,
++}) => {
++  const { user: adminUser, team } = await seedUser();
++  const teamMember = await seedTeamMember({
++    teamId: team.id,
++    role: TeamMemberRole.MEMBER,
++  });
++  const { user: outsider } = await seedUser();
++
++  const completedAdminDoc = await seedCompletedDocument(adminUser, team.id, ['s@example.com'], {
++    createDocumentOptions: {
++      title: 'Board/Minutes: 2026.pdf',
++      visibility: DocumentVisibility.ADMIN,
++    },
++  });
++  const completedFacts = await seedPublicPdfFacts(completedAdminDoc.id);
++  // seedPublicPdfFacts overwrote title; restore a title with unsafe chars to verify header sanitization + PDF facts together
++  const pendingDoc = await seedPendingDocument(adminUser, team.id, ['p@example.com'], {
++    createDocumentOptions: {
++      title: 'Pending: Draft/Agreement.pdf',
++      visibility: DocumentVisibility.EVERYONE,
++    },
++  });
++
++  // 1. Unauthenticated requests -> 401
++  const unauthCert = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedAdminDoc.id}/certificate`,
++  );
++  expect(unauthCert.status()).toBe(401);
++
++  const unauthAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedAdminDoc.id}/audit-log`,
++  );
++  expect(unauthAudit.status()).toBe(401);
++
++  // 2. Authenticated admin owner -> 200 PDF + exact generator + no-cache headers
++  await apiSignin({
++    page,
++    email: adminUser.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const ownerCert = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedAdminDoc.id}/certificate`,
++  );
++  expect(ownerCert.status()).toBe(200);
++  expect(ownerCert.headers()['content-type']).toContain('application/pdf');
++  expect(ownerCert.headers()['cache-control']).toContain('no-store');
++  expect(ownerCert.headers()['pragma']).toContain('no-cache');
++  expect(parseContentDispositionFilename(ownerCert.headers()['content-disposition'])).toBe(
++    `${completedFacts.title} - Certificate.pdf`,
++  );
++  const ownerCertBytes = Buffer.from(await ownerCert.body());
++  await verifyPdfBytes(ownerCertBytes);
++  await assertCurrentGenerator(completedAdminDoc.id, 'certificate', ownerCertBytes, completedFacts);
++
++  const ownerAudit = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedAdminDoc.id}/audit-log`,
++  );
++  expect(ownerAudit.status()).toBe(200);
++  expect(ownerAudit.headers()['content-type']).toContain('application/pdf');
++  expect(ownerAudit.headers()['cache-control']).toContain('no-store');
++  expect(parseContentDispositionFilename(ownerAudit.headers()['content-disposition'])).toBe(
++    `${completedFacts.title} - Audit Logs.pdf`,
++  );
++  const ownerAuditBytes = Buffer.from(await ownerAudit.body());
++  await verifyPdfBytes(ownerAuditBytes);
++  await assertCurrentGenerator(completedAdminDoc.id, 'audit-log', ownerAuditBytes, completedFacts);
++
++  // 3. Pending (non-completed) document: certificate -> 400, audit-log -> 200 sanitized filename
++  const pendingCert = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${pendingDoc.id}/certificate`,
++  );
++  expect(pendingCert.status()).toBe(400);
++
++  const pendingAudit = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${pendingDoc.id}/audit-log`,
++  );
++  expect(pendingAudit.status()).toBe(200);
++  expect(pendingAudit.headers()['content-type']).toContain('application/pdf');
++  expect(parseContentDispositionFilename(pendingAudit.headers()['content-disposition'])).toBe(
++    'Pending Draft Agreement - Audit Logs.pdf',
++  );
++  await verifyPdfBytes(Buffer.from(await pendingAudit.body()));
++
++  // 4. Same-team MEMBER cannot access ADMIN-visibility document -> 404, but can access EVERYONE pending audit-log -> 200
++  await apiSignin({
++    page,
++    email: teamMember.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const memberAdminCert = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedAdminDoc.id}/certificate`,
++  );
++  expect(memberAdminCert.status()).toBe(404);
++
++  const memberAdminAudit = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedAdminDoc.id}/audit-log`,
++  );
++  expect(memberAdminAudit.status()).toBe(404);
++
++  const memberEveryoneAudit = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${pendingDoc.id}/audit-log`,
++  );
++  expect(memberEveryoneAudit.status()).toBe(200);
++  await verifyPdfBytes(Buffer.from(await memberEveryoneAudit.body()));
++
++  // 5. Outsider from another team -> 404
++  await apiSignin({
++    page,
++    email: outsider.email,
++    redirectPath: '/',
++  });
++
++  const outsiderCert = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedAdminDoc.id}/certificate`,
++  );
++  expect(outsiderCert.status()).toBe(404);
++
++  const outsiderAudit = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${pendingDoc.id}/audit-log`,
++  );
++  expect(outsiderAudit.status()).toBe(404);
++});
++
++test('test_H3_files_token_and_qr_endpoints_serve_exact_pdfs_and_enforce_status', async ({
++  request,
++}) => {
++  const { user, team } = await seedUser();
++
++  const completedDoc = await seedCompletedDocument(user, team.id, ['recipient@example.com'], {
++    createDocumentOptions: {
++      title: 'Recipient: Share/Contract.pdf',
++      qrToken: `qr_test_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
++    },
++  });
++  const facts = await seedPublicPdfFacts(completedDoc.id);
++
++  const completedWithRecipient = await prisma.envelope.findUniqueOrThrow({
++    where: { id: completedDoc.id },
++    include: { recipients: true },
++  });
++  const recipientToken = completedWithRecipient.recipients[0].token;
++  const qrToken = completedWithRecipient.qrToken!;
++
++  const pendingDoc = await seedPendingDocument(user, team.id, ['pending-recipient@example.com'], {
++    createDocumentOptions: {
++      title: 'Pending/Token: Doc.pdf',
++    },
++  });
++  const pendingRecipientToken = pendingDoc.recipients[0].token;
++
++  // Recipient token -> 200 certificate & audit-log matching production generator
++  const recCert = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/${recipientToken}/certificate`,
++  );
++  expect(recCert.status()).toBe(200);
++  expect(recCert.headers()['content-type']).toContain('application/pdf');
++  expect(recCert.headers()['cache-control']).toContain('no-store');
++  expect(parseContentDispositionFilename(recCert.headers()['content-disposition'])).toBe(
++    `${facts.title} - Certificate.pdf`,
++  );
++  const recCertBytes = Buffer.from(await recCert.body());
++  await verifyPdfBytes(recCertBytes);
++  await assertCurrentGenerator(completedDoc.id, 'certificate', recCertBytes, facts);
++
++  const recAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/${recipientToken}/audit-log`,
++  );
++  expect(recAudit.status()).toBe(200);
++  expect(recAudit.headers()['content-type']).toContain('application/pdf');
++  expect(parseContentDispositionFilename(recAudit.headers()['content-disposition'])).toBe(
++    `${facts.title} - Audit Logs.pdf`,
++  );
++  const recAuditBytes = Buffer.from(await recAudit.body());
++  await verifyPdfBytes(recAuditBytes);
++  await assertCurrentGenerator(completedDoc.id, 'audit-log', recAuditBytes, facts);
++
++  // QR token -> 200 valid PDFs
++  const qrCert = await request.get(`${WEBAPP_BASE_URL}/api/files/token/${qrToken}/certificate`);
++  expect(qrCert.status()).toBe(200);
++  expect(qrCert.headers()['content-type']).toContain('application/pdf');
++  await verifyPdfBytes(Buffer.from(await qrCert.body()));
++
++  const qrAudit = await request.get(`${WEBAPP_BASE_URL}/api/files/token/${qrToken}/audit-log`);
++  expect(qrAudit.status()).toBe(200);
++  expect(qrAudit.headers()['content-type']).toContain('application/pdf');
++  await verifyPdfBytes(Buffer.from(await qrAudit.body()));
++
++  // Pending document via recipient token: certificate -> 400, audit-log -> 200
++  const pendingCert = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/${pendingRecipientToken}/certificate`,
++  );
++  expect(pendingCert.status()).toBe(400);
++
++  const pendingAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/${pendingRecipientToken}/audit-log`,
++  );
++  expect(pendingAudit.status()).toBe(200);
++  expect(parseContentDispositionFilename(pendingAudit.headers()['content-disposition'])).toBe(
++    'Pending Token Doc - Audit Logs.pdf',
++  );
++  await verifyPdfBytes(Buffer.from(await pendingAudit.body()));
++
++  // Invalid / unknown token -> 404
++  const invalidCert = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/nonexistent-token-xyz/certificate`,
++  );
++  expect(invalidCert.status()).toBe(404);
++
++  const invalidQr = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/qr_nonexistent_xyz/audit-log`,
++  );
++  expect(invalidQr.status()).toBe(404);
++});
++
++test('test_H4_public_api_v2_artifact_endpoints_auth_visibility_status_and_openapi', async ({
++  request,
++}) => {
++  const { user: owner, team } = await seedUser();
++  const { token: ownerToken } = await createApiToken({
++    userId: owner.id,
++    teamId: team.id,
++    tokenName: 'owner-v2',
++    expiresIn: null,
++  });
++
++  const memberUser = await seedTeamMember({
++    teamId: team.id,
++    role: TeamMemberRole.MANAGER,
++  });
++  const { token: memberToken } = await createApiToken({
++    userId: memberUser.id,
++    teamId: team.id,
++    tokenName: 'manager-v2',
++    expiresIn: null,
++  });
++
++  const { user: outsider, team: outsiderTeam } = await seedUser();
++  const { token: outsiderToken } = await createApiToken({
++    userId: outsider.id,
++    teamId: outsiderTeam.id,
++    tokenName: 'outsider-v2',
++    expiresIn: null,
++  });
++
++  const completedDoc = await seedCompletedDocument(owner, team.id, ['api-signer@example.com'], {
++    createDocumentOptions: {
++      title: 'API: Completed/Doc.pdf',
++      visibility: DocumentVisibility.ADMIN,
++    },
++  });
++  const facts = await seedPublicPdfFacts(completedDoc.id);
++  const completedDocId = mapSecondaryIdToDocumentId(completedDoc.secondaryId);
++
++  const pendingDoc = await seedPendingDocument(owner, team.id, ['api-pending@example.com'], {
++    createDocumentOptions: {
++      title: 'API: Pending/Doc.pdf',
++      visibility: DocumentVisibility.EVERYONE,
++    },
++  });
++  const pendingDocId = mapSecondaryIdToDocumentId(pendingDoc.secondaryId);
++
++  // 1. OpenAPI v2 spec documents both endpoints
++  const openApiRes = await request.get(`${WEBAPP_BASE_URL}/api/v2/openapi.json`);
++  expect(openApiRes.status()).toBe(200);
++  const openApiJson = await openApiRes.json();
++  expect(openApiJson.paths?.['/document/{documentId}/certificate']?.get).toBeTruthy();
++  expect(openApiJson.paths?.['/document/{documentId}/audit-log']?.get).toBeTruthy();
++
++  // 2. Missing / invalid auth -> 401
++  const noAuth = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/certificate`,
++  );
++  expect(noAuth.status()).toBe(401);
++
++  const badAuth = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/audit-log`,
++    { headers: { Authorization: 'Bearer api_invalid_token_12345' } },
++  );
++  expect(badAuth.status()).toBe(401);
++
++  // 3. Owner Bearer token on /api/v2 -> exact generator PDFs + headers
++  const certRes = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/certificate`,
++    { headers: { Authorization: `Bearer ${ownerToken}` } },
++  );
++  expect(certRes.status()).toBe(200);
++  expect(certRes.headers()['content-type']).toContain('application/pdf');
++  expect(certRes.headers()['cache-control']).toContain('no-store');
++  expect(parseContentDispositionFilename(certRes.headers()['content-disposition'])).toBe(
++    `${facts.title} - Certificate.pdf`,
++  );
++  const certBytes = Buffer.from(await certRes.body());
++  await verifyPdfBytes(certBytes);
++  await assertCurrentGenerator(completedDoc.id, 'certificate', certBytes, facts);
++
++  // Raw token (without Bearer prefix) on /api/v2-beta also works
++  const auditRes = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2-beta/document/${completedDocId}/audit-log`,
++    { headers: { Authorization: ownerToken } },
++  );
++  expect(auditRes.status()).toBe(200);
++  expect(auditRes.headers()['content-type']).toContain('application/pdf');
++  expect(parseContentDispositionFilename(auditRes.headers()['content-disposition'])).toBe(
++    `${facts.title} - Audit Logs.pdf`,
++  );
++  const auditBytes = Buffer.from(await auditRes.body());
++  await verifyPdfBytes(auditBytes);
++  await assertCurrentGenerator(completedDoc.id, 'audit-log', auditBytes, facts);
++
++  // 4. Non-completed document: certificate -> 400, audit-log -> 200
++  const pendingCert = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${pendingDocId}/certificate`,
++    { headers: { Authorization: `Bearer ${ownerToken}` } },
++  );
++  expect(pendingCert.status()).toBe(400);
++
++  const pendingAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${pendingDocId}/audit-log`,
++    { headers: { Authorization: `Bearer ${ownerToken}` } },
++  );
++  expect(pendingAudit.status()).toBe(200);
++  expect(parseContentDispositionFilename(pendingAudit.headers()['content-disposition'])).toBe(
++    'API Pending Doc - Audit Logs.pdf',
++  );
++  await verifyPdfBytes(Buffer.from(await pendingAudit.body()));
++
++  // 5. Team visibility & cross-team isolation -> 404
++  const memberAdminCert = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/certificate`,
++    { headers: { Authorization: `Bearer ${memberToken}` } },
++  );
++  expect(memberAdminCert.status()).toBe(404);
++
++  const memberEveryoneAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${pendingDocId}/audit-log`,
++    { headers: { Authorization: `Bearer ${memberToken}` } },
++  );
++  expect(memberEveryoneAudit.status()).toBe(200);
++
++  const outsiderCert = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/certificate`,
++    { headers: { Authorization: `Bearer ${outsiderToken}` } },
++  );
++  expect(outsiderCert.status()).toBe(404);
++
++  const outsiderAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${pendingDocId}/audit-log`,
++    { headers: { Authorization: `Bearer ${outsiderToken}` } },
++  );
++  expect(outsiderAudit.status()).toBe(404);
++});
++
++test('test_H5_download_dialog_exposes_certificate_and_audit_logs_in_webkit', async ({
++  page,
++  browserName,
++}) => {
++  expect(browserName).toBe('webkit');
++  const { user, team } = await seedUser();
++
++  const completedDoc = await seedCompletedDocument(user, team.id, ['dialog-signer@example.com'], {
++    createDocumentOptions: { title: 'Dialog/Test: Completed.pdf' },
++  });
++  const facts = await seedPublicPdfFacts(completedDoc.id);
++
++  // Restore a dirty title ONLY on a second doc? No, keep facts.title so assertCurrentGenerator matches!
++  // Open completed document page -> click Download -> Download Files dialog has both buttons
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${completedDoc.id}`,
++  });
++
++  await page.getByRole('button', { name: /^download$/i }).first().click();
++
++  const dialog = page.getByRole('dialog');
++  await expect(dialog).toBeVisible();
++  await expect(dialog.getByRole('button', { name: /download certificate/i })).toBeVisible();
++  await expect(dialog.getByRole('button', { name: /download audit logs/i })).toBeVisible();
++
++  const certDownloadPromise = page.waitForEvent('download', { timeout: 15_000 });
++  await dialog.getByRole('button', { name: /download certificate/i }).click();
++  const certDownload = await certDownloadPromise;
++  expect(certDownload.suggestedFilename()).toBe(`${facts.title} - Certificate.pdf`);
++  const certBytes = await readDownload(certDownload);
++  await verifyPdfBytes(certBytes);
++  await assertCurrentGenerator(completedDoc.id, 'certificate', certBytes, facts);
++
++  const auditDownloadPromise = page.waitForEvent('download', { timeout: 15_000 });
++  await dialog.getByRole('button', { name: /download audit logs/i }).click();
++  const auditDownload = await auditDownloadPromise;
++  expect(auditDownload.suggestedFilename()).toBe(`${facts.title} - Audit Logs.pdf`);
++  const auditBytes = await readDownload(auditDownload);
++  await verifyPdfBytes(auditBytes);
++  await assertCurrentGenerator(completedDoc.id, 'audit-log', auditBytes, facts);
++
++  // Recipient completion page (unauthenticated) uses token-backed artifact downloads in WebKit
++  const completedForRecipient = await seedCompletedDocument(
++    user,
++    team.id,
++    ['anon-signer@example.com'],
++    {
++      createDocumentOptions: { title: 'Recipient/Dialog: File.pdf' },
++    },
++  );
++  const recipientRow = await prisma.recipient.findFirstOrThrow({
++    where: { envelopeId: completedForRecipient.id },
++  });
++
++  const anonContext = await page.context().browser()!.newContext();
++  try {
++    const anonPage = await anonContext.newPage();
++    await anonPage.goto(`${WEBAPP_BASE_URL}/sign/${recipientRow.token}/complete`);
++
++    await anonPage.getByRole('button', { name: /^download$/i }).first().click();
++    const anonDialog = anonPage.getByRole('dialog');
++    await expect(anonDialog).toBeVisible();
++
++    const anonCertPromise = anonPage.waitForEvent('download', { timeout: 15_000 });
++    await anonDialog.getByRole('button', { name: /download certificate/i }).click();
++    const anonCertDl = await anonCertPromise;
++    expect(anonCertDl.suggestedFilename()).toBe('Recipient Dialog File - Certificate.pdf');
++    await verifyPdfBytes(await readDownload(anonCertDl));
++
++    const anonAuditPromise = anonPage.waitForEvent('download', { timeout: 15_000 });
++    await anonDialog.getByRole('button', { name: /download audit logs/i }).click();
++    const anonAuditDl = await anonAuditPromise;
++    expect(anonAuditDl.suggestedFilename()).toBe('Recipient Dialog File - Audit Logs.pdf');
++    await verifyPdfBytes(await readDownload(anonAuditDl));
++  } finally {
++    await anonContext.close();
++  }
++
++  // Pending document: Download Files dialog (via document page dropdown) hides Signing Certificate, keeps Audit Logs
++  const pendingDoc = await seedPendingDocument(user, team.id, ['pending-ui@example.com'], {
++    createDocumentOptions: { title: 'In/Progress: Contract.pdf' },
++  });
++
++  await page.goto(`${WEBAPP_BASE_URL}/t/${team.url}/documents/${pendingDoc.id}`);
++  // Open the document action dropdown menu inside the status card and click Download to open EnvelopeDownloadDialog
++  const statusCard = page.locator('section').filter({ has: page.getByRole('heading', { name: /document pending/i }) }).first();
++  await statusCard.locator('button[aria-haspopup="menu"]').click();
++  await page.getByRole('menuitem', { name: /download/i }).click();
++
++  const pendingDialog = page.getByRole('dialog');
++  await expect(pendingDialog).toBeVisible();
++  await expect(
++    pendingDialog.getByRole('button', { name: /download audit logs/i }),
++  ).toBeVisible();
++  await expect(
++    pendingDialog.getByRole('button', { name: /download certificate/i }),
++  ).toHaveCount(0);
++
++  const pendingAuditPromise = page.waitForEvent('download', { timeout: 15_000 });
++  await pendingDialog.getByRole('button', { name: /download audit logs/i }).click();
++  const pendingAuditDl = await pendingAuditPromise;
++  expect(pendingAuditDl.suggestedFilename()).toBe('In Progress Contract - Audit Logs.pdf');
++  await verifyPdfBytes(await readDownload(pendingAuditDl));
++});
++
++test('test_H6_every_artifact_response_is_uncacheable_PRVerify', async ({ page, request }) => {
++  const { user, team } = await seedUser();
++  const { user: outsider, team: outsiderTeam } = await seedUser();
++
++  const { token: outsiderToken } = await createApiToken({
++    userId: outsider.id,
++    teamId: outsiderTeam.id,
++    tokenName: 'outsider-cache',
++    expiresIn: null,
++  });
++
++  const completedDoc = await seedCompletedDocument(user, team.id, ['cache@example.com'], {
++    createDocumentOptions: { title: 'Cache Contract' },
++  });
++  const pendingDoc = await seedPendingDocument(user, team.id, ['cache-pending@example.com'], {
++    createDocumentOptions: { title: 'Cache Pending' },
++  });
++
++  const assertNoStore = (headers: Record<string, string>, label: string) => {
++    expect(headers['cache-control'], label).toContain('no-store');
++    expect(headers['pragma'], label).toContain('no-cache');
++    expect(headers['expires'], label).toBeTruthy();
++  };
++
++  // Session endpoints: 401, 404, 400 and 200 must all be uncacheable.
++  const unauth = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedDoc.id}/certificate`,
++  );
++  expect(unauth.status()).toBe(401);
++  assertNoStore(unauth.headers(), 'unauthenticated session certificate');
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const sessionRequest = page.context().request;
++
++  const missing = await sessionRequest.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/does-not-exist/certificate`,
++  );
++  expect(missing.status()).toBe(404);
++  assertNoStore(missing.headers(), 'missing document');
++
++  const pendingCertificate = await sessionRequest.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${pendingDoc.id}/certificate`,
++  );
++  expect(pendingCertificate.status()).toBe(400);
++  assertNoStore(pendingCertificate.headers(), 'pending document certificate');
++
++  const completedCertificate = await sessionRequest.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${completedDoc.id}/certificate`,
++  );
++  expect(completedCertificate.status()).toBe(200);
++  assertNoStore(completedCertificate.headers(), 'completed document certificate');
++
++  // Recipient token endpoints: 404, 400 and 200 must all be uncacheable.
++  const completedRecipient = await prisma.recipient.findFirstOrThrow({
++    where: { envelopeId: completedDoc.id },
++  });
++  const pendingRecipient = await prisma.recipient.findFirstOrThrow({
++    where: { envelopeId: pendingDoc.id },
++  });
++
++  const unknownToken = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/no-such-token/certificate`,
++  );
++  expect(unknownToken.status()).toBe(404);
++  assertNoStore(unknownToken.headers(), 'unknown recipient token');
++
++  const pendingTokenCertificate = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/${pendingRecipient.token}/certificate`,
++  );
++  expect(pendingTokenCertificate.status()).toBe(400);
++  assertNoStore(pendingTokenCertificate.headers(), 'pending token certificate');
++
++  const completedTokenAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/files/token/${completedRecipient.token}/audit-log`,
++  );
++  expect(completedTokenAudit.status()).toBe(200);
++  assertNoStore(completedTokenAudit.headers(), 'completed token audit log');
++
++  // Public API endpoints: 401, 404, 400 and 200 must all be uncacheable.
++  const completedDocId = mapSecondaryIdToDocumentId(completedDoc.secondaryId);
++  const pendingDocId = mapSecondaryIdToDocumentId(pendingDoc.secondaryId);
++
++  const noAuth = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/certificate`,
++  );
++  expect(noAuth.status()).toBe(401);
++  assertNoStore(noAuth.headers(), 'v2 missing token');
++
++  const foreignTeam = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/audit-log`,
++    { headers: { Authorization: `Bearer ${outsiderToken}` } },
++  );
++  expect(foreignTeam.status()).toBe(404);
++  assertNoStore(foreignTeam.headers(), 'v2 out-of-team token');
++
++  const { token: ownerToken } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: 'owner-cache',
++    expiresIn: null,
++  });
++
++  const v2PendingCertificate = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${pendingDocId}/certificate`,
++    { headers: { Authorization: `Bearer ${ownerToken}` } },
++  );
++  expect(v2PendingCertificate.status()).toBe(400);
++  assertNoStore(v2PendingCertificate.headers(), 'v2 pending certificate');
++
++  const v2CompletedAudit = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${completedDocId}/audit-log`,
++    { headers: { Authorization: `Bearer ${ownerToken}` } },
++  );
++  expect(v2CompletedAudit.status()).toBe(200);
++  assertNoStore(v2CompletedAudit.headers(), 'v2 completed audit log');
++});
++
++test('test_H7_filename_portability_and_cross_surface_agreement_PRVerify', async ({
++  page,
++  request,
++  browserName,
++}) => {
++  expect(browserName).toBe('webkit');
++  const { user, team } = await seedUser();
++
++  const { token } = await createApiToken({
++    userId: user.id,
++    teamId: team.id,
++    tokenName: 'filename-portability',
++    expiresIn: null,
++  });
++
++  const certificateSuffix = ' - Certificate.pdf';
++  const auditLogSuffix = ' - Audit Logs.pdf';
++  const certificateTitleBudget = 200 - Buffer.byteLength(certificateSuffix, 'utf8');
++
++  // A title far beyond the byte budget, truncated on a character boundary.
++  const longAsciiTitle = 'A'.repeat(120) + ' ' + 'B'.repeat(160);
++  const expectedLongAsciiName = `${longAsciiTitle.slice(0, certificateTitleBudget)}${certificateSuffix}`;
++
++  const longAsciiDoc = await seedCompletedDocument(user, team.id, ['long-ascii@example.com'], {
++    createDocumentOptions: { title: longAsciiTitle },
++  });
++  const longAsciiDocId = mapSecondaryIdToDocumentId(longAsciiDoc.secondaryId);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${longAsciiDocId}/logs`,
++  });
++
++  const longAsciiDownload = await clickAndCaptureDownload(page, /download certificate/i);
++  expect(longAsciiDownload).not.toBeNull();
++  if (longAsciiDownload) {
++    expect(longAsciiDownload.suggestedFilename()).toBe(expectedLongAsciiName);
++    expect(Buffer.byteLength(longAsciiDownload.suggestedFilename(), 'utf8')).toBeLessThanOrEqual(200);
++    await verifyPdfBytes(await readDownload(longAsciiDownload));
++  }
++
++  const longAsciiHttp = await page.context().request.get(
++    `${WEBAPP_BASE_URL}/api/files/envelope/${longAsciiDoc.id}/certificate`,
++  );
++  expect(longAsciiHttp.status()).toBe(200);
++  expect(parseContentDispositionFilename(longAsciiHttp.headers()['content-disposition'])).toBe(
++    expectedLongAsciiName,
++  );
++
++  const longAsciiV2 = await request.get(
++    `${WEBAPP_BASE_URL}/api/v2/document/${longAsciiDocId}/certificate`,
++    { headers: { Authorization: `Bearer ${token}` } },
++  );
++  expect(longAsciiV2.status()).toBe(200);
++  expect(parseContentDispositionFilename(longAsciiV2.headers()['content-disposition'])).toBe(
++    expectedLongAsciiName,
++  );
++
++  // Multi-byte characters are never split by the byte budget.
++  const longCjkTitle = '合'.repeat(100);
++  const expectedCjkName = `${'合'.repeat(Math.floor(certificateTitleBudget / 3))}${certificateSuffix}`;
++
++  const cjkDoc = await seedCompletedDocument(user, team.id, ['long-cjk@example.com'], {
++    createDocumentOptions: { title: longCjkTitle },
++  });
++  const cjkDocId = mapSecondaryIdToDocumentId(cjkDoc.secondaryId);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${cjkDocId}/logs`,
++  });
++
++  const cjkDownload = await clickAndCaptureDownload(page, /download certificate/i);
++  expect(cjkDownload).not.toBeNull();
++  if (cjkDownload) {
++    expect(cjkDownload.suggestedFilename()).toBe(expectedCjkName);
++    expect(Buffer.byteLength(cjkDownload.suggestedFilename(), 'utf8')).toBeLessThanOrEqual(200);
++    await verifyPdfBytes(await readDownload(cjkDownload));
++  }
++
++  // Trailing dots and spaces are removed before the suffix is added.
++  const dottedDoc = await seedCompletedDocument(user, team.id, ['dotted@example.com'], {
++    createDocumentOptions: { title: 'Quarterly report... ' },
++  });
++  const dottedDocId = mapSecondaryIdToDocumentId(dottedDoc.secondaryId);
++
++  await apiSignin({
++    page,
++    email: user.email,
++    redirectPath: `/t/${team.url}/documents/${dottedDocId}/logs`,
++  });
++
++  const dottedDownload = await clickAndCaptureDownload(page, /download audit logs/i);
++  expect(dottedDownload).not.toBeNull();
++  if (dottedDownload) {
++    expect(dottedDownload.suggestedFilename()).toBe(`Quarterly report${auditLogSuffix}`);
++    await verifyPdfBytes(await readDownload(dottedDownload));
++  }
++});
++
++// P2P from packages/app-tests/e2e/api/v1/test-unauthorized-api-access.spec.ts:59
++test('should allow authorized access to documents owned by the user_PRVerify', async ({ request }) => {
++  const { user: userA, team: teamA } = await seedUser();
++  const { token: tokenA } = await createApiToken({
++    userId: userA.id,
++    teamId: teamA.id,
++    tokenName: 'userA',
++    expiresIn: null,
++  });
++
++  const documentA = await seedBlankDocument(userA, teamA.id);
++
++  // User A can access their own document
++  const resA = await request.get(
++    `${WEBAPP_BASE_URL}/api/v1/documents/${mapSecondaryIdToDocumentId(documentA.secondaryId)}`,
++    {
++      headers: { Authorization: `Bearer ${tokenA}` },
++    },
++  );
++
++  expect(resA.ok()).toBeTruthy();
++  expect(resA.status()).toBe(200);
++});
+diff --git a/packages/app-tests/e2e/documents/prverify-pdf-loader.ts b/packages/app-tests/e2e/documents/prverify-pdf-loader.ts
+new file mode 100644
+index 00000000..a925df15
+--- /dev/null
++++ b/packages/app-tests/e2e/documents/prverify-pdf-loader.ts
+@@ -0,0 +1,43 @@
++import path from 'node:path';
++import { createRequire } from 'node:module';
++import { pathToFileURL } from 'node:url';
++import type { PublicPdfFacts } from './prverify-pdf-proof';
++
++// Use the fixed project's production macro pipeline, not fake msg/i18n functions.
++// No HTTP listener, route replacement, production-file modification or DB mock.
++const prerequisite = async <T>(stage: string, operation: () => Promise<T>): Promise<T> => {
++  try { return await operation(); }
++  catch (error) {
++    console.error('HARNESS_PREREQUISITE', stage, error);
++    throw new Error(`HARNESS_PREREQUISITE: ${stage}`, { cause: error });
++  }
++};
++
++const withProof = async (name: string, args: unknown[]) => {
++  const root=path.resolve(process.cwd(),'../..');
++  const app=path.join(root,'apps/remix');
++  const require=createRequire(path.join(app,'package.json'));
++  const load=async(id:string)=>prerequisite('SSR dependency '+id,async()=>import(pathToFileURL(require.resolve(id)).href));
++  const [{createServer},{default:macrosPlugin},{lingui},{default:tsconfigPaths}]=await Promise.all([
++    load('vite'),load('vite-plugin-babel-macros'),load('@lingui/vite-plugin'),load('vite-tsconfig-paths'),
++  ]);
++  const server=await prerequisite('SSR initialization',()=>createServer({root:app,configFile:false,envFile:false,
++    server:{middlewareMode:true,watch:null},appType:'custom',
++    plugins:[macrosPlugin(),lingui(),tsconfigPaths()],
++    resolve:{alias:{'.prisma/client/default':path.join(root,'node_modules/.prisma/client/default.js'),'.prisma/client/index-browser':path.join(root,'node_modules/.prisma/client/index-browser.js'),canvas:path.join(app,'app/types/empty-module.ts')}},
++    ssr:{external:['@playwright/test','@napi-rs/canvas','@node-rs/bcrypt','@prisma/client','skia-canvas','playwright','playwright-core','@documenso/tailwind-config']},
++  }));
++  const key='__prverifyProductionSsr';
++  if((globalThis as any)[key]) {await server.close();throw new Error('HARNESS_PREREQUISITE: overlapping production proof loader');}
++  (globalThis as any)[key]=server;
++  try {
++    const proof=await prerequisite('SSR proof import',()=>server.ssrLoadModule(path.join(root,'packages/app-tests/e2e/documents/prverify-pdf-proof.ts')));
++    if(typeof proof.assertNativePrerequisites!=='function')throw new Error('HARNESS_PREREQUISITE: missing native preflight');
++    await prerequisite('native PDF renderer preflight',()=>proof.assertNativePrerequisites());
++    if(typeof proof[name]!=='function')throw new Error('HARNESS_PREREQUISITE: missing proof entrypoint');
++    return await proof[name](...args);
++  } finally {delete (globalThis as any)[key];await prerequisite('SSR cleanup',()=>server.close());}
++};
++export const seedPublicPdfFacts=(id:string):Promise<PublicPdfFacts>=>withProof('seedPublicPdfFacts',[id]);
++export const assertCurrentGenerator=(id:string,kind:'certificate'|'audit-log',bytes:Buffer,facts:PublicPdfFacts)=>withProof('assertCurrentGenerator',[id,kind,bytes,facts]);
++export const assertSealedDocumentEmbedsDownloads=(id:string,certificate:Buffer,auditLog:Buffer,facts:PublicPdfFacts)=>withProof('assertSealedDocumentEmbedsDownloads',[id,certificate,auditLog,facts]);
+diff --git a/packages/app-tests/e2e/documents/prverify-pdf-proof.ts b/packages/app-tests/e2e/documents/prverify-pdf-proof.ts
+new file mode 100644
+index 00000000..af356509
+--- /dev/null
++++ b/packages/app-tests/e2e/documents/prverify-pdf-proof.ts
+@@ -0,0 +1,282 @@
++import { expect } from '@playwright/test';
++import { PDFDocument } from '@cantoo/pdf-lib';
++import { createCanvas, DOMMatrix, ImageData, Path2D } from '@napi-rs/canvas';
++import { createHash } from 'node:crypto';
++import { execFile } from 'node:child_process';
++import { existsSync } from 'node:fs';
++import { mkdtemp, readFile, rm, writeFile, unlink } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import { createDocumentAuditLogData } from '@documenso/lib/utils/document-audit-logs';
++import { DOCUMENT_AUDIT_LOG_TYPE } from '@documenso/lib/types/document-audit-logs';
++import { prisma } from '@documenso/prisma';
++import { PDF_SIZE_A4_72PPI } from '@documenso/lib/constants/pdf';
++import { getFileServerSide } from '@documenso/lib/universal/upload/get-file.server';
++import { mapSecondaryIdToDocumentId } from '@documenso/lib/utils/envelope';
++
++const prerequisite = async <T>(stage: string, operation: () => Promise<T>): Promise<T> => {
++  try { return await operation(); }
++  catch (error) {
++    console.error('HARNESS_PREREQUISITE', stage, error);
++    throw new Error(`HARNESS_PREREQUISITE: ${stage}`, { cause: error });
++  }
++};
++
++const sha = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
++
++export type PublicPdfFacts = {name: string; email: string; title: string; year: string; minute: string};
++
++const BASE_COMMIT = '59a514c23810106ab49c8e6353295781a0bc6b52';
++const PDF_DIR = 'packages/lib/server-only/pdf';
++// Frozen per-file anchors (runtime-assets/reference-source-anchors.json) and their
++// ordered digest (UTF-8 path + NUL + lowercase SHA256 + LF).  They now pin the
++// independent reference generator, not the candidate tree: a candidate may refactor
++// these files freely, but the trusted oracle stays byte-identical to the frozen code.
++const REFERENCE_ANCHORS = [
++  ['generate-certificate-pdf', 'a6118e4d0c417438b753614880e55940c4d46ab0df7bd7271e62ff6a640c0fc4'],
++  ['generate-audit-log-pdf', '3cca166065c5f97b230c4e4ed6f56c692a0d5f2f9ec3f51b5ab19b26fb612525'],
++  ['render-certificate', 'c4e1127deb8b20effb06f8d85631cb15bfac80ab2bad9dc417acec23c28b22c8'],
++  ['render-audit-logs', 'a1f8cbd6ba703afb2ba4228003575dc26298574a0e1d17a1b80b9a478b3b57ae'],
++] as const;
++const REFERENCE_DIGEST = 'bf2dfe7a6c34315ca097c8463303efeab83c97f6a473c7342a30c0ead2507bc5';
++// Only the frozen files' own sibling imports are redirected to the frozen copies.
++const REFERENCE_SIBLING_IMPORTS: Record<string, string[]> = {
++  'generate-certificate-pdf': ["from './render-certificate';"],
++  'generate-audit-log-pdf': ["from './generate-certificate-pdf';", "from './render-audit-logs';"],
++  'render-certificate': [],
++  'render-audit-logs': [],
++};
++
++const repoRoot = () => path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../../..');
++
++const readBaseBlob = async (root: string, rel: string): Promise<Buffer | null> => {
++  const home = await mkdtemp(path.join(os.tmpdir(), 'prverify-git-'));
++  try {
++    await writeFile(path.join(home, 'gitconfig'), '[safe]\n\tdirectory = *\n', { flag: 'wx' });
++    return await new Promise<Buffer | null>((resolve) => {
++      execFile('git', ['cat-file', 'blob', `${BASE_COMMIT}:${rel}`], {
++        encoding: 'buffer', maxBuffer: 16 << 20,
++        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, GIT_DIR: path.join(root, '.git'),
++          GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
++      }, (error, stdout) => resolve(error ? null : Buffer.from(stdout)));
++    });
++  } finally { await rm(home, { recursive: true, force: true }); }
++};
++
++// Load the frozen reference generator: the base-commit bytes (or an unmodified working
++// tree file), verified against the frozen anchors, written to temporary siblings so the
++// same production dependencies/macros resolve, and SSR-loaded independently of the
++// candidate's generator modules.
++const withIndependentReference = async <T>(operation: (reference: {
++  generateCertificatePdf: (options: unknown) => Promise<{ save: () => Promise<Uint8Array> }>;
++  generateAuditLogPdf: (options: unknown) => Promise<{ save: () => Promise<Uint8Array> }>;
++}) => Promise<T>): Promise<T> => {
++  const loader = (globalThis as any).__prverifyProductionSsr;
++  if (!loader) throw new Error('HARNESS_PREREQUISITE: production macro pipeline not initialized');
++  const root = repoRoot();
++  const tag = `prverify-reference-${process.pid}-${Date.now().toString(36)}`;
++  const frozen: Record<string, string> = {};
++  let digestInput = '';
++  for (const [name, anchor] of REFERENCE_ANCHORS) {
++    const rel = `${PDF_DIR}/${name}.ts`;
++    let bytes = await readBaseBlob(root, rel);
++    if (!bytes || sha(bytes) !== anchor) {
++      const working = await readFile(path.join(root, rel)).catch(() => null);
++      bytes = working && sha(working) === anchor ? working : null;
++    }
++    if (!bytes) throw new Error(`HARNESS_PREREQUISITE: frozen reference source unavailable for ${rel}`);
++    frozen[name] = bytes.toString('utf8');
++    digestInput += rel + '\0' + sha(bytes) + '\n';
++  }
++  if (sha(Buffer.from(digestInput, 'utf8')) !== REFERENCE_DIGEST) throw new Error('HARNESS_PREREQUISITE: reference-anchor digest mismatch');
++  const written: string[] = [];
++  try {
++    for (const [name] of REFERENCE_ANCHORS) {
++      let text = frozen[name];
++      for (const declaration of REFERENCE_SIBLING_IMPORTS[name]) {
++        if (text.split(declaration).length !== 2) throw new Error(`HARNESS_PREREQUISITE: frozen reference import drift in ${name}`);
++        text = text.replace(declaration, declaration.replace("from './", `from './${tag}-`));
++      }
++      const file = path.join(root, PDF_DIR, `${tag}-${name}.ts`);
++      await writeFile(file, text, { flag: 'wx' });
++      written.push(file);
++    }
++    const [certificate, audit] = await Promise.all([
++      prerequisite('reference certificate SSR import', () => loader.ssrLoadModule(path.join(root, PDF_DIR, `${tag}-generate-certificate-pdf.ts`))),
++      prerequisite('reference audit-log SSR import', () => loader.ssrLoadModule(path.join(root, PDF_DIR, `${tag}-generate-audit-log-pdf.ts`))),
++    ]);
++    if (typeof certificate.generateCertificatePdf !== 'function' || typeof audit.generateAuditLogPdf !== 'function')
++      throw new Error('HARNESS_PREREQUISITE: frozen reference generator exports missing');
++    return await operation({ generateCertificatePdf: certificate.generateCertificatePdf, generateAuditLogPdf: audit.generateAuditLogPdf });
++  } finally {
++    for (const file of written) await unlink(file).catch((error) => { if (error.code !== 'ENOENT') throw error; });
++  }
++};
++
++export const seedPublicPdfFacts = async (envelopeId: string): Promise<PublicPdfFacts> => {
++  const envelope = await prisma.envelope.findUniqueOrThrow({where:{id:envelopeId},include:{recipients:true,envelopeItems:true}});
++  expect(envelope.recipients).toHaveLength(1);
++  expect(envelope.envelopeItems).toHaveLength(1);
++  const recipient = envelope.recipients[0];
++  const name = `PRVerify Signer ${envelopeId.slice(-8)}`;
++  const at = new Date('2026-01-15T12:34:56.000Z');
++  await prisma.recipient.update({where:{id:recipient.id},data:{name,signedAt:at}});
++  const title = `PRVerify Document ${envelopeId.slice(-8)}`;
++  await prisma.envelopeItem.update({where:{id:envelope.envelopeItems[0].id},data:{title}});
++  // Persist a QR token up front (sealing would otherwise create one) so the downloaded
++  // artifacts and the later real sealing run observe the same record state.
++  await prisma.envelope.update({where:{id:envelopeId},data:{title,completedAt:at,qrToken:envelope.qrToken??`qr_prverify_${envelopeId.slice(-12)}`,documentMeta:{update:{language:'en'}}}});
++  // A consistent completed signer fixture with actual persisted audit records.
++  // Real PDF generation and sealing remain untouched.
++  const data = createDocumentAuditLogData({envelopeId,type:DOCUMENT_AUDIT_LOG_TYPE.DOCUMENT_RECIPIENT_COMPLETED,user:null,
++    data:{recipientId:recipient.id,recipientRole:recipient.role,recipientEmail:recipient.email,recipientName:name,actionAuth:[]}});
++  await prisma.documentAuditLog.create({data:{...data,email:recipient.email,name,createdAt:at}});
++  return {name,email:recipient.email,title,year:'2026',minute:'12:34'};
++};
++
++const assertPublicContent = async (bytes: Uint8Array, kind: 'certificate'|'audit-log', facts: PublicPdfFacts) => {
++  Object.assign(globalThis,{DOMMatrix,ImageData,Path2D});
++  const {getDocument} = await prerequisite('PDFJS import',()=>import('pdfjs-dist/legacy/build/pdf.mjs'));
++  const pdf = await getDocument({data:Uint8Array.from(bytes),isEvalSupported:false,disableFontFace:true}).promise;
++  const pages: string[] = [];
++  try {
++    for(let i=1;i<=pdf.numPages;i++) {
++      const page=await pdf.getPage(i);
++      const text=(await page.getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ').replace(/\s+/g,' ');
++      pages.push(text);
++    }
++  } finally {await pdf.destroy();}
++  // PDFJS can split individual glyphs with spaces and encode this font's colon
++  // as U+E092. Keep exact identity/date checks after normalizing extraction.
++  const normalized = (value: string) => value.normalize('NFKC').replace(/\s+/gu,'').replace(/\uE092/gu,':');
++  const text=normalized(pages.join(' '));
++  const name=normalized(facts.name);
++  const email=normalized(facts.email);
++  const title=normalized(facts.title);
++  expect(text).toContain(name);
++  const semantic=text.split(name).join('').split(email).join('').split(title).join('');
++  expect(semantic).toContain(facts.year);
++  expect(semantic).toContain(normalized(facts.minute));
++  expect(semantic).toMatch(/(?:signed|completed)/i);
++  if(kind==='certificate') expect(text).toContain(email);
++  else expect(text).toContain(title);
++  console.log('PRVERIFY_INDEPENDENT_PDF_CONTENT',JSON.stringify({kind,pages:pages.length,identity:facts.name,year:facts.year,minute:facts.minute,sha256:sha(bytes)}));
++};
++
++export const renderedPages = async (bytes: Uint8Array) => {
++  Object.assign(globalThis, { DOMMatrix, ImageData, Path2D });
++  const { getDocument } = await prerequisite('PDFJS import',()=>import('pdfjs-dist/legacy/build/pdf.mjs'));
++  const standardFontDataUrl = path.join(repoRoot(), 'node_modules/pdfjs-dist/standard_fonts/');
++  const loading = getDocument({ data: Uint8Array.from(bytes), useSystemFonts: true,
++    standardFontDataUrl, isEvalSupported: false, disableFontFace: true });
++  const pdf = await loading.promise;
++  const result: Array<{ width: number; height: number; pixels: string }> = [];
++  try {
++    for (let n = 1; n <= pdf.numPages; n++) {
++      const page = await pdf.getPage(n);
++      const viewport = page.getViewport({scale: 1});
++      const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
++      const context = canvas.getContext('2d');
++      await page.render({canvas: canvas as any, canvasContext: context as any, viewport}).promise;
++      result.push({width: canvas.width, height: canvas.height,
++        pixels: sha(context.getImageData(0, 0, canvas.width, canvas.height).data)});
++      page.cleanup();
++    }
++  } finally {await pdf.destroy();}
++  expect(result.length).toBeGreaterThan(0);
++  return result;
++};
++
++export const assertCurrentGenerator = async (envelopeId: string, kind: 'certificate' | 'audit-log', downloaded: Buffer, facts: PublicPdfFacts) => {
++  await assertPublicContent(downloaded,kind,facts);
++  const envelope = await prisma.envelope.findUniqueOrThrow({where: {id: envelopeId}, include: {
++    recipients: true, fields: {include: {signature: true}}, documentMeta: true,
++    envelopeItems: {orderBy: {order: 'asc'}}, user: {select: {name: true, email: true}},
++  }});
++  const options = {envelope, recipients: envelope.recipients, fields: envelope.fields,
++    language: envelope.documentMeta.language,
++    envelopeOwner: {name: envelope.user.name || '', email: envelope.user.email},
++    envelopeItems: envelope.envelopeItems.map(item => item.title),
++    pageWidth: PDF_SIZE_A4_72PPI.width, pageHeight: PDF_SIZE_A4_72PPI.height};
++  // Trusted expectation comes from the frozen reference generator, never from the
++  // candidate's generator modules or any candidate return value.
++  const expectedBytes = await withIndependentReference(async (reference) => {
++    const generated = kind === 'certificate' ? await reference.generateCertificatePdf(options) : await reference.generateAuditLogPdf(options);
++    return await generated.save();
++  });
++  const actual = await renderedPages(downloaded);
++  const expected = await renderedPages(expectedBytes);
++  expect(actual, `download ${kind} must render the frozen reference generator output for the same record`).toEqual(expected);
++  await writeFile(`/logs/verifier/download-${kind}-${envelopeId}.pdf`,downloaded,{flag:'wx'});
++  console.log('PRVERIFY_CURRENT_GENERATOR', JSON.stringify({envelopeId, kind, downloaded:sha(downloaded), rendered:actual}));
++};
++
++// Run the project's real seal-document job for the same record (no interception, no
++// source rewriting, no import-shape requirement) and require the completed document's
++// appended pages to render identically to the certificate and audit log that the user
++// actually downloaded for that record.  The downloads themselves were already proven
++// equal to the frozen reference generator, so the chain stays independent of any
++// candidate-produced expectation.
++export const assertSealedDocumentEmbedsDownloads = async (envelopeId: string, downloadedCertificate: Buffer, downloadedAuditLog: Buffer, facts: PublicPdfFacts) => {
++  const loader = (globalThis as any).__prverifyProductionSsr;
++  if (!loader) throw new Error('HARNESS_PREREQUISITE: production macro pipeline not initialized');
++  const envelope = await prisma.envelope.findUniqueOrThrow({where:{id:envelopeId},include:{envelopeItems:{include:{documentData:true}}}});
++  expect(envelope.envelopeItems).toHaveLength(1);
++  const item = envelope.envelopeItems[0];
++  const initialPages = (await PDFDocument.load(await getFileServerSide({type:item.documentData.type,data:item.documentData.initialData}))).getPageCount();
++  await prisma.team.update({where:{id:envelope.teamId},data:{teamGlobalSettings:{update:{includeSigningCertificate:true,includeAuditLog:true}}}});
++  const root = repoRoot();
++  // The web server resolves the configured relative signing file from apps/remix; give
++  // the in-process job the same file without altering application code or settings.
++  const signingKey = 'NEXT_PRIVATE_SIGNING_LOCAL_FILE_PATH';
++  const contentsKey = 'NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS';
++  const passKey = 'NEXT_PRIVATE_SIGNING_PASSPHRASE';
++  const previousSigning = process.env[signingKey];
++  const previousContents = process.env[contentsKey];
++  const previousPass = process.env[passKey];
++  // Configured certificate bytes failed PKCS#12 parsing in-process. Point the
++  // job at the repository example certificate. The server resolves
++  // ./example/cert.p12 from apps/remix; this process does not, so use the
++  // absolute path of that same file. Passphrase comes from .env.example.
++  // Restore the process environment afterwards. Application code is unchanged.
++  delete process.env[contentsKey];
++  process.env[signingKey] = path.resolve(root, 'apps/remix/example/cert.p12');
++  const exampleEnv = await readFile(path.resolve(root, '.env.example'), 'utf8');
++  const examplePass = exampleEnv.split('\n').find((line) => line.startsWith(passKey + '='));
++  if (!examplePass) throw new Error('HARNESS_PREREQUISITE: example signing passphrase missing');
++  process.env[passKey] = examplePass.slice(passKey.length + 1).trim();
++  try {
++    const definitions = await prerequisite('seal job SSR import', () => loader.ssrLoadModule(path.join(root, 'packages/lib/jobs/definitions/internal/seal-document.ts')));
++    const job = Object.values(definitions).find((value: any) => value && value.id === 'internal.seal-document' && typeof value.handler === 'function') as any;
++    expect(job, 'the internal.seal-document job definition must remain registered').toBeTruthy();
++    const io = {
++      runTask: async (_name: string, callback: () => Promise<unknown>) => callback(),
++      triggerJob: async () => undefined,
++      wait: async () => undefined,
++      logger: console,
++    };
++    await job.handler({payload:{documentId:mapSecondaryIdToDocumentId(envelope.secondaryId),sendEmail:false,isResealing:true},io});
++  } finally {
++    if (previousSigning === undefined) delete process.env[signingKey]; else process.env[signingKey] = previousSigning;
++    if (previousContents === undefined) delete process.env[contentsKey]; else process.env[contentsKey] = previousContents;
++    if (previousPass === undefined) delete process.env[passKey]; else process.env[passKey] = previousPass;
++  }
++  const stored = await prisma.documentData.findUniqueOrThrow({where:{id:item.documentDataId}});
++  const completed = await getFileServerSide(stored);
++  await assertPublicContent(completed,'certificate',facts);
++  await assertPublicContent(completed,'audit-log',facts);
++  const completedPdf = await PDFDocument.load(completed);
++  const certificatePdf = await PDFDocument.load(downloadedCertificate);
++  const auditPdf = await PDFDocument.load(downloadedAuditLog);
++  expect(completedPdf.getPageCount()-initialPages, 'completed document must append exactly the downloaded certificate and audit-log pages').toBe(certificatePdf.getPageCount()+auditPdf.getPageCount());
++  await writeFile(`/logs/verifier/sealed-${envelopeId}.pdf`,Buffer.from(completed),{flag:'wx'});
++  console.log('PRVERIFY_ACTUAL_SEALING',JSON.stringify({envelopeId,completed:sha(completed),certificate:sha(downloadedCertificate),auditLog:sha(downloadedAuditLog),initialPages,certificatePageCount:certificatePdf.getPageCount(),auditPageCount:auditPdf.getPageCount()}));
++};
++
++export const assertNativePrerequisites = async () => {
++  const document = await PDFDocument.create();
++  document.addPage([16,16]);
++  const pages = await renderedPages(await document.save());
++  if(pages.length!==1 || pages[0].width<=0 || pages[0].height<=0)
++    throw new Error('Native valid-PDF smoke did not render one page');
++};
+diff --git a/packages/app-tests/playwright.prverify-webkit.config.ts b/packages/app-tests/playwright.prverify-webkit.config.ts
+new file mode 100644
+index 00000000..293de8a4
+--- /dev/null
++++ b/packages/app-tests/playwright.prverify-webkit.config.ts
+@@ -0,0 +1,4 @@
++import { defineConfig, devices } from '@playwright/test';
++import base from './playwright.config';
++if (!process.env.PRVERIFY_WEBKIT_EXECUTABLE) throw new Error('HARNESS_PREREQUISITE: pinned WebKit asset was not prepared');
++export default defineConfig({...base, timeout: 180_000, workers: 1, projects: [{name:'webkit', testMatch:/e2e\/documents\/document-pdf-downloads\.spec\.ts/, use:{...base.use,...devices['Desktop Safari'],browserName:'webkit',launchOptions:{executablePath:process.env.PRVERIFY_WEBKIT_EXECUTABLE}}}]});

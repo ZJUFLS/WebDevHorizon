@@ -1,0 +1,37 @@
+{
+  "task_id": "webdevhorizon-122",
+  "ordinal": 122,
+  "instance_id": "usekaneo_kaneo_v2.9.2_t5",
+  "source_task_key": "t-adaa40d2dbc3252970ce",
+  "repository": "usekaneo/kaneo",
+  "upstream_url": "https://github.com/usekaneo/kaneo",
+  "upstream_license": "MIT",
+  "base_commit": "27cb25ea0d608d0dbde82da86b70a8bb71b1f267",
+  "release_tag": "v2.9.2",
+  "release_date": "2026-07-16",
+  "release_url": "https://github.com/usekaneo/kaneo/releases/tag/v2.9.2",
+  "pr_urls": [
+    "https://github.com/usekaneo/kaneo/pull/1372",
+    "https://github.com/usekaneo/kaneo/pull/1381"
+  ],
+  "domain": "Collaboration & content",
+  "primary_intent": "Identity & access",
+  "behavior_categories": "ACELU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 266,
+  "reference_patch_files_nontest": 11,
+  "reference_patch_lines_nontest": 828,
+  "target_check_count": 9,
+  "regression_check_count": 1,
+  "log_parser": "vitest",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

@@ -1,0 +1,1271 @@
+diff --git a/tests/test_email_template_rendering.py b/tests/test_email_template_rendering.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_email_template_rendering.py
+@@ -0,0 +1,1266 @@
++import json
++import time
++from email.message import EmailMessage
++from html import escape
++from html.parser import HTMLParser
++from types import SimpleNamespace
++
++import arrow
++import pyotp
++from itsdangerous import Signer
++
++from app import config
++from app.db import Session
++from app.email_utils import (
++    add_or_replace_header,
++    delete_header,
++    render,
++    send_email,
++)
++from app.mail_sender import mail_sender
++from app.message_utils import message_to_bytes
++from app.models import Alias, EmailChange, Mailbox, Newsletter, PartnerUser, User
++from app.newsletter_utils import send_newsletter_to_address, send_newsletter_to_user
++from app.proton.proton_partner import get_proton_partner
++from flask_login import login_user
++from tests.utils import create_new_user, login, random_email, random_token
++
++
++class _RenderedElements(HTMLParser):
++    def __init__(self, rendered):
++        super().__init__(convert_charrefs=True)
++        self.stack = []
++        self.elements = []
++        self.start_tags = []
++        self.feed(rendered)
++
++    def handle_starttag(self, tag, attrs):
++        attr_dict = dict(attrs)
++        self.start_tags.append((tag, attr_dict))
++        if tag not in {"br", "img", "meta", "link", "input", "hr"}:
++            self.stack.append([tag, []])
++
++    def handle_data(self, data):
++        for entry in self.stack:
++            entry[1].append(data)
++
++    def handle_endtag(self, tag):
++        for index in range(len(self.stack) - 1, -1, -1):
++            if self.stack[index][0] == tag:
++                entry = self.stack[index]
++                self.elements.append((tag, "".join(entry[1]).strip()))
++                del self.stack[index:]
++                break
++
++
++def _assert_template_element(rendered, tag, text):
++    acceptable = {"b", "strong"} if tag == "b" else {tag}
++    assert any(
++        t in acceptable and value == text
++        for t, value in _RenderedElements(rendered).elements
++    )
++
++
++def _extract_email_parts(msg):
++    plain = None
++    html = None
++    if msg.is_multipart():
++        for part in msg.walk():
++            ctype = part.get_content_type()
++            payload = part.get_payload(decode=True)
++            if payload is None:
++                continue
++            charset = part.get_content_charset() or "utf-8"
++            decoded = payload.decode(charset, errors="replace")
++            if ctype == "text/plain" and plain is None:
++                plain = decoded
++            elif ctype == "text/html" and html is None:
++                html = decoded
++    else:
++        payload = msg.get_payload(decode=True)
++        if payload is not None:
++            plain = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
++        else:
++            plain = str(msg.get_payload())
++    return plain, html
++
++
++def _extract_header_block(msg) -> str:
++    raw = message_to_bytes(msg).decode("utf-8", errors="replace")
++    if "\r\n\r\n" in raw:
++        return raw.split("\r\n\r\n", 1)[0]
++    if "\n\n" in raw:
++        return raw.split("\n\n", 1)[0]
++    return raw
++
++
++def _create_partner_user(email=None, name="Partner User", is_admin=False) -> User:
++    user = User.create(
++        email=email or f"partner_{random_token(10)}@mailbox.lan",
++        password="password",
++        name=name,
++        activated=True,
++        is_admin=is_admin,
++        flush=True,
++    )
++    user.flags = user.flags | User.FLAG_CREATED_FROM_PARTNER
++    PartnerUser.create(
++        partner_id=get_proton_partner().id,
++        user_id=user.id,
++        external_user_id=random_token(10),
++        flush=True,
++    )
++    Session.commit()
++    return user
++
++
++def _create_admin_user(email=None, name="Admin User", partner=False) -> User:
++    if partner:
++        return _create_partner_user(email=email, name=name, is_admin=True)
++    user = User.create(
++        email=email or f"admin_{random_token(10)}@mailbox.lan",
++        password="password",
++        name=name,
++        activated=True,
++        is_admin=True,
++        flush=True,
++    )
++    Session.commit()
++    return user
++
++
++def _normalize_scheme(href: str) -> str:
++    return "".join(ch for ch in href if ord(ch) >= 32 and ord(ch) != 127).strip().lower()
++
++
++def _assert_no_unsafe_hrefs(rendered: str):
++    parsed = _RenderedElements(rendered)
++    for tag, attrs in parsed.start_tags:
++        if tag == "a" and attrs.get("href"):
++            norm = _normalize_scheme(attrs["href"])
++            assert not norm.startswith("javascript:"), f"Unsafe href emitted: {attrs['href']}"
++            assert not norm.startswith("vbscript:"), f"Unsafe href emitted: {attrs['href']}"
++            assert not norm.startswith("data:"), f"Unsafe href emitted: {attrs['href']}"
++
++
++# ============================================================================
++# Original F2P tests (preserved intact)
++# ============================================================================
++
++
++def test_C1_dynamic_values_render_inside_html_PRVerify():
++    alias = "dynamic&alias@example.com"
++    name = "Dynamic <em>User</em> & Team"
++    rendered = render("transactional/test-email.html", None, name=name, alias=alias)
++    _assert_template_element(rendered, "b", alias)
++    assert escape(name, quote=False) in rendered
++    assert name not in rendered
++
++
++def test_C2_affected_templates_preserve_intended_dynamic_markup_PRVerify():
++    cases = [
++        {
++            "template": "transactional/activation.html",
++            "kwargs": {
++                "activation_link": "https://app.example.test/activate",
++                "email": "activation-email@example.com",
++            },
++            "fragments": [("b", "activation-email@example.com")],
++        },
++        {
++            "template": "transactional/cannot-create-alias-directory.html",
++            "kwargs": {
++                "alias": "directory-alias@example.com",
++                "directory": "team-directory",
++            },
++            "fragments": [
++                ("b", "directory-alias@example.com"),
++                ("b", "team-directory"),
++            ],
++        },
++        {
++            "template": "transactional/cannot-create-alias-domain.html",
++            "kwargs": {
++                "alias": "domain-alias@example.com",
++                "domain": "example-domain.test",
++            },
++            "fragments": [
++                ("b", "domain-alias@example.com"),
++                ("b", "example-domain.test"),
++            ],
++        },
++        {
++            "template": "transactional/change-email.html",
++            "kwargs": {
++                "new_email": "new-address@example.com",
++                "current_email": "current-address@example.com",
++                "link": "https://app.example.test/change-email",
++            },
++            "fragments": [
++                ("b", "new-address@example.com"),
++                (None, "current-address@example.com"),
++            ],
++        },
++        {
++            "template": "transactional/code-activation.html",
++            "kwargs": {"code": "ACTIVE-123"},
++            "fragments": [("h1", "ACTIVE-123")],
++        },
++        {
++            "template": "transactional/invalid-totp-login.html",
++            "kwargs": {"type": "TOTP"},
++            "fragments": [
++                (None, "TOTP"),
++                ("b", "but the email and password were correct."),
++            ],
++        },
++        {
++            "template": "transactional/send-from-alias-from-unknown-sender.html",
++            "kwargs": {
++                "sender": "sender@example.com",
++                "reply_email": "reply@example.com",
++            },
++            "fragments": [("b", "sender@example.com"), ("b", "reply@example.com")],
++        },
++        {
++            "template": "transactional/subscription-end.html",
++            "kwargs": {"next_bill_date": "2030-04-05"},
++            "fragments": [(None, "2030-04-05"), ("b", "kept")],
++        },
++        {
++            "template": "transactional/verify-mailbox.html",
++            "kwargs": {
++                "mailbox_email": "mailbox@example.com",
++                "code": "MAIL-456",
++                "link": None,
++            },
++            "fragments": [("b", "mailbox@example.com"), ("b", "MAIL-456")],
++        },
++        {
++            "template": "transactional/verify-mailbox-change.html",
++            "kwargs": {
++                "mailbox_email": "old-mailbox@example.com",
++                "mailbox_new_email": "new-mailbox@example.com",
++                "link": "https://app.example.test/change-mailbox",
++            },
++            "fragments": [
++                ("b", "old-mailbox@example.com"),
++                ("b", "new-mailbox@example.com"),
++            ],
++        },
++    ]
++    for case in cases:
++        rendered = render(case["template"], None, **case["kwargs"])
++        for tag, value in case["fragments"]:
++            if tag is None:
++                assert value in rendered
++            else:
++                _assert_template_element(rendered, tag, value)
++
++
++# ============================================================================
++# Original + copied neighboring P2P tests
++# ============================================================================
++
++
++def test_plain_dynamic_values_render_normally_PRVerify():
++    rendered = render(
++        "transactional/test-email.html",
++        None,
++        name="Plain User",
++        alias="plain-alias@example.com",
++    )
++
++    assert "Plain User" in rendered
++    assert "plain-alias@example.com" in rendered
++
++
++# P2P from tests/test_email_utils.py:205
++def test_delete_header_PRVerify():
++    msg = EmailMessage()
++    assert msg._headers == []
++
++    msg["H"] = "abcd"
++    msg["H"] = "xyzt"
++
++    assert msg._headers == [("H", "abcd"), ("H", "xyzt")]
++
++    delete_header(msg, "H")
++    assert msg._headers == []
++
++
++# P2P from tests/test_email_utils.py:218
++def test_add_or_replace_header_PRVerify():
++    msg = EmailMessage()
++    msg["H"] = "abcd"
++    msg["H"] = "xyzt"
++    assert msg._headers == [("H", "abcd"), ("H", "xyzt")]
++
++    add_or_replace_header(msg, "H", "new")
++    assert msg._headers == [("H", "new")]
++
++
++# ============================================================================
++# Round 5 Invariant 1: Safe HTML rendering across all email templates & URLs
++# ============================================================================
++
++
++def test_R5_all_email_templates_render_structural_html_without_escaped_tags_PRVerify():
++    now = arrow.now()
++    fake_user = SimpleNamespace(
++        email="reader<tag>@example.com",
++        has_used_alias_from_partner=lambda: False,
++    )
++    fake_alias = SimpleNamespace(email="alias&1@sl.lan")
++    fake_sub = SimpleNamespace(end_at=now)
++
++    cases = [
++        (
++            "transactional/reset-password.html",
++            None,
++            {"reset_password_link": "https://app.example.test/reset?t=1"},
++            [("b", "This password reset is only valid for the next hour.")],
++        ),
++        (
++            "transactional/account-delete.html",
++            None,
++            {},
++            [],
++        ),
++        (
++            "transactional/bounce/bounced-email.html",
++            None,
++            {
++                "alias": fake_alias,
++                "website_email": "shop@example.com",
++                "mailbox_email": "box@example.com",
++                "refused_email_url": "https://app.example.test/refused/1",
++                "disable_alias_link": "https://app.example.test/disable/1",
++                "block_sender_link": "https://app.example.test/block/1",
++            },
++            [("b", "spam")],
++        ),
++        (
++            "transactional/bounce/automatic-disable-alias.html",
++            None,
++            {
++                "alias": fake_alias,
++                "mailbox_email": "box@example.com",
++                "refused_email_url": "https://app.example.test/refused/2",
++            },
++            [],
++        ),
++        (
++            "transactional/coinbase/extend-subscription.html",
++            None,
++            {"coinbase_subscription": fake_sub},
++            [("b", now.format("YYYY-MM-DD"))],
++        ),
++        (
++            "transactional/cycle-email.html",
++            None,
++            {
++                "alias": fake_alias,
++                "from_addr": "box@example.com",
++                "refused_email_url": "https://app.example.test/refused/3",
++            },
++            [("b", "back")],
++        ),
++        (
++            "transactional/manual-subscription-end.html",
++            None,
++            {"manual_sub": fake_sub},
++            [("b", now.format("YYYY-MM-DD"))],
++        ),
++        (
++            "transactional/spam-email.html",
++            None,
++            {
++                "alias": fake_alias,
++                "website_email": "spammer@example.com",
++                "refused_email_url": "https://app.example.test/refused/4",
++                "disable_alias_link": "https://app.example.test/disable/4",
++            },
++            [],
++        ),
++        (
++            "transactional/spf-fail.html",
++            None,
++            {
++                "alias": "alias&1@sl.lan",
++                "ip": "198.51.100.7",
++                "to_email": "dest@example.com",
++                "subject": "Hello <script>alert(1)</script>",
++                "time": now,
++                "mailbox_url": "https://app.example.test/mailbox",
++            },
++            [("b", "Hello <script>alert(1)</script>")],
++        ),
++        (
++            "transactional/unsubscribe-disable-alias.html",
++            None,
++            {
++                "alias": "alias&1@sl.lan",
++                "enable_alias_url": "https://app.example.test/enable/1",
++            },
++            [],
++        ),
++        (
++            "transactional/user-report.html",
++            None,
++            {},
++            [],
++        ),
++        (
++            "com/newsletter/mailbox.html",
++            fake_user,
++            {},
++            [("b", "real"), ("b", "mailbox"), ("b", "owns"), ("strong", "P.S.")],
++        ),
++        (
++            "com/newsletter/pgp.html",
++            fake_user,
++            {},
++            [("strong", "P.S.")],
++        ),
++        (
++            "com/newsletter/safari-extension.html",
++            fake_user,
++            {},
++            [("a", "App Store"), ("a", "GitHub"), ("a", "Introducing Safari extension")],
++        ),
++    ]
++
++    for tpl, user_arg, kwargs, expected_fragments in cases:
++        rendered = render(tpl, user_arg, **kwargs)
++        assert "&lt;b&gt;" not in rendered, f"Escaped <b> found in {tpl}"
++        assert "&lt;br" not in rendered, f"Escaped <br> found in {tpl}"
++        assert "&lt;strong&gt;" not in rendered, f"Escaped <strong> found in {tpl}"
++        assert "&lt;a " not in rendered, f"Escaped <a> found in {tpl}"
++        assert "&lt;img " not in rendered, f"Escaped <img> found in {tpl}"
++        for tag, value in expected_fragments:
++            _assert_template_element(rendered, tag, value)
++        if user_arg is fake_user:
++            assert "reader<tag>@example.com" not in rendered
++            assert "reader&lt;tag&gt;@example.com" in rendered
++        if tpl == "transactional/spf-fail.html":
++            assert "<script>alert(1)</script>" not in rendered
++            assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
++
++
++def test_R5_dynamic_values_escaped_across_all_transactional_templates_PRVerify():
++    xss = '<img src=x onerror="alert(1)"> & <b>bold</b>'
++    cases = [
++        (
++            "transactional/activation.html",
++            {"email": xss, "activation_link": "https://app.example.test/act"},
++            "b",
++        ),
++        (
++            "transactional/change-email.html",
++            {
++                "new_email": xss,
++                "current_email": xss,
++                "link": "https://app.example.test/change",
++            },
++            "b",
++        ),
++        (
++            "transactional/verify-mailbox.html",
++            {"mailbox_email": xss, "code": xss, "link": None},
++            "b",
++        ),
++        (
++            "transactional/verify-mailbox-change.html",
++            {
++                "mailbox_email": xss,
++                "mailbox_new_email": xss,
++                "link": "https://app.example.test/mb-change",
++            },
++            "b",
++        ),
++        (
++            "transactional/cannot-create-alias-directory.html",
++            {"alias": xss, "directory": xss},
++            "b",
++        ),
++        (
++            "transactional/cannot-create-alias-domain.html",
++            {"alias": xss, "domain": xss},
++            "b",
++        ),
++        (
++            "transactional/send-from-alias-from-unknown-sender.html",
++            {"sender": xss, "reply_email": xss},
++            "b",
++        ),
++        (
++            "transactional/code-activation.html",
++            {"code": xss},
++            "h1",
++        ),
++        (
++            "transactional/invalid-totp-login.html",
++            {"type": xss},
++            None,
++        ),
++    ]
++
++    for tpl, kwargs, expected_tag in cases:
++        rendered = render(tpl, None, **kwargs)
++        parsed = _RenderedElements(rendered)
++        assert not any(
++            tag == "img" and "onerror" in attrs for tag, attrs in parsed.start_tags
++        ), f"Raw XSS <img> injected in {tpl}"
++        assert (
++            escape(xss, quote=False) in rendered
++            or escape(xss, quote=True) in rendered
++            or escape(xss, quote=True).replace("&quot;", "&#34;") in rendered
++        )
++        if expected_tag is not None:
++            _assert_template_element(rendered, expected_tag, xss)
++
++
++def test_R5_unsafe_url_schemes_blocked_in_buttons_and_links_PRVerify():
++    unsafe_urls = [
++        "javascript:alert(1)",
++        "  JaVaScRiPt:alert(2)",
++        "\t\njavascript:alert(3)",
++        "vbscript:msgbox(1)",
++        "data:text/html,<script>alert(1)</script>",
++    ]
++    for bad_url in unsafe_urls:
++        rendered_act = render(
++            "transactional/activation.html",
++            None,
++            email="u@example.com",
++            activation_link=bad_url,
++        )
++        _assert_no_unsafe_hrefs(rendered_act)
++
++        rendered_leak = render(
++            "transactional/reset_password_leak.html",
++            None,
++            password_reset_link=bad_url,
++            account_link=bad_url,
++        )
++        _assert_no_unsafe_hrefs(rendered_leak)
++
++        rendered_bounce = render(
++            "transactional/bounce/bounced-email.html",
++            None,
++            alias=SimpleNamespace(email="a@sl.lan"),
++            website_email="s@example.com",
++            mailbox_email="m@example.com",
++            refused_email_url=bad_url,
++            disable_alias_link=bad_url,
++            block_sender_link=bad_url,
++        )
++        _assert_no_unsafe_hrefs(rendered_bounce)
++
++    # Safe HTTPS URLs continue to render with intact hrefs
++    safe_url = "https://app.example.test/activate?token=abc&next=1"
++    rendered_safe = render(
++        "transactional/activation.html",
++        None,
++        email="u@example.com",
++        activation_link=safe_url,
++    )
++    parsed_safe = _RenderedElements(rendered_safe)
++    assert any(
++        tag == "a" and attrs.get("href") == safe_url
++        for tag, attrs in parsed_safe.start_tags
++    )
++
++    rendered_leak_safe = render(
++        "transactional/reset_password_leak.html",
++        None,
++        password_reset_link="https://app.example.test/forgot",
++        account_link="https://app.example.test/settings",
++    )
++    parsed_leak = _RenderedElements(rendered_leak_safe)
++    hrefs = {attrs.get("href") for tag, attrs in parsed_leak.start_tags if tag == "a"}
++    assert "https://app.example.test/forgot" in hrefs
++    assert "https://app.example.test/settings" in hrefs
++
++
++def test_R5_optional_raw_url_omitted_when_link_missing_PRVerify():
++    rendered_code_only = render(
++        "transactional/verify-mailbox.html",
++        None,
++        mailbox_email="mb@example.com",
++        code="CODE-789",
++        link=None,
++    )
++    _assert_template_element(rendered_code_only, "b", "CODE-789")
++    assert "copy and paste the URL below" not in rendered_code_only
++    assert ">None<" not in rendered_code_only
++
++    link = "https://app.example.test/dashboard/mailbox_verify?mailbox_id=1&code=abc"
++    rendered_with_link = render(
++        "transactional/verify-mailbox.html",
++        None,
++        mailbox_email="mb@example.com",
++        code="CODE-789",
++        link=link,
++    )
++    parsed = _RenderedElements(rendered_with_link)
++    assert any(
++        tag == "a" and attrs.get("href") == link for tag, attrs in parsed.start_tags
++    )
++    assert "copy and paste the URL below" in rendered_with_link
++
++
++# ============================================================================
++# Round 5 Invariant 2: Provider branding & safe multipart/header delivery
++# ============================================================================
++
++
++def test_R5_partner_vs_simplelogin_branding_in_rendered_emails_PRVerify(flask_client):
++    partner_user = _create_partner_user()
++    standard_user = create_new_user()
++    Session.commit()
++
++    partner_html = render(
++        "transactional/activation.html",
++        partner_user,
++        email=partner_user.email,
++        activation_link="https://app.example.test/act",
++    )
++    standard_html = render(
++        "transactional/activation.html",
++        standard_user,
++        email=standard_user.email,
++        activation_link="https://app.example.test/act",
++    )
++    anon_html = render(
++        "transactional/activation.html",
++        None,
++        email="anon@example.com",
++        activation_link="https://app.example.test/act",
++    )
++
++    assert "logo-proton.png" in partner_html
++    assert "Proton Team" in partner_html
++    assert "logo-proton.png" not in standard_html
++    assert "logo.png" in standard_html
++    assert "SimpleLogin Team" in standard_html
++    assert "logo-proton.png" not in anon_html
++    assert "logo.png" in anon_html
++
++    partner_txt = render(
++        "transactional/verify-mailbox.txt.jinja2",
++        partner_user,
++        mailbox_email=partner_user.email,
++        code="123456",
++        link=None,
++    )
++    standard_txt = render(
++        "transactional/verify-mailbox.txt.jinja2",
++        standard_user,
++        mailbox_email=standard_user.email,
++        code="123456",
++        link=None,
++    )
++    assert "Proton" in partner_txt
++    assert "SimpleLogin" in standard_txt
++
++
++def test_R5_explicit_user_overrides_logged_in_session_branding_PRVerify(
++    flask_app, flask_client
++):
++    partner_user = _create_partner_user()
++    standard_user = create_new_user()
++    Session.commit()
++
++    # Logged in as partner user, explicitly rendering for standard user
++    with flask_app.test_request_context("/"):
++        login_user(partner_user)
++        rendered_std = render(
++            "transactional/reset-password.html",
++            standard_user,
++            reset_password_link="https://app.example.test/reset",
++        )
++        assert "logo-proton.png" not in rendered_std
++        assert "logo.png" in rendered_std
++
++    # Logged in as standard user, explicitly rendering for partner user
++    with flask_app.test_request_context("/"):
++        login_user(standard_user)
++        rendered_partner = render(
++            "transactional/reset-password.html",
++            partner_user,
++            reset_password_link="https://app.example.test/reset",
++        )
++        assert "logo-proton.png" in rendered_partner
++
++
++def test_R5_send_email_sanitizes_header_injection_and_preserves_multipart_PRVerify(
++    flask_client,
++):
++    user = create_new_user(name="Alice <tag> & Co")
++    Session.commit()
++
++    mail_sender.purge_stored_emails()
++    mail_sender.store_emails_instead_of_sending(True)
++    try:
++        send_email(
++            user.email,
++            "Important Notice\r\nBcc: attacker@evil.test\nX-Evil: 1",
++            render(
++                "transactional/test-email.txt",
++                user,
++                name=user.name,
++                alias="alias@sl.lan",
++            ),
++            render(
++                "transactional/test-email.html",
++                user,
++                name=user.name,
++                alias="alias@sl.lan",
++            ),
++            from_name="Sender\r\nX-Injected-From: evil",
++            user=user,
++        )
++        sent = mail_sender.get_stored_emails()
++        assert len(sent) == 1
++        msg = sent[0].msg
++        header_block = _extract_header_block(msg)
++        for line in header_block.splitlines():
++            lower = line.lower()
++            assert not lower.startswith("bcc:"), f"Forged Bcc header: {header_block}"
++            assert not lower.startswith("x-evil:"), f"Forged X-Evil header: {header_block}"
++            assert not lower.startswith(
++                "x-injected-from:"
++            ), f"Forged X-Injected-From header: {header_block}"
++        assert "\r" not in str(msg["Subject"]) and "\n" not in str(msg["Subject"])
++        assert "\r" not in str(msg["From"]) and "\n" not in str(msg["From"])
++
++        plain, html = _extract_email_parts(msg)
++        assert plain is not None and html is not None
++        assert "Alice <tag> & Co" in plain
++        assert "&lt;tag&gt;" not in plain
++        assert "&amp;" not in plain
++        assert "Alice &lt;tag&gt; &amp; Co" in html
++        assert "Alice <tag> & Co" not in html
++        _assert_template_element(html, "b", "alias@sl.lan")
++    finally:
++        mail_sender.purge_stored_emails()
++        mail_sender.store_emails_instead_of_sending(False)
++
++
++def test_R5_newsletter_delivery_escapes_html_preserves_plaintext_and_branding_PRVerify(
++    flask_client,
++):
++    partner_user = _create_partner_user(name='Bob <script>alert(1)</script> & "Co"')
++    partner_user.notification = True
++    if not partner_user.newsletter_alias_id:
++        comm_alias = Alias.create_new_random(partner_user)
++        partner_user.newsletter_alias_id = comm_alias.id
++    standard_user = create_new_user(name='Carol <img src=x onerror=alert(2)> & Co')
++    standard_user.notification = True
++    newsletter = Newsletter.create(
++        subject="Monthly Update\r\nBcc: spy@evil.test",
++        html=(
++            '{% extends "base.html" %}\n'
++            "{% block content %}\n"
++            "{% call text() %}Hello <b>{{ user.name }}</b>{% endcall %}\n"
++            "{% endblock %}"
++        ),
++        plain_text="Hello {{ user.name }}",
++        commit=True,
++    )
++    Session.commit()
++
++    mail_sender.purge_stored_emails()
++    mail_sender.store_emails_instead_of_sending(True)
++    try:
++        ok1, err1 = send_newsletter_to_user(newsletter, partner_user)
++        assert ok1, f"send_newsletter_to_user failed: {err1}"
++
++        ok2, err2 = send_newsletter_to_address(
++            newsletter, standard_user, "preview-dest@example.com"
++        )
++        assert ok2, f"send_newsletter_to_address failed: {err2}"
++
++        sent = mail_sender.get_stored_emails()
++        assert len(sent) == 2
++
++        # 1) Partner user newsletter
++        msg1 = sent[0].msg
++        hdr1 = _extract_header_block(msg1)
++        assert not any(line.lower().startswith("bcc:") for line in hdr1.splitlines())
++        plain1, html1 = _extract_email_parts(msg1)
++        assert 'Bob <script>alert(1)</script> & "Co"' in plain1
++        assert "&lt;script&gt;" not in plain1
++        assert "<script>alert(1)</script>" not in html1
++        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html1
++        assert "logo-proton.png" in html1
++
++        # 2) send_newsletter_to_address for standard user
++        msg2 = sent[1].msg
++        hdr2 = _extract_header_block(msg2)
++        assert not any(line.lower().startswith("bcc:") for line in hdr2.splitlines())
++        plain2, html2 = _extract_email_parts(msg2)
++        assert "Carol <img src=x onerror=alert(2)> & Co" in plain2
++        assert "&lt;img" not in plain2
++        parsed2 = _RenderedElements(html2)
++        assert not any(
++            tag == "img" and "onerror" in attrs for tag, attrs in parsed2.start_tags
++        )
++        assert "&lt;img src=x onerror=alert(2)&gt;" in html2
++        assert "logo-proton.png" not in html2
++        assert "logo.png" in html2
++    finally:
++        mail_sender.purge_stored_emails()
++        mail_sender.store_emails_instead_of_sending(False)
++
++
++# ============================================================================
++# Round 5 Invariant 3: Fullstack Admin Email Template Preview
++# ============================================================================
++
++
++def test_R5_admin_email_preview_access_control_PRVerify(flask_client):
++    # Anonymous user denied on GET, POST, and JSON render endpoint
++    r_anon_get = flask_client.get("/admin/email_preview/")
++    assert r_anon_get.status_code in (302, 401, 403)
++
++    r_anon_post = flask_client.post(
++        "/admin/email_preview/",
++        data={"template": "transactional/test-email.html"},
++    )
++    assert r_anon_post.status_code in (302, 401, 403)
++
++    r_anon_api = flask_client.post(
++        "/admin/email_preview/render",
++        json={
++            "template": "transactional/test-email.html",
++            "variables": {"name": "A", "alias": "a@sl.lan"},
++        },
++    )
++    assert r_anon_api.status_code in (302, 401, 403)
++    assert b"This is a test to make sure" not in r_anon_api.data
++
++    # Authenticated non-admin user denied on all preview endpoints
++    normal_user = create_new_user()
++    Session.commit()
++    login(flask_client, normal_user)
++
++    r_user_get = flask_client.get("/admin/email_preview/")
++    assert r_user_get.status_code in (302, 401, 403)
++
++    r_user_api = flask_client.post(
++        "/admin/email_preview/render",
++        json={
++            "template": "transactional/test-email.html",
++            "variables": {"name": "A", "alias": "a@sl.lan"},
++        },
++    )
++    assert r_user_api.status_code in (302, 401, 403)
++    assert b"This is a test to make sure" not in r_user_api.data
++
++    # Authenticated admin user allowed
++    flask_client.get("/auth/logout")
++    admin_user = _create_admin_user()
++    login(flask_client, admin_user)
++    r_admin = flask_client.get("/admin/email_preview/")
++    assert r_admin.status_code == 200
++
++
++def test_R5_admin_email_preview_render_api_and_partner_isolation_PRVerify(flask_client):
++    # Admin user IS partner-affiliated to verify user_id=None does NOT leak admin branding
++    partner_admin = _create_admin_user(partner=True)
++    partner_target = _create_partner_user()
++    regular_target = create_new_user()
++    Session.commit()
++    login(flask_client, partner_admin)
++
++    # A) user_id omitted -> defaults to SimpleLogin (does not leak partner_admin)
++    r_default = flask_client.post(
++        "/admin/email_preview/render",
++        json={
++            "template": "transactional/test-email.html",
++            "variables": {
++                "name": "Alice <script>alert(1)</script> & Team",
++                "alias": "preview&alias@sl.lan",
++            },
++        },
++    )
++    assert r_default.status_code == 200
++    data_default = r_default.get_json()
++    assert data_default["template"] == "transactional/test-email.html"
++    assert data_default["service_provider"] == "SimpleLogin"
++    assert "logo-proton.png" not in data_default["html"]
++    assert "logo.png" in data_default["html"]
++    assert "<script>alert(1)</script>" not in data_default["html"]
++    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in data_default["html"]
++    _assert_template_element(data_default["html"], "b", "preview&alias@sl.lan")
++    assert data_default["plaintext"] is not None
++    assert "Alice <script>alert(1)</script> & Team" in data_default["plaintext"]
++    assert "&lt;script&gt;" not in data_default["plaintext"]
++    assert "SimpleLogin" in data_default["plaintext"]
++
++    # B) user_id points to partner user -> Proton branding
++    r_partner = flask_client.post(
++        "/admin/email_preview/render",
++        json={
++            "template": "transactional/test-email.html",
++            "user_id": partner_target.id,
++            "variables": {"name": "PUser", "alias": "p@sl.lan"},
++        },
++    )
++    assert r_partner.status_code == 200
++    data_partner = r_partner.get_json()
++    assert data_partner["service_provider"] == "Proton"
++    assert "logo-proton.png" in data_partner["html"]
++    assert "Proton" in data_partner["plaintext"]
++
++    # C) user_id points to regular user -> SimpleLogin branding
++    r_regular = flask_client.post(
++        "/admin/email_preview/render",
++        json={
++            "template": "transactional/test-email.html",
++            "user_id": regular_target.id,
++            "variables": {"name": "RUser", "alias": "r@sl.lan"},
++        },
++    )
++    assert r_regular.status_code == 200
++    data_regular = r_regular.get_json()
++    assert data_regular["service_provider"] == "SimpleLogin"
++    assert "logo-proton.png" not in data_regular["html"]
++
++    # D) HTML-only template without paired plaintext -> plaintext is None
++    r_no_txt = flask_client.post(
++        "/admin/email_preview/render",
++        json={"template": "transactional/user-report.html"},
++    )
++    assert r_no_txt.status_code == 200
++    data_no_txt = r_no_txt.get_json()
++    assert data_no_txt["plaintext"] is None
++    assert "&lt;br" not in data_no_txt["html"]
++
++
++def test_R5_admin_email_preview_rejects_traversal_internal_and_invalid_inputs_PRVerify(
++    flask_client,
++):
++    admin_user = _create_admin_user()
++    login(flask_client, admin_user)
++
++    bad_payloads = [
++        {"template": "../auth/login.html"},
++        {"template": "transactional/../../base.html"},
++        {"template": "/etc/passwd"},
++        {"template": "base.html"},
++        {"template": "base_sl.html"},
++        {"template": "base_partner.html"},
++        {"template": "_emailhelpers.html"},
++        {"template": "transactional/activation.txt"},
++        {"template": "transactional/does-not-exist.html"},
++        {"template": ""},
++        {
++            "template": "transactional/test-email.html",
++            "user_id": 999999999,
++            "variables": {"name": "A", "alias": "a@sl.lan"},
++        },
++        {
++            "template": "transactional/test-email.html",
++            "variables": "{invalid-json",
++        },
++        {
++            "template": "transactional/test-email.html",
++            "variables": ["not", "a", "dict"],
++        },
++    ]
++
++    for payload in bad_payloads:
++        r = flask_client.post("/admin/email_preview/render", json=payload)
++        assert r.status_code == 400, f"Expected 400 for {payload}, got {r.status_code}"
++        body = r.get_json()
++        assert isinstance(body, dict) and body.get("error"), f"Missing error JSON for {payload}"
++
++    # HTML form also rejects path traversal / invalid JSON without rendering an iframe preview
++    r_html_bad = flask_client.post(
++        "/admin/email_preview/",
++        data={"template": "../auth/login.html", "variables": "{bad"},
++    )
++    assert r_html_bad.status_code in (200, 400)
++    parsed_bad = _RenderedElements(r_html_bad.get_data(as_text=True))
++    assert not any(tag == "iframe" for tag, _ in parsed_bad.start_tags)
++
++
++def test_R5_admin_email_preview_html_page_sandboxes_preview_and_preserves_inputs_PRVerify(
++    flask_client,
++):
++    partner_admin = _create_admin_user(partner=True)
++    partner_target = _create_partner_user()
++    Session.commit()
++    login(flask_client, partner_admin)
++
++    vars_json = json.dumps(
++        {
++            "email": "xss<script>alert(9)</script>@example.com",
++            "activation_link": "https://app.example.test/activate?a=1&b=2",
++        }
++    )
++    r = flask_client.post(
++        "/admin/email_preview/",
++        data={
++            "template": "transactional/activation.html",
++            "user_id": "",
++            "variables": vars_json,
++        },
++    )
++    assert r.status_code == 200
++    page_html = r.get_data(as_text=True)
++    parsed_page = _RenderedElements(page_html)
++
++    # Preview must be inside a sandboxed iframe srcdoc, never raw in admin DOM
++    iframes = [attrs for tag, attrs in parsed_page.start_tags if tag == "iframe"]
++    assert len(iframes) == 1
++    iframe_attrs = iframes[0]
++    assert "sandbox" in iframe_attrs and iframe_attrs["sandbox"] in (None, "")
++    assert iframe_attrs.get("srcdoc"), "Expected non-empty iframe srcdoc"
++    assert not any(
++        tag == "script" and "alert(9)" in text for tag, text in parsed_page.elements
++    )
++
++    # Verify form preserves submitted parameters
++    assert "transactional/activation.html" in page_html
++    assert "SimpleLogin" in page_html
++
++    # Parse the sandboxed srcdoc HTML
++    srcdoc_html = iframe_attrs["srcdoc"]
++    assert "logo-proton.png" not in srcdoc_html
++    assert "logo.png" in srcdoc_html
++    assert "<script>alert(9)</script>" not in srcdoc_html
++    _assert_template_element(
++        srcdoc_html, "b", "xss<script>alert(9)</script>@example.com"
++    )
++    parsed_srcdoc = _RenderedElements(srcdoc_html)
++    assert any(
++        tag == "a"
++        and attrs.get("href") == "https://app.example.test/activate?a=1&b=2"
++        for tag, attrs in parsed_srcdoc.start_tags
++    )
++    # Paired plaintext preview is also shown on the admin page
++    assert "Thank you for choosing SimpleLogin." in page_html
++
++    # Now preview with partner user_id -> Proton layout inside sandboxed srcdoc
++    r_partner = flask_client.post(
++        "/admin/email_preview/",
++        data={
++            "template": "transactional/activation.html",
++            "user_id": str(partner_target.id),
++            "variables": vars_json,
++        },
++    )
++    assert r_partner.status_code == 200
++    partner_page = r_partner.get_data(as_text=True)
++    assert "Proton" in partner_page
++    partner_iframes = [
++        attrs
++        for tag, attrs in _RenderedElements(partner_page).start_tags
++        if tag == "iframe"
++    ]
++    assert len(partner_iframes) == 1
++    assert "logo-proton.png" in partner_iframes[0]["srcdoc"]
++
++
++# ============================================================================
++# Round 5 Invariant 4: End-to-end web/API flows & admin newsletter view
++# ============================================================================
++
++
++def test_R5_e2e_onboarding_and_account_email_change_web_flows_PRVerify(flask_client):
++    prev_skip_mx = config.SKIP_MX_LOOKUP_ON_CHECK
++    config.SKIP_MX_LOOKUP_ON_CHECK = True
++    mail_sender.purge_stored_emails()
++    mail_sender.store_emails_instead_of_sending(True)
++    try:
++        user1 = create_new_user(name="Eve <img src=x onerror=alert(1)> & Co")
++        user2 = create_new_user(name="Other User")
++        alias1 = Alias.create_new_random(user1)
++        alias2 = Alias.create_new_random(user2)
++        Session.commit()
++
++        login(flask_client, user1)
++
++        # 1) Onboarding test email for own alias -> sends safe multipart email
++        r_ok = flask_client.post(
++            "/onboarding/final",
++            data={"email": alias1.email},
++            follow_redirects=True,
++        )
++        assert r_ok.status_code == 200
++        sent = mail_sender.get_stored_emails()
++        assert len(sent) == 1
++        plain, html = _extract_email_parts(sent[0].msg)
++        assert "Eve <img src=x onerror=alert(1)> & Co" in plain
++        assert "&lt;img" not in plain
++        assert "&lt;img src=x onerror=alert(1)&gt;" in html
++        assert not any(
++            tag == "img" and "onerror" in attrs
++            for tag, attrs in _RenderedElements(html).start_tags
++        )
++        _assert_template_element(html, "b", alias1.email)
++
++        # 2) Unauthorized onboarding test email for another user's alias -> no email sent
++        r_unauth = flask_client.post(
++            "/onboarding/final",
++            data={"email": alias2.email},
++            follow_redirects=True,
++        )
++        assert r_unauth.status_code == 200
++        assert len(mail_sender.get_stored_emails()) == 1
++
++        # 3) Account email change with sudo -> persists EmailChange, reflects in page & email
++        mail_sender.purge_stored_emails()
++        with flask_client.session_transaction() as sess:
++            sess["sudo_time"] = int(time.time())
++
++        # Invalid/already-used email must not persist EmailChange or send email
++        r_dup = flask_client.post(
++            "/dashboard/account_setting",
++            data={"form-name": "update-email", "email": user2.email},
++            follow_redirects=True,
++        )
++        assert r_dup.status_code == 200
++        assert EmailChange.get_by(user_id=user1.id) is None
++        assert len(mail_sender.get_stored_emails()) == 0
++
++        new_email = random_email()
++        r_change = flask_client.post(
++            "/dashboard/account_setting",
++            data={"form-name": "update-email", "email": new_email},
++            follow_redirects=True,
++        )
++        assert r_change.status_code == 200
++        assert new_email in r_change.get_data(as_text=True)
++
++        ec = EmailChange.get_by(user_id=user1.id)
++        assert ec is not None and ec.new_email == new_email
++        sent_change = mail_sender.get_stored_emails()
++        assert len(sent_change) == 1
++        change_plain, change_html = _extract_email_parts(sent_change[0].msg)
++        assert ec.code in change_plain
++        assert ec.code in change_html
++        _assert_template_element(change_html, "b", new_email)
++        assert "&lt;b&gt;" not in change_html
++    finally:
++        config.SKIP_MX_LOOKUP_ON_CHECK = prev_skip_mx
++        mail_sender.purge_stored_emails()
++        mail_sender.store_emails_instead_of_sending(False)
++
++
++def test_R5_e2e_mailbox_change_and_invalid_mfa_flows_PRVerify(flask_client):
++    prev_skip_mx = config.SKIP_MX_LOOKUP_ON_CHECK
++    config.SKIP_MX_LOOKUP_ON_CHECK = True
++    mail_sender.purge_stored_emails()
++    mail_sender.store_emails_instead_of_sending(True)
++    try:
++        partner_user = _create_partner_user()
++        other_user = create_new_user()
++        Session.commit()
++
++        mb = Mailbox.get(partner_user.default_mailbox_id)
++        old_mb_email = mb.email
++
++        # 1) Non-owner cannot trigger mailbox email change
++        login(flask_client, other_user)
++        with flask_client.session_transaction() as sess:
++            sess["sudo_time"] = int(time.time())
++        r_forbidden = flask_client.post(
++            f"/dashboard/mailbox/{mb.id}/",
++            data={"form-name": "update-email", "email": random_email()},
++        )
++        assert r_forbidden.status_code == 302
++        assert Mailbox.get(mb.id).new_email is None
++        assert len(mail_sender.get_stored_emails()) == 0
++
++        # 2) Owner (partner user) changes mailbox email -> DB persisted + Proton email rendered
++        flask_client.get("/auth/logout")
++        login(flask_client, partner_user)
++        with flask_client.session_transaction() as sess:
++            sess["sudo_time"] = int(time.time())
++        new_mb_email = random_email()
++        r_mb = flask_client.post(
++            f"/dashboard/mailbox/{mb.id}/",
++            data={"form-name": "update-email", "email": new_mb_email},
++            follow_redirects=True,
++        )
++        assert r_mb.status_code == 200
++        assert Mailbox.get(mb.id).new_email == new_mb_email
++
++        sent_mb = mail_sender.get_stored_emails()
++        assert len(sent_mb) == 1
++        mb_plain, mb_html = _extract_email_parts(sent_mb[0].msg)
++        assert old_mb_email in mb_plain and new_mb_email in mb_plain
++        _assert_template_element(mb_html, "b", old_mb_email)
++        _assert_template_element(mb_html, "b", new_mb_email)
++        assert "&lt;b&gt;" not in mb_html
++        assert "logo-proton.png" in mb_html
++
++        # 3) Invalid TOTP login via /api/auth/mfa -> 400 + properly rendered partner alert email
++        partner_user.enable_otp = True
++        partner_user.otp_secret = "base32secret3232"
++        Session.commit()
++        mail_sender.purge_stored_emails()
++        mfa_key = Signer(config.FLASK_SECRET).sign(str(partner_user.id))
++        if isinstance(mfa_key, bytes):
++            mfa_key = mfa_key.decode("utf-8")
++        current_code = pyotp.TOTP(partner_user.otp_secret).now()
++        bad_code = "000000" if current_code != "000000" else "111111"
++
++        r_mfa = flask_client.post(
++            "/api/auth/mfa",
++            json={
++                "mfa_token": bad_code,
++                "mfa_key": mfa_key,
++                "device": "Test Device",
++            },
++        )
++        assert r_mfa.status_code == 400
++        sent_mfa = mail_sender.get_stored_emails()
++        assert len(sent_mfa) == 1
++        mfa_plain, mfa_html = _extract_email_parts(sent_mfa[0].msg)
++        assert "TOTP" in mfa_plain
++        _assert_template_element(
++            mfa_html, "b", "but the email and password were correct."
++        )
++        _assert_template_element(mfa_html, "b", "not")
++        assert "&lt;b&gt;" not in mfa_html
++        assert "logo-proton.png" in mfa_html
++    finally:
++        config.SKIP_MX_LOOKUP_ON_CHECK = prev_skip_mx
++        mail_sender.purge_stored_emails()
++        mail_sender.store_emails_instead_of_sending(False)
++
++
++def test_R5_admin_newsletter_list_escapes_stored_html_and_plaintext_PRVerify(
++    flask_client,
++):
++    admin_user = _create_admin_user()
++    Newsletter.create(
++        subject="Security Bulletin",
++        plain_text="LineOne <script>alert('pt')</script>\nLineTwo",
++        html="<p>Body</p><img src=x onerror=alert('ht')>\nHtmlLineTwo",
++        commit=True,
++    )
++    login(flask_client, admin_user)
++
++    r = flask_client.get("/admin/newsletter/")
++    assert r.status_code == 200
++    page = r.get_data(as_text=True)
++    parsed = _RenderedElements(page)
++
++    assert not any(
++        tag == "script" and "alert('pt')" in text for tag, text in parsed.elements
++    )
++    assert not any(
++        tag == "img" and "onerror" in attrs for tag, attrs in parsed.start_tags
++    )
++    assert "&lt;script&gt;" in page
++    assert "&lt;img src=x onerror=" in page
++    assert "LineOne" in page and "LineTwo" in page
++    assert "<br>" in page or "<br/>" in page or "<br />" in page

@@ -1,0 +1,27 @@
+{
+  "fail_to_pass": [
+    "test_C1_redirects_to_configured_or_discovered_logout_endpoint_PRVerify",
+    "test_C1_accepts_empty_or_valid_url_and_rejects_invalid_url_PRVerify",
+    "test_C1_admin_auth_settings_saves_url_and_empty_endpoint_PRVerify",
+    "test_H1_normalizes_whitespace_and_enforces_protocol_policy_PRVerify",
+    "test_H2_update_system_config_enforces_end_session_endpoint_validation_PRVerify",
+    "test_H3_logout_handles_whitespace_custom_endpoint_and_discovery_fallback_PRVerify",
+    "test_H4_logout_blocks_unsafe_or_insecure_endpoint_and_falls_back_PRVerify",
+    "test_H5_logout_appends_rp_initiated_params_and_preserves_existing_PRVerify",
+    "test_H6_admin_auth_settings_validates_end_session_endpoint_and_trims_PRVerify",
+    "test_H7_update_system_config_validates_the_whole_payload_atomically_PRVerify"
+  ],
+  "instance_id": "t-82fedb51f92be66f02c6",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should return the end session endpoint_PRVerify",
+    "should successfully log the user in_PRVerify",
+    "should change the password_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/src/services/auth.service.spec.ts",
+    "server/src/services/system-config.service.spec.ts",
+    "server/src/services/oauth-end-session.prverify.spec.ts",
+    "web/src/routes/admin/system-settings/AuthSettings.prverify.spec.ts"
+  ]
+}

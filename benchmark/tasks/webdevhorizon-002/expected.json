@@ -1,0 +1,31 @@
+{
+  "fail_to_pass": [
+    "test_C1_currency_country_options_and_defaults_PRVerify",
+    "test_C2_locale_fallback_and_contact_country_PRVerify",
+    "test_C3_codes_are_case_insensitive_and_invalid_codes_change_nothing_PRVerify",
+    "test_C4_org_address_and_invoice_billing_follow_country_PRVerify",
+    "test_C5_locale_fallback_is_reported_on_stderr_PRVerify",
+    "test_C6_every_supported_country_seeds_even_without_phone_data_PRVerify",
+    "test_C7_seed_data_failure_rolls_back_clear_and_admin_creation_PRVerify",
+    "test_C8_multi_org_and_repeated_seed_runs_avoid_collisions_PRVerify",
+    "test_C9_seed_data_partial_multi_org_failure_leaves_zero_partial_orgs_PRVerify",
+    "test_C10_org_settings_api_case_insensitive_validation_and_token_sync_PRVerify",
+    "test_C11_crm_api_creation_inherits_org_defaults_and_normalizes_codes_PRVerify",
+    "test_C12_org_settings_change_is_isolated_and_non_retroactive_PRVerify",
+    "test_C13_all_invoice_entrypoints_populate_org_billing_address_and_currency_PRVerify",
+    "test_C14_invoice_snapshot_survives_org_change_in_api_portal_and_rendered_html_PRVerify",
+    "test_C15_rendered_documents_use_consistent_currency_symbols_and_billing_country_PRVerify"
+  ],
+  "instance_id": "t-1d5fe24e2d6a6f5c9997",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_empty_string_PRVerify",
+    "test_get_org_settings_PRVerify",
+    "test_patch_org_settings_PRVerify",
+    "test_patch_org_settings_non_admin_forbidden_PRVerify",
+    "test_patch_org_settings_company_name_PRVerify"
+  ],
+  "scoped_test_files": [
+    "backend/common/tests/test_seed_data_command.py"
+  ]
+}

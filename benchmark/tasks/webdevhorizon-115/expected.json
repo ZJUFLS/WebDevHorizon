@@ -1,0 +1,24 @@
+{
+  "fail_to_pass": [
+    "test_C1_retrieve_without_content_omits_content_PRVerify",
+    "test_C1_retrieve_without_content_rejects_invalid_value_PRVerify",
+    "test_H1_retrieve_without_content_boolean_variants_and_link_trace",
+    "test_H2_retrieve_without_content_access_control_and_deleted_states",
+    "test_H3_create_and_child_create_without_content_persists_and_validates",
+    "test_H4_update_and_partial_update_without_content_persists_and_avoids_read",
+    "test_H5_versions_detail_without_content_uses_metadata_and_enforces_access"
+  ],
+  "instance_id": "t-4c365b02fdac5600cd4b",
+  "log_parser": "pytest",
+  "pass_to_pass": [
+    "test_api_documents_retrieve_anonymous_public_standalone_PRVerify",
+    "test_api_documents_retrieve_anonymous_restricted_or_authenticated_PRVerify",
+    "test_api_documents_retrieve_soft_deleted_anonymous_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/backend/core/tests/documents/test_api_documents_retrieve.py",
+    "src/backend/core/tests/documents/test_api_documents_retrieve_without_content.py",
+    "src/frontend/servers/y-provider/__tests__/collaborationBackend.test.ts",
+    "src/frontend/servers/y-provider/__tests__/hocuspocusWS.test.ts"
+  ]
+}

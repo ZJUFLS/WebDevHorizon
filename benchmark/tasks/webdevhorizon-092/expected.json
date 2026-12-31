@@ -1,0 +1,25 @@
+{
+  "fail_to_pass": [
+    "test_C1_disables_created_webhooks_PRVerify",
+    "test_H1_disables_all_deleted_user_webhooks_and_records_audit_events_idempotently",
+    "test_H2_webhook_processor_skips_deleted_creator_and_users_delete_target",
+    "test_H3_deliver_webhook_task_aborts_and_disables_orphaned_subscription",
+    "test_H4_update_webhook_supports_enabled_flag_and_transfers_deleted_creator_ownership",
+    "test_H5_list_webhooks_supports_enabled_and_createdById_filters",
+    "test_H6_webhooks_ui_displays_disabled_deleted_creator_and_filters_by_status",
+    "test_H7_webhooks_ui_row_menu_toggles_enabled_and_updates_owner",
+    "test_H8_webhooks_edit_form_and_user_delete_dialog"
+  ],
+  "instance_id": "t-b4f2ceffd98f32ab7450",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should remove relationships_PRVerify",
+    "should create a revision_PRVerify",
+    "should not create a revision if identical to previous_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/queues/processors/UserDeletedProcessor.test.ts",
+    "server/queues/processors/UserDeletedProcessor.prverify.test.ts",
+    "app/scenes/Settings/Webhooks.prverify.test.tsx"
+  ]
+}

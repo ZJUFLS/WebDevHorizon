@@ -1,0 +1,1616 @@
+diff --git a/apps/web/core/components/pages/teams/team/team-members.prverify.spec.tsx b/apps/web/core/components/pages/teams/team/team-members.prverify.spec.tsx
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/apps/web/core/components/pages/teams/team/team-members.prverify.spec.tsx
+@@ -0,0 +1,1589 @@
++import '@testing-library/jest-dom';
++import React from 'react';
++import { createStore, Provider as JotaiProvider, useAtomValue } from 'jotai';
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
++import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
++
++var mockAuthenticatedUser: any = {
++	id: 'authenticated-user',
++	tenantId: 'tenant-1',
++	employee: {
++		id: 'authenticated-employee',
++		organizationId: 'organization-1',
++		tenantId: 'tenant-1'
++	}
++};
++
++var mockApiCookiesEnabled = false;
++var mockCookieOverrides: Record<string, string | undefined> = {};
++
++jest.mock('next/server', () => {
++	class MockHeaders {
++		private map = new Map<string, string>();
++		constructor(init?: Record<string, string>) {
++			if (init) {
++				for (const [k, v] of Object.entries(init)) {
++					this.map.set(k.toLowerCase(), String(v));
++				}
++			}
++		}
++		get(key: string) {
++			return this.map.get(key.toLowerCase()) ?? null;
++		}
++		set(key: string, value: string) {
++			this.map.set(key.toLowerCase(), String(value));
++		}
++		has(key: string) {
++			return this.map.has(key.toLowerCase());
++		}
++		entries() {
++			return this.map.entries();
++		}
++	}
++
++	class MockNextResponse {
++		status: number;
++		ok: boolean;
++		headers: MockHeaders;
++		private _body: unknown;
++		constructor(body?: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			this._body = body;
++			this.status = init?.status ?? 200;
++			this.ok = this.status >= 200 && this.status < 300;
++			this.headers = new MockHeaders(init?.headers);
++		}
++		async json() {
++			return typeof this._body === 'string' ? JSON.parse(this._body) : this._body;
++		}
++		async text() {
++			return typeof this._body === 'string' ? this._body : JSON.stringify(this._body);
++		}
++		static json(data: unknown, init?: { status?: number; headers?: Record<string, string> }) {
++			return new MockNextResponse(data, init);
++		}
++	}
++
++	return {
++		NextResponse: MockNextResponse,
++		NextRequest: class MockNextRequest {}
++	};
++});
++
++jest.mock('cookies-next', () => ({
++	getCookie: jest.fn((name: string) => {
++		if (Object.prototype.hasOwnProperty.call(mockCookieOverrides, name)) {
++			return mockCookieOverrides[name];
++		}
++		if (!mockApiCookiesEnabled) {
++			return undefined;
++		}
++		if (name.includes('totalChunks')) return undefined;
++		return `test-${name}`;
++	}),
++	setCookie: jest.fn(),
++	deleteCookie: jest.fn()
++}));
++
++jest.mock('next-intl', () => ({
++	useTranslations: () => (key: string) => key
++}));
++
++jest.mock('next/navigation', () => ({
++	usePathname: () => '/team/team-1'
++}));
++
++jest.mock('next/link', () => {
++	const ReactRuntime = require('react');
++	return ({ children, href, ...props }: any) => ReactRuntime.createElement('a', { href: String(href), ...props }, children);
++});
++
++jest.mock('@headlessui/react', () => ({
++	Transition: ({ children, show = true }: any) => (show ? children : null)
++}));
++
++jest.mock('react-popper-tooltip', () => ({
++	usePopperTooltip: () => ({
++		getArrowProps: () => ({}),
++		getTooltipProps: () => ({}),
++		setTooltipRef: () => undefined,
++		setTriggerRef: () => undefined,
++		visible: true
++	})
++}));
++
++jest.mock('sonner', () => ({ toast: { error: jest.fn(), success: jest.fn() } }));
++
++jest.mock('@/core/hooks/auth', () => ({
++	useAuthenticateUser: () => ({
++		user: mockAuthenticatedUser,
++		tenantId: 'tenant-1',
++		organizationId: 'organization-1',
++		isTeamManager: false,
++		refreshToken: jest.fn(),
++		refreshUserData: jest.fn()
++	})
++}));
++
++jest.mock('@/core/hooks/queries/user-user.query', () => ({
++	useUserQuery: () => ({ data: mockAuthenticatedUser })
++}));
++
++jest.mock('@/core/services/client/api/organizations/teams', () => ({
++	organizationTeamService: {
++		getOrganizationTeams: jest.fn(),
++		getOrganizationTeam: jest.fn(),
++		getAllOrganizationTeam: jest.fn(),
++		createOrganizationTeam: jest.fn(),
++		createOrganizationTeamGauzy: jest.fn(),
++		editOrganizationTeam: jest.fn(),
++		updateOrganizationTeam: jest.fn(),
++		deleteOrganizationTeam: jest.fn(),
++		removeUserFromAllTeams: jest.fn()
++	}
++}));
++
++jest.mock('@/core/hooks/organizations/teams/use-create-organization-team', () => ({
++	useCreateOrganizationTeam: () => ({
++		createOrganizationTeam: jest.fn(),
++		loading: false,
++		setActiveTeam: jest.fn()
++	})
++}));
++
++jest.mock('@/core/hooks/organizations/teams/use-team-tasks', () => ({
++	useTeamTasks: () => ({
++		deleteEmployeeFromTasks: jest.fn(),
++		setActiveTask: jest.fn(),
++		tasks: [],
++		unassignAuthActiveTask: jest.fn(),
++		updateTask: jest.fn()
++	})
++}));
++
++jest.mock('@/core/hooks/tasks/use-task-filter', () => ({
++	useTaskFilter: () => ({ tasksFiltered: [] })
++}));
++
++jest.mock('@/core/hooks', () => {
++	const { useOrganizationTeams } = jest.requireActual('@/core/hooks/organizations/teams/use-organization-teams');
++	const { useTeamMemberCard } = jest.requireActual('@/core/hooks/organizations/teams/use-team-member-card');
++	const { useIsMemberManager } = jest.requireActual('@/core/hooks/organizations/teams/use-team-member');
++	return {
++		useCollaborative: () => ({ collaborativeSelect: false, onUserSelect: jest.fn(), user_selected: () => false }),
++		useDailyPlan: () => ({ getDayPlansByEmployeeLoading: false, getMyDailyPlansLoading: false }),
++		useIsMemberManager,
++		useModal: () => ({ closeModal: jest.fn(), isOpen: false, openModal: jest.fn() }),
++		useOrganizationEmployeeTeams: () => ({ updateOrganizationTeamEmployeeOrderOnList: jest.fn() }),
++		useOrganizationTeams,
++		useTaskStatistics: () => ({ addSeconds: 0 }),
++		useTeamMemberCard,
++		useTMCardTaskEdit: (task: unknown) => ({ editMode: false, estimateEditMode: false, loading: false, task }),
++		useUserProfilePage: () => ({ loadTaskStatsIObserverRef: { current: null } })
++	};
++});
++
++jest.mock('@/core/components', () => {
++	const ReactRuntime = require('react');
++	const Text = ({ children, ...props }: any) => ReactRuntime.createElement('span', props, children);
++	Text.Heading = ({ as: Element = 'h3', children, ...props }: any) =>
++		ReactRuntime.createElement(Element, props, children);
++	return {
++		Container: ({ children, className }: any) => ReactRuntime.createElement('div', { className }, children),
++		Text
++	};
++});
++
++jest.mock('@/core/components/common/ever-card', () => ({
++	EverCard: ({ children, className }: any) => <section className={className}>{children}</section>
++}));
++
++jest.mock('@/core/components/duplicated-components/_input', () => ({
++	InputField: (props: any) => <input {...props} />
++}));
++
++jest.mock('@/core/components/duplicated-components/separator', () => ({
++	VerticalSeparator: () => <span aria-hidden="true" />,
++	HorizontalSeparator: () => <span aria-hidden="true" />
++}));
++
++jest.mock('@/core/components/timer/timer-status', () => ({
++	getTimerStatusValue: () => 'IDLE',
++	TimerStatus: () => null
++}));
++
++jest.mock('@/core/components/tasks/task-times', () => ({
++	TaskTimes: () => null,
++	TodayWorkedTime: () => null
++}));
++
++jest.mock('@/core/components/optimized-components', () => ({
++	LazyUserProfileTask: () => null,
++	LazyUserTeamActivity: () => null
++}));
++
++jest.mock('@/core/components/pages/profile/apps', () => ({ AppsTab: () => null }));
++jest.mock('@/core/components/pages/profile/visited-sites', () => ({ VisitedSitesTab: () => null }));
++jest.mock('@/core/components/pages/profile/screenshots/screenshoots', () => ({ ScreenshootTab: () => null }));
++jest.mock('@/app/[locale]/(main)/profile/[memberId]/page', () => ({}));
++
++jest.mock('./team-members-views/user-team-card/task-info', () => ({ TaskInfo: () => null }));
++jest.mock('./team-members-views/user-team-card/task-estimate', () => ({ TaskEstimateInfo: () => null }));
++jest.mock('./team-members-views/user-team-card/user-team-card-menu', () => ({ UserTeamCardMenu: () => null }));
++jest.mock('./team-members-views/user-team-block/task-info', () => ({ TaskBlockInfo: () => null }));
++jest.mock('./team-members-views/team-members-header', () => ({
++	InviteUserTeamSkeleton: () => null,
++	UserTeamCardSkeleton: () => null
++}));
++
++jest.mock('@/core/components/teams/invite/user-invite-card', () => ({
++	InvitedCard: () => null,
++	InviteUserTeamCard: () => null
++}));
++jest.mock('@/core/components/features/teams/invite-form-modal', () => ({ InviteFormModal: () => null }));
++jest.mock('@/core/components/teams/user-team-card-skeleton', () => () => null);
++jest.mock('@/core/components/teams/invite-team-card-skeleton', () => () => null);
++jest.mock('@/core/components/teams/team-page-skeleton', () => ({ UserCard: () => null }));
++
++jest.mock('@heroicons/react/20/solid', () => ({ ChevronDoubleDownIcon: () => null }));
++jest.mock('lucide-react', () => ({ Loader: () => null }));
++jest.mock('@/core/components/svgs/expand', () => ({ CollapseUpIcon: () => null, ExpandIcon: () => null }));
++jest.mock('assets/svg', () => ({ MailIcon: () => null, SixSquareGridIcon: () => null }));
++
++import { TeamMembersView } from './team-members';
++import { useOrganizationTeams } from '@/core/hooks/organizations/teams/use-organization-teams';
++import { useTeamsState } from '@/core/hooks/organizations/teams/use-teams-state';
++import { useIsMemberManager } from '@/core/hooks/organizations/teams/use-team-member';
++import { useTeamMemberCard } from '@/core/hooks/organizations/teams/use-team-member-card';
++import { useProcessedTeamMembers } from '@/core/hooks/teams/use-processed-team-members';
++import { sortByWorkStatus } from '@/core/lib/utils/team-members.utils';
++import { activeTeamIdState, activeTeamManagersState, activeTeamState, organizationTeamsState } from '@/core/stores';
++import { queryKeys } from '@/core/query/keys';
++import { ACTIVE_TEAM_COOKIE_NAME, IssuesView } from '@/core/constants/config/constants';
++import { organizationTeamService } from '@/core/services/client/api/organizations/teams';
++import { GET as getOrganizationTeamsRoute } from '@/app/api/organization-team/route';
++import {
++	GET as getOrganizationTeamByIdRoute,
++	PUT as putOrganizationTeamByIdRoute
++} from '@/app/api/organization-team/[id]/route';
++import {
++	PUT as putTeamEmployeeRoute,
++	DELETE as deleteTeamEmployeeRoute
++} from '@/app/api/organization-team-employee/[id]/route';
++
++type TestMember = {
++	id: string;
++	employeeId: string;
++	order?: number | null;
++	timerStatus?: string;
++	activeTaskId: null;
++	isManager?: boolean;
++	role?: { id: string; name: string } | null;
++	employee: {
++		id: string;
++		userId?: string;
++		fullName: string;
++		user: { id: string; firstName: string; lastName: string; email: string };
++	};
++};
++
++type TestTeam = {
++	id: string;
++	name: string;
++	updatedAt: string;
++	createdByUserId?: string;
++	createdByUser?: { id: string };
++	projects: unknown[];
++	members: TestMember[];
++};
++
++const makeMember = (id: string, firstName: string, roleName?: string): TestMember => ({
++	id: `member-${id}`,
++	employeeId: `employee-${id}`,
++	order: 10,
++	timerStatus: 'idle',
++	activeTaskId: null,
++	role: roleName ? { id: `role-${roleName.toLowerCase()}`, name: roleName } : undefined,
++	employee: {
++		id: `employee-${id}`,
++		userId: `user-${id}`,
++		fullName: `${firstName} Example`,
++		user: {
++			id: `user-${id}`,
++			firstName,
++			lastName: 'Example',
++			email: `${firstName.toLowerCase()}@example.test`
++		}
++	}
++});
++
++const alice = makeMember('alice', 'Alice');
++const bob = makeMember('bob', 'Bob');
++const charlie = makeMember('charlie', 'Charlie');
++
++const makeTeam = (members: TestMember[], updatedAt = '2026-01-01T00:00:00.000Z', id = 'team-1'): TestTeam => ({
++	id,
++	name: 'Product Team',
++	updatedAt,
++	createdByUserId: 'user-bob',
++	projects: [],
++	members
++});
++
++function makeRequest(url: string, method: string, body?: unknown, rawInvalidJson = false): Request {
++	const headerMap = new Map<string, string>([['content-type', 'application/json']]);
++	return {
++		url,
++		method,
++		headers: {
++			get: (key: string) => headerMap.get(key.toLowerCase()) ?? null,
++			has: (key: string) => headerMap.has(key.toLowerCase())
++		},
++		json: async () => {
++			if (rawInvalidJson) {
++				throw new SyntaxError('Unexpected end of JSON input');
++			}
++			return body;
++		},
++		text: async () => {
++			if (rawInvalidJson) {
++				return '{invalid-json';
++			}
++			return JSON.stringify(body ?? {});
++		}
++	} as unknown as Request;
++}
++
++function makeFetchResponse(data: unknown, status = 200) {
++	return {
++		ok: status >= 200 && status < 300,
++		status,
++		statusText: status >= 400 ? 'Error' : 'OK',
++		json: async () => data,
++		text: async () => JSON.stringify(data)
++	};
++}
++
++function createDeferred<T = void>() {
++	let resolve!: (value: T | PromiseLike<T>) => void;
++	let reject!: (reason?: unknown) => void;
++	const promise = new Promise<T>((res, rej) => {
++		resolve = res;
++		reject = rej;
++	});
++	return { promise, resolve, reject };
++}
++
++function TeamPageHarness({ view = IssuesView.CARDS }: { view?: IssuesView } = {}) {
++	useOrganizationTeams();
++	const activeTeam = useAtomValue(activeTeamState) as TestTeam | null;
++
++	return (
++		<main>
++			{activeTeam ? (
++				<TeamMembersView
++					fullWidth={false}
++					members={activeTeam.members as any}
++					currentUser={undefined}
++					teamsFetching={false}
++					view={view}
++					blockViewMembers={activeTeam.members as any}
++					publicTeam={false}
++					isMemberActive={true}
++				/>
++			) : null}
++		</main>
++	);
++}
++
++const listMock = organizationTeamService.getOrganizationTeams as jest.Mock;
++const detailMock = organizationTeamService.getOrganizationTeam as jest.Mock;
++const updateMock = organizationTeamService.updateOrganizationTeam as jest.Mock;
++const originalFetch = global.fetch;
++
++// The mocked team API always answers with the team data currently held by the "server".
++// A test changes what the server holds with setServerTeam.
++let serverTeam: TestTeam;
++
++function setServerTeam(team: TestTeam) {
++	serverTeam = team;
++}
++
++function createTestQueryClient() {
++	return new QueryClient({
++		defaultOptions: {
++			queries: { gcTime: Infinity, retry: false, staleTime: 0 },
++			mutations: { retry: false }
++		}
++	});
++}
++
++function renderTeam(initialTeam: TestTeam, viewMode: IssuesView = IssuesView.CARDS) {
++	const store = createStore();
++	store.set(organizationTeamsState, [initialTeam] as any);
++	store.set(activeTeamIdState, initialTeam.id);
++
++	serverTeam = initialTeam;
++	listMock.mockImplementation(async () => ({ data: { items: [serverTeam] } }));
++	detailMock.mockImplementation(async () => ({ data: initialTeam }));
++
++	const queryClient = createTestQueryClient();
++
++	const view = render(
++		<QueryClientProvider client={queryClient}>
++			<JotaiProvider store={store}>
++				<TeamPageHarness view={viewMode} />
++			</JotaiProvider>
++		</QueryClientProvider>
++	);
++
++	return { ...view, queryClient, store };
++}
++
++// Wait until the page has loaded the team and all of its requests have finished.
++async function waitForTeamLoaded(queryClient: QueryClient) {
++	await waitFor(() => expect(listMock).toHaveBeenCalled());
++	await waitFor(() => expect(queryClient.isFetching()).toBe(0));
++	await act(async () => undefined);
++}
++
++// Let the page process the data of a finished request.
++async function flushPage() {
++	await act(async () => {
++		await new Promise((resolve) => setTimeout(resolve, 100));
++	});
++}
++
++async function synchronizeTeamQuery(queryClient: QueryClient) {
++	await act(async () => {
++		await queryClient.refetchQueries({ queryKey: queryKeys.organizationTeams.all, exact: true });
++	});
++	await flushPage();
++}
++
++function productionMemberOrder(container: HTMLElement): string[] {
++	const userIds = Array.from(container.querySelectorAll<HTMLAnchorElement>('a[href^="/profile/"]')).map((node) =>
++		node.getAttribute('href')?.match(/^\/profile\/([^?]+)/)?.[1]
++	);
++	return userIds.filter((userId, index): userId is string => Boolean(userId) && userIds.indexOf(userId) === index);
++}
++
++afterEach(() => {
++	cleanup();
++	listMock.mockReset();
++	detailMock.mockReset();
++	updateMock.mockReset();
++	global.fetch = originalFetch;
++	mockApiCookiesEnabled = false;
++	mockCookieOverrides = {};
++});
++
++afterAll(() => {
++	global.fetch = originalFetch;
++});
++
++test('test_C1_keeps_visible_members_through_team_refetch_PRVerify', async () => {
++	const initialTeam = makeTeam([alice, bob]);
++	const emptyRefetch = makeTeam([], '2026-01-01T00:01:00.000Z');
++	const view = renderTeam(initialTeam);
++
++	await screen.findAllByRole('link', { name: /Alice Example/ });
++	await screen.findAllByRole('link', { name: /Bob Example/ });
++	await waitForTeamLoaded(view.queryClient);
++
++	// Hold the next team request so the refetch stays in flight; it is answered with an empty member list.
++	let answerRequest: (() => void) | undefined;
++	listMock.mockImplementation(
++		() =>
++			new Promise((resolve) => {
++				answerRequest = () => resolve({ data: { items: [emptyRefetch] } });
++			})
++	);
++
++	let refetchPromise!: Promise<unknown>;
++	await act(async () => {
++		refetchPromise = view.queryClient.refetchQueries({ queryKey: queryKeys.organizationTeams.all, exact: true });
++	});
++	await flushPage();
++
++	expect(answerRequest).toBeDefined();
++	expect(view.queryClient.isFetching({ queryKey: queryKeys.organizationTeams.all, exact: true })).toBe(1);
++	expect(screen.getAllByRole('link', { name: /Alice Example/ }).length).toBeGreaterThan(0);
++	expect(screen.getAllByRole('link', { name: /Bob Example/ }).length).toBeGreaterThan(0);
++
++	await act(async () => {
++		answerRequest?.();
++		await refetchPromise;
++	});
++	expect(view.queryClient.isFetching({ queryKey: queryKeys.organizationTeams.all, exact: true })).toBe(0);
++	await flushPage();
++	expect(screen.getAllByRole('link', { name: /Alice Example/ }).length).toBeGreaterThan(0);
++	expect(screen.getAllByRole('link', { name: /Bob Example/ }).length).toBeGreaterThan(0);
++});
++
++test('test_C2_shows_production_role_badges_on_role_only_update_PRVerify', async () => {
++	const initialTeam = makeTeam([alice, bob]);
++	const promotedTeam = makeTeam([{ ...alice, role: { id: 'role-manager', name: 'MANAGER' } }, bob]);
++	// A member without a role, as the API reports it after a demotion.
++	const demotedTeam = makeTeam([{ ...alice, role: null }, bob]);
++	const view = renderTeam(initialTeam);
++
++	await screen.findAllByText('Team Creator');
++	expect(screen.queryAllByText('Team Manager')).toHaveLength(0);
++	await waitForTeamLoaded(view.queryClient);
++
++	setServerTeam(promotedTeam);
++	await synchronizeTeamQuery(view.queryClient);
++	await screen.findAllByText('Team Manager');
++
++	setServerTeam(demotedTeam);
++	await synchronizeTeamQuery(view.queryClient);
++	await waitFor(() => expect(screen.queryAllByText('Team Manager')).toHaveLength(0));
++	expect(screen.getAllByText('Team Creator').length).toBeGreaterThan(0);
++});
++
++test('test_C3_keeps_production_list_positions_after_promotion_with_ties_PRVerify', async () => {
++	const initialTeam = makeTeam([alice, bob, charlie]);
++	const promotedAndReordered = makeTeam(
++		[charlie, { ...alice, role: { id: 'role-manager', name: 'MANAGER' } }, bob],
++		'2026-01-01T00:01:00.000Z'
++	);
++	const view = renderTeam(initialTeam);
++
++	await screen.findAllByRole('link', { name: /Charlie Example/ });
++	await waitForTeamLoaded(view.queryClient);
++	const orderBefore = productionMemberOrder(view.container);
++
++	setServerTeam(promotedAndReordered);
++	await synchronizeTeamQuery(view.queryClient);
++	await screen.findAllByText('Team Manager');
++
++	expect(productionMemberOrder(view.container)).toEqual(orderBefore);
++});
++
++test('should render_PRVerify', async () => {
++	const initialTeam = makeTeam([alice]);
++	const view = renderTeam(initialTeam);
++
++	const memberLinks = await screen.findAllByRole('link', { name: /Alice Example/ });
++	await waitForTeamLoaded(view.queryClient);
++	expect(memberLinks.length).toBeGreaterThan(0);
++	expect(memberLinks[0]).toHaveAttribute('href', '/profile/user-alice?name=Alice Example');
++	expect(view.container.querySelector('ul')).toBeInTheDocument();
++});
++
++// ============================================================================
++// Round 5 Full-Stack Invariant Checks (Server API Routes + Client Sync/Hooks/UI)
++// ============================================================================
++
++test('test_R5_api_team_routes_use_route_id_and_return_fresh_post_write_state', async () => {
++	mockApiCookiesEnabled = true;
++	mockCookieOverrides = { [ACTIVE_TEAM_COOKIE_NAME]: 'cookie-stale-team' };
++
++	const upstreamSequence: string[] = [];
++	let persistedTeam = {
++		id: 'team-target',
++		name: 'Before Promotion',
++		updatedAt: '2026-01-01T00:00:00.000Z',
++		createdByUserId: 'user-bob',
++		members: [charlie, bob, alice]
++	};
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		const method = init?.method || 'GET';
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/organization-team/cookie-stale-team')) {
++			throw new Error('Route must use params.id instead of active-team cookie');
++		}
++		if (urlStr.includes('/organization-team/team-target') && method === 'PUT') {
++			upstreamSequence.push('PUT:team-target');
++			const sent = JSON.parse(String(init?.body || '{}'));
++			expect(sent.managerIds).toEqual(['employee-alice']);
++			persistedTeam = {
++				...persistedTeam,
++				name: sent.name || persistedTeam.name,
++				updatedAt: '2026-01-01T00:05:00.000Z',
++				members: [
++					charlie,
++					{ ...alice, role: { id: 'role-manager', name: 'MANAGER' } },
++					bob
++				]
++			};
++			return makeFetchResponse({ id: 'team-target' });
++		}
++		if (urlStr.includes('/organization-team/team-target') && method === 'GET') {
++			upstreamSequence.push('GET:team-target');
++			return makeFetchResponse(persistedTeam);
++		}
++		throw new Error(`Unexpected fetch: ${method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	// GET must trim params.id and ignore cookie-stale-team, returning deterministic member order
++	const getRes = await getOrganizationTeamByIdRoute(
++		makeRequest('http://localhost/api/organization-team/%20team-target%20', 'GET'),
++		{ params: Promise.resolve({ id: '  team-target  ' }) }
++	);
++	expect(getRes.status).toBe(200);
++	const getBody = await getRes.json();
++	expect(getBody.id).toBe('team-target');
++	expect(getBody.members.map((m: any) => m.id)).toEqual(['member-alice', 'member-bob', 'member-charlie']);
++
++	upstreamSequence.length = 0;
++
++	// PUT must persist first, then fetch fresh post-update team for params.id (even without body.id)
++	const putRes = await putOrganizationTeamByIdRoute(
++		makeRequest('http://localhost/api/organization-team/team-target', 'PUT', {
++			name: 'After Promotion',
++			managerIds: ['  employee-alice  '],
++			memberIds: ['employee-alice', 'employee-bob', 'employee-charlie']
++		}),
++		{ params: Promise.resolve({ id: '  team-target ' }) }
++	);
++	expect(putRes.status).toBe(200);
++	expect(upstreamSequence).toEqual(['PUT:team-target', 'GET:team-target']);
++	const putBody = await putRes.json();
++	expect(putBody.name).toBe('After Promotion');
++	expect(putBody.updatedAt).toBe('2026-01-01T00:05:00.000Z');
++	const returnedAlice = putBody.members.find((m: any) => m.id === 'member-alice');
++	expect(returnedAlice?.role?.name).toBe('MANAGER');
++	expect(putBody.members.map((m: any) => m.id)).toEqual(['member-alice', 'member-bob', 'member-charlie']);
++});
++
++test('test_R5_api_rejects_malformed_team_and_member_requests_with_400', async () => {
++	mockApiCookiesEnabled = true;
++	const upstreamTeamCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		upstreamTeamCalls.push(`${init?.method || 'GET'} ${urlStr}`);
++		return makeFetchResponse({});
++	}) as unknown as typeof fetch;
++
++	const cases: Array<Promise<any>> = [
++		// Blank team ID on GET /api/organization-team/[id]
++		getOrganizationTeamByIdRoute(makeRequest('http://localhost/api/organization-team/%20', 'GET'), {
++			params: Promise.resolve({ id: '   ' })
++		}),
++		// Blank team ID on PUT /api/organization-team/[id]
++		putOrganizationTeamByIdRoute(makeRequest('http://localhost/api/organization-team/%20', 'PUT', { name: 'X' }), {
++			params: Promise.resolve({ id: ' \t ' })
++		}),
++		// Invalid JSON on PUT /api/organization-team/[id]
++		putOrganizationTeamByIdRoute(makeRequest('http://localhost/api/organization-team/team-1', 'PUT', undefined, true), {
++			params: Promise.resolve({ id: 'team-1' })
++		}),
++		// Non-object JSON body (array) on PUT /api/organization-team/[id]
++		putOrganizationTeamByIdRoute(makeRequest('http://localhost/api/organization-team/team-1', 'PUT', ['bad']), {
++			params: Promise.resolve({ id: 'team-1' })
++		}),
++		// Non-array managerIds on PUT /api/organization-team/[id]
++		putOrganizationTeamByIdRoute(
++			makeRequest('http://localhost/api/organization-team/team-1', 'PUT', { managerIds: 'employee-alice' }),
++			{ params: Promise.resolve({ id: 'team-1' }) }
++		),
++		// Blank entry inside managerIds on PUT /api/organization-team/[id]
++		putOrganizationTeamByIdRoute(
++			makeRequest('http://localhost/api/organization-team/team-1', 'PUT', { managerIds: ['employee-alice', '  '] }),
++			{ params: Promise.resolve({ id: 'team-1' }) }
++		),
++		// Non-string entry inside memberIds on PUT /api/organization-team/[id]
++		putOrganizationTeamByIdRoute(
++			makeRequest('http://localhost/api/organization-team/team-1', 'PUT', { memberIds: [123] }),
++			{ params: Promise.resolve({ id: 'team-1' }) }
++		),
++		// Blank ID on PUT /api/organization-team-employee/[id]
++		putTeamEmployeeRoute(makeRequest('http://localhost/api/organization-team-employee/%20', 'PUT', { order: 1 }), {
++			params: Promise.resolve({ id: '  ' })
++		}),
++		// Invalid JSON on PUT /api/organization-team-employee/[id]
++		putTeamEmployeeRoute(makeRequest('http://localhost/api/organization-team-employee/m-1', 'PUT', undefined, true), {
++			params: Promise.resolve({ id: 'm-1' })
++		}),
++		// Non-finite order on PUT /api/organization-team-employee/[id]
++		putTeamEmployeeRoute(
++			makeRequest('http://localhost/api/organization-team-employee/m-1', 'PUT', { order: 'not-a-number' }),
++			{ params: Promise.resolve({ id: 'm-1' }) }
++		),
++		// Blank ID on DELETE /api/organization-team-employee/[id]
++		deleteTeamEmployeeRoute(
++			makeRequest('http://localhost/api/organization-team-employee/%20?employeeId=emp-1', 'DELETE'),
++			{ params: Promise.resolve({ id: ' ' }) }
++		),
++		// Missing / blank employeeId on DELETE /api/organization-team-employee/[id]
++		deleteTeamEmployeeRoute(
++			makeRequest('http://localhost/api/organization-team-employee/m-1?employeeId=%20%20', 'DELETE'),
++			{ params: Promise.resolve({ id: 'm-1' }) }
++		)
++	];
++
++	for (const reqPromise of cases) {
++		const res = await reqPromise;
++		expect(res).toBeDefined();
++		expect(res.status).toBe(400);
++		const body = await res.json();
++		expect(typeof body.error).toBe('string');
++		expect(body.error.trim().length).toBeGreaterThan(0);
++	}
++
++	expect(upstreamTeamCalls).toHaveLength(0);
++});
++
++test('test_R5_api_propagates_upstream_errors_without_followup_refetch', async () => {
++	mockApiCookiesEnabled = true;
++	const followUpGetCalls: string[] = [];
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		const method = init?.method || 'GET';
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/organization-team/team-conflict') && method === 'PUT') {
++			return makeFetchResponse({ statusCode: 409, message: 'Team role version conflict' }, 409);
++		}
++		if (urlStr.includes('/organization-team/team-conflict') && method === 'GET') {
++			followUpGetCalls.push(urlStr);
++			return makeFetchResponse(makeTeam([alice, bob]));
++		}
++		if (urlStr.includes('/user-organization')) {
++			return makeFetchResponse({ items: [{ organizationId: 'org-1' }], total: 1 });
++		}
++		if (urlStr.includes('/organization-team?') && method === 'GET') {
++			return makeFetchResponse({ error: 'Upstream teams service unavailable' }, 503);
++		}
++		if (urlStr.includes('/organization-team-employee/m-invalid') && method === 'PUT') {
++			return makeFetchResponse({ statusCode: 422, message: 'Order out of range' }, 422);
++		}
++		if (urlStr.includes('/organization-team-employee/m-forbidden') && method === 'DELETE') {
++			return makeFetchResponse({ statusCode: 403, message: 'Cannot remove team creator' }, 403);
++		}
++		throw new Error(`Unexpected fetch: ${method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const putTeamRes = await putOrganizationTeamByIdRoute(
++		makeRequest('http://localhost/api/organization-team/team-conflict', 'PUT', {
++			managerIds: ['employee-alice']
++		}),
++		{ params: Promise.resolve({ id: 'team-conflict' }) }
++	);
++	expect(putTeamRes.status).toBe(409);
++	expect(typeof (await putTeamRes.json()).error).toBe('string');
++	expect(followUpGetCalls).toHaveLength(0);
++
++	const getTeamsRes = await getOrganizationTeamsRoute(makeRequest('http://localhost/api/organization-team', 'GET'));
++	expect(getTeamsRes.status).toBe(503);
++	expect(typeof (await getTeamsRes.json()).error).toBe('string');
++
++	const putEmpRes = await putTeamEmployeeRoute(
++		makeRequest('http://localhost/api/organization-team-employee/m-invalid', 'PUT', { order: 5 }),
++		{ params: Promise.resolve({ id: 'm-invalid' }) }
++	);
++	expect(putEmpRes.status).toBe(422);
++	expect(typeof (await putEmpRes.json()).error).toBe('string');
++
++	const delEmpRes = await deleteTeamEmployeeRoute(
++		makeRequest('http://localhost/api/organization-team-employee/m-forbidden?employeeId=emp-1', 'DELETE'),
++		{ params: Promise.resolve({ id: 'm-forbidden' }) }
++	);
++	expect(delEmpRes.status).toBe(403);
++	expect(typeof (await delEmpRes.json()).error).toBe('string');
++});
++
++test('test_R5_api_serializes_concurrent_writes_per_entity_and_releases_lock_on_failure', async () => {
++	mockApiCookiesEnabled = true;
++
++	// Part A: PUT /api/organization-team/[id] serialization & failure lock release
++	const teamEvents: string[] = [];
++	const team1Gate = createDeferred<ReturnType<typeof makeFetchResponse>>();
++	let team1PutSeq = 0;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		const method = init?.method || 'GET';
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/organization-team/team-serial-1') && method === 'PUT') {
++			team1PutSeq += 1;
++			const seq = team1PutSeq;
++			teamEvents.push(`team1-put-start-${seq}`);
++			if (seq === 1) {
++				const res = await team1Gate.promise;
++				teamEvents.push(`team1-put-end-${seq}`);
++				return res;
++			}
++			teamEvents.push(`team1-put-end-${seq}`);
++			return makeFetchResponse({ id: 'team-serial-1' });
++		}
++		if (urlStr.includes('/organization-team/team-serial-1') && method === 'GET') {
++			return makeFetchResponse(
++				makeTeam([{ ...alice, role: { id: 'role-manager', name: 'MANAGER' } }, bob], '2026-01-01T00:10:00.000Z', 'team-serial-1')
++			);
++		}
++		if (urlStr.includes('/organization-team/team-serial-2') && method === 'PUT') {
++			teamEvents.push('team2-put-start');
++			return makeFetchResponse({ id: 'team-serial-2' });
++		}
++		if (urlStr.includes('/organization-team/team-serial-2') && method === 'GET') {
++			return makeFetchResponse(makeTeam([charlie], '2026-01-01T00:10:00.000Z', 'team-serial-2'));
++		}
++		throw new Error(`Unexpected fetch: ${method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const tReq1 = putOrganizationTeamByIdRoute(
++		makeRequest('http://localhost/api/organization-team/team-serial-1', 'PUT', { managerIds: ['employee-alice'] }),
++		{ params: Promise.resolve({ id: 'team-serial-1' }) }
++	);
++	const tReq2 = putOrganizationTeamByIdRoute(
++		makeRequest('http://localhost/api/organization-team/team-serial-1', 'PUT', { managerIds: ['employee-alice'] }),
++		{ params: Promise.resolve({ id: 'team-serial-1' }) }
++	);
++	const tReq3 = putOrganizationTeamByIdRoute(
++		makeRequest('http://localhost/api/organization-team/team-serial-2', 'PUT', { managerIds: ['employee-charlie'] }),
++		{ params: Promise.resolve({ id: 'team-serial-2' }) }
++	);
++
++	// Different team ID must complete while team-serial-1 req1 is blocked
++	const tRes3 = await tReq3;
++	expect(tRes3.status).toBe(200);
++	expect(teamEvents).toContain('team1-put-start-1');
++	expect(teamEvents).toContain('team2-put-start');
++	expect(teamEvents).not.toContain('team1-put-start-2');
++
++	// Fail req1 with upstream 500 -> lock must release so req2 executes and succeeds
++	team1Gate.resolve(makeFetchResponse({ message: 'Transient team write failure' }, 500));
++	const [tRes1, tRes2] = await Promise.all([tReq1, tReq2]);
++	expect(tRes1.status).toBe(500);
++	expect(tRes2.status).toBe(200);
++	expect(teamEvents.indexOf('team1-put-end-1')).toBeGreaterThan(-1);
++	expect(teamEvents.indexOf('team1-put-start-2')).toBeGreaterThan(teamEvents.indexOf('team1-put-end-1'));
++
++	// Part B: PUT /api/organization-team-employee/[id] serialization & failure lock release
++	const empEvents: string[] = [];
++	const emp1Gate = createDeferred<ReturnType<typeof makeFetchResponse>>();
++	let emp1PutSeq = 0;
++
++	global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
++		const urlStr = String(url);
++		const method = init?.method || 'GET';
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/organization-team-employee/emp-serial-1') && method === 'PUT') {
++			emp1PutSeq += 1;
++			const seq = emp1PutSeq;
++			empEvents.push(`emp1-put-start-${seq}`);
++			if (seq === 1) {
++				const res = await emp1Gate.promise;
++				empEvents.push(`emp1-put-end-${seq}`);
++				return res;
++			}
++			empEvents.push(`emp1-put-end-${seq}`);
++			return makeFetchResponse({ id: 'emp-serial-1', order: 2 });
++		}
++		if (urlStr.includes('/organization-team-employee/emp-serial-2') && method === 'PUT') {
++			empEvents.push('emp2-put-start');
++			return makeFetchResponse({ id: 'emp-serial-2', order: 0 });
++		}
++		throw new Error(`Unexpected fetch: ${method} ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const eReq1 = putTeamEmployeeRoute(
++		makeRequest('http://localhost/api/organization-team-employee/emp-serial-1', 'PUT', { order: 1 }),
++		{ params: Promise.resolve({ id: 'emp-serial-1' }) }
++	);
++	const eReq2 = putTeamEmployeeRoute(
++		makeRequest('http://localhost/api/organization-team-employee/emp-serial-1', 'PUT', { order: 2 }),
++		{ params: Promise.resolve({ id: 'emp-serial-1' }) }
++	);
++	const eReq3 = putTeamEmployeeRoute(
++		makeRequest('http://localhost/api/organization-team-employee/emp-serial-2', 'PUT', { order: 0 }),
++		{ params: Promise.resolve({ id: 'emp-serial-2' }) }
++	);
++
++	const eRes3 = await eReq3;
++	expect(eRes3.status).toBe(200);
++	expect(empEvents).toContain('emp1-put-start-1');
++	expect(empEvents).toContain('emp2-put-start');
++	expect(empEvents).not.toContain('emp1-put-start-2');
++
++	emp1Gate.resolve(makeFetchResponse({ message: 'Upstream gateway timeout' }, 502));
++	const [eRes1, eRes2] = await Promise.all([eReq1, eReq2]);
++	expect(eRes1.status).toBe(502);
++	expect(eRes2.status).toBe(200);
++	expect(empEvents.indexOf('emp1-put-end-1')).toBeGreaterThan(-1);
++	expect(empEvents.indexOf('emp1-put-start-2')).toBeGreaterThan(empEvents.indexOf('emp1-put-end-1'));
++});
++
++test('test_R5_api_and_state_deduplicate_teams_and_merge_richer_duplicate_members', async () => {
++	mockApiCookiesEnabled = true;
++
++	const sparseAlice: any = {
++		id: 'member-alice',
++		employeeId: 'employee-alice',
++		order: null,
++		timerStatus: undefined,
++		activeTaskId: null,
++		role: undefined,
++		employee: {
++			id: 'employee-alice',
++			userId: 'user-alice',
++			fullName: '',
++			user: { id: 'user-alice', firstName: 'Alice', lastName: '', email: '' }
++		}
++	};
++	const richerAliceDup: any = {
++		id: 'member-alice-dup',
++		employeeId: 'employee-alice',
++		order: 0,
++		timerStatus: 'running',
++		activeTaskId: null,
++		role: { id: 'role-manager', name: 'MANAGER' },
++		employee: {
++			id: 'employee-alice',
++			userId: 'user-alice',
++			fullName: 'Alice Example',
++			user: { id: 'user-alice', firstName: 'Alice', lastName: 'Example', email: 'alice@example.test' }
++		}
++	};
++	const missingOrderBob: any = {
++		...bob,
++		order: null
++	};
++
++	// Part A: Server GET /api/organization-team deduplicates teams across orgs, merges duplicate members, orders deterministically
++	global.fetch = jest.fn(async (url: RequestInfo | URL) => {
++		const urlStr = String(url);
++		if (urlStr.includes('/user/me')) {
++			return makeFetchResponse({ id: 'auth-u1', employee: { id: 'auth-emp-1' } });
++		}
++		if (urlStr.includes('/user-organization')) {
++			return makeFetchResponse({
++				items: [{ organizationId: 'org-1' }, { organizationId: 'org-2' }],
++				total: 2
++			});
++		}
++		if (urlStr.includes('org-1')) {
++			return makeFetchResponse({
++				items: [
++					makeTeam([missingOrderBob, sparseAlice], '2026-01-01T00:00:00.000Z', 'team-shared')
++				],
++				total: 1
++			});
++		}
++		if (urlStr.includes('org-2')) {
++			return makeFetchResponse({
++				items: [
++					makeTeam([richerAliceDup], '2026-01-01T00:00:00.000Z', 'team-shared'),
++					makeTeam([charlie], '2026-01-01T00:00:00.000Z', 'team-second')
++				],
++				total: 2
++			});
++		}
++		throw new Error(`Unexpected fetch: ${urlStr}`);
++	}) as unknown as typeof fetch;
++
++	const listRes = await getOrganizationTeamsRoute(makeRequest('http://localhost/api/organization-team', 'GET'));
++	expect(listRes.status).toBe(200);
++	const listBody = await listRes.json();
++	expect(listBody.items).toHaveLength(2);
++	expect(listBody.total).toBe(2);
++
++	const sharedTeam = listBody.items.find((t: any) => t.id === 'team-shared');
++	expect(sharedTeam.members).toHaveLength(2);
++	// Numeric order 0 (Alice) MUST rank ahead of null order (Bob)
++	expect(sharedTeam.members[0].employeeId).toBe('employee-alice');
++	expect(sharedTeam.members[0].role?.name).toBe('MANAGER');
++	expect(sharedTeam.members[0].order).toBe(0);
++	expect(sharedTeam.members[0].timerStatus).toBe('running');
++	expect(sharedTeam.members[0].employee.user.email).toBe('alice@example.test');
++	expect(sharedTeam.members[1].employeeId).toBe('employee-bob');
++
++	// Part B: Frontend TeamMembersView + useOrganizationTeams deduplicates and surfaces merged Team Manager badge
++	const dupUiTeam = makeTeam([missingOrderBob, sparseAlice, richerAliceDup], '2026-01-01T00:00:00.000Z', 'team-dup-ui');
++	const view = renderTeam(dupUiTeam);
++	await waitForTeamLoaded(view.queryClient);
++
++	await screen.findAllByText('Team Manager');
++	// UserTeamCard renders a desktop and a mobile variant per member; a merged duplicate would yield four links.
++	expect(screen.getAllByRole('link', { name: /Alice Example/ })).toHaveLength(2);
++	expect(productionMemberOrder(view.container)).toEqual(['user-alice', 'user-bob']);
++});
++
++test('test_R5_role_derivation_consistent_across_hooks_store_and_views', async () => {
++	// Creator identified ONLY via createdByUser.id (no createdByUserId), and member user matched via employee.user.id (no employee.userId)
++	const creatorNested: TestMember = {
++		id: 'member-owner',
++		employeeId: 'employee-owner',
++		order: 10,
++		timerStatus: 'idle',
++		activeTaskId: null,
++		employee: {
++			id: 'employee-owner',
++			fullName: 'Owner Example',
++			user: { id: 'user-owner', firstName: 'Owner', lastName: 'Example', email: 'owner@example.test' }
++		}
++	};
++	const lowerManager: TestMember = {
++		...makeMember('alice', 'Alice'),
++		role: { id: 'r-mgr', name: 'manager' } // lowercase role name
++	};
++	const fallbackFlagManager: TestMember = {
++		...makeMember('charlie', 'Charlie'),
++		role: undefined,
++		isManager: true
++	};
++	const demotedWithStaleFlag: TestMember = {
++		...makeMember('dave', 'Dave'),
++		role: null,
++		isManager: true // explicit role: null must override stale isManager flag
++	};
++
++	const team: TestTeam = {
++		id: 'team-roles',
++		name: 'Roles Team',
++		updatedAt: '2026-01-01T00:00:00.000Z',
++		createdByUser: { id: 'user-owner' },
++		projects: [],
++		members: [creatorNested, lowerManager, fallbackFlagManager, demotedWithStaleFlag]
++	};
++
++	const view = renderTeam(team);
++	await waitForTeamLoaded(view.queryClient);
++
++	// Rendered badges: 1 Team Creator (Owner) + 2 Team Manager (Alice, Charlie); Dave has NO badge
++	expect(screen.getAllByText('Team Creator')).toHaveLength(2);
++	expect(screen.getAllByText('Team Manager')).toHaveLength(4);
++
++	// Jotai activeTeamManagersState must agree (Owner + Alice + Charlie, NOT Dave)
++	const managersInStore = view.store.get(activeTeamManagersState);
++	expect(managersInStore.map((m) => m.id).sort()).toEqual(['member-alice', 'member-charlie', 'member-owner']);
++
++	// Hooks (useIsMemberManager & useTeamMemberCard) must agree across all four members
++	const wrapper = ({ children }: { children: React.ReactNode }) => (
++		<QueryClientProvider client={view.queryClient}>
++			<JotaiProvider store={view.store}>{children}</JotaiProvider>
++		</QueryClientProvider>
++	);
++
++	const { result: ownerHook } = renderHook(() => useTeamMemberCard(creatorNested as any), { wrapper });
++	expect(ownerHook.current.isTeamCreator).toBe(true);
++	expect(ownerHook.current.isTeamManager).toBe(true);
++	expect(ownerHook.current.isTeamOwner).toBe(true);
++
++	const { result: aliceMgrHook } = renderHook(() => useIsMemberManager(lowerManager.employee.user as any), { wrapper });
++	expect(aliceMgrHook.current.isTeamManager).toBe(true);
++	expect(aliceMgrHook.current.isTeamCreator).toBe(false);
++
++	const { result: charlieMgrHook } = renderHook(() => useIsMemberManager(fallbackFlagManager.employee.user as any), {
++		wrapper
++	});
++	expect(charlieMgrHook.current.isTeamManager).toBe(true);
++
++	const { result: daveMgrHook } = renderHook(() => useIsMemberManager(demotedWithStaleFlag.employee.user as any), {
++		wrapper
++	});
++	expect(daveMgrHook.current.isTeamManager).toBe(false);
++
++	// Role-only update with SAME updatedAt: promote Dave to Admin (mixed case), demote Charlie with explicit role: { name: 'EMPLOYEE' }
++	const updatedTeam: TestTeam = {
++		...team,
++		members: [
++			creatorNested,
++			lowerManager,
++			{ ...fallbackFlagManager, role: { id: 'r-emp', name: 'EMPLOYEE' }, isManager: true },
++			{ ...demotedWithStaleFlag, role: { id: 'r-adm', name: 'Admin' } }
++		]
++	};
++	setServerTeam(updatedTeam);
++	await synchronizeTeamQuery(view.queryClient);
++
++	await waitFor(() => {
++		const updatedManagers = view.store.get(activeTeamManagersState).map((m) => m.id).sort();
++		expect(updatedManagers).toEqual(['member-alice', 'member-dave', 'member-owner']);
++	});
++	expect(screen.getAllByText('Team Creator')).toHaveLength(2);
++	expect(screen.getAllByText('Team Manager')).toHaveLength(4);
++});
++
++test('test_R5_deterministic_ordering_handles_numeric_zero_ties_and_block_view_immutably', async () => {
++	const zeroOrderZoe: TestMember = {
++		...makeMember('zoe', 'Zoe'),
++		order: 0,
++		timerStatus: 'idle'
++	};
++	const missingOrderAaron: TestMember = {
++		...makeMember('aaron', 'Aaron'),
++		order: null,
++		timerStatus: 'idle'
++	};
++	const tiedHighBob: TestMember = {
++		...makeMember('bob', 'Bob'),
++		order: 5,
++		timerStatus: 'running'
++	};
++	const tiedHighAlice: TestMember = {
++		...makeMember('alice', 'Alice'),
++		order: 5,
++		timerStatus: 'running'
++	};
++
++	// Cards view: order 5 tie (alice < bob), then numeric 0 (zoe), then null order (aaron)
++	const initialTeam = makeTeam([missingOrderAaron, tiedHighBob, zeroOrderZoe, tiedHighAlice]);
++	const cardsView = renderTeam(initialTeam, IssuesView.CARDS);
++	await waitForTeamLoaded(cardsView.queryClient);
++	expect(productionMemberOrder(cardsView.container)).toEqual([
++		'user-alice',
++		'user-bob',
++		'user-zoe',
++		'user-aaron'
++	]);
++
++	// Arbitrary upstream shuffle with role promotion must NOT change positions
++	const shuffledPromoted = makeTeam(
++		[
++			zeroOrderZoe,
++			missingOrderAaron,
++			tiedHighBob,
++			{ ...tiedHighAlice, role: { id: 'r-mgr', name: 'MANAGER' } }
++		],
++		'2026-01-01T00:02:00.000Z'
++	);
++	setServerTeam(shuffledPromoted);
++	await synchronizeTeamQuery(cardsView.queryClient);
++	await screen.findAllByText('Team Manager');
++	expect(productionMemberOrder(cardsView.container)).toEqual([
++		'user-alice',
++		'user-bob',
++		'user-zoe',
++		'user-aaron'
++	]);
++
++	// Direct sortByWorkStatus & useProcessedTeamMembers must be deterministic and NEVER mutate caller arrays
++	const rawInput = [zeroOrderZoe, tiedHighBob, missingOrderAaron, tiedHighAlice];
++	const originalOrderSnapshot = rawInput.map((m) => m.id);
++	const statusSorted = [...rawInput].sort(sortByWorkStatus as any);
++	expect(statusSorted.map((m) => m.id)).toEqual([
++		'member-alice',
++		'member-bob',
++		'member-aaron',
++		'member-zoe'
++	]);
++
++	const teamForHook = makeTeam(rawInput);
++	const { result: processed } = renderHook(() => useProcessedTeamMembers(teamForHook as any, null));
++	expect(rawInput.map((m) => m.id)).toEqual(originalOrderSnapshot);
++	expect(processed.current.orderedMembers.map((m) => m.id)).toEqual([
++		'member-alice',
++		'member-bob',
++		'member-aaron',
++		'member-zoe'
++	]);
++
++	// Blocks view renders in deterministic timer-status priority + tie-break order without jumping on shuffle
++	cardsView.unmount();
++	const blocksView = renderTeam(initialTeam, IssuesView.BLOCKS);
++	await waitForTeamLoaded(blocksView.queryClient);
++	expect(productionMemberOrder(blocksView.container)).toEqual([
++		'user-alice',
++		'user-bob',
++		'user-aaron',
++		'user-zoe'
++	]);
++});
++
++test('test_R5_stale_updatedAt_and_failed_refetches_never_revert_or_wipe_members', async () => {
++	const newerTeam = makeTeam(
++		[{ ...alice, role: { id: 'role-manager', name: 'MANAGER' } }, bob],
++		'2026-01-01T00:05:00.000Z'
++	);
++	newerTeam.name = 'Current Team Name';
++
++	const view = renderTeam(newerTeam);
++	await screen.findAllByText('Team Manager');
++	await waitForTeamLoaded(view.queryClient);
++
++	// Scenario A: Stale list refetch with strictly older updatedAt and demoted Alice must NOT revert state
++	const staleListTeam = makeTeam([{ ...alice, role: null }, bob], '2026-01-01T00:01:00.000Z');
++	staleListTeam.name = 'Stale Old Name';
++	setServerTeam(staleListTeam);
++	await synchronizeTeamQuery(view.queryClient);
++
++	expect(screen.getAllByText('Team Manager').length).toBeGreaterThan(0);
++	expect((view.store.get(activeTeamState) as TestTeam).name).toBe('Current Team Name');
++	expect((view.store.get(activeTeamState) as TestTeam).updatedAt).toBe('2026-01-01T00:05:00.000Z');
++
++	// Scenario B: Stale setTeamsUpdate / detail response with older updatedAt must also be ignored
++	const wrapper = ({ children }: { children: React.ReactNode }) => (
++		<JotaiProvider store={view.store}>{children}</JotaiProvider>
++	);
++	const { result: teamsStateHook } = renderHook(() => useTeamsState(), { wrapper });
++	act(() => {
++		teamsStateHook.current.setTeamsUpdate(
++			makeTeam([{ ...alice, role: null }], '2026-01-01T00:02:00.000Z') as any
++		);
++	});
++	await flushPage();
++	expect(screen.getAllByText('Team Manager').length).toBeGreaterThan(0);
++	expect(screen.getAllByRole('link', { name: /Bob Example/ }).length).toBeGreaterThan(0);
++
++	// Scenario C: Rejected/failed refetch preserves visible members and their current roles
++	listMock.mockRejectedValueOnce(new Error('500 Upstream failure'));
++	await act(async () => {
++		await view.queryClient.refetchQueries({ queryKey: queryKeys.organizationTeams.all, exact: true });
++	});
++	await flushPage();
++	expect(screen.getAllByRole('link', { name: /Alice Example/ }).length).toBeGreaterThan(0);
++	expect(screen.getAllByRole('link', { name: /Bob Example/ }).length).toBeGreaterThan(0);
++	expect(screen.getAllByText('Team Manager').length).toBeGreaterThan(0);
++});
++
++test('test_R5_team_switch_isolates_members_without_cross_team_leakage', async () => {
++	const teamAlpha = makeTeam([alice, bob], '2026-01-01T00:00:00.000Z', 'team-alpha');
++	const teamBetaEmpty = makeTeam([], '2026-01-01T00:00:00.000Z', 'team-beta');
++	const teamBetaLoaded = makeTeam([charlie], '2026-01-01T00:01:00.000Z', 'team-beta');
++
++	const store = createStore();
++	store.set(organizationTeamsState, [teamAlpha, teamBetaEmpty] as any);
++	store.set(activeTeamIdState, 'team-alpha');
++
++	const betaDetailGate = createDeferred<{ data: TestTeam }>();
++	let currentListItems: TestTeam[] = [teamAlpha, teamBetaEmpty];
++	listMock.mockImplementation(async () => ({ data: { items: currentListItems } }));
++	detailMock.mockImplementation(async (teamId: string) => {
++		if (teamId === 'team-beta') {
++			return await betaDetailGate.promise;
++		}
++		return { data: teamAlpha };
++	});
++
++	const queryClient = createTestQueryClient();
++	function SwitchableHarness() {
++		useOrganizationTeams();
++		const activeTeam = useAtomValue(activeTeamState) as TestTeam | null;
++		const processed = useProcessedTeamMembers(activeTeam as any, null);
++
++		return (
++			<main>
++				{activeTeam ? (
++					<TeamMembersView
++						fullWidth={false}
++						members={processed.members}
++						currentUser={undefined}
++						teamsFetching={false}
++						view={IssuesView.CARDS}
++						blockViewMembers={processed.orderedMembers}
++						publicTeam={false}
++						isMemberActive={true}
++					/>
++				) : null}
++			</main>
++		);
++	}
++
++	render(
++		<QueryClientProvider client={queryClient}>
++			<JotaiProvider store={store}>
++				<SwitchableHarness />
++			</JotaiProvider>
++		</QueryClientProvider>
++	);
++
++	await screen.findAllByRole('link', { name: /Alice Example/ });
++	await screen.findAllByRole('link', { name: /Bob Example/ });
++	await waitForTeamLoaded(queryClient);
++
++	// Switch activeTeamId to team-beta while beta detail fetch is pending and beta has 0 members
++	act(() => {
++		store.set(activeTeamIdState, 'team-beta');
++	});
++	await flushPage();
++
++	// Team Alpha's members MUST NOT leak into Team Beta!
++	expect(screen.queryByRole('link', { name: /Alice Example/ })).not.toBeInTheDocument();
++	expect(screen.queryByRole('link', { name: /Bob Example/ })).not.toBeInTheDocument();
++
++	// Resolve team-beta detail -> only Charlie renders
++	await act(async () => {
++		betaDetailGate.resolve({ data: teamBetaLoaded });
++		await Promise.resolve();
++	});
++	await screen.findAllByRole('link', { name: /Charlie Example/ });
++	expect(screen.queryByRole('link', { name: /Alice Example/ })).not.toBeInTheDocument();
++
++	// Switch back to team-alpha and simulate transient empty refetch for team-alpha -> Alpha's own members stay preserved, Charlie does NOT leak
++	act(() => {
++		store.set(activeTeamIdState, 'team-alpha');
++	});
++	await screen.findAllByRole('link', { name: /Alice Example/ });
++	expect(screen.queryByRole('link', { name: /Charlie Example/ })).not.toBeInTheDocument();
++
++	currentListItems = [makeTeam([], '2026-01-01T00:02:00.000Z', 'team-alpha'), teamBetaLoaded];
++	await synchronizeTeamQuery(queryClient);
++	expect(screen.getAllByRole('link', { name: /Alice Example/ }).length).toBeGreaterThan(0);
++	expect(screen.getAllByRole('link', { name: /Bob Example/ }).length).toBeGreaterThan(0);
++	expect(screen.queryByRole('link', { name: /Charlie Example/ })).not.toBeInTheDocument();
++});
++
++test('test_R5_concurrent_role_mutations_compose_cleanly_and_isolate_failures', async () => {
++	const adminMember: TestMember = {
++		...makeMember('admin', 'AdminUser'),
++		role: { id: 'role-admin', name: 'ADMIN' }
++	};
++	const sparseIdMember: any = {
++		id: 'member-sparse',
++		employeeId: 'employee-sparse',
++		order: 10,
++		timerStatus: 'idle',
++		activeTaskId: null,
++		employee: {
++			// missing employee.id -> must fall back to member.employeeId and never emit undefined
++			userId: 'user-sparse',
++			fullName: 'Sparse Example',
++			user: { id: 'user-sparse', firstName: 'Sparse', lastName: 'Example', email: 'sparse@example.test' }
++		}
++	};
++
++	const buildWrapper = (initialTeam: TestTeam) => {
++		const store = createStore();
++		store.set(organizationTeamsState, [initialTeam] as any);
++		store.set(activeTeamIdState, initialTeam.id);
++		const queryClient = createTestQueryClient();
++		let liveServerTeam = initialTeam;
++
++		listMock.mockImplementation(async () => ({ data: { items: [liveServerTeam] } }));
++		detailMock.mockImplementation(async () => ({ data: liveServerTeam }));
++
++		const wrapper = ({ children }: { children: React.ReactNode }) => (
++			<QueryClientProvider client={queryClient}>
++				<JotaiProvider store={store}>{children}</JotaiProvider>
++			</QueryClientProvider>
++		);
++
++		return {
++			store,
++			queryClient,
++			wrapper,
++			setLiveServerTeam: (t: TestTeam) => {
++				liveServerTeam = t;
++			},
++			getLiveServerTeam: () => liveServerTeam
++		};
++	};
++
++	const applyManagerIdsToTeam = (team: TestTeam, managerIds: string[], updatedAt: string): TestTeam => ({
++		...team,
++		updatedAt,
++		members: team.members.map((m) => {
++			const empId = m.employee?.id || m.employeeId;
++			if (managerIds.includes(empId)) {
++				const existingRoleName = m.role?.name;
++				return {
++					...m,
++					isManager: true,
++					role: existingRoleName ? m.role : { id: 'role-manager', name: 'MANAGER' }
++				};
++			}
++			return { ...m, isManager: false, role: null };
++		})
++	});
++
++	// Part A: Creator demotion guard + valid deduplicated IDs preserving ADMIN manager + same-member dedupe
++	const baseTeamA = makeTeam([alice, bob, adminMember, sparseIdMember], '2026-01-01T00:00:00.000Z', 'team-mut-a');
++	const envA = buildWrapper(baseTeamA);
++	const gateA = createDeferred<any>();
++	updateMock.mockImplementation(async (_teamId: string, data: any) => {
++		await gateA.promise;
++		const updated = applyManagerIdsToTeam(envA.getLiveServerTeam(), data.managerIds, '2026-01-01T00:01:00.000Z');
++		envA.setLiveServerTeam(updated);
++		return { data: updated };
++	});
++
++	const { result: cardsA, unmount: unmountA } = renderHook(
++		() => ({
++			bobCard: useTeamMemberCard(bob as any),
++			aliceCard: useTeamMemberCard(alice as any)
++		}),
++		{ wrapper: envA.wrapper }
++	);
++	await waitForTeamLoaded(envA.queryClient);
++
++	// Attempting to demote team creator (bob) must be a no-op
++	await act(async () => {
++		await cardsA.current.bobCard.unMakeMemberManager();
++	});
++	expect(updateMock).not.toHaveBeenCalled();
++
++	// Overlapping duplicate makeMemberManager calls for the SAME member (alice) must issue only ONE update
++	let dupCalls!: Promise<unknown>;
++	act(() => {
++		dupCalls = Promise.all([
++			cardsA.current.aliceCard.makeMemberManager(),
++			cardsA.current.aliceCard.makeMemberManager()
++		]);
++	});
++	await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
++	await act(async () => {
++		gateA.resolve(undefined);
++		await dupCalls;
++	});
++	expect(updateMock).toHaveBeenCalledTimes(1);
++	const payloadA = updateMock.mock.calls[0][1];
++	expect(payloadA.managerIds.every((id: unknown) => typeof id === 'string' && id.trim().length > 0)).toBe(true);
++	expect(payloadA.memberIds.every((id: unknown) => typeof id === 'string' && id.trim().length > 0)).toBe(true);
++	expect(payloadA.managerIds).toEqual(expect.arrayContaining(['employee-admin', 'employee-alice']));
++	expect(payloadA.memberIds).toEqual(expect.arrayContaining(['employee-sparse', 'employee-alice', 'employee-bob']));
++	unmountA();
++
++	// Part B: Concurrent sibling-card promotions compose against latest committed state (Alice succeeds + Charlie succeeds)
++	updateMock.mockReset();
++	const baseTeamB = makeTeam([alice, bob, charlie], '2026-01-01T00:00:00.000Z', 'team-mut-b');
++	const envB = buildWrapper(baseTeamB);
++	const gateB1 = createDeferred<void>();
++	let callB = 0;
++	updateMock.mockImplementation(async (_teamId: string, data: any) => {
++		callB += 1;
++		const seq = callB;
++		if (seq === 1) {
++			await gateB1.promise;
++		}
++		const updated = applyManagerIdsToTeam(
++			envB.getLiveServerTeam(),
++			data.managerIds,
++			`2026-01-01T00:0${seq}:00.000Z`
++		);
++		envB.setLiveServerTeam(updated);
++		return { data: updated };
++	});
++
++	const { result: cardsB, unmount: unmountB } = renderHook(
++		() => ({
++			aliceCard: useTeamMemberCard(alice as any),
++			charlieCard: useTeamMemberCard(charlie as any)
++		}),
++		{ wrapper: envB.wrapper }
++	);
++	await waitForTeamLoaded(envB.queryClient);
++
++	let concurrentB!: Promise<unknown>;
++	act(() => {
++		concurrentB = Promise.all([
++			cardsB.current.aliceCard.makeMemberManager(),
++			cardsB.current.charlieCard.makeMemberManager()
++		]);
++	});
++	await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
++	await act(async () => {
++		gateB1.resolve();
++		await concurrentB;
++	});
++	await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(2));
++	await flushPage();
++
++	expect(updateMock).toHaveBeenCalledTimes(2);
++	expect(updateMock.mock.calls[0][1].managerIds).toEqual(expect.arrayContaining(['employee-alice']));
++	expect(updateMock.mock.calls[1][1].managerIds).toEqual(
++		expect.arrayContaining(['employee-alice', 'employee-charlie'])
++	);
++	expect(envB.store.get(activeTeamManagersState).map((m) => m.id).sort()).toEqual([
++		'member-alice',
++		'member-bob',
++		'member-charlie'
++	]);
++	unmountB();
++
++	// Part C: Concurrent Alice succeeds + Charlie fails -> Alice remains manager, Charlie is NOT promoted
++	updateMock.mockReset();
++	const baseTeamC = makeTeam([alice, bob, charlie], '2026-01-01T00:00:00.000Z', 'team-mut-c');
++	const envC = buildWrapper(baseTeamC);
++	const gateC1 = createDeferred<void>();
++	let callC = 0;
++	updateMock.mockImplementation(async (_teamId: string, data: any) => {
++		callC += 1;
++		if (callC === 1) {
++			await gateC1.promise;
++			const updated = applyManagerIdsToTeam(envC.getLiveServerTeam(), data.managerIds, '2026-01-01T00:01:00.000Z');
++			envC.setLiveServerTeam(updated);
++			return { data: updated };
++		}
++		throw new Error('Charlie promotion failed upstream');
++	});
++
++	const { result: cardsC, unmount: unmountC } = renderHook(
++		() => ({
++			aliceCard: useTeamMemberCard(alice as any),
++			charlieCard: useTeamMemberCard(charlie as any)
++		}),
++		{ wrapper: envC.wrapper }
++	);
++	await waitForTeamLoaded(envC.queryClient);
++
++	let concurrentC!: Promise<unknown>;
++	act(() => {
++		concurrentC = Promise.allSettled([
++			cardsC.current.aliceCard.makeMemberManager(),
++			cardsC.current.charlieCard.makeMemberManager()
++		]);
++	});
++	await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
++	await act(async () => {
++		gateC1.resolve();
++		await concurrentC;
++	});
++	await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(2));
++	await flushPage();
++	expect(envC.store.get(activeTeamManagersState).map((m) => m.id).sort()).toEqual(['member-alice', 'member-bob']);
++	unmountC();
++
++	// Part D: Concurrent Alice fails + Charlie succeeds -> Charlie payload excludes failed Alice, only Charlie becomes manager
++	updateMock.mockReset();
++	const baseTeamD = makeTeam([alice, bob, charlie], '2026-01-01T00:00:00.000Z', 'team-mut-d');
++	const envD = buildWrapper(baseTeamD);
++	const gateD1 = createDeferred<void>();
++	let callD = 0;
++	updateMock.mockImplementation(async (_teamId: string, data: any) => {
++		callD += 1;
++		if (callD === 1) {
++			await gateD1.promise;
++			throw new Error('Alice promotion failed upstream');
++		}
++		const updated = applyManagerIdsToTeam(envD.getLiveServerTeam(), data.managerIds, '2026-01-01T00:02:00.000Z');
++		envD.setLiveServerTeam(updated);
++		return { data: updated };
++	});
++
++	const { result: cardsD, unmount: unmountD } = renderHook(
++		() => ({
++			aliceCard: useTeamMemberCard(alice as any),
++			charlieCard: useTeamMemberCard(charlie as any)
++		}),
++		{ wrapper: envD.wrapper }
++	);
++	await waitForTeamLoaded(envD.queryClient);
++
++	let concurrentD!: Promise<unknown>;
++	act(() => {
++		concurrentD = Promise.allSettled([
++			cardsD.current.aliceCard.makeMemberManager(),
++			cardsD.current.charlieCard.makeMemberManager()
++		]);
++	});
++	await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
++	await act(async () => {
++		gateD1.resolve();
++		await concurrentD;
++	});
++	await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(2));
++	await flushPage();
++
++	expect(updateMock).toHaveBeenCalledTimes(2);
++	expect(updateMock.mock.calls[1][1].managerIds).not.toContain('employee-alice');
++	expect(updateMock.mock.calls[1][1].managerIds).toContain('employee-charlie');
++	expect(envD.store.get(activeTeamManagersState).map((m) => m.id).sort()).toEqual(['member-bob', 'member-charlie']);
++	unmountD();
++});
+diff --git a/apps/web/jest.config.js b/apps/web/jest.config.js
+new file mode 100644
+index 000000000..5a4b3a7d3
+--- /dev/null
++++ b/apps/web/jest.config.js
+@@ -0,0 +1,15 @@
++const nextJest = require('next/jest');
++
++const createJestConfig = nextJest({
++	dir: './'
++});
++
++module.exports = createJestConfig({
++	testEnvironment: 'jsdom',
++	roots: ['<rootDir>'],
++	testMatch: ['**/*.prverify.spec.ts', '**/*.prverify.spec.tsx', '**/*.prverify.test.tsx'],
++	moduleNameMapper: {
++		'^@/(.*)$': '<rootDir>/$1',
++		'^assets/svg$': '<rootDir>/assets/svg'
++	}
++});

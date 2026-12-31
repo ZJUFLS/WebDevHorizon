@@ -1,0 +1,28 @@
+{
+  "fail_to_pass": [
+    "test_C1_exposes_Api_key_schema_names_PRVerify",
+    "test_C2_rotates_owned_api_key_secret_and_preserves_metadata_PRVerify",
+    "test_C3_blocks_privilege_escalation_and_foreign_key_rotation_PRVerify",
+    "test_C4_deduplicates_permissions_on_create_and_update_PRVerify",
+    "test_C5_collapses_all_permission_on_create_and_update_PRVerify",
+    "test_C6_reports_canonical_permissions_for_stored_keys_PRVerify",
+    "test_C7_trims_and_validates_api_key_names_PRVerify",
+    "test_C8_rejects_update_without_changes_PRVerify",
+    "test_C9_ts_sdk_and_web_rotate_api_key_flow_PRVerify",
+    "test_C10_web_api_key_edit_and_create_validation_PRVerify"
+  ],
+  "instance_id": "t-6d2390c9ca3fc6dd8b00",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should be an authenticated route_PRVerify",
+    "should require a valid uuid_PRVerify",
+    "should allow updating just the name_PRVerify",
+    "should prevent adding a new permission_PRVerify",
+    "should delete a key_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/src/open-api-api-key-schema-names.spec.ts",
+    "server/src/controllers/api-key.prverify.spec.ts",
+    "web/src/lib/components/user-settings-page/user-api-key-list.prverify.spec.ts"
+  ]
+}

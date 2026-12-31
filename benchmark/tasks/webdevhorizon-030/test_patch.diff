@@ -1,0 +1,474 @@
+diff --git a/packages/app-tests/e2e/teams/team-email-recipient-documents.spec.ts b/packages/app-tests/e2e/teams/team-email-recipient-documents.spec.ts
+new file mode 100644
+index 0000000..dff6024
+--- /dev/null
++++ b/packages/app-tests/e2e/teams/team-email-recipient-documents.spec.ts
+@@ -0,0 +1,468 @@
++import type { Page } from '@playwright/test';
++import { expect, test } from '@playwright/test';
++import { DocumentStatus, RecipientRole, TeamMemberRole } from '@prisma/client';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { nanoid } from '@documenso/lib/universal/id';
++import { prisma } from '@documenso/prisma';
++import {
++  seedDocuments,
++  seedPendingDocument,
++  seedTeamDocuments,
++} from '@documenso/prisma/seed/documents';
++import { seedTeam, seedTeamEmail, seedTeamMember } from '@documenso/prisma/seed/teams';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin, apiSignout } from '../fixtures/authentication';
++import { openDropdownMenu } from '../fixtures/generic';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++const trpcTemplateSearch = async (page: Page, query: string) => {
++  const inputParam = encodeURIComponent(JSON.stringify({ json: { query } }));
++  const url = `${WEBAPP_BASE_URL}/api/trpc/template.search?input=${inputParam}`;
++
++  const res = await page.context().request.get(url);
++
++  return {
++    res,
++    data: res.ok()
++      ? // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
++        ((await res.json()).result.data.json as Array<{
++          title: string;
++          path: string;
++          value: string;
++        }> )
++      : null,
++  };
++};
++
++test('test_C1_team_email_recipient_actions_PRVerify', async ({ page }) => {
++  const { team, owner } = await seedTeam();
++  const member = await seedTeamMember({ teamId: team.id, role: 'MEMBER' });
++  const teamEmailAddress = `documents-${nanoid()}@test.documenso.com`.toLowerCase();
++
++  const { user: teamEmailRecipient } = await seedUser({
++    email: teamEmailAddress,
++  });
++
++  await seedTeamEmail({
++    email: teamEmailRecipient.email,
++    teamId: team.id,
++  });
++
++  const title = `Team email recipient document ${nanoid()}`;
++
++  await seedPendingDocument(owner, team.id, [teamEmailRecipient], {
++    createDocumentOptions: {
++      title,
++      visibility: 'EVERYONE',
++    },
++  });
++
++  await apiSignin({
++    page,
++    email: member.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const documentRow = page.getByRole('row').filter({ hasText: title });
++  const titleLink = documentRow.getByRole('link', { name: title });
++  const recipientAction = documentRow.getByRole('link', { name: 'Sign' });
++
++  await expect(documentRow).toBeVisible();
++  await expect(titleLink).toBeVisible();
++  await expect(recipientAction).toBeVisible();
++  await expect(recipientAction).toHaveAttribute('href', /^\/sign\/.+/);
++
++  // Force DataTableTitle's recipient branch: neither owner nor current team.
++  const { user: externalSender, team: externalTeam } = await seedUser();
++  const receivedTitle = `External team-email document ${nanoid()}`;
++  const received = await seedPendingDocument(externalSender, externalTeam.id, [teamEmailRecipient], {
++    createDocumentOptions: { title: receivedTitle, visibility: 'EVERYONE' },
++  });
++  expect(received.userId).not.toBe(member.id);
++  expect(received.teamId).not.toBe(team.id);
++  expect(member.email).not.toBe(teamEmailRecipient.email);
++  const teamRecipient = received.recipients.find(entry => entry.email === teamEmailAddress);
++  expect(teamRecipient).toBeDefined();
++  await page.reload();
++  const receivedRow = page.getByRole('row').filter({ hasText: receivedTitle });
++  await expect(receivedRow).toBeVisible();
++  const receivedTitleLink = receivedRow.getByRole('link', { name: receivedTitle, exact: true });
++  await expect(receivedTitleLink).toBeVisible();
++  await expect(receivedTitleLink).toHaveAttribute('href', `/sign/${teamRecipient!.token}`);
++});
++
++// P2P from packages/app-tests/e2e/api/trpc/search-templates.spec.ts:257
++test('should reject unauthenticated requests_PRVerify', async ({ page }) => {
++  const { res } = await trpcTemplateSearch(page, 'anything');
++
++  expect(res.ok()).toBeFalsy();
++  expect(res.status()).toBe(401);
++});
++
++// ─── Additional requirements ─────────────────────────────────────────────────
++
++const seedTeamWithEmail = async () => {
++  const { team, owner } = await seedTeam();
++  const member = await seedTeamMember({ teamId: team.id, role: 'MEMBER' });
++  const teamEmail = `documents-${nanoid()}@test.documenso.com`.toLowerCase();
++
++  await seedTeamEmail({ email: teamEmail, teamId: team.id });
++
++  return { team, owner, member, teamEmail };
++};
++
++const recipientFor = <T extends { email: string }>(recipients: T[], email: string) => {
++  const found = recipients.find((entry) => entry.email === email);
++
++  expect(found).toBeDefined();
++
++  return found!;
++};
++
++const setRecipientRole = async (recipientId: number, role: RecipientRole) => {
++  await prisma.recipient.update({ where: { id: recipientId }, data: { role } });
++};
++
++const trpcDeleteDocument = async (page: Page, documentId: number, teamId: number) => {
++  const res = await page.context().request.post(`${WEBAPP_BASE_URL}/api/trpc/document.delete`, {
++    data: JSON.stringify({ json: { documentId } }),
++    headers: {
++      'content-type': 'application/json',
++      'x-team-id': String(teamId),
++    },
++  });
++
++  return res;
++};
++
++const documentIdOf = (secondaryId: string) => Number(secondaryId.replace(/^document_/, ''));
++
++test('test_C2_own_address_takes_precedence_over_team_email_PRVerify', async ({ page }) => {
++  const { team, owner, member, teamEmail } = await seedTeamWithEmail();
++
++  // Control: a document addressed only to the team email.
++  const sharedOnlyTitle = `Precedence shared only ${nanoid()}`;
++  const sharedOnlyDoc = await seedPendingDocument(owner, team.id, [teamEmail], {
++    createDocumentOptions: { title: sharedOnlyTitle, visibility: 'EVERYONE' },
++  });
++  const sharedOnly = recipientFor(sharedOnlyDoc.recipients, teamEmail);
++
++  // Team document: the team email is listed first, the member's own address second.
++  const teamDocTitle = `Precedence team doc ${nanoid()}`;
++  const teamDoc = await seedPendingDocument(owner, team.id, [teamEmail, member], {
++    createDocumentOptions: { title: teamDocTitle, visibility: 'EVERYONE' },
++  });
++  const teamDocOwn = recipientFor(teamDoc.recipients, member.email);
++  const teamDocShared = recipientFor(teamDoc.recipients, teamEmail);
++  await setRecipientRole(teamDocOwn.id, RecipientRole.APPROVER);
++
++  // Received document from outside the team, addressed to both addresses.
++  const { user: externalSender, team: externalTeam } = await seedUser();
++  const receivedTitle = `Precedence received doc ${nanoid()}`;
++  const received = await seedPendingDocument(
++    externalSender,
++    externalTeam.id,
++    [teamEmail, member],
++    { createDocumentOptions: { title: receivedTitle, visibility: 'EVERYONE' } },
++  );
++  const receivedOwn = recipientFor(received.recipients, member.email);
++  const receivedShared = recipientFor(received.recipients, teamEmail);
++  await setRecipientRole(receivedOwn.id, RecipientRole.APPROVER);
++
++  expect(teamDocShared.token).not.toBe(teamDocOwn.token);
++  expect(receivedShared.token).not.toBe(receivedOwn.token);
++
++  await apiSignin({
++    page,
++    email: member.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const sharedOnlyRow = page.getByRole('row').filter({ hasText: sharedOnlyTitle });
++  await expect(sharedOnlyRow).toBeVisible();
++  await expect(sharedOnlyRow.getByRole('link', { name: 'Sign', exact: true })).toHaveAttribute(
++    'href',
++    `/sign/${sharedOnly.token}`,
++  );
++
++  const teamDocRow = page.getByRole('row').filter({ hasText: teamDocTitle });
++  await expect(teamDocRow).toBeVisible();
++  const teamDocAction = teamDocRow.getByRole('link', { name: 'Approve', exact: true });
++  await expect(teamDocAction).toBeVisible();
++  await expect(teamDocAction).toHaveAttribute('href', `/sign/${teamDocOwn.token}`);
++  await expect(teamDocRow.getByRole('link', { name: 'Sign', exact: true })).toHaveCount(0);
++
++  const receivedRow = page.getByRole('row').filter({ hasText: receivedTitle });
++  await expect(receivedRow).toBeVisible();
++  await expect(receivedRow.getByRole('link', { name: receivedTitle, exact: true })).toHaveAttribute(
++    'href',
++    `/sign/${receivedOwn.token}`,
++  );
++  const receivedAction = receivedRow.getByRole('link', { name: 'Approve', exact: true });
++  await expect(receivedAction).toHaveAttribute('href', `/sign/${receivedOwn.token}`);
++  await expect(receivedRow.getByRole('link', { name: 'Sign', exact: true })).toHaveCount(0);
++});
++
++test('test_C3_row_actions_menu_offers_team_email_recipient_action_PRVerify', async ({ page }) => {
++  const { team, owner, member, teamEmail } = await seedTeamWithEmail();
++
++  const approveTitle = `Menu approve doc ${nanoid()}`;
++  const approveDoc = await seedPendingDocument(owner, team.id, [teamEmail], {
++    createDocumentOptions: { title: approveTitle, visibility: 'EVERYONE' },
++  });
++  const approveRecipient = recipientFor(approveDoc.recipients, teamEmail);
++  await setRecipientRole(approveRecipient.id, RecipientRole.APPROVER);
++
++  const { user: externalSender, team: externalTeam } = await seedUser();
++  const signTitle = `Menu sign doc ${nanoid()}`;
++  const signDoc = await seedPendingDocument(externalSender, externalTeam.id, [teamEmail], {
++    createDocumentOptions: { title: signTitle, visibility: 'EVERYONE' },
++  });
++  const signRecipient = recipientFor(signDoc.recipients, teamEmail);
++
++  await apiSignin({
++    page,
++    email: member.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const approveRow = page.getByRole('row').filter({ hasText: approveTitle });
++  await expect(approveRow).toBeVisible();
++  await expect(approveRow.getByRole('link', { name: 'Approve', exact: true })).toHaveAttribute(
++    'href',
++    `/sign/${approveRecipient.token}`,
++  );
++
++  await openDropdownMenu(page, approveRow.getByTestId('document-table-action-btn'));
++  const approveItem = page.getByRole('menuitem', { name: 'Approve', exact: true });
++  await expect(approveItem).toBeVisible();
++  await expect(approveItem).toHaveAttribute('href', `/sign/${approveRecipient.token}`);
++  await page.keyboard.press('Escape');
++  await expect(page.getByRole('menuitem')).toHaveCount(0);
++
++  const signRow = page.getByRole('row').filter({ hasText: signTitle });
++  await expect(signRow).toBeVisible();
++  await openDropdownMenu(page, signRow.getByTestId('document-table-action-btn'));
++  const signItem = page.getByRole('menuitem', { name: 'Sign', exact: true });
++  await expect(signItem).toBeVisible();
++  await expect(signItem).toHaveAttribute('href', `/sign/${signRecipient.token}`);
++});
++
++test('test_C4_document_page_shows_team_email_recipient_action_PRVerify', async ({ page }) => {
++  const { team, owner, member, teamEmail } = await seedTeamWithEmail();
++
++  const title = `Document page team email ${nanoid()}`;
++  const doc = await seedPendingDocument(owner, team.id, [teamEmail], {
++    createDocumentOptions: { title, visibility: 'EVERYONE' },
++  });
++  const shared = recipientFor(doc.recipients, teamEmail);
++
++  await apiSignin({
++    page,
++    email: member.email,
++    redirectPath: `/t/${team.url}/documents/${doc.id}`,
++  });
++
++  await expect(page.getByRole('heading', { name: title })).toBeVisible();
++  const action = page.getByRole('link', { name: 'Sign', exact: true });
++  await expect(action).toBeVisible();
++  await expect(action).toHaveAttribute('href', `/sign/${shared.token}`);
++});
++
++test('test_C5_hide_received_team_email_document_for_the_team_PRVerify', async ({ page }) => {
++  const { team, owner, member, teamEmail } = await seedTeamWithEmail();
++
++  const { user: externalSender, team: externalTeam } = await seedUser();
++  const hiddenTitle = `Hide me ${nanoid()}`;
++  const keptTitle = `Keep me ${nanoid()}`;
++  const hiddenDoc = await seedPendingDocument(externalSender, externalTeam.id, [teamEmail], {
++    createDocumentOptions: { title: hiddenTitle, visibility: 'EVERYONE' },
++  });
++  const keptDoc = await seedPendingDocument(externalSender, externalTeam.id, [teamEmail], {
++    createDocumentOptions: { title: keptTitle, visibility: 'EVERYONE' },
++  });
++
++  // A user outside the team cannot hide a document addressed to the team email.
++  const { user: outsider, team: outsiderTeam } = await seedUser();
++  await apiSignin({ page, email: outsider.email, redirectPath: `/t/${outsiderTeam.url}/documents` });
++
++  const outsiderOwnTeam = await trpcDeleteDocument(
++    page,
++    documentIdOf(keptDoc.secondaryId),
++    outsiderTeam.id,
++  );
++  expect(outsiderOwnTeam.ok()).toBeFalsy();
++
++  const outsiderSpoofed = await trpcDeleteDocument(
++    page,
++    documentIdOf(keptDoc.secondaryId),
++    team.id,
++  );
++  expect(outsiderSpoofed.ok()).toBeFalsy();
++
++  await apiSignout({ page });
++
++  await apiSignin({
++    page,
++    email: member.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  const hiddenRow = page.getByRole('row').filter({ hasText: hiddenTitle });
++  const keptRow = page.getByRole('row').filter({ hasText: keptTitle });
++  await expect(hiddenRow).toBeVisible();
++  await expect(keptRow).toBeVisible();
++
++  await openDropdownMenu(page, hiddenRow.getByTestId('document-table-action-btn'));
++  await page.getByRole('menuitem', { name: 'Hide', exact: true }).click();
++
++  const dialog = page.getByRole('dialog');
++  await expect(dialog).toBeVisible();
++  await dialog.getByRole('button', { name: 'Hide', exact: true }).click();
++  await expect(dialog).not.toBeVisible();
++
++  await page.reload();
++  await expect(keptRow).toBeVisible();
++  await expect(page.getByRole('row').filter({ hasText: hiddenTitle })).toHaveCount(0);
++
++  // The sender's document is not deleted or cancelled.
++  const senderCopy = await prisma.envelope.findUnique({ where: { id: hiddenDoc.id } });
++  expect(senderCopy).not.toBeNull();
++  expect(senderCopy?.status).toBe(DocumentStatus.PENDING);
++  expect(senderCopy?.deletedAt).toBeNull();
++
++  // Every member of the team stops seeing it.
++  await apiSignout({ page });
++  await apiSignin({
++    page,
++    email: owner.email,
++    redirectPath: `/t/${team.url}/documents`,
++  });
++
++  await expect(page.getByRole('row').filter({ hasText: keptTitle })).toBeVisible();
++  await expect(page.getByRole('row').filter({ hasText: hiddenTitle })).toHaveCount(0);
++});
++
++test('test_C6_team_email_applies_only_to_the_team_being_viewed_PRVerify', async ({ page }) => {
++  const { team, member, teamEmail } = await seedTeamWithEmail();
++
++  // The member also owns another team, which has no team email.
++  const otherTeam = await prisma.team.findFirstOrThrow({
++    where: { organisation: { ownerUserId: member.id } },
++  });
++  expect(otherTeam.id).not.toBe(team.id);
++
++  const { user: otherSender } = await seedUser();
++  const title = `Other team doc for team email ${nanoid()}`;
++  const doc = await seedPendingDocument(otherSender, otherTeam.id, [teamEmail], {
++    createDocumentOptions: { title, visibility: 'EVERYONE' },
++  });
++  const shared = recipientFor(doc.recipients, teamEmail);
++
++  await apiSignin({
++    page,
++    email: member.email,
++    redirectPath: `/t/${otherTeam.url}/documents`,
++  });
++
++  const otherRow = page.getByRole('row').filter({ hasText: title });
++  await expect(otherRow).toBeVisible();
++  await expect(otherRow.getByRole('link', { name: title, exact: true })).toHaveAttribute(
++    'href',
++    `/t/${otherTeam.url}/documents/${doc.id}`,
++  );
++  await expect(otherRow.getByRole('link', { name: 'Sign', exact: true })).toHaveCount(0);
++  await expect(otherRow.locator(`a[href^="/sign/"]`)).toHaveCount(0);
++
++  await page.goto(`${WEBAPP_BASE_URL}/t/${team.url}/documents`);
++
++  const teamRow = page.getByRole('row').filter({ hasText: title });
++  await expect(teamRow).toBeVisible();
++  await expect(teamRow.getByRole('link', { name: 'Sign', exact: true })).toHaveAttribute(
++    'href',
++    `/sign/${shared.token}`,
++  );
++});
++
++// P2P from packages/app-tests/e2e/teams/team-documents.spec.ts:541
++test('[TEAMS]: ensure recipient can see document regardless of visibility_PRVerify', async ({ page }) => {
++  const { team, owner } = await seedTeam();
++
++  // Seed a member user
++  const memberUser = await seedTeamMember({
++    teamId: team.id,
++    role: TeamMemberRole.MEMBER,
++  });
++
++  // Seed a document with ADMIN visibility but make the member user a recipient
++  await seedDocuments([
++    {
++      sender: owner,
++      recipients: [memberUser],
++      type: DocumentStatus.COMPLETED,
++      teamId: team.id,
++      documentOptions: {
++        visibility: 'ADMIN',
++        title: 'Admin Document with Member Recipient',
++      },
++    },
++  ]);
++
++  await apiSignin({
++    page,
++    email: memberUser.email,
++    redirectPath: `/t/${team.url}/documents?status=COMPLETED`,
++  });
++
++  // Check that the member user can see the document
++  await expect(
++    page.getByRole('link', { name: 'Admin Document with Member Recipient', exact: true }),
++  ).toBeVisible();
++
++  await apiSignout({ page });
++});
++
++
++// P2P from packages/app-tests/e2e/teams/team-documents.spec.ts:864
++test('[TEAMS]: users cannot see documents from other teams_PRVerify', async ({ page }) => {
++  // Seed two teams with documents
++  const {
++    team: teamA,
++    teamOwner: teamAOwner,
++    teamMember2: teamAMember,
++  } = await seedTeamDocuments();
++  const {
++    team: teamB,
++    teamOwner: teamBOwner,
++    teamMember2: teamBMember,
++  } = await seedTeamDocuments();
++
++  // Seed a document in team B
++  await seedDocuments([
++    {
++      sender: teamBOwner,
++      recipients: [],
++      type: DocumentStatus.COMPLETED,
++      teamId: teamB.id,
++      documentOptions: {
++        visibility: 'EVERYONE',
++        title: 'Team B Document',
++      },
++    },
++  ]);
++
++  // Sign in as a member of team A
++  await apiSignin({
++    page,
++    email: teamAMember.email,
++    redirectPath: `/t/${teamA.url}/documents?status=COMPLETED`,
++  });
++
++  // Verify that the user cannot see the document from team B
++  await expect(page.getByRole('link', { name: 'Team B Document', exact: true })).not.toBeVisible();
++
++  await apiSignout({ page });
++});

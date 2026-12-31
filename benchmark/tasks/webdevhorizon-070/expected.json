@@ -1,0 +1,27 @@
+{
+  "fail_to_pass": [
+    "test_C1_converses_refines_previews_and_saves_PRVerify",
+    "test_C2_saves_refined_competency_preview_from_the_chat_PRVerify",
+    "test_C3_real_backend_conversation_refines_then_persists_preview_PRVerify",
+    "test_C4_reopened_chat_restores_previews_and_saves_the_latest_once_PRVerify",
+    "test_C5_saving_a_preview_titled_like_an_existing_competency_updates_it_PRVerify",
+    "test_C6_rejected_save_reports_error_keeps_preview_saveable_and_retry_persists_once_PRVerify",
+    "test_C7_only_the_latest_proposal_offers_a_save_action_PRVerify"
+  ],
+  "instance_id": "t-3d93e1aa53a875440524",
+  "log_parser": "vitest",
+  "pass_to_pass": [
+    "should show welcome message after init when history is empty",
+    "should import all by course id_PRVerify",
+    "should get course competencies by course id_PRVerify"
+  ],
+  "scoped_test_files": [
+    "src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-modal.claim.spec.ts",
+    "src/main/webapp/app/atlas/manage/agent-chat-modal/agent-chat-backend.claim.spec.ts",
+    "src/test/java/de/tum/cit/aet/artemis/atlas/agent/AtlasAgentCompetencyConversationClaimTest.java",
+    "config/gradle/a123-exclude-stale-atlas-tests.init.gradle",
+    "vitest.config.ts",
+    "config/prverify/public-tool-driver.cjs",
+    "src/main/webapp/app/atlas/manage/agent-chat-modal/http-boundary.prverify.ts"
+  ]
+}

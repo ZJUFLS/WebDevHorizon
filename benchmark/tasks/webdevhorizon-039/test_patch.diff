@@ -1,0 +1,512 @@
+diff --git a/apps/web/app/api/auth/refresh/route.prverify.spec.ts b/apps/web/app/api/auth/refresh/route.prverify.spec.ts
+new file mode 100644
+index 0000000..7f0f50c
+--- /dev/null
++++ b/apps/web/app/api/auth/refresh/route.prverify.spec.ts
+@@ -0,0 +1,47 @@
++/** @jest-environment node */
++
++// Only the upstream refresh/user requests are isolated. The real Next.js
++// response implementation is used, so the handler may build its JSON response
++// in any way the framework allows.
++jest.mock('@/core/services/server/requests/auth', () => ({
++	...jest.requireActual('@/core/services/server/requests/auth'),
++	refreshTokenRequest: jest.fn(),
++	currentAuthenticatedUserRequest: jest.fn()
++}));
++
++import { POST } from './route';
++import { refreshTokenRequest, currentAuthenticatedUserRequest } from '@/core/services/server/requests/auth';
++
++describe('proxied authentication refresh response', () => {
++	afterEach(() => {
++		jest.clearAllMocks();
++	});
++
++	test('test_C1_forwards_rotated_refresh_token_from_proxy_PRVerify', async () => {
++		(refreshTokenRequest as jest.Mock).mockResolvedValue({
++			data: {
++				token: 'renewed-access-token',
++				refresh_token: 'rotated-refresh-token'
++			}
++		});
++		(currentAuthenticatedUserRequest as jest.Mock).mockResolvedValue({
++			data: { id: 'user-1' }
++		});
++
++		const response = await POST(
++			new Request('https://example.test/api/auth/refresh', {
++				method: 'POST',
++				headers: { 'content-type': 'application/json' },
++				body: JSON.stringify({ refresh_token: 'stale-refresh-token' })
++			})
++		);
++		const body = await response.json();
++
++		expect(response.status).toBe(200);
++		expect(body).toEqual(
++			expect.objectContaining({
++				refresh_token: 'rotated-refresh-token'
++			})
++		);
++	});
++});
+diff --git a/apps/web/core/hooks/auth/use-proactive-token-refresh.prverify.spec.tsx b/apps/web/core/hooks/auth/use-proactive-token-refresh.prverify.spec.tsx
+new file mode 100644
+index 0000000..137d0d2
+--- /dev/null
++++ b/apps/web/core/hooks/auth/use-proactive-token-refresh.prverify.spec.tsx
+@@ -0,0 +1,145 @@
++/** @jest-environment jsdom */
++
++import React from 'react';
++import { act } from 'react';
++import { createRoot, type Root } from 'react-dom/client';
++
++// Only the refresh network request and the forced-logout side effect are isolated.
++// The cookie helpers (backed by jsdom's document.cookie), JWT utilities, retry logic
++// and timers are the real implementations, so the hook may persist tokens in any way.
++jest.mock('@/core/services/server/requests/auth', () => ({
++	...jest.requireActual('@/core/services/server/requests/auth'),
++	refreshTokenRequest: jest.fn()
++}));
++
++jest.mock('@/core/lib/auth/handle-unauthorized', () => ({
++	registerRefreshTokenCallback: jest.fn(() => () => undefined),
++	handleUnauthorized: jest.fn(),
++	resetUnauthorizedHandler: jest.fn()
++}));
++
++import { getAccessTokenCookie, getRefreshTokenCookie } from '@/core/lib/helpers/cookies';
++import { INIT_DELAY_MS, REFRESH_TOKEN_COOKIE_NAME, TOKEN_COOKIE_NAME } from '@/core/constants/config/constants';
++import { refreshTokenRequest } from '@/core/services/server/requests/auth';
++import { useProactiveTokenRefresh } from './use-proactive-token-refresh';
++
++const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
++
++// Unsigned JWT-shaped token: `lifetime` seconds long, `remaining` seconds left.
++const makeAccessToken = (lifetime: number, remaining: number, id: string) => {
++	const now = Math.floor(Date.now() / 1000);
++	const payload = { id, tenantId: null, role: null, iat: now - (lifetime - remaining), exp: now + remaining };
++	return `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode(payload)}.signature`;
++};
++
++const clearCookies = () => {
++	document.cookie.split(';').forEach((pair) => {
++		const name = pair.split('=')[0].trim();
++		if (name) document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
++	});
++};
++
++const mountHook = () => {
++	const container = document.createElement('div');
++	document.body.appendChild(container);
++
++	function Harness() {
++		useProactiveTokenRefresh();
++		return null;
++	}
++
++	let root: Root;
++	act(() => {
++		root = createRoot(container);
++		root.render(<Harness />);
++	});
++
++	return {
++		unmount: () => {
++			act(() => {
++				root.unmount();
++			});
++			container.remove();
++		}
++	};
++};
++
++const flushInitialRefresh = async () => {
++	await act(async () => {
++		jest.advanceTimersByTime(INIT_DELAY_MS);
++		for (let i = 0; i < 25; i++) {
++			await Promise.resolve();
++		}
++	});
++};
++
++describe('proactive token refresh rotation', () => {
++	const originalConsole = {
++		log: console.log,
++		warn: console.warn,
++		error: console.error
++	};
++
++	beforeEach(() => {
++		jest.useFakeTimers();
++		console.log = jest.fn();
++		console.warn = jest.fn();
++		console.error = jest.fn();
++
++		clearCookies();
++		document.cookie = `${TOKEN_COOKIE_NAME}=${makeAccessToken(3600, 60, 'expiring')}; path=/`;
++		document.cookie = `${REFRESH_TOKEN_COOKIE_NAME}=stale-refresh-token; path=/`;
++	});
++
++	afterEach(() => {
++		jest.clearAllTimers();
++		jest.useRealTimers();
++		jest.clearAllMocks();
++		document.body.innerHTML = '';
++		clearCookies();
++		console.log = originalConsole.log;
++		console.warn = originalConsole.warn;
++		console.error = originalConsole.error;
++	});
++
++	test('test_C2_background_refresh_persists_rotated_refresh_token_PRVerify', async () => {
++		const renewedAccessToken = makeAccessToken(3600, 3600, 'renewed');
++		(refreshTokenRequest as jest.Mock).mockResolvedValue({
++			data: {
++				token: renewedAccessToken,
++				refresh_token: 'rotated-refresh-token'
++			}
++		});
++
++		const mounted = mountHook();
++		try {
++			await flushInitialRefresh();
++
++			expect(refreshTokenRequest).toHaveBeenCalledWith('stale-refresh-token');
++			expect(getAccessTokenCookie()).toBe(renewedAccessToken);
++			expect(getRefreshTokenCookie()).toBe('rotated-refresh-token');
++		} finally {
++			mounted.unmount();
++		}
++	});
++
++	test('background_refresh_keeps_existing_token_without_rotation_PRVerify', async () => {
++		const renewedAccessToken = makeAccessToken(3600, 3600, 'renewed');
++		(refreshTokenRequest as jest.Mock).mockResolvedValue({
++			data: {
++				token: renewedAccessToken
++			}
++		});
++
++		const mounted = mountHook();
++		try {
++			await flushInitialRefresh();
++
++			expect(refreshTokenRequest).toHaveBeenCalledWith('stale-refresh-token');
++			expect(getAccessTokenCookie()).toBe(renewedAccessToken);
++			expect(getRefreshTokenCookie()).toBe('stale-refresh-token');
++		} finally {
++			mounted.unmount();
++		}
++	});
++});
+diff --git a/apps/web/core/services/client/api/auth/auth.service.prverify.spec.ts b/apps/web/core/services/client/api/auth/auth.service.prverify.spec.ts
+new file mode 100644
+index 0000000..712eacf
+--- /dev/null
++++ b/apps/web/core/services/client/api/auth/auth.service.prverify.spec.ts
+@@ -0,0 +1,107 @@
++/** @jest-environment jsdom */
++
++jest.mock('../../api.service', () => ({
++	...jest.requireActual('../../api.service'),
++	getFallbackAPI: jest.fn()
++}));
++
++jest.mock('@/core/constants/config/constants', () => ({
++	...jest.requireActual('@/core/constants/config/constants'),
++	GAUZY_API_BASE_SERVER_URL: { value: '' }
++}));
++
++import * as authModule from './auth.service';
++import { getFallbackAPI } from '../../api.service';
++import { REFRESH_TOKEN_COOKIE_NAME } from '@/core/constants/config/constants';
++
++type RefreshClient = {
++	refreshToken?: (token?: string) => Promise<unknown>;
++};
++
++const findRefreshClient = () =>
++	Object.values(authModule).find(
++		(value): value is RefreshClient =>
++			typeof value === 'object' && value !== null && typeof (value as RefreshClient).refreshToken === 'function'
++	);
++
++const installCookieJar = () => {
++	const originalCookieDescriptor = Object.getOwnPropertyDescriptor(document, 'cookie');
++	const cookieJar = new Map<string, string>();
++
++	Object.defineProperty(document, 'cookie', {
++		configurable: true,
++		get: () =>
++			Array.from(cookieJar.entries())
++				.map(([name, value]) => `${name}=${value}`)
++				.join('; '),
++		set: (serializedCookie: string) => {
++			const [pair] = serializedCookie.split(';');
++			const separator = pair.indexOf('=');
++			if (separator < 0) return;
++			cookieJar.set(pair.slice(0, separator), pair.slice(separator + 1));
++		}
++	});
++
++	return () => {
++		if (originalCookieDescriptor) {
++			Object.defineProperty(document, 'cookie', originalCookieDescriptor);
++		} else {
++			delete (document as unknown as Record<string, unknown>).cookie;
++		}
++	};
++};
++
++describe('authentication token rotation', () => {
++	afterEach(() => {
++		jest.clearAllMocks();
++	});
++
++	test('test_C1_persists_rotated_refresh_token_PRVerify', async () => {
++		const client = findRefreshClient();
++		expect(client).toBeDefined();
++		if (!client || typeof client.refreshToken !== 'function') return;
++
++		const restoreCookie = installCookieJar();
++		const fallbackPost = jest.fn().mockResolvedValue({
++			data: {
++				token: 'renewed-access-token',
++				refresh_token: 'rotated-refresh-token'
++			}
++		});
++		(getFallbackAPI as jest.Mock).mockReturnValue({ post: fallbackPost });
++		document.cookie = `${REFRESH_TOKEN_COOKIE_NAME}=stale-refresh-token`;
++
++		try {
++			await client.refreshToken();
++
++			expect(fallbackPost).toHaveBeenCalled();
++			expect(document.cookie).toContain(`${REFRESH_TOKEN_COOKIE_NAME}=rotated-refresh-token`);
++			expect(document.cookie).not.toContain(`${REFRESH_TOKEN_COOKIE_NAME}=stale-refresh-token`);
++		} finally {
++			restoreCookie();
++		}
++	});
++});
++
++test('keeps the existing refresh request and response contract_PRVerify', async () => {
++	const client = findRefreshClient();
++	expect(client).toBeDefined();
++	if (!client || typeof client.refreshToken !== 'function') return;
++
++	const response = { data: { token: 'existing-access-token' } };
++	const fallbackPost = jest.fn().mockResolvedValue(response);
++	(getFallbackAPI as jest.Mock).mockReturnValue({ post: fallbackPost });
++
++	const restoreCookie = installCookieJar();
++	document.cookie = `${REFRESH_TOKEN_COOKIE_NAME}=existing-refresh-token`;
++
++	try {
++		await expect(client.refreshToken()).resolves.toBe(response);
++		expect(fallbackPost).toHaveBeenCalledWith(
++			expect.any(String),
++			expect.objectContaining({ refresh_token: 'existing-refresh-token' })
++		);
++	} finally {
++		restoreCookie();
++	}
++});
+diff --git a/apps/web/core/services/client/api/auth/register.service.prverify.spec.ts b/apps/web/core/services/client/api/auth/register.service.prverify.spec.ts
+new file mode 100644
+index 0000000..881d869
+--- /dev/null
++++ b/apps/web/core/services/client/api/auth/register.service.prverify.spec.ts
+@@ -0,0 +1,126 @@
++/** @jest-environment jsdom */
++
++jest.mock('@/core/constants/config/constants', () => ({
++	APP_LOGO_URL: 'https://example.test/logo.png',
++	APP_NAME: 'Ever Teams Test',
++	APP_SIGNATURE: 'test-signature',
++	GAUZY_API_BASE_SERVER_URL: { value: 'https://api.example.test' },
++	smtpConfiguration: jest.fn(() => ({})),
++	VERIFY_EMAIL_CALLBACK_PATH: '/auth/verify-email',
++	VERIFY_EMAIL_CALLBACK_URL: ''
++}));
++
++jest.mock('@/core/lib/helpers/validations', () => ({
++	authFormValidate: jest.fn(() => ({ errors: {}, valid: true }))
++}));
++
++jest.mock('@/core/lib/helpers/generate-token', () => ({
++	generateToken: jest.fn(() => 'generated-password')
++}));
++
++jest.mock('@/core/lib/helpers/cookies', () => ({
++	setAuthCookies: jest.fn()
++}));
++
++jest.mock('../tenants/tenant.service', () => ({
++	tenantService: {
++		createTenant: jest.fn()
++	}
++}));
++
++jest.mock('../organizations/teams', () => ({
++	employeeService: {
++		createEmployeeFromUser: jest.fn()
++	},
++	organizationTeamService: {
++		createOrganizationTeamGauzy: jest.fn()
++	}
++}));
++
++import { registerService } from './register.service';
++import { setAuthCookies } from '@/core/lib/helpers/cookies';
++import { tenantService } from '../tenants/tenant.service';
++import { employeeService, organizationTeamService } from '../organizations/teams';
++
++const registerBody = {
++	email: 'ada@example.test',
++	name: 'Ada Lovelace',
++	team: 'Analytical Engines',
++	timezone: 'UTC'
++};
++
++const arrangeSuccessfulRegistration = (refreshResponse: { token: string; refresh_token?: string }) => {
++	jest.spyOn(registerService, 'registerUser').mockResolvedValue({
++		id: 'user-1',
++		email: registerBody.email
++	} as any);
++	jest.spyOn(registerService, 'loginUser').mockResolvedValue({
++		token: 'login-access-token',
++		refresh_token: 'stale-refresh-token',
++		user: { id: 'user-1' },
++		team: {}
++	} as any);
++	jest.spyOn(registerService, 'createOrganization').mockResolvedValue({
++		id: 'organization-1'
++	} as any);
++	jest.spyOn(registerService, 'refreshToken').mockResolvedValue(refreshResponse as any);
++	(tenantService.createTenant as jest.Mock).mockResolvedValue({ id: 'tenant-1' });
++	(employeeService.createEmployeeFromUser as jest.Mock).mockResolvedValue({ id: 'employee-1' });
++	(organizationTeamService.createOrganizationTeamGauzy as jest.Mock).mockResolvedValue({
++		data: { id: 'team-1' }
++	});
++};
++
++describe('registerGauzy refresh token rotation', () => {
++	afterEach(() => {
++		jest.restoreAllMocks();
++		jest.clearAllMocks();
++	});
++
++	test('test_C3_registration_persists_rotated_refresh_token_PRVerify', async () => {
++		arrangeSuccessfulRegistration({
++			token: 'refreshed-access-token',
++			refresh_token: 'rotated-refresh-token'
++		});
++
++		await registerService.registerGauzy(registerBody);
++
++		expect(registerService.refreshToken).toHaveBeenCalledWith('stale-refresh-token');
++		expect(setAuthCookies).toHaveBeenCalledWith(
++			expect.objectContaining({
++				access_token: 'refreshed-access-token',
++				refresh_token: {
++					token: 'rotated-refresh-token'
++				},
++				timezone: 'UTC',
++				teamId: 'team-1',
++				tenantId: 'tenant-1',
++				organizationId: 'organization-1',
++				languageId: 'en',
++				userId: 'user-1'
++			})
++		);
++	});
++
++	test('registration_falls_back_to_login_refresh_token_PRVerify', async () => {
++		arrangeSuccessfulRegistration({
++			token: 'refreshed-access-token'
++		});
++
++		await registerService.registerGauzy(registerBody);
++
++		expect(registerService.refreshToken).toHaveBeenCalledWith('stale-refresh-token');
++		expect(setAuthCookies).toHaveBeenCalledWith(
++			expect.objectContaining({
++				access_token: 'refreshed-access-token',
++				refresh_token: {
++					token: 'stale-refresh-token'
++				},
++				teamId: 'team-1',
++				tenantId: 'tenant-1',
++				organizationId: 'organization-1',
++				userId: 'user-1'
++			})
++		);
++	});
++});
+diff --git a/apps/web/proxy.prverify.spec.ts b/apps/web/proxy.prverify.spec.ts
+new file mode 100644
+index 0000000..9acc876
+--- /dev/null
++++ b/apps/web/proxy.prverify.spec.ts
+@@ -0,0 +1,57 @@
++/** @jest-environment node */
++import { NextRequest } from 'next/server';
++import { proxy } from './proxy';
++import { REFRESH_TOKEN_COOKIE_NAME, TOKEN_COOKIE_NAME } from '@/core/constants/config/constants';
++import { currentAuthenticatedUserRequest, refreshTokenRequest } from '@/core/services/server/requests/auth';
++
++// Only external authentication and locale/auth composition are isolated.
++// NextRequest/NextResponse, proxy and the production cookie helpers remain real.
++jest.mock('./auth', () => ({ auth: jest.fn() }));
++jest.mock('next-intl/middleware', () => ({
++  __esModule: true,
++  default: () => () => require('next/server').NextResponse.next()
++}));
++jest.mock('@/core/services/server/requests/auth', () => ({
++  ...jest.requireActual('@/core/services/server/requests/auth'),
++  refreshTokenRequest: jest.fn(),
++  currentAuthenticatedUserRequest: jest.fn()
++}));
++jest.mock('@/core/constants/config/constants', () => ({
++  ...jest.requireActual('@/core/constants/config/constants'),
++  APPLICATION_DEFAULT_LANGUAGE: 'en',
++  APPLICATION_LANGUAGES_CODE: ['en'],
++  DEFAULT_MAIN_PATH: '/tasks',
++  DEFAULT_APP_PATH: '/auth/passcode',
++  PROTECTED_APP_URL_PATHS: [/^\/tasks(?:\/|$)/]
++}));
++
++afterEach(() => jest.clearAllMocks());
++
++test('test_C4_actual_proxy_returns_rotated_cookie_on_continue_and_redirect_PRVerify', async () => {
++  // Both are real proxy refresh paths; inspect the response actually returned to the caller.
++  for (const pathname of ['/tasks', '/auth/passcode']) {
++    (refreshTokenRequest as jest.Mock).mockResolvedValue({
++      data: { token: 'renewed-access-token', refresh_token: 'rotated-refresh-token' }
++    });
++    (currentAuthenticatedUserRequest as jest.Mock).mockResolvedValue({
++      data: { id: 'user-1' }, response: { ok: true, status: 200 }
++    });
++    const request = new NextRequest(`https://example.test${pathname}`, {
++      headers: { cookie: `${REFRESH_TOKEN_COOKIE_NAME}=stale-refresh-token` }
++    });
++    const response = await proxy(request);
++    expect(refreshTokenRequest).toHaveBeenLastCalledWith('stale-refresh-token');
++    expect(currentAuthenticatedUserRequest).toHaveBeenLastCalledWith({ bearer_token: 'renewed-access-token' });
++    expect(response.cookies.get(REFRESH_TOKEN_COOKIE_NAME)?.value).toBe('rotated-refresh-token');
++    expect(response.cookies.get(TOKEN_COOKIE_NAME)?.value).toBe('renewed-access-token');
++    expect(response.headers.get('set-cookie')).toContain(`${REFRESH_TOKEN_COOKIE_NAME}=rotated-refresh-token`);
++    if (pathname.startsWith('/auth/')) {
++      expect(response.status).toBeGreaterThanOrEqual(300);
++      expect(response.status).toBeLessThan(400);
++      expect(new URL(response.headers.get('location')!).pathname).toBe('/tasks');
++    } else {
++      expect(response.status).toBe(200);
++      expect(response.headers.get('x-user')).toContain('user-1');
++    }
++  }
++});

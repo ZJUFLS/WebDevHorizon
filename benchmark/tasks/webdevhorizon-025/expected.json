@@ -1,0 +1,20 @@
+{
+  "fail_to_pass": [
+    "test_C1_hides_remove_for_higher_role_invitation_PRVerify",
+    "test_C2_rejects_delete_request_for_higher_role_invitation_PRVerify",
+    "test_H1_hides_resend_and_remove_for_higher_role_invitation_shows_both_for_permitted_role",
+    "test_H2_rejects_resend_for_higher_role_and_non_pending_invitations",
+    "test_H3_rejects_delete_for_non_pending_invitations_atomically",
+    "test_H4_enforces_role_hierarchy_and_owner_protection_on_member_deletion",
+    "test_H5_enforces_role_hierarchy_on_custom_organisation_group_deletion_api",
+    "test_H6_hides_delete_button_for_higher_role_custom_group_in_groups_ui"
+  ],
+  "instance_id": "t-206147dc17b52079abd6",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "[ADMIN]: cannot promote non-existent user_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/organisations/organisation-member-invites-role-hierarchy.spec.ts"
+  ]
+}

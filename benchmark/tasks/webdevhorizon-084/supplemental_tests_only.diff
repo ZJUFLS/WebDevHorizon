@@ -1,0 +1,1222 @@
+diff --git a/app/editor/Mermaid.PRVerify.test.tsx b/app/editor/Mermaid.PRVerify.test.tsx
+new file mode 100644
+index 0000000..c94a862
+--- /dev/null
++++ b/app/editor/Mermaid.PRVerify.test.tsx
+@@ -0,0 +1,1062 @@
++import * as React from "react";
++import { Provider } from "mobx-react";
++import ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { Router } from "react-router-dom";
++import { ThemeProvider } from "styled-components";
++import { TextSelection } from "prosemirror-state";
++import mermaid from "mermaid";
++import { richExtensions } from "@shared/editor/nodes";
++import ImageExtension from "@shared/editor/nodes/Image";
++import { isCode } from "@shared/editor/lib/isCode";
++import { buildLightTheme } from "@shared/styles/theme";
++import Storage from "@shared/utils/Storage";
++import { ActionContextProvider } from "~/hooks/useActionContext";
++import useDictionary from "~/hooks/useDictionary";
++import stores from "~/stores";
++import history from "~/utils/history";
++import BlockMenu from "./components/BlockMenu";
++import EditorContext from "./components/EditorContext";
++import { Editor } from "./index";
++import BlockMenuExtension from "./extensions/BlockMenu";
++import SelectionToolbarExtension from "./extensions/SelectionToolbar";
++
++const defaultMermaidRender = async (id: string, source: string) => ({
++  svg: `<svg data-render-id="${id}" aria-label="${source.trim()}"></svg>`,
++  bindFunctions: jest.fn(),
++});
++
++jest.mock("mermaid", () => ({
++  __esModule: true,
++  default: {
++    initialize: jest.fn(),
++    render: jest.fn(async (id: string, source: string) => ({
++      svg: `<svg data-render-id="${id}" aria-label="${source.trim()}"></svg>`,
++      bindFunctions: jest.fn(),
++    })),
++  },
++}));
++
++const mockedMermaid = mermaid as unknown as {
++  initialize: jest.Mock;
++  render: jest.Mock;
++};
++
++const extensions = [
++  ...richExtensions.filter((extension) => extension !== ImageExtension),
++  BlockMenuExtension,
++  SelectionToolbarExtension,
++];
++
++const theme = buildLightTheme({});
++
++type ConfigurableEditorProps = {
++  defaultValue: string;
++  readOnly?: boolean;
++  onEditor?: (editor: Editor) => void;
++};
++
++const ConfigurableEditor = ({
++  defaultValue,
++  readOnly,
++  onEditor,
++}: ConfigurableEditorProps) => {
++  const dictionary = useDictionary();
++  const handleEditorRef = React.useCallback(
++    (instance: Editor | null) => {
++      if (instance && onEditor) {
++        onEditor(instance);
++      }
++    },
++    [onEditor]
++  );
++
++  return (
++    <Provider {...stores}>
++      <Router history={history}>
++        <ThemeProvider theme={theme}>
++          <ActionContextProvider>
++            <Editor
++              ref={handleEditorRef}
++              theme={theme}
++              userId="pr-verify-user"
++              dictionary={dictionary}
++              extensions={extensions}
++              defaultValue={defaultValue}
++              readOnly={readOnly}
++              placeholder=""
++              embeds={[]}
++              onClickLink={jest.fn()}
++            />
++          </ActionContextProvider>
++        </ThemeProvider>
++      </Router>
++    </Provider>
++  );
++};
++
++const TestEditor = () => (
++  <ConfigurableEditor
++    defaultValue={`\`\`\`mermaid
++graph TD
++  New-->Diagram
++\`\`\`
++
++\`\`\`mermaidjs
++graph TD
++  Legacy-->Diagram
++\`\`\``}
++  />
++);
++
++const InsertionEditor = () => {
++  const dictionary = useDictionary();
++  const [editor, setEditor] = React.useState<Editor | null>(null);
++  const handleEditorRef = React.useCallback((instance: Editor | null) => {
++    if (instance) {
++      setEditor(instance);
++    }
++  }, []);
++
++  return (
++    <Provider {...stores}>
++      <Router history={history}>
++        <ThemeProvider theme={theme}>
++          <ActionContextProvider>
++            <Editor
++              ref={handleEditorRef}
++              theme={theme}
++              userId="pr-verify-user"
++              dictionary={dictionary}
++              extensions={extensions}
++              autoFocus
++              defaultValue="/"
++              placeholder=""
++              embeds={[]}
++              onClickLink={jest.fn()}
++            />
++            {editor && (
++              <EditorContext.Provider value={editor}>
++                <BlockMenu
++                  rtl={false}
++                  trigger="/"
++                  isActive
++                  search=""
++                  embeds={[]}
++                  onClose={jest.fn()}
++                />
++              </EditorContext.Provider>
++            )}
++          </ActionContextProvider>
++        </ThemeProvider>
++      </Router>
++    </Provider>
++  );
++};
++
++const flush = async () => {
++  await act(async () => {
++    await Promise.resolve();
++    await Promise.resolve();
++  });
++};
++
++const fireMouse = (element: Element, type: string, detail = 1) => {
++  act(() => {
++    element.dispatchEvent(
++      new MouseEvent(type, {
++        bubbles: true,
++        cancelable: true,
++        detail,
++      })
++    );
++  });
++};
++
++const press = (element: Element) => {
++  fireMouse(element, "pointerdown");
++  fireMouse(element, "mousedown");
++  fireMouse(element, "click");
++};
++
++const fireEvent = (element: EventTarget, type: string) => {
++  act(() => {
++    element.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
++  });
++};
++
++/** The rendered picture for a Mermaid block, which sits beside the source block. */
++const diagramOf = (block: Element | null | undefined): HTMLElement | null =>
++  block?.nextElementSibling instanceof HTMLElement
++    ? block.nextElementSibling
++    : null;
++
++const visibleText = (element: Element | null | undefined) =>
++  (element?.textContent ?? "").replace(/\s+/g, " ").trim();
++
++/** A control the user can activate, matched by its accessible name or visible text. */
++const findControl = (
++  root: ParentNode,
++  pattern: RegExp
++): HTMLElement | undefined =>
++  Array.from(root.querySelectorAll("button, [role='menuitem']")).find(
++    (element) => {
++      const name = [
++        element.getAttribute("aria-label"),
++        element.getAttribute("title"),
++        element.textContent,
++      ]
++        .filter(Boolean)
++        .join(" ");
++      return pattern.test(name);
++    }
++  ) as HTMLElement | undefined;
++
++const openLanguageMenu = async () => {
++  const languageButton = findControl(document, /^Mermaid$/);
++  expect(languageButton).toBeDefined();
++  // The language control is a menu trigger; either event opens it.
++  fireMouse(languageButton!, "pointerdown");
++  fireMouse(languageButton!, "click");
++  await flush();
++  return languageButton!;
++};
++
++describe("production Mermaid editor behavior", () => {
++  let root: HTMLDivElement;
++  let originalGlobalSVGAElement: PropertyDescriptor | undefined;
++  let originalWindowSVGAElement: PropertyDescriptor | undefined;
++  let originalGlobalResizeObserver: PropertyDescriptor | undefined;
++  let originalWindowResizeObserver: PropertyDescriptor | undefined;
++  let originalGlobalCSS: PropertyDescriptor | undefined;
++  let originalWindowCSS: PropertyDescriptor | undefined;
++  let originalRangeGetClientRects: PropertyDescriptor | undefined;
++  let originalRangeGetBoundingClientRect: PropertyDescriptor | undefined;
++
++  beforeAll(() => {
++    originalGlobalSVGAElement = Object.getOwnPropertyDescriptor(
++      global,
++      "SVGAElement"
++    );
++    originalWindowSVGAElement = Object.getOwnPropertyDescriptor(
++      window,
++      "SVGAElement"
++    );
++    originalGlobalResizeObserver = Object.getOwnPropertyDescriptor(
++      global,
++      "ResizeObserver"
++    );
++    originalWindowResizeObserver = Object.getOwnPropertyDescriptor(
++      window,
++      "ResizeObserver"
++    );
++    originalGlobalCSS = Object.getOwnPropertyDescriptor(global, "CSS");
++    originalWindowCSS = Object.getOwnPropertyDescriptor(window, "CSS");
++    originalRangeGetClientRects = Object.getOwnPropertyDescriptor(
++      Range.prototype,
++      "getClientRects"
++    );
++    originalRangeGetBoundingClientRect = Object.getOwnPropertyDescriptor(
++      Range.prototype,
++      "getBoundingClientRect"
++    );
++    Object.defineProperty(global, "SVGAElement", {
++      configurable: true,
++      value: SVGElement,
++    });
++    Object.defineProperty(window, "SVGAElement", {
++      configurable: true,
++      value: SVGElement,
++    });
++    class ResizeObserverBoundary {
++      observe() {}
++      unobserve() {}
++      disconnect() {}
++    }
++    Object.defineProperty(global, "ResizeObserver", {
++      configurable: true,
++      value: ResizeObserverBoundary,
++    });
++    Object.defineProperty(window, "ResizeObserver", {
++      configurable: true,
++      value: ResizeObserverBoundary,
++    });
++    const cssBoundary = {
++      escape(value: unknown) {
++        return String(value);
++      },
++    };
++    Object.defineProperty(global, "CSS", {
++      configurable: true,
++      value: cssBoundary,
++    });
++    Object.defineProperty(window, "CSS", {
++      configurable: true,
++      value: cssBoundary,
++    });
++    Object.defineProperty(Range.prototype, "getClientRects", {
++      configurable: true,
++      value: () => [],
++    });
++    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
++      configurable: true,
++      value: () => ({
++        bottom: 0,
++        height: 0,
++        left: 0,
++        right: 0,
++        top: 0,
++        width: 0,
++        x: 0,
++        y: 0,
++        toJSON: () => ({}),
++      }),
++    });
++    Object.defineProperty(window, "matchMedia", {
++      configurable: true,
++      value: () => ({
++        matches: false,
++        addListener: jest.fn(),
++        removeListener: jest.fn(),
++        addEventListener: jest.fn(),
++        removeEventListener: jest.fn(),
++      }),
++    });
++    Object.defineProperty(HTMLElement.prototype, "scroll", {
++      configurable: true,
++      value: jest.fn(),
++    });
++  });
++
++  afterAll(() => {
++    if (originalGlobalSVGAElement) {
++      Object.defineProperty(global, "SVGAElement", originalGlobalSVGAElement);
++    } else {
++      Reflect.deleteProperty(global, "SVGAElement");
++    }
++    if (originalWindowSVGAElement) {
++      Object.defineProperty(window, "SVGAElement", originalWindowSVGAElement);
++    } else {
++      Reflect.deleteProperty(window, "SVGAElement");
++    }
++    if (originalGlobalResizeObserver) {
++      Object.defineProperty(
++        global,
++        "ResizeObserver",
++        originalGlobalResizeObserver
++      );
++    } else {
++      Reflect.deleteProperty(global, "ResizeObserver");
++    }
++    if (originalWindowResizeObserver) {
++      Object.defineProperty(
++        window,
++        "ResizeObserver",
++        originalWindowResizeObserver
++      );
++    } else {
++      Reflect.deleteProperty(window, "ResizeObserver");
++    }
++    if (originalGlobalCSS) {
++      Object.defineProperty(global, "CSS", originalGlobalCSS);
++    } else {
++      Reflect.deleteProperty(global, "CSS");
++    }
++    if (originalWindowCSS) {
++      Object.defineProperty(window, "CSS", originalWindowCSS);
++    } else {
++      Reflect.deleteProperty(window, "CSS");
++    }
++    if (originalRangeGetClientRects) {
++      Object.defineProperty(
++        Range.prototype,
++        "getClientRects",
++        originalRangeGetClientRects
++      );
++    } else {
++      Reflect.deleteProperty(Range.prototype, "getClientRects");
++    }
++    if (originalRangeGetBoundingClientRect) {
++      Object.defineProperty(
++        Range.prototype,
++        "getBoundingClientRect",
++        originalRangeGetBoundingClientRect
++      );
++    } else {
++      Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
++    }
++  });
++
++  beforeEach(() => {
++    Storage.clear();
++    mockedMermaid.initialize.mockClear();
++    mockedMermaid.render.mockReset();
++    mockedMermaid.render.mockImplementation(defaultMermaidRender);
++    root = document.createElement("div");
++    document.body.appendChild(root);
++  });
++
++  afterEach(() => {
++    act(() => ReactDOM.unmountComponentAtNode(root));
++    root.remove();
++    document.body.innerHTML = "";
++    jest.restoreAllMocks();
++  });
++
++  it("test_C3_editor_mermaid_render_edit_lightbox_insert_and_legacy_PRVerify", async () => {
++    await act(async () => {
++      ReactDOM.render(<TestEditor />, root);
++    });
++    await flush();
++
++    const mermaidBlock = root.querySelector(
++      '.code-block[data-language="mermaid"]'
++    );
++    const legacyBlock = root.querySelector(
++      '.code-block[data-language="mermaidjs"]'
++    );
++    expect(mermaidBlock).not.toBeNull();
++    expect(legacyBlock).not.toBeNull();
++
++    const mermaidDiagram = diagramOf(mermaidBlock);
++    const legacyDiagram = diagramOf(legacyBlock);
++    expect(mermaidDiagram?.querySelector("svg")).not.toBeNull();
++    expect(legacyDiagram?.querySelector("svg")).not.toBeNull();
++
++    fireMouse(legacyDiagram!, "mouseup");
++    await flush();
++    fireMouse(mermaidDiagram!, "mouseup");
++    await flush();
++    const editButton = findControl(document, /edit diagram/i);
++    expect(editButton).toBeDefined();
++    press(editButton!);
++    await flush();
++    // Edit mode reveals the diagram source.
++    expect(visibleText(mermaidBlock)).toContain("New-->Diagram");
++
++    // Both language spellings must reach the real Lightbox node predicate.
++    for (const diagram of [legacyDiagram!, mermaidDiagram!]) {
++      fireMouse(diagram, "mouseup");
++      fireMouse(diagram, "mouseup");
++      await flush();
++      const dialog = document.querySelector('[role="dialog"]');
++      expect(dialog?.textContent?.includes("Lightbox")).toBe(true);
++
++      const lightboxImage = dialog?.querySelector("img");
++      expect(lightboxImage).not.toBeNull();
++      fireEvent(lightboxImage!, "load");
++      await flush();
++
++      const overlay = dialog?.previousElementSibling;
++      expect(overlay).not.toBeNull();
++      const openAnimationEnd = new Event("animationend", {
++        bubbles: true,
++        cancelable: true,
++      });
++      Object.defineProperty(openAnimationEnd, "animationName", {
++        value: getComputedStyle(overlay!).animationName,
++      });
++      act(() => overlay!.dispatchEvent(openAnimationEnd));
++      await flush();
++
++      const closeButton = findControl(document, /^close$/i);
++      expect(closeButton).toBeDefined();
++      press(closeButton!);
++      await flush();
++      const closeAnimationEnd = new Event("animationend", {
++        bubbles: true,
++        cancelable: true,
++      });
++      Object.defineProperty(closeAnimationEnd, "animationName", {
++        value: getComputedStyle(overlay!).animationName,
++      });
++      act(() => overlay!.dispatchEvent(closeAnimationEnd));
++      await flush();
++
++      expect(document.querySelector('[role="dialog"]')).toBeNull();
++    }
++
++    act(() => ReactDOM.unmountComponentAtNode(root));
++    root.innerHTML = "";
++    Array.from(document.body.children).forEach((element) => {
++      if (element !== root) {
++        element.remove();
++      }
++    });
++
++    await act(async () => {
++      ReactDOM.render(<InsertionEditor />, root);
++    });
++    await flush();
++
++    const insertionEditor = root.querySelector(".ProseMirror");
++    expect(insertionEditor).not.toBeNull();
++    expect(document.activeElement).toBe(insertionEditor);
++
++    const mermaidMenuItem = Array.from(document.querySelectorAll("button")).find(
++      (button) => button.textContent?.includes("Mermaid Diagram")
++    );
++    expect(mermaidMenuItem).toBeDefined();
++    fireMouse(mermaidMenuItem!, "pointerdown");
++    await flush();
++    expect(
++      root.querySelectorAll('.code-block[data-language="mermaid"]')
++    ).toHaveLength(1);
++  });
++
++  it("test_H5_code_menu_deduplicates_mermaid_and_marks_legacy_mermaidjs_active", async () => {
++    let editorInstance: Editor | null = null;
++    await act(async () => {
++      ReactDOM.render(
++        <ConfigurableEditor
++          defaultValue={`\`\`\`mermaidjs
++graph TD
++  LegacyMenu-->Check
++\`\`\``}
++          onEditor={(instance) => {
++            editorInstance = instance;
++          }}
++        />,
++        root
++      );
++    });
++    await flush();
++
++    expect(editorInstance).not.toBeNull();
++    const view = editorInstance!.view;
++    let codePos = -1;
++    view.state.doc.descendants((node, pos) => {
++      if (isCode(node) && codePos === -1) {
++        codePos = pos;
++      }
++    });
++    expect(codePos).toBeGreaterThanOrEqual(0);
++
++    act(() => {
++      view.dispatch(
++        view.state.tr.setSelection(
++          TextSelection.create(view.state.doc, codePos + 1)
++        )
++      );
++    });
++    await flush();
++
++    // The toolbar shows one current-language control named Mermaid, not mermaidjs.
++    const currentLanguage = findControl(document, /^Mermaid$/);
++    expect(currentLanguage).toBeDefined();
++    expect(findControl(document, /mermaidjs/i)).toBeUndefined();
++
++    await openLanguageMenu();
++    const menu = document.querySelector("[role='menu']");
++    expect(menu).not.toBeNull();
++
++    const mermaidChoices = Array.from(menu!.querySelectorAll("button")).filter(
++      (item) => /^Mermaid$/.test((item.textContent ?? "").trim())
++    );
++    expect(mermaidChoices).toHaveLength(1);
++
++    // The single Mermaid choice is the selected one (it carries the check mark).
++    const choice = mermaidChoices[0];
++    expect(choice.querySelector("svg")).not.toBeNull();
++
++    press(choice);
++    await flush();
++
++    const block = root.querySelector(".code-block");
++    expect(block?.getAttribute("data-language")).toBe("mermaid");
++  });
++
++  it("test_H6_empty_whitespace_and_error_lifecycle_without_invoking_mermaid_render", async () => {
++    let editorInstance: Editor | null = null;
++    await act(async () => {
++      ReactDOM.render(
++        <ConfigurableEditor
++          defaultValue={`\`\`\`mermaid
++   \t
++\`\`\`
++
++\`\`\`mermaidjs
++graph TD
++  Initial-->Valid
++\`\`\``}
++          onEditor={(instance) => {
++            editorInstance = instance;
++          }}
++        />,
++        root
++      );
++    });
++    await flush();
++
++    const blocks = root.querySelectorAll(".code-block");
++    expect(blocks).toHaveLength(2);
++    const emptyDiagram = diagramOf(blocks[0]);
++    const validDiagram = diagramOf(blocks[1]);
++    expect(emptyDiagram).not.toBeNull();
++    expect(validDiagram).not.toBeNull();
++
++    // Whitespace-only source shows the empty placeholder and no picture.
++    expect(visibleText(emptyDiagram)).toBe("Empty diagram");
++    expect(emptyDiagram!.querySelector("svg")).toBeNull();
++
++    // Mermaid is only asked to render the diagram that has source.
++    expect(mockedMermaid.render.mock.calls.length).toBeGreaterThan(0);
++    for (const [, source] of mockedMermaid.render.mock.calls) {
++      expect(String(source).trim().length).toBeGreaterThan(0);
++    }
++    expect(validDiagram!.querySelector("svg")).not.toBeNull();
++
++    const view = editorInstance!.view;
++    const findSecondCodeBlock = () => {
++      const found: Array<{ pos: number; size: number }> = [];
++      view.state.doc.descendants((node, pos) => {
++        if (isCode(node)) {
++          found.push({ pos, size: node.nodeSize });
++        }
++      });
++      return found[1];
++    };
++
++    mockedMermaid.render.mockRejectedValue(new Error("Syntax error in diagram"));
++    const secondBeforeError = findSecondCodeBlock();
++    act(() => {
++      const tr = view.state.tr.replaceWith(
++        secondBeforeError.pos + 1,
++        secondBeforeError.pos + secondBeforeError.size - 1,
++        view.state.schema.text("invalid %%% syntax")
++      );
++      tr.setSelection(TextSelection.create(tr.doc, secondBeforeError.pos + 1));
++      view.dispatch(tr);
++    });
++    await flush();
++
++    const errored = diagramOf(root.querySelectorAll(".code-block")[1]);
++    expect(errored!.querySelector("svg")).toBeNull();
++    expect(visibleText(errored)).toContain("Syntax error in diagram");
++    expect(visibleText(errored)).not.toBe("Empty diagram");
++
++    // Clearing the source shows the empty placeholder and does not render again.
++    const renderCallsBeforeClear = mockedMermaid.render.mock.calls.length;
++    const secondBeforeClear = findSecondCodeBlock();
++    act(() => {
++      view.dispatch(
++        view.state.tr.delete(
++          secondBeforeClear.pos + 1,
++          secondBeforeClear.pos + secondBeforeClear.size - 1
++        )
++      );
++    });
++    await flush();
++
++    const cleared = diagramOf(root.querySelectorAll(".code-block")[1]);
++    expect(mockedMermaid.render.mock.calls.length).toBe(renderCallsBeforeClear);
++    expect(visibleText(cleared)).toBe("Empty diagram");
++    expect(cleared!.querySelector("svg")).toBeNull();
++
++    // A valid diagram replaces the placeholder with a picture.
++    mockedMermaid.render.mockImplementation(defaultMermaidRender);
++    const secondBeforeRecover = findSecondCodeBlock();
++    act(() => {
++      view.dispatch(
++        view.state.tr.insertText(
++          "graph LR\n  Recovered-->Ok",
++          secondBeforeRecover.pos + 1
++        )
++      );
++    });
++    await flush();
++
++    const recovered = diagramOf(root.querySelectorAll(".code-block")[1]);
++    expect(visibleText(recovered)).not.toContain("Empty diagram");
++    expect(visibleText(recovered)).not.toContain("Syntax error");
++    expect(recovered!.querySelector("svg")).not.toBeNull();
++  });
++
++  it("test_H7_stale_async_mermaid_render_does_not_overwrite_newer_render", async () => {
++    type DeferredRender = {
++      source: string;
++      resolve: (value: { svg: string }) => void;
++      reject: (reason: unknown) => void;
++    };
++
++    const deferredRenders: DeferredRender[] = [];
++    mockedMermaid.render.mockImplementation(
++      (_id: string, source: string) =>
++        new Promise((resolve, reject) => {
++          deferredRenders.push({ source, resolve, reject });
++        })
++    );
++
++    let editorInstance: Editor | null = null;
++    await act(async () => {
++      ReactDOM.render(
++        <ConfigurableEditor
++          defaultValue={`\`\`\`mermaid
++graph TD
++  First-->Version
++\`\`\``}
++          onEditor={(instance) => {
++            editorInstance = instance;
++          }}
++        />,
++        root
++      );
++    });
++    await flush();
++
++    const v1Deferreds = deferredRenders.filter((item) =>
++      item.source.includes("First-->Version")
++    );
++    expect(v1Deferreds.length).toBeGreaterThan(0);
++
++    const view = editorInstance!.view;
++    const findFirstCodeBlock = () => {
++      let result: { pos: number; size: number } | null = null;
++      view.state.doc.descendants((node, pos) => {
++        if (isCode(node) && !result) {
++          result = { pos, size: node.nodeSize };
++        }
++      });
++      return result!;
++    };
++
++    const replaceSource = (source: string) => {
++      const block = findFirstCodeBlock();
++      act(() => {
++        const tr = view.state.tr.replaceWith(
++          block.pos + 1,
++          block.pos + block.size - 1,
++          view.state.schema.text(source)
++        );
++        tr.setSelection(TextSelection.create(tr.doc, block.pos + 1));
++        view.dispatch(tr);
++      });
++    };
++
++    // Edit before the first render settles, so a second render starts.
++    replaceSource("graph TD\n  Second-->Version");
++    await flush();
++
++    const v2Deferreds = deferredRenders.filter((item) =>
++      item.source.includes("Second-->Version")
++    );
++    expect(v2Deferreds.length).toBeGreaterThan(0);
++
++    await act(async () => {
++      v2Deferreds[v2Deferreds.length - 1].resolve({
++        svg: '<svg data-version="v2"></svg>',
++      });
++      await Promise.resolve();
++    });
++    await flush();
++
++    const diagram = diagramOf(root.querySelector(".code-block"));
++    expect(diagram?.querySelector('svg[data-version="v2"]')).not.toBeNull();
++
++    // The older render finishing afterwards must not replace the picture.
++    await act(async () => {
++      for (const deferred of v1Deferreds) {
++        deferred.resolve({
++          svg: '<svg data-version="v1-stale"></svg>',
++        });
++      }
++      await Promise.resolve();
++    });
++    await flush();
++
++    expect(diagram?.querySelector('svg[data-version="v2"]')).not.toBeNull();
++    expect(diagram?.querySelector('svg[data-version="v1-stale"]')).toBeNull();
++
++    // An older render that fails must not replace a newer picture with an error.
++    replaceSource("graph TD\n  Third-->Version");
++    await flush();
++    const v3Deferreds = deferredRenders.filter((item) =>
++      item.source.includes("Third-->Version")
++    );
++    expect(v3Deferreds.length).toBeGreaterThan(0);
++
++    replaceSource("graph TD\n  Fourth-->Version");
++    await flush();
++    const v4Deferreds = deferredRenders.filter((item) =>
++      item.source.includes("Fourth-->Version")
++    );
++    expect(v4Deferreds.length).toBeGreaterThan(0);
++
++    await act(async () => {
++      v4Deferreds[v4Deferreds.length - 1].resolve({
++        svg: '<svg data-version="v4"></svg>',
++      });
++      await Promise.resolve();
++    });
++    await flush();
++
++    await act(async () => {
++      for (const deferred of v3Deferreds) {
++        deferred.reject(new Error("Stale failure"));
++      }
++      await Promise.resolve();
++    });
++    await flush();
++
++    const latest = diagramOf(root.querySelector(".code-block"));
++    expect(visibleText(latest)).not.toContain("Stale failure");
++    expect(latest?.querySelector('svg[data-version="v4"]')).not.toBeNull();
++  });
++
++  it("test_H8_escape_exits_edit_mode_and_language_change_clears_orphaned_editing_state", async () => {
++    let editorInstance: Editor | null = null;
++    await act(async () => {
++      ReactDOM.render(
++        <ConfigurableEditor
++          defaultValue={`\`\`\`mermaid
++graph TD
++  One-->Diagram
++\`\`\`
++
++\`\`\`mermaidjs
++graph TD
++  Two-->Diagram
++\`\`\``}
++          onEditor={(instance) => {
++            editorInstance = instance;
++          }}
++        />,
++        root
++      );
++    });
++    await flush();
++
++    const firstBlock = root.querySelector('.code-block[data-language="mermaid"]');
++    const secondBlock = root.querySelector(
++      '.code-block[data-language="mermaidjs"]'
++    );
++    expect(firstBlock).not.toBeNull();
++    expect(secondBlock).not.toBeNull();
++
++    // Select the second diagram first, then the first, and enter edit mode
++    // without opening the lightbox.
++    fireMouse(diagramOf(secondBlock)!, "mouseup");
++    await flush();
++    fireMouse(diagramOf(firstBlock)!, "mouseup");
++    await flush();
++    const editButton = findControl(document, /edit diagram/i);
++    expect(editButton).toBeDefined();
++    press(editButton!);
++    await flush();
++
++    // Edit mode reveals the diagram source and withdraws the edit control.
++    expect(visibleText(firstBlock)).toContain("One-->Diagram");
++    expect(findControl(document, /edit diagram/i)).toBeUndefined();
++
++    const proseMirror = root.querySelector(".ProseMirror")!;
++    act(() => {
++      proseMirror.dispatchEvent(
++        new KeyboardEvent("keydown", {
++          bubbles: true,
++          cancelable: true,
++          key: "Escape",
++          code: "Escape",
++          keyCode: 27,
++        })
++      );
++    });
++    await flush();
++
++    // Escape ends editing: the picture stays and the edit control comes back.
++    expect(findControl(document, /edit diagram/i)).toBeDefined();
++    expect(diagramOf(firstBlock)?.querySelector("svg")).not.toBeNull();
++
++    press(findControl(document, /edit diagram/i)!);
++    await flush();
++    expect(visibleText(firstBlock)).toContain("One-->Diagram");
++
++    // Switching the block being edited to a non-Mermaid language ends edit mode.
++    const view = editorInstance!.view;
++    let firstPos = -1;
++    view.state.doc.descendants((node, pos) => {
++      if (isCode(node) && firstPos === -1) {
++        firstPos = pos;
++      }
++    });
++    expect(firstPos).toBeGreaterThanOrEqual(0);
++    act(() => {
++      view.dispatch(
++        view.state.tr.setNodeMarkup(firstPos, undefined, {
++          language: "javascript",
++        })
++      );
++    });
++    await flush();
++
++    const javascriptBlock = root.querySelector(
++      '.code-block[data-language="javascript"]'
++    );
++    expect(javascriptBlock).not.toBeNull();
++    // The block is no longer a diagram being edited: its source stays visible
++    // as an ordinary code block, and no edit-diagram control is offered for it.
++    expect(findControl(document, /edit diagram/i)).toBeUndefined();
++
++    // The remaining Mermaid diagram can still be edited.
++    const remaining = root.querySelector(
++      '.code-block[data-language="mermaidjs"]'
++    );
++    expect(remaining).not.toBeNull();
++    fireMouse(diagramOf(remaining)!, "mouseup");
++    await flush();
++    const secondEdit = findControl(document, /edit diagram/i);
++    expect(secondEdit).toBeDefined();
++    press(secondEdit!);
++    await flush();
++    expect(visibleText(remaining)).toContain("Two-->Diagram");
++  });
++
++  it("test_H9_empty_or_errored_diagram_does_not_open_lightbox_and_svg_download_decodes_utf8", async () => {
++    // 1. An empty diagram in a read-only document does not open the lightbox.
++    await act(async () => {
++      ReactDOM.render(
++        <ConfigurableEditor
++          readOnly
++          defaultValue={`\`\`\`mermaid
++\`\`\``}
++        />,
++        root
++      );
++    });
++    await flush();
++
++    const emptyDiagram = diagramOf(root.querySelector(".code-block"));
++    expect(emptyDiagram).not.toBeNull();
++    expect(visibleText(emptyDiagram)).toBe("Empty diagram");
++    expect(emptyDiagram!.querySelector("svg")).toBeNull();
++    fireMouse(emptyDiagram!, "mouseup");
++    await flush();
++    expect(document.querySelector('[role="dialog"]')).toBeNull();
++
++    // 2. A diagram that failed to render does not open the lightbox,
++    //    including a second click once it is selected.
++    act(() => {
++      ReactDOM.unmountComponentAtNode(root);
++    });
++    root.innerHTML = "";
++    mockedMermaid.render.mockRejectedValue(new Error("Parse boom"));
++
++    await act(async () => {
++      ReactDOM.render(
++        <ConfigurableEditor
++          defaultValue={`\`\`\`mermaid
++broken diagram
++\`\`\``}
++        />,
++        root
++      );
++    });
++    await flush();
++
++    const errorDiagram = diagramOf(root.querySelector(".code-block"));
++    expect(visibleText(errorDiagram)).toContain("Parse boom");
++    expect(errorDiagram!.querySelector("svg")).toBeNull();
++    fireMouse(errorDiagram!, "mouseup");
++    await flush();
++    fireMouse(errorDiagram!, "mouseup");
++    await flush();
++    expect(document.querySelector('[role="dialog"]')).toBeNull();
++
++    // 3. A rendered diagram downloads as an .svg file with the UTF-8 text intact.
++    act(() => {
++      ReactDOM.unmountComponentAtNode(root);
++    });
++    root.innerHTML = "";
++    mockedMermaid.render.mockImplementation(async (id: string) => ({
++      svg: `<svg data-render-id="${id}"><text>Café — 日本語</text></svg>`,
++      bindFunctions: jest.fn(),
++    }));
++
++    await act(async () => {
++      ReactDOM.render(
++        <ConfigurableEditor
++          defaultValue={`\`\`\`mermaid
++graph TD
++  A[Café] --> B[日本語]
++\`\`\``}
++        />,
++        root
++      );
++    });
++    await flush();
++
++    const validDiagram = diagramOf(root.querySelector(".code-block"));
++    expect(validDiagram?.querySelector("svg")).not.toBeNull();
++
++    fireMouse(validDiagram!, "mouseup");
++    fireMouse(validDiagram!, "mouseup");
++    await flush();
++
++    const dialog = document.querySelector('[role="dialog"]');
++    expect(dialog).not.toBeNull();
++
++    const lightboxImage = dialog?.querySelector("img");
++    expect(lightboxImage).not.toBeNull();
++    expect(lightboxImage?.getAttribute("src") ?? "").toContain(
++      "data:image/svg+xml"
++    );
++    fireEvent(lightboxImage!, "load");
++    await flush();
++
++    const overlay = dialog?.previousElementSibling;
++    const openAnimationEnd = new Event("animationend", {
++      bubbles: true,
++      cancelable: true,
++    });
++    Object.defineProperty(openAnimationEnd, "animationName", {
++      value: getComputedStyle(overlay!).animationName,
++    });
++    act(() => {
++      overlay!.dispatchEvent(openAnimationEnd);
++    });
++    await flush();
++
++    let capturedBlob: Blob | null = null;
++    let capturedDownloadFilename = "";
++    const originalCreateObjectURL = URL.createObjectURL;
++    const originalRevokeObjectURL = URL.revokeObjectURL;
++
++    URL.createObjectURL = jest.fn((blob: Blob | MediaSource) => {
++      capturedBlob = blob as Blob;
++      return "blob:mermaid-test-svg";
++    });
++    URL.revokeObjectURL = jest.fn();
++
++    const clickSpy = jest
++      .spyOn(HTMLAnchorElement.prototype, "click")
++      .mockImplementation(function (this: HTMLAnchorElement) {
++        capturedDownloadFilename = this.download;
++      });
++
++    try {
++      const downloadButton = findControl(document, /^download$/i);
++      expect(downloadButton).toBeDefined();
++      press(downloadButton!);
++      await flush();
++
++      expect(capturedBlob).not.toBeNull();
++      expect(capturedBlob!.type).toBe("image/svg+xml");
++      expect(capturedDownloadFilename).toMatch(/\.svg$/);
++      expect(clickSpy).toHaveBeenCalledTimes(1);
++      expect(document.body.textContent ?? "").not.toContain(
++        "Unable to download image"
++      );
++
++      const blobText = await new Promise<string>((resolve, reject) => {
++        const reader = new FileReader();
++        reader.onload = () => resolve(String(reader.result));
++        reader.onerror = () => reject(reader.error);
++        reader.readAsText(capturedBlob!, "utf-8");
++      });
++      expect(blobText).toContain("Café — 日本語");
++      expect(blobText).toContain("<svg");
++    } finally {
++      URL.createObjectURL = originalCreateObjectURL;
++      URL.revokeObjectURL = originalRevokeObjectURL;
++    }
++  });
++});
+diff --git a/server/models/helpers/DocumentHelper.mermaid.test.ts b/server/models/helpers/DocumentHelper.mermaid.test.ts
+new file mode 100644
+index 0000000..b934c52
+--- /dev/null
++++ b/server/models/helpers/DocumentHelper.mermaid.test.ts
+@@ -0,0 +1,148 @@
++import { buildDocument } from "@server/test/factories";
++import { DocumentHelper } from "./DocumentHelper";
++
++describe("DocumentHelper Mermaid HTML export", () => {
++  it("test_C1_exports_mermaid_language_diagram_PRVerify", async () => {
++    const document = await buildDocument({
++      text: `\`\`\`mermaid
++graph TD;
++  A-->B;
++\`\`\``,
++    });
++
++    const result = await DocumentHelper.toHTML(document, {
++      includeTitle: false,
++      includeStyles: false,
++      includeMermaid: true,
++    });
++
++    expect(result).toContain('data-language="mermaid"');
++    expect(result).toContain('<pre class="mermaid">');
++    expect(result).not.toContain("<pre><code");
++    expect(result).toContain("import mermaid from");
++  });
++
++  it("test_C2_exports_legacy_mermaidjs_diagram_PRVerify", async () => {
++    const document = await buildDocument({
++      text: `\`\`\`mermaidjs
++graph TD;
++  A-->B;
++\`\`\``,
++    });
++
++    const result = await DocumentHelper.toHTML(document, {
++      includeTitle: false,
++      includeStyles: false,
++      includeMermaid: true,
++    });
++
++    expect(result).toContain('data-language="mermaidjs"');
++    expect(result).toContain('<pre class="mermaid">');
++    expect(result).not.toContain("<pre><code");
++    expect(result).toContain("import mermaid from");
++  });
++
++  // P2P from server/models/helpers/DocumentHelper.test.ts:100
++  it("should return html_PRVerify", async () => {
++    const document = await buildDocument({
++      text: "This is a test paragraph",
++    });
++    const result = await DocumentHelper.toHTML(document, {
++      includeTitle: false,
++      includeStyles: false,
++    });
++    expect(result).toContain('<p dir="auto">This is a test paragraph</p>');
++  });
++
++  it("test_H3_exports_mixed_mermaid_legacy_and_non_mermaid_blocks_with_single_script", async () => {
++    const document = await buildDocument({
++      text: `\`\`\`mermaid
++graph TD;
++  A-->B;
++\`\`\`
++
++\`\`\`mermaidjs
++sequenceDiagram
++  Alice->>Bob: Hi
++\`\`\`
++
++\`\`\`javascript
++const x = 1;
++\`\`\``,
++    });
++
++    const result = await DocumentHelper.toHTML(document, {
++      includeTitle: false,
++      includeStyles: false,
++      includeMermaid: true,
++    });
++
++    expect(result).toContain('data-language="mermaid"');
++    expect(result).toContain('data-language="mermaidjs"');
++    expect(result).toContain('data-language="javascript"');
++
++    const mermaidPreMatches = result.match(/<pre class="mermaid">/g) ?? [];
++    expect(mermaidPreMatches).toHaveLength(2);
++
++    const importMatches = result.match(/import mermaid from/g) ?? [];
++    expect(importMatches).toHaveLength(1);
++
++    expect(result).toMatch(
++      /data-language="javascript"[\s\S]*?<pre><code[\s\S]*?const x = 1;/
++    );
++  });
++
++  it("test_H4_skips_unwrapping_empty_mermaid_blocks_and_omits_script_without_diagrams", async () => {
++    const emptyOnlyDoc = await buildDocument({
++      text: `\`\`\`mermaid
++
++\`\`\`
++
++\`\`\`mermaidjs
++
++\`\`\``,
++    });
++
++    const emptyOnlyHtml = await DocumentHelper.toHTML(emptyOnlyDoc, {
++      includeTitle: false,
++      includeStyles: false,
++      includeMermaid: true,
++    });
++
++    expect(emptyOnlyHtml).not.toContain('<pre class="mermaid">');
++    expect(emptyOnlyHtml).not.toContain("import mermaid from");
++    expect(emptyOnlyHtml).toContain('window.status = "ready"');
++
++    const mixedEmptyAndValidDoc = await buildDocument({
++      text: `\`\`\`mermaid
++
++\`\`\`
++
++\`\`\`mermaid
++graph LR;
++  X-->Y;
++\`\`\``,
++    });
++
++    const mixedHtml = await DocumentHelper.toHTML(mixedEmptyAndValidDoc, {
++      includeTitle: false,
++      includeStyles: false,
++      includeMermaid: true,
++    });
++
++    const mermaidPreMatches = mixedHtml.match(/<pre class="mermaid">/g) ?? [];
++    expect(mermaidPreMatches).toHaveLength(1);
++    expect(mixedHtml).toContain("X--&gt;Y;");
++    expect(mixedHtml).toContain("import mermaid from");
++
++    const excludedHtml = await DocumentHelper.toHTML(mixedEmptyAndValidDoc, {
++      includeTitle: false,
++      includeStyles: false,
++      includeMermaid: false,
++    });
++
++    expect(excludedHtml).not.toContain('<pre class="mermaid">');
++    expect(excludedHtml).not.toContain("import mermaid from");
++    expect(excludedHtml).toContain("<pre><code");
++  });
++});

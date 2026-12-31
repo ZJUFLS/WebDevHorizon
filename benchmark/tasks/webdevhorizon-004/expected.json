@@ -1,0 +1,29 @@
+{
+  "fail_to_pass": [
+    "TestDirScanServiceIntegration_PRVerify/test_C1_exact_size_only_injection_on_real_scan_PRVerify",
+    "TestDirScanServiceIntegration_PRVerify/test_C2_rejects_uncorroborated_flexible_single_file_match_PRVerify",
+    "TestDirScanAlignmentFollowup_PRVerify/test_C4_search_result_json_exposes_release_and_request_ids_PRVerify",
+    "TestDirScanAlignmentFollowup_PRVerify/test_C5_partial_match_diagnostics_report_both_sides_PRVerify",
+    "TestDirScanSurfaces_PRVerify/test_C6_settings_screen_renders_exact_file_size_semantics_PRVerify",
+    "TestDirScanSurfaces_PRVerify/test_C7_documentation_page_renders_exact_file_size_semantics_PRVerify",
+    "TestDirScanServiceIntegration_PRVerify/test_C8_release_identifier_contradiction_vetoes_flexible_match_PRVerify",
+    "TestDirScanServiceIntegration_PRVerify/test_C9_release_title_marker_contradiction_vetoes_flexible_match_PRVerify",
+    "TestDirScanServiceIntegration_PRVerify/test_C10_multi_file_flexible_match_vetoed_by_contradiction_PRVerify",
+    "TestDirScanServiceIntegration_PRVerify/test_C11_contradiction_diagnostics_name_field_and_both_values_PRVerify"
+  ],
+  "instance_id": "t-0503e21b86e9995f68f6",
+  "log_parser": "gotest",
+  "pass_to_pass": [
+    "TestDirScanServiceIntegration_PRVerify/test_C3_corroborated_title_match_injects_on_real_scan_PRVerify",
+    "TestDirScanServiceIntegration_PRVerify/TestParseTorrentBytes_MultiFilePrefixesRootFolder_PRVerify",
+    "TestDirScanServiceIntegration_PRVerify/TestMatcher_Strict_NormalizesFilenames_PRVerify"
+  ],
+  "scoped_test_files": [
+    "internal/services/dirscan/dirscan_service_integration_prverify_test.go",
+    "internal/services/dirscan/dirscan_alignment_followup_prverify_test.go",
+    "internal/services/dirscan/dirscan_surface_prverify_test.go",
+    "web/scripts/dirscan-settings-prverify.mjs",
+    "web/scripts/fixtures/dialog-prverify.mjs",
+    "web/scripts/fixtures/tooltip-prverify.mjs"
+  ]
+}

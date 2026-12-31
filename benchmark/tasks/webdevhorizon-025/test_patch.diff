@@ -1,0 +1,675 @@
+diff --git a/packages/app-tests/e2e/organisations/organisation-member-invites-role-hierarchy.spec.ts b/packages/app-tests/e2e/organisations/organisation-member-invites-role-hierarchy.spec.ts
+new file mode 100644
+index 0000000..97c61bb
+--- /dev/null
++++ b/packages/app-tests/e2e/organisations/organisation-member-invites-role-hierarchy.spec.ts
+@@ -0,0 +1,669 @@
++import { expect, test } from '@playwright/test';
++import {
++  OrganisationGroupType,
++  OrganisationMemberInviteStatus,
++  OrganisationMemberRole,
++} from '@prisma/client';
++
++import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
++import { nanoid } from '@documenso/lib/universal/id';
++import { prisma } from '@documenso/prisma';
++import { seedOrganisationMembers } from '@documenso/prisma/seed/organisations';
++import { seedUser } from '@documenso/prisma/seed/users';
++
++import { apiSignin } from '../fixtures/authentication';
++
++const WEBAPP_BASE_URL = NEXT_PUBLIC_WEBAPP_URL();
++
++const seedManagerAndHigherRoleInvitation = async () => {
++  const { organisation } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  const [manager] = await seedOrganisationMembers({
++    organisationId: organisation.id,
++    members: [
++      {
++        email: `manager-${nanoid()}@test.documenso.com`,
++        name: 'Invitation Manager',
++        organisationRole: OrganisationMemberRole.MANAGER,
++      },
++    ],
++  });
++
++  const invitation = await prisma.organisationMemberInvite.create({
++    data: {
++      id: nanoid(),
++      email: `admin-invite-${nanoid()}@test.documenso.com`,
++      token: nanoid(),
++      organisationId: organisation.id,
++      organisationRole: OrganisationMemberRole.ADMIN,
++    },
++  });
++
++  const permittedInvitation = await prisma.organisationMemberInvite.create({
++    data: {
++      id: nanoid(),
++      email: `manager-invite-${nanoid()}@test.documenso.com`,
++      token: nanoid(),
++      organisationId: organisation.id,
++      organisationRole: OrganisationMemberRole.MANAGER,
++    },
++  });
++
++  return { organisation, manager, invitation, permittedInvitation };
++};
++
++test('test_C1_hides_remove_for_higher_role_invitation_PRVerify', async ({ page }) => {
++  const { organisation, manager, invitation } = await seedManagerAndHigherRoleInvitation();
++
++  await apiSignin({
++    page,
++    email: manager.email,
++    redirectPath: `/o/${organisation.url}/settings/members`,
++  });
++
++  const invitationRow = page.getByRole('row', { name: invitation.email });
++
++  if (!(await invitationRow.isVisible())) {
++    const invitationsTab = page.getByRole('tab', {
++      name: /invites|invitations|pending/i,
++    });
++
++    if ((await invitationsTab.count()) > 0) {
++      await invitationsTab.first().click();
++    }
++  }
++
++  await expect(invitationRow).toBeVisible();
++
++  const actionButton = invitationRow.getByRole('button');
++  await expect(actionButton).toHaveCount(1);
++  await actionButton.click();
++
++  await expect(page.getByRole('menuitem', { name: 'Remove', exact: true })).toHaveCount(0);
++});
++
++test('test_C2_rejects_delete_request_for_higher_role_invitation_PRVerify', async ({ page }) => {
++  const { organisation, manager, invitation, permittedInvitation } =
++    await seedManagerAndHigherRoleInvitation();
++
++  await apiSignin({
++    page,
++    email: manager.email,
++  });
++
++  const response = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.deleteMany`,
++    {
++      headers: {
++        'Content-Type': 'application/json',
++      },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationIds: [invitation.id],
++        },
++      },
++    },
++  );
++
++  expect(response.status()).toBe(401);
++
++  const batchResponse = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.deleteMany`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationIds: [invitation.id, permittedInvitation.id],
++        },
++      },
++    },
++  );
++  expect(batchResponse.status()).toBe(401);
++  expect(
++    await prisma.organisationMemberInvite.findUnique({ where: { id: invitation.id } }),
++  ).not.toBeNull();
++  expect(
++    await prisma.organisationMemberInvite.findUnique({ where: { id: permittedInvitation.id } }),
++  ).not.toBeNull();
++
++  const allowedResponse = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.deleteMany`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationIds: [permittedInvitation.id],
++        },
++      },
++    },
++  );
++  expect(allowedResponse.ok()).toBe(true);
++  expect(
++    await prisma.organisationMemberInvite.findUnique({ where: { id: permittedInvitation.id } }),
++  ).toBeNull();
++  expect(
++    await prisma.organisationMemberInvite.findUnique({ where: { id: invitation.id } }),
++  ).not.toBeNull();
++});
++
++test('test_H1_hides_resend_and_remove_for_higher_role_invitation_shows_both_for_permitted_role', async ({
++  page,
++}) => {
++  const { organisation, manager, invitation, permittedInvitation } =
++    await seedManagerAndHigherRoleInvitation();
++
++  await apiSignin({
++    page,
++    email: manager.email,
++    redirectPath: `/o/${organisation.url}/settings/members`,
++  });
++
++  const higherRoleRow = page.getByRole('row', { name: invitation.email });
++
++  if (!(await higherRoleRow.isVisible())) {
++    const invitationsTab = page.getByRole('tab', {
++      name: /invites|invitations|pending/i,
++    });
++
++    if ((await invitationsTab.count()) > 0) {
++      await invitationsTab.first().click();
++    }
++  }
++
++  await expect(higherRoleRow).toBeVisible();
++  await higherRoleRow.getByRole('button').click();
++
++  await expect(page.getByRole('menuitem', { name: 'Resend', exact: true })).toHaveCount(0);
++  await expect(page.getByRole('menuitem', { name: 'Remove', exact: true })).toHaveCount(0);
++
++  await page.keyboard.press('Escape');
++
++  const permittedRow = page.getByRole('row', { name: permittedInvitation.email });
++  await expect(permittedRow).toBeVisible();
++  await permittedRow.getByRole('button').click();
++
++  await expect(page.getByRole('menuitem', { name: 'Resend', exact: true })).toBeVisible();
++  await expect(page.getByRole('menuitem', { name: 'Remove', exact: true })).toBeVisible();
++});
++
++test('test_H2_rejects_resend_for_higher_role_and_non_pending_invitations', async ({ page }) => {
++  const { organisation, manager, invitation } = await seedManagerAndHigherRoleInvitation();
++
++  const acceptedInvitation = await prisma.organisationMemberInvite.create({
++    data: {
++      id: nanoid(),
++      email: `accepted-invite-${nanoid()}@test.documenso.com`,
++      token: nanoid(),
++      status: OrganisationMemberInviteStatus.ACCEPTED,
++      organisationId: organisation.id,
++      organisationRole: OrganisationMemberRole.MEMBER,
++    },
++  });
++
++  const declinedInvitation = await prisma.organisationMemberInvite.create({
++    data: {
++      id: nanoid(),
++      email: `declined-invite-${nanoid()}@test.documenso.com`,
++      token: nanoid(),
++      status: OrganisationMemberInviteStatus.DECLINED,
++      organisationId: organisation.id,
++      organisationRole: OrganisationMemberRole.MANAGER,
++    },
++  });
++
++  await apiSignin({
++    page,
++    email: manager.email,
++  });
++
++  const higherRoleResend = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.resend`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationId: invitation.id,
++        },
++      },
++    },
++  );
++  expect(higherRoleResend.status()).toBe(401);
++
++  const acceptedResend = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.resend`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationId: acceptedInvitation.id,
++        },
++      },
++    },
++  );
++  expect(acceptedResend.status()).toBe(400);
++
++  const declinedResend = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.resend`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationId: declinedInvitation.id,
++        },
++      },
++    },
++  );
++  expect(declinedResend.status()).toBe(400);
++});
++
++test('test_H3_rejects_delete_for_non_pending_invitations_atomically', async ({ page }) => {
++  const { organisation, manager, permittedInvitation } =
++    await seedManagerAndHigherRoleInvitation();
++
++  const acceptedInvitation = await prisma.organisationMemberInvite.create({
++    data: {
++      id: nanoid(),
++      email: `accepted-del-${nanoid()}@test.documenso.com`,
++      token: nanoid(),
++      status: OrganisationMemberInviteStatus.ACCEPTED,
++      organisationId: organisation.id,
++      organisationRole: OrganisationMemberRole.MEMBER,
++    },
++  });
++
++  const declinedInvitation = await prisma.organisationMemberInvite.create({
++    data: {
++      id: nanoid(),
++      email: `declined-del-${nanoid()}@test.documenso.com`,
++      token: nanoid(),
++      status: OrganisationMemberInviteStatus.DECLINED,
++      organisationId: organisation.id,
++      organisationRole: OrganisationMemberRole.MANAGER,
++    },
++  });
++
++  await apiSignin({
++    page,
++    email: manager.email,
++  });
++
++  const singleNonPending = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.deleteMany`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationIds: [acceptedInvitation.id],
++        },
++      },
++    },
++  );
++  expect(singleNonPending.status()).toBe(400);
++  expect(
++    await prisma.organisationMemberInvite.findUnique({ where: { id: acceptedInvitation.id } }),
++  ).not.toBeNull();
++
++  const mixedBatch = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.invite.deleteMany`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          invitationIds: [permittedInvitation.id, declinedInvitation.id],
++        },
++      },
++    },
++  );
++  expect(mixedBatch.status()).toBe(400);
++  expect(
++    await prisma.organisationMemberInvite.findUnique({ where: { id: permittedInvitation.id } }),
++  ).not.toBeNull();
++  expect(
++    await prisma.organisationMemberInvite.findUnique({ where: { id: declinedInvitation.id } }),
++  ).not.toBeNull();
++});
++
++test('test_H4_enforces_role_hierarchy_and_owner_protection_on_member_deletion', async ({
++  page,
++}) => {
++  const { user: owner, organisation } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  const [manager, adminUser, customAdminUser, removableMember] = await seedOrganisationMembers({
++    organisationId: organisation.id,
++    members: [
++      {
++        email: `mgr-${nanoid()}@test.documenso.com`,
++        name: 'Acting Manager',
++        organisationRole: OrganisationMemberRole.MANAGER,
++      },
++      {
++        email: `admin-${nanoid()}@test.documenso.com`,
++        name: 'Org Admin',
++        organisationRole: OrganisationMemberRole.ADMIN,
++      },
++      {
++        email: `custom-admin-${nanoid()}@test.documenso.com`,
++        name: 'Custom Group Admin',
++        organisationRole: OrganisationMemberRole.MEMBER,
++      },
++      {
++        email: `member-${nanoid()}@test.documenso.com`,
++        name: 'Removable Member',
++        organisationRole: OrganisationMemberRole.MEMBER,
++      },
++    ],
++  });
++
++  const ownerMember = await prisma.organisationMember.findFirstOrThrow({
++    where: { organisationId: organisation.id, userId: owner.id },
++  });
++  const adminMember = await prisma.organisationMember.findFirstOrThrow({
++    where: { organisationId: organisation.id, userId: adminUser.id },
++  });
++  const customAdminMember = await prisma.organisationMember.findFirstOrThrow({
++    where: { organisationId: organisation.id, userId: customAdminUser.id },
++  });
++  const targetMember = await prisma.organisationMember.findFirstOrThrow({
++    where: { organisationId: organisation.id, userId: removableMember.id },
++  });
++
++  // Elevate customAdminMember to ADMIN via a CUSTOM organisation group.
++  const customAdminGroup = await prisma.organisationGroup.create({
++    data: {
++      id: nanoid(),
++      name: `Custom Admins ${nanoid()}`,
++      type: OrganisationGroupType.CUSTOM,
++      organisationRole: OrganisationMemberRole.ADMIN,
++      organisationId: organisation.id,
++      organisationGroupMembers: {
++        create: {
++          id: nanoid(),
++          organisationMemberId: customAdminMember.id,
++        },
++      },
++    },
++  });
++  expect(customAdminGroup.id).toBeTruthy();
++
++  await apiSignin({
++    page,
++    email: manager.email,
++  });
++
++  // Manager cannot delete organisation owner.
++  const deleteOwnerResp = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.delete`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          organisationMemberId: ownerMember.id,
++        },
++      },
++    },
++  );
++  expect(deleteOwnerResp.status()).toBe(401);
++  expect(
++    await prisma.organisationMember.findUnique({ where: { id: ownerMember.id } }),
++  ).not.toBeNull();
++
++  // Manager cannot delete an ADMIN member.
++  const deleteAdminResp = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.delete`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          organisationMemberId: adminMember.id,
++        },
++      },
++    },
++  );
++  expect(deleteAdminResp.status()).toBe(401);
++  expect(
++    await prisma.organisationMember.findUnique({ where: { id: adminMember.id } }),
++  ).not.toBeNull();
++
++  // Manager cannot delete a member whose effective ADMIN role comes from a CUSTOM group,
++  // and batch deletion must be atomic (targetMember must remain intact).
++  const batchResp = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.deleteMany`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          organisationMemberIds: [customAdminMember.id, targetMember.id],
++        },
++      },
++    },
++  );
++  expect(batchResp.status()).toBe(401);
++  expect(
++    await prisma.organisationMember.findUnique({ where: { id: customAdminMember.id } }),
++  ).not.toBeNull();
++  expect(
++    await prisma.organisationMember.findUnique({ where: { id: targetMember.id } }),
++  ).not.toBeNull();
++
++  // Manager can delete a non-owner member within their role hierarchy.
++  const allowedDeleteResp = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.deleteMany`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          organisationMemberIds: [targetMember.id],
++        },
++      },
++    },
++  );
++  expect(allowedDeleteResp.ok()).toBe(true);
++  expect(await prisma.organisationMember.findUnique({ where: { id: targetMember.id } })).toBeNull();
++
++  // Even an ADMIN cannot remove the organisation owner.
++  await apiSignin({
++    page,
++    email: adminUser.email,
++  });
++
++  const adminDeleteOwnerResp = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.member.delete`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          organisationMemberId: ownerMember.id,
++        },
++      },
++    },
++  );
++  expect(adminDeleteOwnerResp.status()).toBe(401);
++  expect(
++    await prisma.organisationMember.findUnique({ where: { id: ownerMember.id } }),
++  ).not.toBeNull();
++});
++
++test('test_H5_enforces_role_hierarchy_on_custom_organisation_group_deletion_api', async ({
++  page,
++}) => {
++  const { organisation } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  const [manager] = await seedOrganisationMembers({
++    organisationId: organisation.id,
++    members: [
++      {
++        email: `group-mgr-${nanoid()}@test.documenso.com`,
++        name: 'Group Manager',
++        organisationRole: OrganisationMemberRole.MANAGER,
++      },
++    ],
++  });
++
++  const adminGroup = await prisma.organisationGroup.create({
++    data: {
++      id: nanoid(),
++      name: `Admin Custom Group ${nanoid()}`,
++      type: OrganisationGroupType.CUSTOM,
++      organisationRole: OrganisationMemberRole.ADMIN,
++      organisationId: organisation.id,
++    },
++  });
++
++  const managerGroup = await prisma.organisationGroup.create({
++    data: {
++      id: nanoid(),
++      name: `Manager Custom Group ${nanoid()}`,
++      type: OrganisationGroupType.CUSTOM,
++      organisationRole: OrganisationMemberRole.MANAGER,
++      organisationId: organisation.id,
++    },
++  });
++
++  await apiSignin({
++    page,
++    email: manager.email,
++  });
++
++  const rejectResp = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.group.delete`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          groupId: adminGroup.id,
++        },
++      },
++    },
++  );
++  expect(rejectResp.status()).toBe(401);
++  expect(
++    await prisma.organisationGroup.findUnique({ where: { id: adminGroup.id } }),
++  ).not.toBeNull();
++
++  const allowResp = await page.context().request.post(
++    `${WEBAPP_BASE_URL}/api/trpc/organisation.group.delete`,
++    {
++      headers: { 'Content-Type': 'application/json' },
++      data: {
++        json: {
++          organisationId: organisation.id,
++          groupId: managerGroup.id,
++        },
++      },
++    },
++  );
++  expect(allowResp.ok()).toBe(true);
++  expect(await prisma.organisationGroup.findUnique({ where: { id: managerGroup.id } })).toBeNull();
++  expect(
++    await prisma.organisationGroup.findUnique({ where: { id: adminGroup.id } }),
++  ).not.toBeNull();
++});
++
++test('test_H6_hides_delete_button_for_higher_role_custom_group_in_groups_ui', async ({ page }) => {
++  const { organisation } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  const [manager] = await seedOrganisationMembers({
++    organisationId: organisation.id,
++    members: [
++      {
++        email: `group-ui-mgr-${nanoid()}@test.documenso.com`,
++        name: 'Group UI Manager',
++        organisationRole: OrganisationMemberRole.MANAGER,
++      },
++    ],
++  });
++
++  const adminGroup = await prisma.organisationGroup.create({
++    data: {
++      id: nanoid(),
++      name: `Elevated Group ${nanoid()}`,
++      type: OrganisationGroupType.CUSTOM,
++      organisationRole: OrganisationMemberRole.ADMIN,
++      organisationId: organisation.id,
++    },
++  });
++
++  const managerGroup = await prisma.organisationGroup.create({
++    data: {
++      id: nanoid(),
++      name: `Standard Group ${nanoid()}`,
++      type: OrganisationGroupType.CUSTOM,
++      organisationRole: OrganisationMemberRole.MANAGER,
++      organisationId: organisation.id,
++    },
++  });
++
++  await apiSignin({
++    page,
++    email: manager.email,
++    redirectPath: `/o/${organisation.url}/settings/groups`,
++  });
++
++  const adminGroupRow = page.getByRole('row', { name: adminGroup.name! });
++  const managerGroupRow = page.getByRole('row', { name: managerGroup.name! });
++
++  await expect(adminGroupRow).toBeVisible();
++  await expect(managerGroupRow).toBeVisible();
++
++  await expect(adminGroupRow.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
++  await expect(managerGroupRow.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
++
++  // Check group detail page for higher-role custom group hides Delete button.
++  await page.goto(`${WEBAPP_BASE_URL}/o/${organisation.url}/settings/groups/${adminGroup.id}`);
++  await expect(page.getByRole('heading', { name: 'Organisation Group Settings' })).toBeVisible();
++  await expect(page.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
++
++  // Check group detail page for within-hierarchy custom group shows Delete button.
++  await page.goto(`${WEBAPP_BASE_URL}/o/${organisation.url}/settings/groups/${managerGroup.id}`);
++  await expect(page.getByRole('heading', { name: 'Organisation Group Settings' })).toBeVisible();
++  await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
++});
++
++// P2P from packages/app-tests/e2e/admin/organisations/update-organisation-member-role.spec.ts:241
++test('[ADMIN]: cannot promote non-existent user_PRVerify', async ({ page }) => {
++  // Create an admin user
++  const { user: adminUser } = await seedUser({
++    isAdmin: true,
++  });
++
++  // Create an organisation
++  const { organisation } = await seedUser({
++    isPersonalOrganisation: false,
++  });
++
++  // Sign in as admin
++  await apiSignin({
++    page,
++    email: adminUser.email,
++    redirectPath: `/admin/organisations/${organisation.id}`,
++  });
++
++  // Try to manually call the API with invalid data - this should be handled by the UI validation
++  // In a real scenario, the promote button wouldn't be available for non-existent users
++  // But we can test that the API properly handles invalid requests
++
++  // For now, just verify that non-existent users don't show up in the members table
++  await expect(page.getByRole('row', { name: 'Non Existent User' })).not.toBeVisible();
++});

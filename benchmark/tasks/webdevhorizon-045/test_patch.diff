@@ -1,0 +1,1406 @@
+diff --git a/frontend/tests/query_builder_refresh_permissions_prverify.spec.js b/frontend/tests/query_builder_refresh_permissions_prverify.spec.js
+new file mode 100644
+index 0000000..56ed95a
+--- /dev/null
++++ b/frontend/tests/query_builder_refresh_permissions_prverify.spec.js
+@@ -0,0 +1,1383 @@
++import { expect, test } from '@playwright/test'
++
++const BASE_URL =
++  process.env.PLAYWRIGHT_BASE_URL || process.env.BASE_URL || 'http://frappe-insights:8000'
++const ADMIN_USER = 'Administrator'
++const ADMIN_PASSWORD = 'frappe'
++const TEST_USER = 'refresh-permission-prverify@example.com'
++const TEST_PASSWORD = 'RefreshP@ssw0rd2026'
++const ROLE_ADMIN_USER = 'refresh-insights-admin-prverify@example.com'
++const ROLE_ADMIN_PASSWORD = 'AdminRefreshP@ssw0rd2026'
++
++// Create the non-admin "Insights User" once per test (idempotent). The admin
++// session is used for setup and the admin positive control. Calls in the
++// non-admin phases run as TEST_USER.
++async function ensureTestUser(request) {
++  const adminLogin = await request.post(`${BASE_URL}/api/method/login`, {
++    form: { usr: ADMIN_USER, pwd: ADMIN_PASSWORD },
++  })
++  expect(adminLogin.status()).toBe(200)
++
++  const existing = await request.get(
++    `${BASE_URL}/api/resource/User/${encodeURIComponent(TEST_USER)}`
++  )
++  if (existing.status() === 200) return
++
++  const created = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++    data: {
++      doc: {
++        doctype: 'User',
++        email: TEST_USER,
++        first_name: 'Refresh',
++        last_name: 'Permission',
++        user_type: 'System User',
++        enabled: 1,
++        send_welcome_email: 0,
++        new_password: TEST_PASSWORD,
++        roles: [{ role: 'Insights User' }],
++      },
++    },
++  })
++  expect(created.status()).toBe(200)
++}
++
++// Ordinary Insights Admin account: Administrator has a framework bypass and
++// cannot establish that the named role itself is sufficient.
++async function ensureRoleAdminUser(request) {
++  const adminLogin = await request.post(`${BASE_URL}/api/method/login`, {
++    form: { usr: ADMIN_USER, pwd: ADMIN_PASSWORD },
++  })
++  expect(adminLogin.status()).toBe(200)
++  const existing = await request.get(
++    `${BASE_URL}/api/resource/User/${encodeURIComponent(ROLE_ADMIN_USER)}`
++  )
++  if (existing.status() === 200) return
++  const created = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++    data: {
++      doc: {
++        doctype: 'User',
++        email: ROLE_ADMIN_USER,
++        first_name: 'Refresh',
++        last_name: 'Role Admin',
++        user_type: 'System User',
++        enabled: 1,
++        send_welcome_email: 0,
++        new_password: ROLE_ADMIN_PASSWORD,
++        roles: [{ role: 'Insights Admin' }, { role: 'Insights User' }],
++      },
++    },
++  })
++  expect(created.status()).toBe(200)
++}
++
++async function loginAsAdmin(request) {
++  const login = await request.post(`${BASE_URL}/api/method/login`, {
++    form: { usr: ADMIN_USER, pwd: ADMIN_PASSWORD },
++  })
++  expect(login.status()).toBe(200)
++}
++
++async function loginAsRoleAdmin(request) {
++  const login = await request.post(`${BASE_URL}/api/method/login`, {
++    form: { usr: ROLE_ADMIN_USER, pwd: ROLE_ADMIN_PASSWORD },
++  })
++  expect(login.status()).toBe(200)
++}
++
++async function loginAsTestUser(request) {
++  const login = await request.post(`${BASE_URL}/api/method/login`, {
++    form: { usr: TEST_USER, pwd: TEST_PASSWORD },
++  })
++  expect(login.status()).toBe(200)
++}
++
++// Seed a workbook + a non-live builder query owned by the currently logged-in user.
++// The workbook name is an autoincrement integer, so String() it before use.
++async function seedBuilderQuery(request, title, overrides = {}) {
++  const workbookResponse = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++    data: {
++      doc: { doctype: 'Insights Workbook', title: `${title} Workbook` },
++    },
++  })
++  expect(workbookResponse.status()).toBe(200)
++  const workbookName = String((await workbookResponse.json()).message?.name)
++  expect(workbookName).toBeTruthy()
++
++  const queryResponse = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++    data: {
++      doc: {
++        doctype: 'Insights Query v3',
++        title: `${title} Query`,
++        workbook: workbookName,
++        use_live_connection: 0,
++        is_builder_query: 1,
++        operations: [],
++        ...overrides,
++      },
++    },
++  })
++  expect(queryResponse.status()).toBe(200)
++  const queryName = (await queryResponse.json()).message?.name
++  expect(queryName).toBeTruthy()
++  return { workbookName, queryName }
++}
++
++async function createQueryInWorkbook(request, workbookName, title, overrides = {}) {
++  const queryResponse = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++    data: {
++      doc: {
++        doctype: 'Insights Query v3',
++        title,
++        workbook: workbookName,
++        use_live_connection: 0,
++        is_builder_query: 1,
++        operations: [],
++        ...overrides,
++      },
++    },
++  })
++  expect(queryResponse.status()).toBe(200)
++  const queryName = (await queryResponse.json()).message?.name
++  expect(queryName).toBeTruthy()
++  return queryName
++}
++
++async function runQueryDocMethod(request, method, docs, args = {}) {
++  return request.post(`${BASE_URL}/api/method/insights.api.run_doc_method`, {
++    data: { method, docs, args },
++  })
++}
++
++async function ensureRestApiDataSourceAndTable(request, dsTitle, tableName) {
++  await loginAsAdmin(request)
++  const existingDs = await request.get(
++    `${BASE_URL}/api/resource/${encodeURIComponent('Insights Data Source v3')}?filters=${encodeURIComponent(
++      JSON.stringify([['title', '=', dsTitle]])
++    )}`
++  )
++  let dsName = null
++  if (existingDs.status() === 200) {
++    const body = await existingDs.json().catch(() => null)
++    dsName = body?.data?.[0]?.name || null
++  }
++  if (!dsName) {
++    const dsRes = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++      data: {
++        doc: {
++          doctype: 'Insights Data Source v3',
++          title: dsTitle,
++          type: 'REST API',
++          api_base_url: 'http://127.0.0.1:1',
++          api_authentication_type: 'None',
++          status: 'Active',
++        },
++      },
++    })
++    expect(dsRes.status()).toBe(200)
++    dsName = (await dsRes.json()).message?.name
++    expect(dsName).toBeTruthy()
++  }
++
++  const existingTable = await request.get(
++    `${BASE_URL}/api/resource/${encodeURIComponent('Insights Table v3')}?filters=${encodeURIComponent(
++      JSON.stringify([
++        ['data_source', '=', dsName],
++        ['table', '=', tableName],
++      ])
++    )}`
++  )
++  let tableDocName = null
++  if (existingTable.status() === 200) {
++    const body = await existingTable.json().catch(() => null)
++    tableDocName = body?.data?.[0]?.name || null
++  }
++  if (!tableDocName) {
++    const tRes = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++      data: {
++        doc: {
++          doctype: 'Insights Table v3',
++          data_source: dsName,
++          table: tableName,
++          label: `${tableName} Label`,
++        },
++      },
++    })
++    expect(tRes.status()).toBe(200)
++    tableDocName = (await tRes.json()).message?.name
++    expect(tableDocName).toBeTruthy()
++  }
++
++  return { dsName, tableDocName }
++}
++
++async function ensureDatabaseDataSourceAndTable(request, dsTitle, tableName, extraFields = {}) {
++  await loginAsAdmin(request)
++  const existingDs = await request.get(
++    `${BASE_URL}/api/resource/${encodeURIComponent('Insights Data Source v3')}?filters=${encodeURIComponent(
++      JSON.stringify([['title', '=', dsTitle]])
++    )}`
++  )
++  let dsName = null
++  if (existingDs.status() === 200) {
++    const body = await existingDs.json().catch(() => null)
++    dsName = body?.data?.[0]?.name || null
++  }
++  if (!dsName) {
++    const dsRes = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++      data: {
++        doc: {
++          doctype: 'Insights Data Source v3',
++          title: dsTitle,
++          type: 'Database',
++          database_type: 'SQLite',
++          database_name: dsTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
++          status: 'Active',
++        },
++      },
++    })
++    expect(dsRes.status()).toBe(200)
++    dsName = (await dsRes.json()).message?.name
++    expect(dsName).toBeTruthy()
++  }
++
++  const existingTable = await request.get(
++    `${BASE_URL}/api/resource/${encodeURIComponent('Insights Table v3')}?filters=${encodeURIComponent(
++      JSON.stringify([
++        ['data_source', '=', dsName],
++        ['table', '=', tableName],
++      ])
++    )}`
++  )
++  let tableDocName = null
++  if (existingTable.status() === 200) {
++    const body = await existingTable.json().catch(() => null)
++    tableDocName = body?.data?.[0]?.name || null
++  }
++  if (!tableDocName) {
++    const tRes = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++      data: {
++        doc: {
++          doctype: 'Insights Table v3',
++          data_source: dsName,
++          table: tableName,
++          label: `${tableName} Label`,
++          ...extraFields,
++        },
++      },
++    })
++    expect(tRes.status()).toBe(200)
++    tableDocName = (await tRes.json()).message?.name
++    expect(tableDocName).toBeTruthy()
++  } else if (Object.keys(extraFields).length > 0) {
++    const upd = await request.post(`${BASE_URL}/api/method/frappe.client.set_value`, {
++      data: {
++        doctype: 'Insights Table v3',
++        name: tableDocName,
++        fieldname: extraFields,
++      },
++    })
++    expect(upd.status()).toBe(200)
++  }
++
++  return { dsName, tableDocName }
++}
++
++async function createInProgressImportLog(request, dataSource, tableName) {
++  await loginAsAdmin(request)
++  const res = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++    data: {
++      doc: {
++        doctype: 'Insights Table Import Log',
++        data_source: dataSource,
++        table_name: tableName,
++        status: 'In Progress',
++        started_at: '2026-01-01 00:00:00',
++      },
++    },
++  })
++  expect(res.status()).toBe(200)
++  return (await res.json()).message?.name
++}
++
++async function deleteDocIfExists(request, doctype, name) {
++  if (!name) return
++  await loginAsAdmin(request)
++  await request.post(`${BASE_URL}/api/method/frappe.client.delete`, {
++    data: { doctype, name },
++  })
++}
++
++async function openQueryToolbarMoreMenu(page) {
++  const executeButton = page.getByRole('button', { name: 'Execute' })
++  await expect(executeButton).toBeVisible({ timeout: 30000 })
++  const toolbarMoreButton = executeButton
++    .locator('..')
++    .locator('button:has(svg.lucide-more-horizontal), button:has(svg.lucide-ellipsis)')
++    .first()
++  await expect(toolbarMoreButton).toBeVisible({ timeout: 10000 })
++  await toolbarMoreButton.click()
++  await expect(page.getByText('View SQL', { exact: true })).toBeVisible({ timeout: 5000 })
++}
++
++async function openMoreMenuAndFind(page, text) {
++  await openQueryToolbarMoreMenu(page)
++  const option = page.getByText(text, { exact: true })
++  if (await option.isVisible().catch(() => false)) {
++    return option
++  }
++  await page.keyboard.press('Escape')
++  return null
++}
++
++test('test_C1_hides_refresh_stored_tables_from_non_admin_PRVerify', async ({ page }) => {
++  test.setTimeout(60000)
++  await ensureTestUser(page.request)
++  await ensureRoleAdminUser(page.request)
++  await loginAsTestUser(page.request)
++
++  let adminView = false
++  const workbookName = 'PRVerify Refresh Permissions Workbook'
++  const queryName = 'PRVerify Refresh Permissions Query'
++
++  // Deterministic fixtures: the non-admin session info and the non-live
++  // builder query are served to the SPA through mocked API responses, so the
++  // query builder toolbar renders regardless of CSRF/session nuances. The Vue
++  // component logic under test (the fix's `session.user.is_admin` gate) still
++  // executes in the real browser against the real QueryBuilderToolbar.
++  await page.route('**/api/method/insights.api.get_user_info*', async (route) => {
++    await route.fulfill({
++      status: 200,
++      contentType: 'application/json',
++      body: JSON.stringify({
++        message: {
++          email: adminView ? ROLE_ADMIN_USER : TEST_USER,
++          first_name: adminView ? 'Administrator' : 'Refresh',
++          last_name: adminView ? '' : 'Permission',
++          is_admin: adminView,
++          is_user: true,
++          is_v2_instance: false,
++          has_desk_access: true,
++          has_demo_data: false,
++          default_version: 'v3',
++        },
++      }),
++    })
++  })
++
++  await page.route('**/api/method/insights.api.get_doc*', async (route) => {
++    let body = {}
++    try {
++      body = JSON.parse(route.request().postData() || '{}')
++    } catch {
++      body = {}
++    }
++    const doctype = body.doctype
++    const name = String(body.name ?? '')
++    if (doctype === 'Insights Workbook') {
++      await route.fulfill({
++        status: 200,
++        contentType: 'application/json',
++        body: JSON.stringify({
++          message: {
++            name,
++            doctype,
++            title: workbookName,
++            owner: TEST_USER,
++            folders: [],
++            queries: [{ name: queryName, title: queryName, is_builder_query: true }],
++            charts: [],
++            dashboards: [],
++            read_only: false,
++          },
++        }),
++      })
++      return
++    }
++    if (doctype === 'Insights Query v3') {
++      await route.fulfill({
++        status: 200,
++        contentType: 'application/json',
++        body: JSON.stringify({
++          message: {
++            name,
++            doctype,
++            title: queryName,
++            owner: TEST_USER,
++            workbook: workbookName,
++            use_live_connection: false,
++            is_builder_query: true,
++            is_native_query: false,
++            is_script_query: false,
++            operations: [
++              {
++                type: 'source',
++                table: { type: 'table', data_source: 'Site DB', table_name: 'tabUser' },
++              },
++            ],
++          },
++        }),
++      })
++      return
++    }
++    await route.continue()
++  })
++
++  await page.goto(
++    `${BASE_URL}/insights/workbook/${encodeURIComponent(workbookName)}/query/${encodeURIComponent(
++      queryName
++    )}`,
++    { waitUntil: 'domcontentloaded' }
++  )
++
++  await openQueryToolbarMoreMenu(page)
++  await expect(page.getByText('Refresh Stored Tables', { exact: true })).toHaveCount(0)
++  await page.keyboard.press('Escape')
++
++  // The same non-live query must expose the action to an administrator.
++  await loginAsRoleAdmin(page.request)
++  adminView = true
++  await page.reload({ waitUntil: 'domcontentloaded' })
++  await openQueryToolbarMoreMenu(page)
++  await expect(page.getByText('Refresh Stored Tables', { exact: true })).toBeVisible({
++    timeout: 5000,
++  })
++  await page.keyboard.press('Escape')
++})
++
++test('test_C2_rejects_refresh_without_insights_admin_role_PRVerify', async ({ request }) => {
++  await ensureTestUser(request)
++  await ensureRoleAdminUser(request)
++  await loginAsTestUser(request)
++
++  const { queryName } = await seedBuilderQuery(request, 'PRVerify C2')
++
++  // This is the exact RPC the frontend makes for "Refresh Stored Tables"
++  // (helpers/resource.ts callMethod -> insights.api.run_doc_method). The query
++  // is owned by TEST_USER so `doc.check_permission("read")` passes and the
++  // `insights_whitelist(role="Insights Admin")` gate (added by the fix) is the
++  // discriminator: PRE reaches the method body (200/417), POST raises
++  // PermissionError (403).
++  const response = await request.post(`${BASE_URL}/api/method/insights.api.run_doc_method`, {
++    data: {
++      method: 'refresh_stored_tables',
++      docs: { doctype: 'Insights Query v3', name: queryName },
++      args: {},
++    },
++  })
++  expect(response.status()).toBe(403)
++
++  // Ordinary Insights Admin on the same query must pass the role gate. Empty operations
++  // deliberately reach the existing method's no-source-tables validation.
++  await loginAsRoleAdmin(request)
++  const adminResponse = await request.post(`${BASE_URL}/api/method/insights.api.run_doc_method`, {
++    data: {
++      method: 'refresh_stored_tables',
++      docs: { doctype: 'Insights Query v3', name: queryName },
++      args: {},
++    },
++  })
++  expect(adminResponse.status()).not.toBe(403)
++  expect(await adminResponse.text()).toContain('No tables found in the query to import')
++})
++
++test('test_C3_rejects_live_connection_refresh_even_when_payload_spoofed_PRVerify', async ({
++  request,
++}) => {
++  await ensureTestUser(request)
++  await ensureRoleAdminUser(request)
++  await loginAsTestUser(request)
++
++  const { queryName } = await seedBuilderQuery(request, 'PRVerify C3 Live', {
++    use_live_connection: 1,
++    operations: [
++      {
++        type: 'source',
++        table: { type: 'table', data_source: 'Site DB', table_name: 'tabUser' },
++      },
++    ],
++  })
++
++  // Non-admin must still receive 403 first (role check precedes live-connection check)
++  const nonAdminRefresh = await runQueryDocMethod(request, 'refresh_stored_tables', {
++    doctype: 'Insights Query v3',
++    name: queryName,
++    use_live_connection: 0,
++  })
++  expect(nonAdminRefresh.status()).toBe(403)
++
++  const nonAdminStatus = await runQueryDocMethod(request, 'get_stored_tables_status', {
++    doctype: 'Insights Query v3',
++    name: queryName,
++    use_live_connection: 0,
++  })
++  expect(nonAdminStatus.status()).toBe(403)
++
++  // Insights Admin calling with spoofed use_live_connection=0 in payload MUST still be rejected
++  // because persisted DB state has use_live_connection=1.
++  await loginAsRoleAdmin(request)
++  const spoofedRefresh = await runQueryDocMethod(request, 'refresh_stored_tables', {
++    doctype: 'Insights Query v3',
++    name: queryName,
++    use_live_connection: 0,
++    operations: [
++      {
++        type: 'source',
++        table: { type: 'table', data_source: 'Site DB', table_name: 'tabUser' },
++      },
++    ],
++  })
++  expect(spoofedRefresh.status()).toBe(417)
++  expect(await spoofedRefresh.text()).toContain(
++    'Cannot refresh stored tables for a query using a live connection'
++  )
++
++  const spoofedStatus = await runQueryDocMethod(request, 'get_stored_tables_status', {
++    doctype: 'Insights Query v3',
++    name: queryName,
++    use_live_connection: 0,
++  })
++  expect(spoofedStatus.status()).toBe(417)
++  expect(await spoofedStatus.text()).toContain(
++    'Cannot refresh stored tables for a query using a live connection'
++  )
++})
++
++test('test_C4_recursive_linked_queries_and_structured_refresh_classification_PRVerify', async ({
++  request,
++}) => {
++  await ensureRoleAdminUser(request)
++  const suffix = String(Date.now())
++  const dbDsTitle = `PRVerify DB DS ${suffix}`
++  const apiDsTitle = `PRVerify API DS ${suffix}`
++
++  const { dsName: dbDs } = await ensureDatabaseDataSourceAndTable(
++    request,
++    dbDsTitle,
++    'active_tbl',
++    { stored: 0 }
++  )
++  const { dsName: apiDs } = await ensureRestApiDataSourceAndTable(
++    request,
++    apiDsTitle,
++    'api_endpoint_tbl'
++  )
++
++  const inProgressLogName = await createInProgressImportLog(request, dbDs, 'active_tbl')
++
++  try {
++    await loginAsRoleAdmin(request)
++    // Create a workbook and 3 queries:
++    // - leafQuery: references active_tbl (in_progress), api_endpoint_tbl (unsupported_data_source),
++    //   and missing_tbl (table_not_found), plus a duplicate reference to active_tbl.
++    // - cycleQuery: links back to rootQuery to verify cycle safety.
++    // - rootQuery: references leafQuery (via source op) and cycleQuery (via union op),
++    //   with NO direct table operations of its own.
++    const { workbookName, queryName: leafQuery } = await seedBuilderQuery(
++      request,
++      `PRVerify C4 Leaf ${suffix}`,
++      {
++        operations: [
++          {
++            type: 'source',
++            table: { type: 'table', data_source: dbDs, table_name: 'active_tbl' },
++          },
++          {
++            type: 'join',
++            table: { type: 'table', data_source: apiDs, table_name: 'api_endpoint_tbl' },
++          },
++          {
++            type: 'union',
++            table: { type: 'table', data_source: dbDs, table_name: 'missing_tbl' },
++          },
++          {
++            type: 'union',
++            table: { type: 'table', data_source: dbDs, table_name: 'active_tbl' },
++          },
++        ],
++      }
++    )
++
++    const rootQuery = await createQueryInWorkbook(
++      request,
++      workbookName,
++      `PRVerify C4 Root ${suffix}`,
++      {
++        operations: [
++          {
++            type: 'source',
++            table: { type: 'query', query_name: leafQuery },
++          },
++        ],
++      }
++    )
++
++    const cycleQuery = await createQueryInWorkbook(
++      request,
++      workbookName,
++      `PRVerify C4 Cycle ${suffix}`,
++      {
++        operations: [
++          {
++            type: 'source',
++            table: { type: 'query', query_name: rootQuery },
++          },
++        ],
++      }
++    )
++
++    // Wire rootQuery -> cycleQuery as well (forming rootQuery <-> cycleQuery cycle)
++    // plus a nonexistent linked query name to confirm graceful handling.
++    const updateRoot = await request.post(`${BASE_URL}/api/method/frappe.client.set_value`, {
++      data: {
++        doctype: 'Insights Query v3',
++        name: rootQuery,
++        fieldname: {
++          operations: JSON.stringify([
++            { type: 'source', table: { type: 'query', query_name: leafQuery } },
++            { type: 'union', table: { type: 'query', query_name: cycleQuery } },
++            { type: 'union', table: { type: 'query', query_name: 'nonexistent-linked-query-xyz' } },
++          ]),
++        },
++      },
++    })
++    expect(updateRoot.status()).toBe(200)
++
++    // Send minimal docs payload (name only) to verify authoritative DB resolution as well
++    const refreshRes = await runQueryDocMethod(request, 'refresh_stored_tables', {
++      doctype: 'Insights Query v3',
++      name: rootQuery,
++    })
++    expect(refreshRes.status()).toBe(200)
++    const body = await refreshRes.json()
++    const msg = body?.message
++    expect(msg).toBeTruthy()
++    expect(msg.count).toBe(0)
++    expect(msg.imported).toEqual([])
++    expect(msg.in_progress).toEqual([{ data_source: dbDs, table_name: 'active_tbl' }])
++    expect(msg.skipped).toEqual(
++      expect.arrayContaining([
++        { data_source: apiDs, table_name: 'api_endpoint_tbl', reason: 'unsupported_data_source' },
++        { data_source: dbDs, table_name: 'missing_tbl', reason: 'table_not_found' },
++      ])
++    )
++    expect(msg.skipped).toHaveLength(2)
++    expect(msg.message).toBe('Import already in progress for 1 table(s)')
++
++    // Now test a query with ONLY unsupported + missing tables -> "No eligible tables to import"
++    const onlySkippedQuery = await createQueryInWorkbook(
++      request,
++      workbookName,
++      `PRVerify C4 SkippedOnly ${suffix}`,
++      {
++        operations: [
++          {
++            type: 'source',
++            table: { type: 'table', data_source: apiDs, table_name: 'api_endpoint_tbl' },
++          },
++          {
++            type: 'join',
++            table: { type: 'table', data_source: dbDs, table_name: 'missing_tbl' },
++          },
++        ],
++      }
++    )
++    const skippedRes = await runQueryDocMethod(request, 'refresh_stored_tables', {
++      doctype: 'Insights Query v3',
++      name: onlySkippedQuery,
++    })
++    expect(skippedRes.status()).toBe(200)
++    const skippedMsg = (await skippedRes.json())?.message
++    expect(skippedMsg.count).toBe(0)
++    expect(skippedMsg.imported).toEqual([])
++    expect(skippedMsg.in_progress).toEqual([])
++    expect(skippedMsg.skipped).toHaveLength(2)
++    expect(skippedMsg.message).toBe('No eligible tables to import')
++  } finally {
++    await deleteDocIfExists(request, 'Insights Table Import Log', inProgressLogName)
++  }
++})
++
++test('test_C5_get_stored_tables_status_reports_all_states_and_enforces_admin_PRVerify', async ({
++  request,
++}) => {
++  await ensureTestUser(request)
++  await ensureRoleAdminUser(request)
++  const suffix = String(Date.now())
++  const dbDsTitle = `PRVerify C5 DB ${suffix}`
++  const apiDsTitle = `PRVerify C5 API ${suffix}`
++
++  const { dsName: dbDs } = await ensureDatabaseDataSourceAndTable(
++    request,
++    dbDsTitle,
++    'ready_tbl',
++    { stored: 1, last_synced_on: '2026-01-15 10:20:30' }
++  )
++  await ensureDatabaseDataSourceAndTable(request, dbDsTitle, 'not_stored_tbl', { stored: 0 })
++  await ensureDatabaseDataSourceAndTable(request, dbDsTitle, 'busy_tbl', { stored: 0 })
++  const { dsName: apiDs } = await ensureRestApiDataSourceAndTable(
++    request,
++    apiDsTitle,
++    'rest_tbl'
++  )
++
++  const logName = await createInProgressImportLog(request, dbDs, 'busy_tbl')
++
++  try {
++    await loginAsTestUser(request)
++    const { queryName } = await seedBuilderQuery(request, `PRVerify C5 Status ${suffix}`, {
++      operations: [
++        { type: 'source', table: { type: 'table', data_source: dbDs, table_name: 'ready_tbl' } },
++        { type: 'join', table: { type: 'table', data_source: dbDs, table_name: 'not_stored_tbl' } },
++        { type: 'join', table: { type: 'table', data_source: dbDs, table_name: 'busy_tbl' } },
++        { type: 'union', table: { type: 'table', data_source: apiDs, table_name: 'rest_tbl' } },
++        { type: 'union', table: { type: 'table', data_source: dbDs, table_name: 'ghost_tbl' } },
++      ],
++    })
++
++    // Non-admin owning the query must still get 403
++    const nonAdminRes = await runQueryDocMethod(request, 'get_stored_tables_status', {
++      doctype: 'Insights Query v3',
++      name: queryName,
++    })
++    expect(nonAdminRes.status()).toBe(403)
++
++    // Insights Admin gets structured status for all 5 tables
++    await loginAsRoleAdmin(request)
++    const adminRes = await runQueryDocMethod(request, 'get_stored_tables_status', {
++      doctype: 'Insights Query v3',
++      name: queryName,
++    })
++    expect(adminRes.status()).toBe(200)
++    const payload = (await adminRes.json())?.message
++    expect(payload).toBeTruthy()
++    expect(payload.use_live_connection).toBe(false)
++    expect(Array.isArray(payload.tables)).toBe(true)
++    expect(payload.tables).toHaveLength(5)
++
++    const byTable = Object.fromEntries(payload.tables.map((t) => [t.table_name, t]))
++    expect(byTable.ready_tbl).toMatchObject({
++      data_source: dbDs,
++      table_name: 'ready_tbl',
++      stored: true,
++      in_progress: false,
++      status: 'ready',
++    })
++    expect(byTable.ready_tbl.last_synced_on).toContain('2026-01-15 10:20:30')
++
++    expect(byTable.not_stored_tbl).toMatchObject({
++      data_source: dbDs,
++      table_name: 'not_stored_tbl',
++      stored: false,
++      in_progress: false,
++      status: 'not_stored',
++    })
++
++    expect(byTable.busy_tbl).toMatchObject({
++      data_source: dbDs,
++      table_name: 'busy_tbl',
++      in_progress: true,
++      status: 'in_progress',
++    })
++
++    expect(byTable.rest_tbl).toMatchObject({
++      data_source: apiDs,
++      table_name: 'rest_tbl',
++      in_progress: false,
++      status: 'unsupported',
++    })
++
++    expect(byTable.ghost_tbl).toMatchObject({
++      data_source: dbDs,
++      table_name: 'ghost_tbl',
++      stored: false,
++      last_synced_on: null,
++      in_progress: false,
++      status: 'missing',
++    })
++  } finally {
++    await deleteDocIfExists(request, 'Insights Table Import Log', logName)
++  }
++})
++
++test('test_C6_ui_refresh_guards_inflight_dedup_and_single_toast_feedback_PRVerify', async ({
++  page,
++}) => {
++  await ensureRoleAdminUser(page.request)
++  await loginAsRoleAdmin(page.request)
++
++  const workbookName = 'PRVerify C6 UI Workbook'
++  const queryName = 'PRVerify C6 UI Query'
++  let useLiveConnection = false
++  let adminView = true
++  let refreshRpcCount = 0
++  let releasePendingRefresh = null
++  let nextRefreshMode = 'in_progress' // 'in_progress' | 'error' | 'started' | 'none'
++
++  await page.route('**/api/method/insights.api.get_user_info*', async (route) => {
++    await route.fulfill({
++      status: 200,
++      contentType: 'application/json',
++      body: JSON.stringify({
++        message: {
++          email: adminView ? ROLE_ADMIN_USER : TEST_USER,
++          first_name: adminView ? 'Refresh' : 'Regular',
++          last_name: adminView ? 'Admin' : 'User',
++          is_admin: adminView,
++          is_user: true,
++          is_v2_instance: false,
++          has_desk_access: true,
++          has_demo_data: false,
++          default_version: 'v3',
++        },
++      }),
++    })
++  })
++
++  await page.route('**/api/method/insights.api.get_doc*', async (route) => {
++    let body = {}
++    try {
++      body = JSON.parse(route.request().postData() || '{}')
++    } catch {
++      body = {}
++    }
++    const doctype = body.doctype
++    const name = String(body.name ?? '')
++    if (doctype === 'Insights Workbook') {
++      await route.fulfill({
++        status: 200,
++        contentType: 'application/json',
++        body: JSON.stringify({
++          message: {
++            name,
++            doctype,
++            title: workbookName,
++            owner: ROLE_ADMIN_USER,
++            folders: [],
++            queries: [{ name: queryName, title: queryName, is_builder_query: true }],
++            charts: [],
++            dashboards: [],
++            read_only: false,
++          },
++        }),
++      })
++      return
++    }
++    if (doctype === 'Insights Query v3') {
++      await route.fulfill({
++        status: 200,
++        contentType: 'application/json',
++        body: JSON.stringify({
++          message: {
++            name,
++            doctype,
++            title: queryName,
++            owner: ROLE_ADMIN_USER,
++            workbook: workbookName,
++            use_live_connection: useLiveConnection,
++            is_builder_query: true,
++            is_native_query: false,
++            is_script_query: false,
++            operations: [
++              {
++                type: 'source',
++                table: { type: 'table', data_source: 'Site DB', table_name: 'tabUser' },
++              },
++            ],
++          },
++        }),
++      })
++      return
++    }
++    await route.continue()
++  })
++
++  await page.route('**/api/method/insights.api.run_doc_method*', async (route) => {
++    let body = {}
++    try {
++      body = JSON.parse(route.request().postData() || '{}')
++    } catch {
++      body = {}
++    }
++    if (body.method !== 'refresh_stored_tables') {
++      await route.fulfill({
++        status: 200,
++        contentType: 'application/json',
++        body: JSON.stringify({ docs: [], message: {} }),
++      })
++      return
++    }
++
++    refreshRpcCount += 1
++    if (nextRefreshMode === 'in_progress') {
++      await new Promise((resolve) => {
++        releasePendingRefresh = resolve
++      })
++      await route.fulfill({
++        status: 200,
++        contentType: 'application/json',
++        body: JSON.stringify({
++          docs: [],
++          message: {
++            message: 'Import already in progress for 1 table(s)',
++            count: 0,
++            imported: [],
++            in_progress: [{ data_source: 'Site DB', table_name: 'tabUser' }],
++            skipped: [],
++          },
++        }),
++      })
++      return
++    }
++
++    if (nextRefreshMode === 'none') {
++      await route.fulfill({
++        status: 200,
++        contentType: 'application/json',
++        body: JSON.stringify({
++          docs: [],
++          message: {
++            message: 'No eligible tables to import',
++            count: 0,
++            imported: [],
++            in_progress: [],
++            skipped: [{ data_source: 'API', table_name: 't', reason: 'unsupported_data_source' }],
++          },
++        }),
++      })
++      return
++    }
++
++    if (nextRefreshMode === 'error') {
++      await route.fulfill({
++        status: 417,
++        contentType: 'application/json',
++        body: JSON.stringify({
++          exc_type: 'ValidationError',
++          exc: '["Traceback (most recent call last):\\nfrappe.exceptions.ValidationError: Custom refresh failure\\n"]',
++          _server_messages: JSON.stringify([JSON.stringify({ message: 'Custom refresh failure' })]),
++        }),
++      })
++      return
++    }
++
++    await route.fulfill({
++      status: 200,
++      contentType: 'application/json',
++      body: JSON.stringify({
++        docs: [],
++        message: {
++          message: 'Importing 1 table(s) to data store',
++          count: 1,
++          imported: [{ data_source: 'Site DB', table_name: 'tabUser' }],
++          in_progress: [],
++          skipped: [],
++        },
++      }),
++    })
++  })
++
++  await page.goto(
++    `${BASE_URL}/insights/workbook/${encodeURIComponent(workbookName)}/query/${encodeURIComponent(
++      queryName
++    )}`,
++    { waitUntil: 'domcontentloaded' }
++  )
++
++  // 1) Click "Refresh Stored Tables" while server holds response open
++  const refreshOption = await openMoreMenuAndFind(page, 'Refresh Stored Tables')
++  expect(refreshOption).not.toBeNull()
++  await refreshOption.click()
++
++  await expect.poll(() => refreshRpcCount).toBe(1)
++
++  // While in flight: menu shows "Refreshing Stored Tables..." and clicking it does NOT send a 2nd RPC
++  const inflightOption = await openMoreMenuAndFind(page, 'Refreshing Stored Tables...')
++  expect(inflightOption).not.toBeNull()
++  await inflightOption.click()
++  await page.waitForTimeout(200)
++  expect(refreshRpcCount).toBe(1)
++
++  // Release the in-flight response (count=0, in_progress non-empty) -> must show "Import In Progress", NOT "Import Started"
++  releasePendingRefresh()
++  await expect(page.getByText('Import In Progress', { exact: true })).toBeVisible({ timeout: 5000 })
++  await expect(
++    page.getByText('Import already in progress for 1 table(s)', { exact: true })
++  ).toBeVisible({ timeout: 5000 })
++  await expect(page.getByText('Import Started', { exact: true })).toHaveCount(0)
++
++  // Menu label must return to "Refresh Stored Tables"
++  const restoredOption = await openMoreMenuAndFind(page, 'Refresh Stored Tables')
++  expect(restoredOption).not.toBeNull()
++
++  // 2) Trigger count=0, in_progress=[] -> must show "No Tables Imported", NOT "Import Started"
++  nextRefreshMode = 'none'
++  await restoredOption.click()
++  await expect.poll(() => refreshRpcCount).toBe(2)
++  await expect(page.getByText('No Tables Imported', { exact: true })).toBeVisible({ timeout: 5000 })
++  await expect(page.getByText('No eligible tables to import', { exact: true })).toBeVisible({
++    timeout: 5000,
++  })
++  await expect(page.getByText('Import Started', { exact: true })).toHaveCount(0)
++
++  // 3) Trigger RPC failure -> must show ONLY "Import Failed" toast, NEVER a duplicate generic "Error" toast
++  nextRefreshMode = 'error'
++  const optionBeforeErr = await openMoreMenuAndFind(page, 'Refresh Stored Tables')
++  expect(optionBeforeErr).not.toBeNull()
++  await optionBeforeErr.click()
++  await expect.poll(() => refreshRpcCount).toBe(3)
++  await expect(page.getByText('Import Failed', { exact: true })).toBeVisible({ timeout: 5000 })
++  await expect(page.getByText('Custom refresh failure', { exact: true })).toBeVisible({
++    timeout: 5000,
++  })
++  await expect(page.getByText('Error', { exact: true })).toHaveCount(0)
++
++  // 4) Live-connection query: hide option even for admin, and guard programmatic call
++  useLiveConnection = true
++  await page.reload({ waitUntil: 'domcontentloaded' })
++  const liveOption = await openMoreMenuAndFind(page, 'Refresh Stored Tables')
++  expect(liveOption).toBeNull()
++
++  const rpcBeforeLiveCall = refreshRpcCount
++  await page.evaluate(async () => {
++    await window.query?.refreshStoredTables?.()
++  })
++  await page.waitForTimeout(200)
++  expect(refreshRpcCount).toBe(rpcBeforeLiveCall)
++})
++
++async function createImportLog(request, dataSource, tableName, status, startedAt, endedAt) {
++  await loginAsAdmin(request)
++  const doc = {
++    doctype: 'Insights Table Import Log',
++    data_source: dataSource,
++    table_name: tableName,
++    status,
++    started_at: startedAt,
++  }
++  if (endedAt) doc.ended_at = endedAt
++  const res = await request.post(`${BASE_URL}/api/method/frappe.client.insert`, {
++    data: { doc },
++  })
++  expect(res.status()).toBe(200)
++  return (await res.json()).message?.name
++}
++
++test('test_C7_refresh_selected_tables_validates_selection_against_query_PRVerify', async ({
++  request,
++}) => {
++  await ensureTestUser(request)
++  await ensureRoleAdminUser(request)
++  const suffix = String(Date.now())
++  const { dsName: dbDs } = await ensureDatabaseDataSourceAndTable(
++    request,
++    `PRVerify C7 DB ${suffix}`,
++    'sel_busy_tbl',
++    { stored: 0 }
++  )
++  const { dsName: apiDs } = await ensureRestApiDataSourceAndTable(
++    request,
++    `PRVerify C7 API ${suffix}`,
++    'sel_api_tbl'
++  )
++  const logName = await createInProgressImportLog(request, dbDs, 'sel_busy_tbl')
++
++  try {
++    await loginAsRoleAdmin(request)
++    // The busy table is only reachable through a linked query.
++    const { workbookName, queryName: leafQuery } = await seedBuilderQuery(
++      request,
++      `PRVerify C7 Leaf ${suffix}`,
++      {
++        operations: [
++          { type: 'source', table: { type: 'table', data_source: dbDs, table_name: 'sel_busy_tbl' } },
++        ],
++      }
++    )
++    const rootQuery = await createQueryInWorkbook(request, workbookName, `PRVerify C7 Root ${suffix}`, {
++      operations: [
++        { type: 'source', table: { type: 'table', data_source: apiDs, table_name: 'sel_api_tbl' } },
++        { type: 'join', table: { type: 'table', data_source: dbDs, table_name: 'sel_ghost_tbl' } },
++        { type: 'union', table: { type: 'query', query_name: leafQuery } },
++      ],
++    })
++    const docs = { doctype: 'Insights Query v3', name: rootQuery }
++    const busy = { data_source: dbDs, table_name: 'sel_busy_tbl' }
++    const ghost = { data_source: dbDs, table_name: 'sel_ghost_tbl' }
++    const api = { data_source: apiDs, table_name: 'sel_api_tbl' }
++
++    // Without a selection every resolved table is processed.
++    const allRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs)
++    expect(allRes.status()).toBe(200)
++    const allMsg = (await allRes.json())?.message
++    expect(allMsg.in_progress).toEqual([busy])
++    expect(allMsg.skipped).toHaveLength(2)
++
++    // A selection containing only the linked query's table.
++    const oneRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs, {
++      tables: [busy],
++    })
++    expect(oneRes.status()).toBe(200)
++    const oneMsg = (await oneRes.json())?.message
++    expect(oneMsg.count).toBe(0)
++    expect(oneMsg.imported).toEqual([])
++    expect(oneMsg.in_progress).toEqual([busy])
++    expect(oneMsg.skipped).toEqual([])
++    expect(oneMsg.message).toBe('Import already in progress for 1 table(s)')
++
++    // Duplicate entries count once; only the selected table is reported.
++    const ghostRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs, {
++      tables: [ghost, { ...ghost }],
++    })
++    expect(ghostRes.status()).toBe(200)
++    const ghostMsg = (await ghostRes.json())?.message
++    expect(ghostMsg.count).toBe(0)
++    expect(ghostMsg.imported).toEqual([])
++    expect(ghostMsg.in_progress).toEqual([])
++    expect(ghostMsg.skipped).toEqual([{ ...ghost, reason: 'table_not_found' }])
++    expect(ghostMsg.message).toBe('No eligible tables to import')
++
++    const pairRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs, {
++      tables: [api, busy],
++    })
++    expect(pairRes.status()).toBe(200)
++    const pairMsg = (await pairRes.json())?.message
++    expect(pairMsg.in_progress).toEqual([busy])
++    expect(pairMsg.skipped).toEqual([{ ...api, reason: 'unsupported_data_source' }])
++
++    // A table the query does not use rejects the whole request.
++    const badRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs, {
++      tables: [busy, { data_source: dbDs, table_name: 'not_in_query_tbl' }],
++    })
++    expect(badRes.status()).toBe(417)
++    const badText = await badRes.text()
++    expect(badText).toContain('Table not_in_query_tbl from')
++    expect(badText).toContain('is not used by this query')
++
++    // Same table name under a different data source is not part of the query either.
++    const otherDsRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs, {
++      tables: [{ data_source: apiDs, table_name: 'sel_busy_tbl' }],
++    })
++    expect(otherDsRes.status()).toBe(417)
++    expect(await otherDsRes.text()).toContain('is not used by this query')
++
++    const emptyRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs, { tables: [] })
++    expect(emptyRes.status()).toBe(417)
++    expect(await emptyRes.text()).toContain('No tables selected to import')
++
++    // The role check still comes first.
++    await loginAsTestUser(request)
++    const nonAdminRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs, {
++      tables: [busy],
++    })
++    expect(nonAdminRes.status()).toBe(403)
++  } finally {
++    await deleteDocIfExists(request, 'Insights Table Import Log', logName)
++  }
++})
++
++test('test_C8_status_reports_last_import_status_and_empty_query_PRVerify', async ({ request }) => {
++  await ensureRoleAdminUser(request)
++  const suffix = String(Date.now())
++  const dbDsTitle = `PRVerify C8 DB ${suffix}`
++  const { dsName: dbDs } = await ensureDatabaseDataSourceAndTable(request, dbDsTitle, 'hist_done_tbl', {
++    stored: 1,
++    last_synced_on: '2026-02-01 08:00:00',
++  })
++  await ensureDatabaseDataSourceAndTable(request, dbDsTitle, 'hist_failed_tbl', { stored: 0 })
++  await ensureDatabaseDataSourceAndTable(request, dbDsTitle, 'hist_none_tbl', { stored: 0 })
++  await ensureDatabaseDataSourceAndTable(request, dbDsTitle, 'hist_busy_tbl', { stored: 1 })
++
++  const logs = []
++  try {
++    // Older log first, newer log second (both by creation and by started_at).
++    logs.push(
++      await createImportLog(request, dbDs, 'hist_done_tbl', 'Failed', '2026-01-30 08:00:00', '2026-01-30 08:05:00')
++    )
++    logs.push(
++      await createImportLog(request, dbDs, 'hist_done_tbl', 'Completed', '2026-02-01 07:55:00', '2026-02-01 08:00:00')
++    )
++    logs.push(
++      await createImportLog(request, dbDs, 'hist_failed_tbl', 'Completed', '2026-01-30 09:00:00', '2026-01-30 09:05:00')
++    )
++    logs.push(
++      await createImportLog(request, dbDs, 'hist_failed_tbl', 'Failed', '2026-02-01 09:00:00', '2026-02-01 09:01:00')
++    )
++    logs.push(
++      await createImportLog(request, dbDs, 'hist_busy_tbl', 'Completed', '2026-01-30 10:00:00', '2026-01-30 10:05:00')
++    )
++    logs.push(await createInProgressImportLog(request, dbDs, 'hist_busy_tbl'))
++
++    await loginAsRoleAdmin(request)
++    const { workbookName, queryName } = await seedBuilderQuery(request, `PRVerify C8 Status ${suffix}`, {
++      operations: [
++        { type: 'source', table: { type: 'table', data_source: dbDs, table_name: 'hist_done_tbl' } },
++        { type: 'join', table: { type: 'table', data_source: dbDs, table_name: 'hist_failed_tbl' } },
++        { type: 'join', table: { type: 'table', data_source: dbDs, table_name: 'hist_none_tbl' } },
++        { type: 'join', table: { type: 'table', data_source: dbDs, table_name: 'hist_busy_tbl' } },
++        { type: 'union', table: { type: 'table', data_source: dbDs, table_name: 'hist_ghost_tbl' } },
++      ],
++    })
++
++    const res = await runQueryDocMethod(request, 'get_stored_tables_status', {
++      doctype: 'Insights Query v3',
++      name: queryName,
++    })
++    expect(res.status()).toBe(200)
++    const payload = (await res.json())?.message
++    expect(payload.tables).toHaveLength(5)
++    const byTable = Object.fromEntries(payload.tables.map((t) => [t.table_name, t]))
++
++    expect(byTable.hist_done_tbl).toMatchObject({ status: 'ready', last_import_status: 'Completed' })
++    expect(byTable.hist_failed_tbl).toMatchObject({
++      status: 'not_stored',
++      last_import_status: 'Failed',
++    })
++    expect(byTable.hist_none_tbl).toMatchObject({ status: 'not_stored', last_import_status: null })
++    expect(byTable.hist_busy_tbl).toMatchObject({
++      status: 'in_progress',
++      in_progress: true,
++      last_import_status: 'In Progress',
++    })
++    expect(byTable.hist_ghost_tbl).toMatchObject({ status: 'missing', last_import_status: null })
++
++    // A non-live query without any source tables is reported, not rejected.
++    const emptyQuery = await createQueryInWorkbook(request, workbookName, `PRVerify C8 Empty ${suffix}`)
++    const emptyRes = await runQueryDocMethod(request, 'get_stored_tables_status', {
++      doctype: 'Insights Query v3',
++      name: emptyQuery,
++    })
++    expect(emptyRes.status()).toBe(200)
++    const emptyPayload = (await emptyRes.json())?.message
++    expect(emptyPayload.use_live_connection).toBe(false)
++    expect(emptyPayload.tables).toEqual([])
++    expect(emptyPayload.missing_queries).toEqual([])
++  } finally {
++    for (const name of logs) {
++      await deleteDocIfExists(request, 'Insights Table Import Log', name)
++    }
++  }
++})
++
++test('test_C9_missing_linked_queries_reported_by_refresh_and_status_PRVerify', async ({
++  request,
++}) => {
++  await ensureRoleAdminUser(request)
++  const suffix = String(Date.now())
++  const { dsName: dbDs } = await ensureDatabaseDataSourceAndTable(
++    request,
++    `PRVerify C9 DB ${suffix}`,
++    'link_busy_tbl',
++    { stored: 0 }
++  )
++  const logName = await createInProgressImportLog(request, dbDs, 'link_busy_tbl')
++  const deepMissing = `prverify-missing-deep-${suffix}`
++  const topMissing = `prverify-missing-top-${suffix}`
++
++  try {
++    await loginAsRoleAdmin(request)
++    const { workbookName, queryName: leafQuery } = await seedBuilderQuery(
++      request,
++      `PRVerify C9 Leaf ${suffix}`,
++      {
++        operations: [
++          { type: 'source', table: { type: 'table', data_source: dbDs, table_name: 'link_busy_tbl' } },
++          { type: 'union', table: { type: 'query', query_name: deepMissing } },
++        ],
++      }
++    )
++    const rootQuery = await createQueryInWorkbook(request, workbookName, `PRVerify C9 Root ${suffix}`, {
++      operations: [{ type: 'source', table: { type: 'query', query_name: leafQuery } }],
++    })
++    const cycleQuery = await createQueryInWorkbook(request, workbookName, `PRVerify C9 Cycle ${suffix}`, {
++      operations: [
++        { type: 'source', table: { type: 'query', query_name: rootQuery } },
++        { type: 'union', table: { type: 'query', query_name: topMissing } },
++      ],
++    })
++    const updateRoot = await request.post(`${BASE_URL}/api/method/frappe.client.set_value`, {
++      data: {
++        doctype: 'Insights Query v3',
++        name: rootQuery,
++        fieldname: {
++          operations: JSON.stringify([
++            { type: 'source', table: { type: 'query', query_name: leafQuery } },
++            { type: 'union', table: { type: 'query', query_name: topMissing } },
++            { type: 'union', table: { type: 'query', query_name: cycleQuery } },
++            { type: 'union', table: { type: 'query', query_name: leafQuery } },
++          ]),
++        },
++      },
++    })
++    expect(updateRoot.status()).toBe(200)
++    const docs = { doctype: 'Insights Query v3', name: rootQuery }
++
++    const statusRes = await runQueryDocMethod(request, 'get_stored_tables_status', docs)
++    expect(statusRes.status()).toBe(200)
++    const statusPayload = (await statusRes.json())?.message
++    expect(statusPayload.tables).toHaveLength(1)
++    expect(statusPayload.tables[0]).toMatchObject({ table_name: 'link_busy_tbl', status: 'in_progress' })
++    expect(statusPayload.missing_queries).toHaveLength(2)
++    expect(statusPayload.missing_queries).toEqual(expect.arrayContaining([deepMissing, topMissing]))
++
++    const refreshRes = await runQueryDocMethod(request, 'refresh_stored_tables', docs)
++    expect(refreshRes.status()).toBe(200)
++    const refreshMsg = (await refreshRes.json())?.message
++    expect(refreshMsg.count).toBe(0)
++    expect(refreshMsg.in_progress).toEqual([{ data_source: dbDs, table_name: 'link_busy_tbl' }])
++    expect(refreshMsg.missing_queries).toHaveLength(2)
++    expect(refreshMsg.missing_queries).toEqual(expect.arrayContaining([deepMissing, topMissing]))
++
++    // A query whose only dependency is missing has no tables but still reports it.
++    const danglingQuery = await createQueryInWorkbook(
++      request,
++      workbookName,
++      `PRVerify C9 Dangling ${suffix}`,
++      { operations: [{ type: 'source', table: { type: 'query', query_name: topMissing } }] }
++    )
++    const danglingDocs = { doctype: 'Insights Query v3', name: danglingQuery }
++    const danglingStatus = await runQueryDocMethod(request, 'get_stored_tables_status', danglingDocs)
++    expect(danglingStatus.status()).toBe(200)
++    const danglingPayload = (await danglingStatus.json())?.message
++    expect(danglingPayload.tables).toEqual([])
++    expect(danglingPayload.missing_queries).toEqual([topMissing])
++
++    const danglingRefresh = await runQueryDocMethod(request, 'refresh_stored_tables', danglingDocs)
++    expect(danglingRefresh.status()).toBe(417)
++    expect(await danglingRefresh.text()).toContain('No tables found in the query to import')
++  } finally {
++    await deleteDocIfExists(request, 'Insights Table Import Log', logName)
++  }
++})
++
++const login = async () => {
++	await frappe.call('login', {
++		usr: 'frappe@example.com',
++		pwd: 'frappe',
++	})
++}
++
++// P2P from frontend/tests/dashboard_page.spec.js:10
++test('dashboard_page_PRVerify', async ({ page }) => {
++	await page.goto('http://frappe-insights:8000/')
++	await page.evaluate(login)
++	await page.goto('http://frappe-insights:8000/insights')
++	expect(page.getByText('Dashboards')).toBeTruthy()
++})
++
++test('test_something_PRVerify', async ({ request }) => {
++  await ensureTestUser(request)
++  await loginAsTestUser(request)
++
++  const { queryName } = await seedBuilderQuery(request, 'PRVerify P2P')
++
++  // P2P: an Insights User can read the query document through the normal REST
++  // resource endpoint (user-visible read behavior). Works both PRE and POST.
++  const url = `${BASE_URL}/api/resource/${encodeURIComponent('Insights Query v3')}/${encodeURIComponent(
++    String(queryName)
++  )}`
++  const response = await request.get(url)
++  expect(response.status()).toBe(200)
++  const body = await response.json().catch(() => null)
++  expect(body).not.toBeNull()
++  expect(body.data?.name).toBe(String(queryName))
++})
+diff --git a/insights/insights/doctype/insights_query_v3/test_refresh_permissions_prverify.py b/insights/insights/doctype/insights_query_v3/test_refresh_permissions_prverify.py
+new file mode 100644
+index 0000000..31e2a22
+--- /dev/null
++++ b/insights/insights/doctype/insights_query_v3/test_refresh_permissions_prverify.py
+@@ -0,0 +1,11 @@
++# Copyright (c) 2025, Frappe Technologies Pvt. Ltd. and Contributors
++# See license.txt
++
++import unittest
++
++
++class TestRefreshPermissionsSmoke(unittest.TestCase):
++    def test_refresh_stored_tables_method_exists(self):
++        from insights.insights.doctype.insights_query_v3.insights_query_v3 import InsightsQueryv3
++
++        self.assertTrue(callable(getattr(InsightsQueryv3, "refresh_stored_tables")))

@@ -1,0 +1,37 @@
+{
+  "fail_to_pass": [
+    "test_C1_ui_creatable_hidden_system_object_shows_and_runs_generic_create_PRVerify",
+    "test_C1_command_palette_shows_and_runs_create_new_for_hidden_system_object_PRVerify",
+    "test_C2_seeds_new_workspaces_with_sync_managed_objects_non_creatable_PRVerify",
+    "test_C2_backfills_upgraded_workspaces_with_sync_managed_objects_non_creatable_PRVerify",
+    "test_C3_import_command_offered_only_for_ui_creatable_objects_PRVerify",
+    "test_C3_import_command_hidden_when_records_are_not_editable_PRVerify",
+    "test_C4_ui_creatable_system_object_standard_fields_are_editable_PRVerify",
+    "test_C5_table_add_new_hidden_in_layout_customization_mode_PRVerify",
+    "test_C5_command_palette_hides_create_and_import_in_layout_customization_mode_PRVerify",
+    "test_R5_standard_metadata_preserves_creatable_objects_and_gates_record_modifying_commands_PRVerify",
+    "test_R5_upgrade_syncs_command_availability_cache_and_preserves_custom_system_objects_PRVerify",
+    "test_R5_upgrade_is_idempotent_on_already_upgraded_workspace_PRVerify",
+    "test_R5_grouped_table_board_and_calendar_create_surfaces_obey_unified_rules_PRVerify",
+    "test_R5_relation_record_pickers_obey_creatability_and_layout_mode_PRVerify",
+    "test_R5_command_palette_bulk_update_and_merge_obey_editability_deleted_and_layout_gates_PRVerify",
+    "test_R5_bulk_update_form_and_table_cells_match_field_editability_rules_PRVerify"
+  ],
+  "instance_id": "t-ca7b75a0702621cff0c4",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "test_C2_sync_managed_system_object_has_no_create_affordance_or_command_PRVerify",
+    "test_P1_non_system_creatable_object_still_runs_generic_create_PRVerify",
+    "test_P2_read_only_object_has_no_generic_create_affordance_PRVerify",
+    "test_P3_record_field_read_only_rules_still_apply_PRVerify",
+    "should return true when field is marked as UI read-only_PRVerify",
+    "should return false when field is custom on a system object_PRVerify",
+    "should return false if object can be updated and is not UI read only and is not remote_PRVerify",
+    "should return true if object metadata is UI read only_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/twenty-front/src/modules/object-record/utils/__tests__/canCreateRecordsForObjectMetadataItem.test.ts",
+    "packages/twenty-front/src/modules/object-record/record-table/components/__tests__/uiCreatableSystemObjectCreate.PRVerify.test.tsx",
+    "packages/twenty-server/src/engine/workspace-manager/twenty-standard-application/utils/object-metadata/createStandardObjectUiCreatability.PRVerify.spec.ts"
+  ]
+}

@@ -1,0 +1,1126 @@
+diff --git a/server/routes/api/teams/emailVisibility.test.ts b/server/routes/api/teams/emailVisibility.test.ts
+new file mode 100644
+index 0000000..cce2a47
+--- /dev/null
++++ b/server/routes/api/teams/emailVisibility.test.ts
+@@ -0,0 +1,949 @@
++import { faker } from "@faker-js/faker";
++import { subHours } from "date-fns";
++import { NotificationEventType, UnfurlResourceType, UserRole } from "@shared/types";
++import mailer from "@server/emails/mailer";
++import CommentCreatedEmail from "@server/emails/templates/CommentCreatedEmail";
++import InviteEmail from "@server/emails/templates/InviteEmail";
++import InviteReminderEmail from "@server/emails/templates/InviteReminderEmail";
++import InviteReminderTask from "@server/queues/tasks/InviteReminderTask";
++import {
++  buildAdmin,
++  buildComment,
++  buildDocument,
++  buildInvite,
++  buildNotification,
++  buildTeam,
++  buildUser,
++  buildViewer,
++} from "@server/test/factories";
++import { getTestServer } from "@server/test/support";
++
++const server = getTestServer();
++
++let uiMapping: { key: string; Members: string; Everyone: string; None: string };
++const emailPreferenceKey = () => uiMapping.key;
++const EmailDisplay = {
++  get Members() {
++    return uiMapping.Members;
++  },
++  get Everyone() {
++    return uiMapping.Everyone;
++  },
++  get None() {
++    return uiMapping.None;
++  },
++};
++let fixtureDom: any;
++let collectChoices: () => Promise<typeof uiMapping>;
++const ensureUiMapping = async () => {
++  if (!uiMapping) {
++    uiMapping = await collectChoices();
++  }
++};
++const previousGlobals = new Map<string, PropertyDescriptor | undefined>();
++
++const setEmailVisibility = async (value: string) => {
++  const team = await buildTeam();
++  const setPreference = team.setPreference as unknown as (
++    key: string,
++    preference: string
++  ) => void;
++  setPreference.call(team, emailPreferenceKey(), value);
++  await team.save();
++  return team;
++};
++
++const requestVisibleEmail = async (
++  token: string,
++  userId: string
++): Promise<string | undefined> => {
++  const res = await server.post("/api/users.list", {
++    body: {
++      token,
++      ids: [userId],
++    },
++  });
++  expect(res.status).toEqual(200);
++  const body = (await res.json()) as {
++    data?: Array<{
++      email?: string;
++    }>;
++  };
++  return body?.data?.[0]?.email;
++};
++
++describe("workspace email address visibility", () => {
++  // New-feature discovery must not gate the existing team-update regression.
++  beforeAll(async () => {
++    // Keep the real server/database in Node; install only browser globals needed
++    // to read the production Security UI's public save payload.
++    const { JSDOM } = require("jsdom");
++    fixtureDom = new JSDOM("<!doctype html><html><body></body></html>", {
++      url: "http://localhost",
++    });
++    for (const name of [
++      "window",
++      "document",
++      "navigator",
++      "HTMLElement",
++      "Element",
++      "Node",
++      "Event",
++      "MouseEvent",
++      "localStorage",
++      "getComputedStyle",
++    ]) {
++      previousGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
++      const value =
++        name === "window" ? fixtureDom.window : fixtureDom.window[name];
++      Object.defineProperty(globalThis, name, {
++        configurable: true,
++        writable: true,
++        value:
++          name === "getComputedStyle" ? value.bind(fixtureDom.window) : value,
++      });
++    }
++    const {
++      collectEmailVisibilityUiChoices,
++    } = require("~/scenes/Settings/collectEmailVisibility.PRVerify");
++    collectChoices = collectEmailVisibilityUiChoices;
++  });
++
++  afterAll(() => {
++    fixtureDom?.window.close();
++    for (const [name, descriptor] of previousGlobals) {
++      if (descriptor) {
++        Object.defineProperty(globalThis, name, descriptor);
++      } else {
++        delete (globalThis as any)[name];
++      }
++    }
++  });
++
++  it("test_C1_admin_sets_all_email_visibility_choices_PRVerify", async () => {
++    await ensureUiMapping();
++    const team = await buildTeam();
++    const admin = await buildAdmin({ teamId: team.id });
++    const choices = [
++      { label: "Members", value: EmailDisplay.Members },
++      { label: "Members and guests", value: EmailDisplay.Everyone },
++      { label: "No one", value: EmailDisplay.None },
++    ];
++
++    for (const choice of choices) {
++      const res = await server.post("/api/team.update", {
++        body: {
++          token: admin.getJwtToken(),
++          preferences: {
++            [emailPreferenceKey()]: choice.value,
++          },
++        },
++      });
++      expect(res.status).toEqual(200);
++      await team.reload();
++      expect(team.getPreference(emailPreferenceKey())).toEqual(choice.value);
++    }
++  });
++
++  it("test_C2_email_exposure_follows_visibility_and_exceptions_PRVerify", async () => {
++    const assertMatrix = async (
++      team: Awaited<ReturnType<typeof buildTeam>>,
++      mode: "Members" | "Everyone" | "None"
++    ) => {
++      const people = [
++        { role: "admin", user: await buildAdmin({ teamId: team.id }) },
++        { role: "member", user: await buildUser({ teamId: team.id }) },
++        { role: "viewer", user: await buildViewer({ teamId: team.id }) },
++        {
++          role: "guest",
++          user: await buildUser({ teamId: team.id, role: UserRole.Guest }),
++        },
++      ];
++      for (const viewer of people) {
++        for (const target of people) {
++          const visible =
++            viewer.user.id === target.user.id ||
++            viewer.role === "admin" ||
++            mode === "Everyone" ||
++            (mode === "Members" && viewer.role === "member");
++          const email = await requestVisibleEmail(
++            viewer.user.getJwtToken(),
++            target.user.id
++          );
++          if (visible) {
++            expect(email).toEqual(target.user.email);
++          } else {
++            expect(email).toBeUndefined();
++          }
++        }
++      }
++    };
++    // Default privacy is exercised over the real API before discovering any
++    // new UI preference key, so missing UI cannot masquerade as API evidence.
++    await assertMatrix(await buildTeam(), "Members");
++    await ensureUiMapping();
++    for (const mode of ["Members", "Everyone", "None"] as const) {
++      await assertMatrix(await setEmailVisibility(EmailDisplay[mode]), mode);
++    }
++  });
++
++  it("test_C4_preference_update_authorization_and_validation_PRVerify", async () => {
++    await ensureUiMapping();
++    const team = await buildTeam();
++    const admin = await buildAdmin({ teamId: team.id });
++    const member = await buildUser({ teamId: team.id });
++    const viewer = await buildViewer({ teamId: team.id });
++    const guest = await buildUser({ teamId: team.id, role: UserRole.Guest });
++
++    // Non-admins cannot update the preference via team.update or teams.update
++    for (const nonAdmin of [member, viewer, guest]) {
++      for (const endpoint of ["/api/team.update", "/api/teams.update"]) {
++        const res = await server.post(endpoint, {
++          body: {
++            token: nonAdmin.getJwtToken(),
++            preferences: {
++              [emailPreferenceKey()]: EmailDisplay.None,
++            },
++          },
++        });
++        expect(res.status).toEqual(403);
++      }
++    }
++
++    // Invalid preference value is rejected with 400
++    for (const endpoint of ["/api/team.update", "/api/teams.update"]) {
++      const invalidRes = await server.post(endpoint, {
++        body: {
++          token: admin.getJwtToken(),
++          preferences: {
++            [emailPreferenceKey()]: "invalid_visibility_choice",
++          },
++        },
++      });
++      expect(invalidRes.status).toEqual(400);
++    }
++
++    // Valid update via teams.update persists and is returned in team response
++    const validRes = await server.post("/api/teams.update", {
++      body: {
++        token: admin.getJwtToken(),
++        preferences: {
++          [emailPreferenceKey()]: EmailDisplay.None,
++        },
++      },
++    });
++    expect(validRes.status).toEqual(200);
++    const validBody = await validRes.json();
++    expect(validBody.data.preferences?.[emailPreferenceKey()]).toEqual(
++      EmailDisplay.None
++    );
++    await team.reload();
++    expect(team.getPreference(emailPreferenceKey())).toEqual(EmailDisplay.None);
++  });
++
++  it("test_C5_cross_endpoint_email_exposure_consistency_PRVerify", async () => {
++    await ensureUiMapping();
++
++    for (const mode of ["Members", "Everyone", "None"] as const) {
++      const team = await setEmailVisibility(EmailDisplay[mode]);
++      const admin = await buildAdmin({
++        teamId: team.id,
++        name: "Alpha Admin",
++      });
++      const member = await buildUser({
++        teamId: team.id,
++        name: "Bravo Member",
++      });
++      const viewer = await buildViewer({
++        teamId: team.id,
++        name: "Charlie Viewer",
++      });
++      const guest = await buildUser({
++        teamId: team.id,
++        role: UserRole.Guest,
++        name: "Delta Guest",
++      });
++      const doc = await buildDocument({
++        teamId: team.id,
++        userId: admin.id,
++      });
++
++      const pairs: Array<{
++        actor: typeof admin;
++        actorRole: "admin" | "member" | "viewer" | "guest";
++        target: typeof admin;
++      }> = [
++        { actor: admin, actorRole: "admin", target: member },
++        { actor: member, actorRole: "member", target: admin },
++        { actor: member, actorRole: "member", target: member },
++        { actor: viewer, actorRole: "viewer", target: member },
++        { actor: viewer, actorRole: "viewer", target: viewer },
++        { actor: guest, actorRole: "guest", target: member },
++      ];
++
++      for (const { actor, actorRole, target } of pairs) {
++        const expectedVisible =
++          actor.id === target.id ||
++          actorRole === "admin" ||
++          mode === "Everyone" ||
++          (mode === "Members" && actorRole === "member");
++
++        // 1. /api/users.info
++        const infoRes = await server.post("/api/users.info", {
++          body: {
++            token: actor.getJwtToken(),
++            id: target.id,
++          },
++        });
++        expect(infoRes.status).toEqual(200);
++        const infoBody = await infoRes.json();
++        if (expectedVisible) {
++          expect(infoBody.data.email).toEqual(target.email);
++        } else {
++          expect(infoBody.data.email).toBeUndefined();
++        }
++
++        // 2. /api/suggestions.mention (by target's name)
++        const mentionRes = await server.post("/api/suggestions.mention", {
++          body: {
++            token: actor.getJwtToken(),
++            query: target.name,
++          },
++        });
++        expect(mentionRes.status).toEqual(200);
++        const mentionBody = await mentionRes.json();
++        const mentioned = mentionBody.data.users.find(
++          (u: { id: string }) => u.id === target.id
++        );
++        expect(mentioned).toBeDefined();
++        if (expectedVisible) {
++          expect(mentioned.email).toEqual(target.email);
++        } else {
++          expect(mentioned.email).toBeUndefined();
++        }
++
++        // 3. /api/urls.unfurl for user mention (skip guest if they lack doc access)
++        if (actorRole !== "guest") {
++          const unfurlRes = await server.post("/api/urls.unfurl", {
++            body: {
++              token: actor.getJwtToken(),
++              url: `mention://2767ba0e-ac5c-4533-b9cf-4f5fc456600e/user/${target.id}`,
++              documentId: doc.id,
++            },
++          });
++          expect(unfurlRes.status).toEqual(200);
++          const unfurlBody = await unfurlRes.json();
++          expect(unfurlBody.type).toEqual(UnfurlResourceType.Mention);
++          if (expectedVisible) {
++            expect(unfurlBody.email).toEqual(target.email);
++          } else {
++            expect(unfurlBody.email).toBeNull();
++          }
++        }
++      }
++    }
++
++    // 4. /api/users.invite response evaluates actor's readEmail ability, not invited user's
++    const noneTeam = await setEmailVisibility(EmailDisplay.None);
++    const adminOnNone = await buildAdmin({ teamId: noneTeam.id });
++    const memberOnNone = await buildUser({ teamId: noneTeam.id });
++
++    const memberInviteRes = await server.post("/api/users.invite", {
++      body: {
++        token: memberOnNone.getJwtToken(),
++        invites: [
++          {
++            name: "Invited By Member",
++            email: "invited.by.member@example.com",
++            role: UserRole.Member,
++          },
++        ],
++      },
++    });
++    expect(memberInviteRes.status).toEqual(200);
++    const memberInviteBody = await memberInviteRes.json();
++    expect(memberInviteBody.data.users).toHaveLength(1);
++    expect(memberInviteBody.data.users[0].email).toBeUndefined();
++
++    const adminInviteRes = await server.post("/api/users.invite", {
++      body: {
++        token: adminOnNone.getJwtToken(),
++        invites: [
++          {
++            name: "Invited By Admin",
++            email: "invited.by.admin@example.com",
++            role: UserRole.Member,
++          },
++        ],
++      },
++    });
++    expect(adminInviteRes.status).toEqual(200);
++    const adminInviteBody = await adminInviteRes.json();
++    expect(adminInviteBody.data.users).toHaveLength(1);
++    expect(adminInviteBody.data.users[0].email).toEqual(
++      "invited.by.admin@example.com"
++    );
++  });
++
++  it("test_C6_users_list_and_mention_prevent_email_enumeration_PRVerify", async () => {
++    await ensureUiMapping();
++
++    // Case A: Members mode — viewer cannot enumerate other users' emails, member & admin can
++    const membersTeam = await setEmailVisibility(EmailDisplay.Members);
++    const adminM = await buildAdmin({
++      teamId: membersTeam.id,
++      name: "Alice Admin",
++      email: "zzz-secret-admin@hidden.example",
++    });
++    const memberM = await buildUser({
++      teamId: membersTeam.id,
++      name: "Bob Member",
++      email: "aaa-secret-member@hidden.example",
++    });
++    const viewerM = await buildViewer({
++      teamId: membersTeam.id,
++      name: "Carol Viewer",
++      email: "mmm-self-viewer@hidden.example",
++    });
++
++    // Viewer searching by another user's unique email token must NOT match
++    const viewerListByEmail = await server.post("/api/users.list", {
++      body: {
++        token: viewerM.getJwtToken(),
++        query: "aaa-secret-member",
++      },
++    });
++    expect(viewerListByEmail.status).toEqual(200);
++    expect((await viewerListByEmail.json()).data).toHaveLength(0);
++
++    const viewerMentionByEmail = await server.post("/api/suggestions.mention", {
++      body: {
++        token: viewerM.getJwtToken(),
++        query: "aaa-secret-member",
++      },
++    });
++    expect(viewerMentionByEmail.status).toEqual(200);
++    expect((await viewerMentionByEmail.json()).data.users).toHaveLength(0);
++
++    // Viewer can still search other users by name
++    const viewerListByName = await server.post("/api/users.list", {
++      body: {
++        token: viewerM.getJwtToken(),
++        query: "Bob Member",
++      },
++    });
++    expect(viewerListByName.status).toEqual(200);
++    const viewerListByNameBody = await viewerListByName.json();
++    expect(viewerListByNameBody.data.map((u: { id: string }) => u.id)).toEqual([
++      memberM.id,
++    ]);
++    expect(viewerListByNameBody.data[0].email).toBeUndefined();
++
++    // Viewer can still match their own account by email via query
++    const viewerSelfQuery = await server.post("/api/users.list", {
++      body: {
++        token: viewerM.getJwtToken(),
++        query: "mmm-self-viewer",
++      },
++    });
++    expect(viewerSelfQuery.status).toEqual(200);
++    const viewerSelfQueryBody = await viewerSelfQuery.json();
++    expect(viewerSelfQueryBody.data.map((u: { id: string }) => u.id)).toEqual([
++      viewerM.id,
++    ]);
++    expect(viewerSelfQueryBody.data[0].email).toEqual(viewerM.email);
++
++    // Viewer filtering via `emails` must NOT return other users, only self if included
++    const viewerEmailsProbe = await server.post("/api/users.list", {
++      body: {
++        token: viewerM.getJwtToken(),
++        emails: [memberM.email, adminM.email],
++      },
++    });
++    expect(viewerEmailsProbe.status).toEqual(200);
++    expect((await viewerEmailsProbe.json()).data).toHaveLength(0);
++
++    const viewerEmailsMixed = await server.post("/api/users.list", {
++      body: {
++        token: viewerM.getJwtToken(),
++        emails: [memberM.email, viewerM.email],
++      },
++    });
++    expect(viewerEmailsMixed.status).toEqual(200);
++    const viewerEmailsMixedBody = await viewerEmailsMixed.json();
++    expect(
++      viewerEmailsMixedBody.data.map((u: { id: string }) => u.id)
++    ).toEqual([viewerM.id]);
++
++    // Viewer sorting by email must be rejected with 403
++    const viewerSortEmail = await server.post("/api/users.list", {
++      body: {
++        token: viewerM.getJwtToken(),
++        sort: "email",
++        direction: "ASC",
++      },
++    });
++    expect(viewerSortEmail.status).toEqual(403);
++
++    // Member under Members mode CAN search by email, filter by emails, and sort by email
++    const memberQueryOther = await server.post("/api/users.list", {
++      body: {
++        token: memberM.getJwtToken(),
++        query: "zzz-secret-admin",
++      },
++    });
++    expect(memberQueryOther.status).toEqual(200);
++    expect(
++      (await memberQueryOther.json()).data.map((u: { id: string }) => u.id)
++    ).toEqual([adminM.id]);
++
++    const memberEmailsOther = await server.post("/api/users.list", {
++      body: {
++        token: memberM.getJwtToken(),
++        emails: [adminM.email],
++      },
++    });
++    expect(memberEmailsOther.status).toEqual(200);
++    expect(
++      (await memberEmailsOther.json()).data.map((u: { id: string }) => u.id)
++    ).toEqual([adminM.id]);
++
++    const memberSortEmail = await server.post("/api/users.list", {
++      body: {
++        token: memberM.getJwtToken(),
++        sort: "email",
++        direction: "ASC",
++      },
++    });
++    expect(memberSortEmail.status).toEqual(200);
++    expect(
++      (await memberSortEmail.json()).data.map((u: { id: string }) => u.id)
++    ).toEqual([memberM.id, viewerM.id, adminM.id]);
++
++    // Case B: None mode — members also cannot enumerate or sort by email, admins still can
++    const noneTeam = await setEmailVisibility(EmailDisplay.None);
++    const adminN = await buildAdmin({
++      teamId: noneTeam.id,
++      name: "Dan Admin",
++      email: "zzz-none-admin@hidden.example",
++    });
++    const memberN = await buildUser({
++      teamId: noneTeam.id,
++      name: "Eve Member",
++      email: "aaa-none-member@hidden.example",
++    });
++
++    const memberNoneQuery = await server.post("/api/users.list", {
++      body: {
++        token: memberN.getJwtToken(),
++        query: "zzz-none-admin",
++      },
++    });
++    expect(memberNoneQuery.status).toEqual(200);
++    expect((await memberNoneQuery.json()).data).toHaveLength(0);
++
++    const memberNoneMention = await server.post("/api/suggestions.mention", {
++      body: {
++        token: memberN.getJwtToken(),
++        query: "zzz-none-admin",
++      },
++    });
++    expect(memberNoneMention.status).toEqual(200);
++    expect((await memberNoneMention.json()).data.users).toHaveLength(0);
++
++    const memberNoneEmails = await server.post("/api/users.list", {
++      body: {
++        token: memberN.getJwtToken(),
++        emails: [adminN.email],
++      },
++    });
++    expect(memberNoneEmails.status).toEqual(200);
++    expect((await memberNoneEmails.json()).data).toHaveLength(0);
++
++    const memberNoneSort = await server.post("/api/users.list", {
++      body: {
++        token: memberN.getJwtToken(),
++        sort: "email",
++        direction: "ASC",
++      },
++    });
++    expect(memberNoneSort.status).toEqual(403);
++
++    const adminNoneSort = await server.post("/api/users.list", {
++      body: {
++        token: adminN.getJwtToken(),
++        sort: "email",
++        direction: "ASC",
++      },
++    });
++    expect(adminNoneSort.status).toEqual(200);
++    expect(
++      (await adminNoneSort.json()).data.map((u: { id: string }) => u.id)
++    ).toEqual([memberN.id, adminN.id]);
++
++    // Case C: Everyone mode — viewer CAN search, filter, and sort by email
++    const everyoneTeam = await setEmailVisibility(EmailDisplay.Everyone);
++    const adminE = await buildAdmin({
++      teamId: everyoneTeam.id,
++      name: "Frank Admin",
++      email: "aaa-everyone-admin@visible.example",
++    });
++    const viewerE = await buildViewer({
++      teamId: everyoneTeam.id,
++      name: "Grace Viewer",
++      email: "zzz-everyone-viewer@visible.example",
++    });
++
++    const viewerEveryoneQuery = await server.post("/api/suggestions.mention", {
++      body: {
++        token: viewerE.getJwtToken(),
++        query: "aaa-everyone-admin",
++      },
++    });
++    expect(viewerEveryoneQuery.status).toEqual(200);
++    expect(
++      (await viewerEveryoneQuery.json()).data.users.map(
++        (u: { id: string }) => u.id
++      )
++    ).toEqual([adminE.id]);
++
++    const viewerEveryoneSort = await server.post("/api/users.list", {
++      body: {
++        token: viewerE.getJwtToken(),
++        sort: "email",
++        direction: "ASC",
++      },
++    });
++    expect(viewerEveryoneSort.status).toEqual(200);
++    expect(
++      (await viewerEveryoneSort.json()).data.map((u: { id: string }) => u.id)
++    ).toEqual([adminE.id, viewerE.id]);
++  });
++
++  it("test_C7_notification_reply_to_respects_email_visibility_PRVerify", async () => {
++    await ensureUiMapping();
++    const sendMailSpy = jest
++      .spyOn(mailer, "sendMail")
++      .mockResolvedValue(undefined as never);
++
++    try {
++      const checkReplyTo = async (
++        mode: "Members" | "Everyone" | "None",
++        recipientRole: "admin" | "member" | "viewer",
++        expectedReplyTo: boolean
++      ) => {
++        sendMailSpy.mockClear();
++        const team = await setEmailVisibility(EmailDisplay[mode]);
++        const actor = await buildUser({
++          teamId: team.id,
++          email: `actor-${mode}-${recipientRole}@example.com`,
++        });
++        const recipient =
++          recipientRole === "admin"
++            ? await buildAdmin({ teamId: team.id })
++            : recipientRole === "viewer"
++              ? await buildViewer({ teamId: team.id })
++              : await buildUser({ teamId: team.id });
++        const document = await buildDocument({
++          teamId: team.id,
++          userId: actor.id,
++        });
++        const comment = await buildComment({
++          documentId: document.id,
++          userId: actor.id,
++        });
++        const notification = await buildNotification({
++          event: NotificationEventType.CreateComment,
++          teamId: team.id,
++          userId: recipient.id,
++          actorId: actor.id,
++          documentId: document.id,
++          commentId: comment.id,
++        });
++
++        await new CommentCreatedEmail(
++          {
++            to: recipient.email,
++            userId: recipient.id,
++            documentId: document.id,
++            commentId: comment.id,
++            actorName: actor.name,
++            teamUrl: team.url,
++          },
++          { notificationId: notification.id }
++        ).send();
++
++        expect(sendMailSpy).toHaveBeenCalledTimes(1);
++        const mailArgs = sendMailSpy.mock.calls[0][0];
++        if (expectedReplyTo) {
++          expect(mailArgs.replyTo).toEqual(actor.email);
++        } else {
++          expect(mailArgs.replyTo).toBeUndefined();
++        }
++      };
++
++      // Under None: member does NOT get Reply-To, admin DOES get Reply-To
++      await checkReplyTo("None", "member", false);
++      await checkReplyTo("None", "admin", true);
++
++      // Under Members: member DOES get Reply-To, viewer does NOT
++      await checkReplyTo("Members", "member", true);
++      await checkReplyTo("Members", "viewer", false);
++
++      // Under Everyone: viewer DOES get Reply-To
++      await checkReplyTo("Everyone", "viewer", true);
++    } finally {
++      sendMailSpy.mockRestore();
++    }
++  });
++
++  it("test_C8_invite_and_reminder_emails_respect_email_visibility_PRVerify", async () => {
++    await ensureUiMapping();
++
++    const capturedInvites: Array<{
++      to: string | null;
++      actorEmail: string | null;
++    }> = [];
++    const inviteScheduleSpy = jest
++      .spyOn(InviteEmail.prototype, "schedule")
++      .mockImplementation(function (this: any) {
++        capturedInvites.push({
++          to: this.props.to,
++          actorEmail: this.props.actorEmail,
++        });
++        return Promise.resolve() as any;
++      });
++
++    const capturedReminders: Array<{
++      to: string | null;
++      actorEmail: string | null;
++    }> = [];
++    const reminderScheduleSpy = jest
++      .spyOn(InviteReminderEmail.prototype, "schedule")
++      .mockImplementation(function (this: any) {
++        capturedReminders.push({
++          to: this.props.to,
++          actorEmail: this.props.actorEmail,
++        });
++        return Promise.resolve() as any;
++      });
++
++    try {
++      // 1. InviteEmail via /api/users.invite under None:
++      //    - invited Member cannot see inviter email -> actorEmail: null
++      //    - invited Admin CAN see inviter email -> actorEmail: inviter.email
++      const noneTeam = await setEmailVisibility(EmailDisplay.None);
++      const adminNone = await buildAdmin({
++        teamId: noneTeam.id,
++        email: "inviter-none@example.com",
++      });
++      const inviteNoneRes = await server.post("/api/users.invite", {
++        body: {
++          token: adminNone.getJwtToken(),
++          invites: [
++            {
++              name: "Member Invitee",
++              email: "member-invitee-none@example.com",
++              role: UserRole.Member,
++            },
++            {
++              name: "Admin Invitee",
++              email: "admin-invitee-none@example.com",
++              role: UserRole.Admin,
++            },
++          ],
++        },
++      });
++      expect(inviteNoneRes.status).toEqual(200);
++      expect(
++        capturedInvites.find(
++          (e) => e.to === "member-invitee-none@example.com"
++        )?.actorEmail
++      ).toBeNull();
++      expect(
++        capturedInvites.find((e) => e.to === "admin-invitee-none@example.com")
++          ?.actorEmail
++      ).toEqual(adminNone.email);
++
++      // 2. InviteEmail via /api/users.invite under Members:
++      //    - invited Viewer cannot see inviter email -> actorEmail: null
++      //    - invited Member CAN see inviter email -> actorEmail: inviter.email
++      const membersTeam = await setEmailVisibility(EmailDisplay.Members);
++      const adminMembers = await buildAdmin({
++        teamId: membersTeam.id,
++        email: "inviter-members@example.com",
++      });
++      const inviteMembersRes = await server.post("/api/users.invite", {
++        body: {
++          token: adminMembers.getJwtToken(),
++          invites: [
++            {
++              name: "Viewer Invitee",
++              email: "viewer-invitee-members@example.com",
++              role: UserRole.Viewer,
++            },
++            {
++              name: "Member Invitee",
++              email: "member-invitee-members@example.com",
++              role: UserRole.Member,
++            },
++          ],
++        },
++      });
++      expect(inviteMembersRes.status).toEqual(200);
++      const inviteMembersBody = await inviteMembersRes.json();
++      expect(
++        capturedInvites.find(
++          (e) => e.to === "viewer-invitee-members@example.com"
++        )?.actorEmail
++      ).toBeNull();
++      expect(
++        capturedInvites.find(
++          (e) => e.to === "member-invitee-members@example.com"
++        )?.actorEmail
++      ).toEqual(adminMembers.email);
++
++      // 3. InviteEmail via /api/users.invite under Everyone:
++      //    - invited Viewer CAN see inviter email
++      const everyoneTeam = await setEmailVisibility(EmailDisplay.Everyone);
++      const adminEveryone = await buildAdmin({
++        teamId: everyoneTeam.id,
++        email: "inviter-everyone@example.com",
++      });
++      const inviteEveryoneRes = await server.post("/api/users.invite", {
++        body: {
++          token: adminEveryone.getJwtToken(),
++          invites: [
++            {
++              name: "Viewer Invitee Everyone",
++              email: "viewer-invitee-everyone@example.com",
++              role: UserRole.Viewer,
++            },
++          ],
++        },
++      });
++      expect(inviteEveryoneRes.status).toEqual(200);
++      expect(
++        capturedInvites.find(
++          (e) => e.to === "viewer-invitee-everyone@example.com"
++        )?.actorEmail
++      ).toEqual(adminEveryone.email);
++
++      // 4. /api/users.resendInvite respects visibility for the invited user's role
++      capturedInvites.length = 0;
++      const viewerInviteeId = inviteMembersBody.data.users.find(
++        (u: { email?: string }) =>
++          u.email === "viewer-invitee-members@example.com"
++      )?.id;
++      const memberInviteeId = inviteMembersBody.data.users.find(
++        (u: { email?: string }) =>
++          u.email === "member-invitee-members@example.com"
++      )?.id;
++      expect(viewerInviteeId).toBeDefined();
++      expect(memberInviteeId).toBeDefined();
++
++      const resendViewerRes = await server.post("/api/users.resendInvite", {
++        body: {
++          token: adminMembers.getJwtToken(),
++          id: viewerInviteeId,
++        },
++      });
++      expect(resendViewerRes.status).toEqual(200);
++
++      const resendMemberRes = await server.post("/api/users.resendInvite", {
++        body: {
++          token: adminMembers.getJwtToken(),
++          id: memberInviteeId,
++        },
++      });
++      expect(resendMemberRes.status).toEqual(200);
++
++      expect(
++        capturedInvites.find(
++          (e) => e.to === "viewer-invitee-members@example.com"
++        )?.actorEmail
++      ).toBeNull();
++      expect(
++        capturedInvites.find(
++          (e) => e.to === "member-invitee-members@example.com"
++        )?.actorEmail
++      ).toEqual(adminMembers.email);
++
++      // 5. InviteReminderTask respects visibility
++      const hiddenInvite = await buildInvite({
++        teamId: noneTeam.id,
++        invitedById: adminNone.id,
++        role: UserRole.Member,
++        email: "reminder-hidden@example.com",
++        createdAt: subHours(new Date(), 60),
++      });
++      const visibleInvite = await buildInvite({
++        teamId: everyoneTeam.id,
++        invitedById: adminEveryone.id,
++        role: UserRole.Viewer,
++        email: "reminder-visible@example.com",
++        createdAt: subHours(new Date(), 60),
++      });
++
++      const task = new InviteReminderTask();
++      await task.perform();
++
++      expect(
++        capturedReminders.find((e) => e.to === hiddenInvite.email)?.actorEmail
++      ).toBeNull();
++      expect(
++        capturedReminders.find((e) => e.to === visibleInvite.email)?.actorEmail
++      ).toEqual(adminEveryone.email);
++    } finally {
++      inviteScheduleSpy.mockRestore();
++      reminderScheduleSpy.mockRestore();
++    }
++  });
++});
++
++describe("team update regression", () => {
++  // P2P from server/routes/api/teams/teams.test.ts:45
++  it("should update team details_PRVerify", async () => {
++    const admin = await buildAdmin();
++    const name = faker.company.name();
++    const res = await server.post("/api/team.update", {
++      body: {
++        token: admin.getJwtToken(),
++        name,
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.name).toEqual(name);
++  });
++
++  // P2P from server/routes/api/teams/teams.test.ts:59
++  it("should add avatar_PRVerify", async () => {
++    const team = await buildTeam();
++    const admin = await buildAdmin({ teamId: team.id });
++    const res = await server.post("/api/team.update", {
++      body: {
++        token: admin.getJwtToken(),
++        avatarUrl: "https://random-url.com",
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.avatarUrl).toEqual("https://random-url.com");
++  });
++
++  // P2P from server/routes/api/teams/teams.test.ts:73
++  it("should remove avatar_PRVerify", async () => {
++    const team = await buildTeam({ avatarUrl: "https://random-url.com" });
++    const admin = await buildAdmin({ teamId: team.id });
++    const res = await server.post("/api/team.update", {
++      body: {
++        token: admin.getJwtToken(),
++        avatarUrl: null,
++      },
++    });
++    const body = await res.json();
++    expect(res.status).toEqual(200);
++    expect(body.data.avatarUrl).toBeNull();
++  });
++});
+diff --git a/app/scenes/Settings/Security.emailVisibility.prverify.test.tsx b/app/scenes/Settings/Security.emailVisibility.prverify.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/app/scenes/Settings/Security.emailVisibility.prverify.test.tsx
+@@ -0,0 +1,7 @@
++import { collectEmailVisibilityUiChoices } from "./collectEmailVisibility.PRVerify";
++
++describe("workspace Security email visibility production component", () => {
++  it("test_C3_security_renders_default_email_visibility_choices_and_admin_saves_PRVerify", async () => {
++    await collectEmailVisibilityUiChoices();
++  });
++});
+diff --git a/app/scenes/Settings/collectEmailVisibility.PRVerify.tsx b/app/scenes/Settings/collectEmailVisibility.PRVerify.tsx
+new file mode 100644
+--- /dev/null
++++ b/app/scenes/Settings/collectEmailVisibility.PRVerify.tsx
+@@ -0,0 +1,154 @@
++import * as React from "react";
++import * as ReactDOM from "react-dom";
++import { act } from "react-dom/test-utils";
++import { TeamPreferenceDefaults } from "@shared/constants";
++import useCurrentTeam from "~/hooks/useCurrentTeam";
++import useStores from "~/hooks/useStores";
++import Security from "./Security";
++
++jest.mock("lodash/debounce", () => ({
++  __esModule: true,
++  default: (callback: (...args: unknown[]) => unknown) => callback,
++}));
++
++jest.mock("sonner", () => ({
++  toast: { success: jest.fn(), error: jest.fn() },
++}));
++
++jest.mock("~/hooks/useCurrentTeam");
++jest.mock("~/hooks/useStores");
++jest.mock("~/hooks/useMediaQuery", () => ({ __esModule: true, default: () => false }));
++jest.mock("~/utils/isCloudHosted", () => ({ __esModule: true, default: false }));
++
++jest.mock("~/components/Scene", () => ({
++  __esModule: true,
++  default: ({ children }: { children: React.ReactNode }) => <main>{children}</main>,
++}));
++jest.mock("~/components/Heading", () => ({
++  __esModule: true,
++  default: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
++}));
++jest.mock("~/components/Text", () => ({
++  __esModule: true,
++  default: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
++}));
++jest.mock("~/components/ConfirmationDialog", () => ({
++  __esModule: true,
++  default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
++}));
++jest.mock("./components/SettingRow", () => ({
++  __esModule: true,
++  default: ({ label, children }: { label: string; children: React.ReactNode }) => (
++    <section>
++      <span>{label}</span>
++      {children}
++    </section>
++  ),
++}));
++jest.mock("~/components/Switch", () => ({
++  __esModule: true,
++  default: ({ id, checked, onChange }: { id: string; checked: boolean; onChange: (checked: boolean) => void }) => (
++    <input
++      aria-label={id}
++      type="checkbox"
++      checked={checked}
++      onChange={(event) => onChange(event.currentTarget.checked)}
++    />
++  ),
++}));
++jest.mock("~/components/InputSelect", () => ({
++  InputSelect: ({
++    value,
++    options,
++    onChange,
++    label,
++  }: {
++    value?: string;
++    options: Array<{ type: "item" | "separator"; label?: string; value?: string }>;
++    onChange: (value: string) => void;
++    label: string;
++  }) => (
++    <label>
++      {label}
++      <select
++        aria-label={label}
++        value={value}
++        onChange={(event) => onChange(event.currentTarget.value)}
++      >
++        {options.flatMap((option) =>
++          option.type === "item" ? (
++            <option key={option.value} value={option.value}>
++              {option.label}
++            </option>
++          ) : (
++            []
++          )
++        )}
++      </select>
++    </label>
++  ),
++}));
++
++const mockedUseCurrentTeam = useCurrentTeam as jest.MockedFunction<typeof useCurrentTeam>;
++const mockedUseStores = useStores as jest.MockedFunction<typeof useStores>;
++
++export async function collectEmailVisibilityUiChoices() {
++  const container = document.createElement("div");
++  document.body.appendChild(container);
++  const baselinePreferences = { membersCanInvite: true, viewersCanExport: false, membersCanDeleteAccount: true };
++  // Stand-in for the client Team model (app/models/Team.ts): getPreference and
++  // setPreference behave like the base model, and save() merges the submitted
++  // preferences per key like the server's team update does, so a Security page
++  // may persist through save({ preferences }) or setPreference() + save().
++  const team: any = {
++    sharing: true, documentEmbeds: true, defaultUserRole: "member", memberCollectionCreate: true,
++    memberTeamCreate: false, inviteRequired: false, passkeysEnabled: true, signinMethods: [],
++    preferences: { ...baselinePreferences },
++    getPreference(key: keyof typeof TeamPreferenceDefaults, defaultValue?: unknown) {
++      return team.preferences?.[key] ?? TeamPreferenceDefaults[key] ?? defaultValue ?? false;
++    },
++    setPreference(key: string, value: unknown) {
++      team.preferences = { ...team.preferences, [key]: value };
++    },
++  };
++  const save = jest.fn(async (attrs?: { preferences?: Record<string, unknown> }) => {
++    if (attrs?.preferences) {
++      team.preferences = { ...team.preferences, ...attrs.preferences };
++    }
++    return team;
++  });
++  team.save = save;
++  mockedUseCurrentTeam.mockReturnValue(team as never);
++  mockedUseStores.mockReturnValue({ dialogs: { openModal: jest.fn() } } as never);
++  try {
++    await act(async () => { ReactDOM.render(<Security />, container); });
++    const select = Array.from(container.querySelectorAll<HTMLSelectElement>("select")).find((item) =>
++      Array.from(item.options).some((option) => option.textContent?.trim() === "Members and guests")
++    );
++    expect(select).toBeDefined();
++    const options = Object.fromEntries(Array.from(select!.options).map((option) => [option.textContent?.trim(), option.value]));
++    expect(Object.keys(options).sort()).toEqual(["Members", "Members and guests", "No one"].sort());
++    expect(select!.value).toBe(options.Members);
++    let key: string | undefined;
++    // Change away from the initial value before testing each public choice.
++    for (const label of ["No one", "Members", "Members and guests"]) {
++      save.mockClear();
++      await act(async () => {
++        select!.value = options[label];
++        select!.dispatchEvent(new Event("change", { bubbles: true }));
++      });
++      expect(save).toHaveBeenCalled();
++      const saved = team.preferences as Record<string, unknown>;
++      expect(saved).toMatchObject(baselinePreferences);
++      const changed = Object.keys(saved).filter((name) => !(name in baselinePreferences));
++      expect(changed).toHaveLength(1);
++      if (key !== undefined) expect(changed[0]).toBe(key);
++      key = changed[0];
++      expect(saved[key!]).toBe(options[label]);
++    }
++    return { key: key!, Members: options.Members, Everyone: options["Members and guests"], None: options["No one"] };
++  } finally {
++    await act(async () => { ReactDOM.unmountComponentAtNode(container); });
++    container.remove();
++  }
++}

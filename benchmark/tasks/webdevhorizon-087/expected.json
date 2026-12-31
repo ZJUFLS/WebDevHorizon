@@ -1,0 +1,17 @@
+{
+  "fail_to_pass": [
+    "test_C1_persists_all_notification_badge_choices_through_users_api_PRVerify",
+    "test_C2_user_selects_notification_badge_preference_in_real_ui_PRVerify",
+    "test_C3_real_notification_effect_applies_count_indicator_and_disabled_PRVerify"
+  ],
+  "instance_id": "t-de47eb02493d2da0effa",
+  "log_parser": "jest",
+  "pass_to_pass": [
+    "should return current user with no id_PRVerify"
+  ],
+  "scoped_test_files": [
+    "server/routes/api/users/notificationBadge.test.ts",
+    "app/scenes/Settings/Preferences.test.tsx",
+    "app/components/Notifications/Notifications.test.tsx"
+  ]
+}

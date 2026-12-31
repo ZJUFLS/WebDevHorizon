@@ -1,0 +1,22 @@
+{
+  "fail_to_pass": [
+    "test_C1_replaces_existing_item_pdf_and_keeps_item_PRVerify",
+    "test_C2_records_pdf_replacement_in_document_audit_log_PRVerify",
+    "test_C3_embedded_replacement_respects_feature_configuration_PRVerify",
+    "test_C4_warns_and_prunes_excess_page_fields_on_shorter_pdf_PRVerify",
+    "test_C5_rejects_corrupted_or_non_pdf_replacement_PRVerify",
+    "test_C6_blocks_replacement_on_non_draft_document_PRVerify",
+    "test_C7_replacement_only_affects_the_named_item_PRVerify",
+    "test_C8_equal_page_count_replacement_keeps_fields_and_repeat_succeeds_PRVerify",
+    "test_C9_concurrent_and_stale_replacements_conflict_PRVerify",
+    "test_C10_direct_invalid_replacement_leaves_state_untouched_PRVerify"
+  ],
+  "instance_id": "t-dedc216c75120740642b",
+  "log_parser": "playwright",
+  "pass_to_pass": [
+    "createEmbeddingPresignToken: should create a token with default expiration_PRVerify"
+  ],
+  "scoped_test_files": [
+    "packages/app-tests/e2e/envelope-editor-v2/envelope-pdf-replacement.PRVerify.spec.ts"
+  ]
+}

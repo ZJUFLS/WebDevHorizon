@@ -1,0 +1,36 @@
+{
+  "task_id": "webdevhorizon-047",
+  "ordinal": 47,
+  "instance_id": "frappe_insights_v3.7.0_t54",
+  "source_task_key": "t-906fcd89f197404c99c1",
+  "repository": "frappe/insights",
+  "upstream_url": "https://github.com/frappe/insights",
+  "upstream_license": "AGPL-3.0",
+  "base_commit": "e83883003e81dba5eecec1d617da491e26351b53",
+  "release_tag": "v3.7.0",
+  "release_date": "2026-04-13",
+  "release_url": "https://github.com/frappe/insights/releases/tag/v3.7.0",
+  "pr_urls": [
+    "https://github.com/frappe/insights/pull/883"
+  ],
+  "domain": "Business & operations",
+  "primary_intent": "Interface & visualization",
+  "behavior_categories": "ACELSU",
+  "architectural_layers": [
+    "backend",
+    "frontend"
+  ],
+  "is_hard_59": true,
+  "is_stratified_40": false,
+  "request_words": 429,
+  "reference_patch_files_nontest": 14,
+  "reference_patch_lines_nontest": 334,
+  "target_check_count": 10,
+  "regression_check_count": 1,
+  "log_parser": "playwright",
+  "agent_timeout_sec": 7200,
+  "verifier_timeout_sec": 1800,
+  "network_isolation": "no_outbound_internet",
+  "git_history_policy": "stripped_at_base_commit",
+  "redistribution_mode": "direct_open_source"
+}

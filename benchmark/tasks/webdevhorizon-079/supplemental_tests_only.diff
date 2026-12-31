@@ -1,0 +1,690 @@
+diff --git a/packages/cli/src/services/__tests__/ai-gateway.service.pr-verify.test.ts b/packages/cli/src/services/__tests__/ai-gateway.service.pr-verify.test.ts
+new file mode 100644
+index 0000000..f2b1924
+--- /dev/null
++++ b/packages/cli/src/services/__tests__/ai-gateway.service.pr-verify.test.ts
+@@ -0,0 +1,455 @@
++/** Managed AI Gateway credentials must carry the execution and workflow ids on the gateway traffic (observed over real local HTTP). */
++import http from 'node:http';
++import { randomUUID } from 'node:crypto';
++import { mock } from 'jest-mock-extended';
++import { CredentialsHelper } from '@/credentials-helper';
++import { AiGatewayService } from '@/services/ai-gateway.service';
++import type { GlobalConfig } from '@n8n/config';
++import type { LicenseState } from '@n8n/backend-common';
++import type { InstanceSettings } from 'n8n-core';
++import { N8N_VERSION, AI_ASSISTANT_SDK_VERSION } from '@/constants';
++import type { License } from '@/license';
++import type { UserRepository } from '@n8n/db';
++import type { OwnershipService } from '@/services/ownership.service';
++import type { UrlService } from '@/services/url.service';
++function transport(url: any, options: any = {}): Promise<any> {
++  return new Promise((resolve,reject) => {
++    const req = http.request(String(url), {method: options.method ?? 'GET', headers: options.headers}, response => {
++      const chunks: Buffer[]=[]; response.on('data', b=>chunks.push(b));
++      response.on('end',()=> {const body=Buffer.concat(chunks).toString();resolve({ok:response.statusCode!>=200&&response.statusCode!<300,status:response.statusCode,json:async()=>JSON.parse(body),text:async()=>body});});
++    });
++    req.on('error',reject);if(options.body)req.write(options.body);req.end();
++  });
++}
++const listen = async (server: http.Server) => {await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));return `http://127.0.0.1:${(server.address() as any).port}`;};
++const read = async (req: http.IncomingMessage) => {const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));return JSON.parse(Buffer.concat(chunks).toString()||'{}');};
++const reply = (res: http.ServerResponse, code:number, body:any) => {res.writeHead(code,{'content-type':'application/json'});res.end(JSON.stringify(body));};
++const decoded = (text: string) => {try{return decodeURIComponent(text);}catch{return text;}};
++// Everything one gateway request tells the gateway, except the bearer secret: URL path segments and query values
++// (each percent-decoded on its own, so an id that holds a '/' must have been encoded to stay one segment),
++// headers and body. The request does not fix where the ids travel, so every carrier the n8n server uses counts.
++const traffic = (req: http.IncomingMessage, body?: any) => {
++  const {authorization,...headers}=req.headers;
++  const url=new URL(req.url!,'http://localhost');
++  return [...url.pathname.split('/').map(decoded),...[...url.searchParams.entries()].flat(),JSON.stringify(headers),body===undefined?'':JSON.stringify(body)].join('\n');
++};
++
++describe('Managed gateway credentials over real local HTTP',()=> {
++  let provider:http.Server, gateway:http.Server, baseUrl:string, providerUrl:string;
++  let originalFetch:typeof fetch;
++  const forwarded:Array<any>=[];
++  const usage:Array<any>=[];
++  const calls:Array<{model:string;traffic:string}>=[];
++  const issued=new Map<string,{owner:string;traffic:string}>();
++  beforeAll(async()=>{
++    originalFetch=global.fetch;global.fetch=transport as any;
++    provider=http.createServer(async(req,res)=>{
++      try {
++        const payload=await read(req);
++        forwarded.push({path:req.url,model:payload.model});
++        if(req.url!=='/google/generate'||payload.fail) return reply(res,502,{error:'provider rejected'});
++        reply(res,200,{model:payload.model,inputTokens:1,outputTokens:2,cost:0.01});
++      } catch(error){reply(res,500,{error:String(error)});}
++    });
++    providerUrl=await listen(provider);
++    gateway=http.createServer(async(req,res)=>{
++      try {
++        const url=new URL(req.url!,'http://localhost');
++        if(url.pathname==='/v1/gateway/config') return reply(res,200,{
++          nodes:[],credentialTypes:['googlePalmApi'],providerConfig:{googlePalmApi:{gatewayPath:'/v1/gateway/google',urlField:'host',apiKeyField:'apiKey'}},
++        });
++        if(url.pathname==='/v1/gateway/credentials'){
++          const body=await read(req);const user=String(req.headers['x-user-id']??'');
++          if(body.licenseCert!=='fixture-license'||!user)return reply(res,401,{error:'unauthorized issuance'});
++          const token=randomUUID();issued.set(token,{owner:user,traffic:traffic(req,body)});return reply(res,200,{token,expiresIn:3600});
++        }
++        const token=String(req.headers.authorization??'').replace(/^Bearer /,'');
++        const session=issued.get(token);
++        if(!session)return reply(res,401,{error:'unauthorized'});
++        const owner=session.owner;
++        if(url.pathname==='/v1/gateway/usage'){
++          const entries=usage.filter(row=>row.owner===owner).map(({owner,...entry})=>entry);
++          const offset=Number(url.searchParams.get('offset')??0),limit=Number(url.searchParams.get('limit')??50);
++          return reply(res,200,{entries:entries.slice(offset,offset+limit),total:entries.length});
++        }
++        // Provider route: .../google/.../generate. Any extra segments in front of or behind the
++        // provider name are routing context and are dropped before forwarding upstream.
++        if(!url.pathname.startsWith('/v1/gateway/'))return reply(res,404,{error:'unknown gateway route'});
++        const segments=url.pathname.slice('/v1/gateway/'.length).split('/').filter(Boolean).map(decoded);
++        if(!segments.includes('google')||segments[segments.length-1]!=='generate')return reply(res,404,{error:'unknown gateway route'});
++        const payload=await read(req);
++        const response=await transport(`${providerUrl}/google/generate`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});
++        const result=await response.json();
++        if(response.ok){
++          usage.push({owner,provider:'google',model:result.model,timestamp:Date.now(),inputTokens:result.inputTokens,outputTokens:result.outputTokens,cost:result.cost});
++          calls.push({model:result.model,traffic:`${session.traffic}\n${traffic(req)}`});
++        }
++        reply(res,response.status,result);
++      } catch(error){reply(res,500,{error:String(error)});}
++    });
++    baseUrl=await listen(gateway);
++  });
++  afterAll(async()=>{global.fetch=originalFetch;await Promise.all([provider,gateway].map(server=>new Promise<void>(resolve=>server.close(()=>resolve()))));});
++
++  it('test_C2_managed_gateway_url_carries_execution_and_workflow_ids_PRVerify',async()=>{
++    const service=new AiGatewayService(
++      {aiAssistant:{baseUrl}} as any,
++      mock({loadCertStr:jest.fn().mockResolvedValue('fixture-license'),getConsumerId:jest.fn().mockReturnValue('fixture-consumer')}) as any,
++      mock({isAiGatewayLicensed:jest.fn().mockReturnValue(true)}) as any,
++      {instanceId:'fixture-instance'} as any,mock() as any,
++      mock({findOneBy:jest.fn().mockResolvedValue(null)}) as any,
++      mock({getInstanceBaseUrl:jest.fn().mockReturnValue('http://fixture-app')}) as any,
++    );
++    const helper=new CredentialsHelper(mock(),mock(),mock(),mock(),mock(),mock(),mock(),service);
++    const cases:Array<{model:string;userId:string;executionId?:string;workflowId?:string}>=[
++      {model:'execution-a-first',userId:'user-a',executionId:'exec-a1',workflowId:'workflow-a'},
++      {model:'execution-b-private',userId:'user-b',executionId:'exec-b',workflowId:'workflow-b'},
++      {model:'execution-a-second',userId:'user-a',executionId:'exec-a2',workflowId:'workflow-a'},
++      {model:'workflow-only',userId:'user-a',workflowId:'workflow-a'},
++      {model:'execution-only',userId:'user-a',executionId:'exec-unscoped'},
++      {model:'ordinary-no-context',userId:'user-a'},
++      {model:'encoded-context',userId:'user-a',executionId:'exec/with/slashes',workflowId:'workflow with spaces'},
++    ];
++    const credentials=await Promise.all(cases.map(async data=>helper.getDecrypted(data as any,{id:null,name:'',__aiGatewayManaged:true} as any,'googlePalmApi','manual')));
++    // Call the way an SDK client does: the managed host is a base URL and the endpoint path is appended to it.
++    const send=(credential:any,model:string,fail=false)=>transport(`${credential.host}/generate`,{method:'POST',headers:{Authorization:`Bearer ${credential.apiKey}`,'content-type':'application/json'},body:JSON.stringify({model,fail})});
++    // Interleaved different owners/executions must not leak the previous context.
++    for(const index of [0,1,2,3,4,5,6]) expect((await send(credentials[index],cases[index].model)).status).toBe(200);
++    const denied=await send({...credentials[0],apiKey:'unissued-token'},'unauthorized-attempt');expect(denied.status).toBe(401);
++    const failed=await send(credentials[0],'failed-provider-attempt',true);expect(failed.status).toBe(502);
++    const actual:any=await service.getUsage('user-a',0,100);
++    const privateUsage:any=await service.getUsage('user-b',0,100);
++    expect(actual.total).toBe(6);expect(privateUsage.total).toBe(1);
++    expect(privateUsage.entries[0].model).toBe('execution-b-private');
++    expect(actual.entries.some((row:any)=>['execution-b-private','unauthorized-attempt','failed-provider-attempt'].includes(row.model))).toBe(false);
++    expect(forwarded.every(row=>row.path==='/google/generate')).toBe(true);
++    expect(forwarded.some(row=>row.model==='unauthorized-attempt')).toBe(false);
++    const page0:any=await service.getUsage('user-a',0,2),page1:any=await service.getUsage('user-a',2,2);
++    expect(page0.total).toBe(6);expect(page1.total).toBe(6);
++    expect([...page0.entries,...page1.entries]).toEqual(actual.entries.slice(0,4));
++    // What the gateway received for each successful call (the call itself and the token it was made with):
++    // a call made with both ids carries exactly its own execution and workflow id (ids with '/' or spaces intact) and no other context's id;
++    // a call without a full context never carries an id that belongs to another context.
++    const everyId=[...new Set(cases.flatMap(row=>[row.executionId,row.workflowId]).filter((id):id is string=>Boolean(id)))];
++    for(const expected of cases){
++      const call=calls.find(entry=>entry.model===expected.model);expect(call).toBeDefined();
++      const carried=everyId.filter(id=>call!.traffic.includes(id)).sort();
++      const own=[expected.executionId,expected.workflowId].filter((id):id is string=>Boolean(id)).sort();
++      if(expected.executionId&&expected.workflowId)expect(carried).toEqual(own);
++      else expect(carried.filter(id=>!own.includes(id))).toEqual([]);
++    }
++  },30000);
++});
++
++// A gateway that follows the documented routing contract: `/v1/gateway/exec/<executionId>/<workflowId>/<provider path>`
++// (each id one percent-encoded segment) attributes the call; any other path is an unattributed call.
++describe('AI Gateway execution routing contract',()=> {
++  let gateway:http.Server, baseUrl:string;
++  let originalFetch:typeof fetch;
++  const tokenRequests:Array<{user:string;traffic:string}>=[];
++  const owners=new Map<string,string>();
++  const usage:Array<any>=[];
++  const CONFIG={nodes:[],credentialTypes:['googlePalmApi','anthropicApi'],providerConfig:{
++    googlePalmApi:{gatewayPath:'/v1/gateway/google',urlField:'host',apiKeyField:'apiKey'},
++    anthropicApi:{gatewayPath:'/proxy/anthropic',urlField:'url',apiKeyField:'apiKey'},
++  }};
++  beforeAll(async()=>{
++    originalFetch=global.fetch;global.fetch=transport as any;
++    gateway=http.createServer(async(req,res)=>{
++      try {
++        const url=new URL(req.url!,'http://localhost');
++        if(url.pathname==='/v1/gateway/config')return reply(res,200,CONFIG);
++        if(url.pathname==='/v1/gateway/credentials'){
++          const body=await read(req);const user=String(req.headers['x-user-id']??'');
++          if(body.licenseCert!=='fixture-license'||!user)return reply(res,401,{error:'unauthorized issuance'});
++          const token=randomUUID();owners.set(token,user);tokenRequests.push({user,traffic:traffic(req,body)});
++          return reply(res,200,{token,expiresIn:3600});
++        }
++        const owner=owners.get(String(req.headers.authorization??'').replace(/^Bearer /,''));
++        if(!owner)return reply(res,401,{error:'unauthorized'});
++        if(url.pathname==='/v1/gateway/usage'){
++          const entries=usage.filter(row=>row.owner===owner).map(({owner,...entry})=>entry);
++          const offset=Number(url.searchParams.get('offset')??0),limit=Number(url.searchParams.get('limit')??50);
++          return reply(res,200,{entries:entries.slice(offset,offset+limit),total:entries.length});
++        }
++        let path=url.pathname;let metadata:any;
++        const raw=path.split('/');
++        if(raw[1]==='v1'&&raw[2]==='gateway'&&raw[3]==='exec'){
++          if(raw.length<7||!raw[4]||!raw[5])return reply(res,404,{error:'malformed execution prefix'});
++          metadata={executionId:decodeURIComponent(raw[4]),workflowId:decodeURIComponent(raw[5])};
++          path='/v1/gateway/'+raw.slice(6).join('/');
++        }
++        const provider=path==='/v1/gateway/google/generate'?'google':path==='/proxy/anthropic/generate'?'anthropic':undefined;
++        if(!provider||req.method!=='POST')return reply(res,404,{error:'unknown gateway route'});
++        const payload=await read(req);
++        usage.push({owner,provider,model:payload.model,timestamp:1700000000000+usage.length,inputTokens:1,outputTokens:2,cost:0.01,...(metadata?{metadata}:{})});
++        reply(res,200,{ok:true});
++      } catch(error){reply(res,500,{error:String(error)});}
++    });
++    baseUrl=await listen(gateway);
++  });
++  afterAll(async()=>{global.fetch=originalFetch;await new Promise<void>(resolve=>gateway.close(()=>resolve()));});
++  beforeEach(()=>{tokenRequests.length=0;usage.length=0;});
++  const makeHelper=()=>{
++    const service=new AiGatewayService(
++      {aiAssistant:{baseUrl}} as any,
++      mock({loadCertStr:jest.fn().mockResolvedValue('fixture-license'),getConsumerId:jest.fn().mockReturnValue('fixture-consumer')}) as any,
++      mock({isAiGatewayLicensed:jest.fn().mockReturnValue(true)}) as any,
++      {instanceId:'fixture-instance'} as any,mock() as any,
++      mock({findOneBy:jest.fn().mockResolvedValue(null)}) as any,
++      mock({getInstanceBaseUrl:jest.fn().mockReturnValue('http://fixture-app')}) as any,
++    );
++    const helper=new CredentialsHelper(mock(),mock(),mock(),mock(),mock(),mock(),mock(),service);
++    const credential=(data:{userId:string;executionId?:string;workflowId?:string},type='googlePalmApi')=>
++      helper.getDecrypted(data as any,{id:null,name:'',__aiGatewayManaged:true} as any,type,'manual') as Promise<any>;
++    return {service,credential};
++  };
++  // The URL field must be `<base>/v1/gateway/exec/<enc(executionId)>/<enc(workflowId)>/google` exactly
++  // (hex case of the percent-encoding is not pinned: each segment is compared after decoding).
++  const expectAttributedHost=(host:string,executionId:string,workflowId:string)=>{
++    const prefix=`${baseUrl}/v1/gateway/exec/`;
++    expect(host.startsWith(prefix)).toBe(true);
++    const segments=host.slice(prefix.length).split('/');
++    expect(segments).toHaveLength(3);
++    expect(segments.map(segment=>decodeURIComponent(segment))).toEqual([executionId,workflowId,'google']);
++  };
++  const send=(url:string,apiKey:string,model:string)=>transport(`${url}/generate`,{method:'POST',headers:{Authorization:`Bearer ${apiKey}`,'content-type':'application/json'},body:JSON.stringify({model})});
++
++  it('test_C3_managed_credential_url_follows_gateway_execution_prefix_contract_PRVerify',async()=>{
++    const {service,credential}=makeHelper();
++    const special={executionId:'run/7 #retry?x=1%',workflowId:'flow with spaces/αβ'};
++    const linked=await credential({userId:'user-a',executionId:'1042',workflowId:'Ab12Cd'});
++    const encoded=await credential({userId:'user-a',...special});
++    const workflowOnly=await credential({userId:'user-a',workflowId:'Ab12Cd'});
++    const executionOnly=await credential({userId:'user-a',executionId:'1043'});
++    const plain=await credential({userId:'user-a'});
++    const outside=await credential({userId:'user-a',executionId:'1044',workflowId:'Ab12Cd'},'anthropicApi');
++    expectAttributedHost(linked.host,'1042','Ab12Cd');
++    expectAttributedHost(encoded.host,special.executionId,special.workflowId);
++    // Without both ids, or for a provider path outside /v1/gateway, the URL is exactly <base><gatewayPath>.
++    expect(workflowOnly.host).toBe(`${baseUrl}/v1/gateway/google`);
++    expect(executionOnly.host).toBe(`${baseUrl}/v1/gateway/google`);
++    expect(plain.host).toBe(`${baseUrl}/v1/gateway/google`);
++    expect(outside.url).toBe(`${baseUrl}/proxy/anthropic`);
++    // The gateway attributes exactly the calls made through the prefix; the usage API passes entries through unchanged.
++    const calls:Array<[string,string,string]>=[[linked.host,linked.apiKey,'linked'],[encoded.host,encoded.apiKey,'encoded'],[workflowOnly.host,workflowOnly.apiKey,'workflow-only'],
++      [executionOnly.host,executionOnly.apiKey,'execution-only'],[plain.host,plain.apiKey,'plain'],[outside.url,outside.apiKey,'outside']];
++    for(const [url,apiKey,model] of calls)expect((await send(url,apiKey,model)).status).toBe(200);
++    const result:any=await service.getUsage('user-a',0,100);
++    expect(result.total).toBe(6);
++    expect(result.entries).toEqual(usage.map(({owner,...entry})=>entry));
++    const byModel=Object.fromEntries(result.entries.map((entry:any)=>[entry.model,entry]));
++    expect(byModel['linked'].metadata).toEqual({executionId:'1042',workflowId:'Ab12Cd'});
++    expect(byModel['encoded'].metadata).toEqual(special);
++    for(const model of ['workflow-only','execution-only','plain','outside'])expect(byModel[model].metadata).toBeUndefined();
++  },30000);
++
++  it('test_C4_gateway_token_is_shared_across_executions_of_a_user_PRVerify',async()=>{
++    const {service,credential}=makeHelper();
++    const runs=[
++      {userId:'user-a',executionId:'exec-t1',workflowId:'wf-t1'},
++      {userId:'user-a',executionId:'exec-t2',workflowId:'wf-t1'},
++      {userId:'user-a',executionId:'exec-t3',workflowId:'wf-t2'},
++    ];
++    const first=await Promise.all(runs.map(run=>credential(run)));
++    const concurrent=await Promise.all([
++      credential({userId:'user-a',executionId:'exec-t4',workflowId:'wf-t3'}),
++      credential({userId:'user-a',executionId:'exec-t5',workflowId:'wf-t3'}),
++      credential({userId:'user-a'}),
++    ]);
++    const other=await credential({userId:'user-b',executionId:'exec-t6',workflowId:'wf-t4'});
++    const userA=[...first,...concurrent];
++    // One token per user while valid, shared by every execution and by calls without an execution.
++    expect(tokenRequests.filter(request=>request.user==='user-a')).toHaveLength(1);
++    expect(tokenRequests.filter(request=>request.user==='user-b')).toHaveLength(1);
++    expect(new Set(userA.map(cred=>cred.apiKey)).size).toBe(1);
++    expect(other.apiKey).not.toBe(userA[0].apiKey);
++    // The token request carries no execution or workflow id.
++    const ids=['exec-t1','exec-t2','exec-t3','exec-t4','exec-t5','exec-t6','wf-t1','wf-t2','wf-t3','wf-t4'];
++    for(const request of tokenRequests)expect(ids.filter(id=>request.traffic.includes(id))).toEqual([]);
++    // Each credential still carries its own execution in its URL, and usage is attributed per call.
++    expectAttributedHost(first[0].host,'exec-t1','wf-t1');
++    expectAttributedHost(first[1].host,'exec-t2','wf-t1');
++    expectAttributedHost(first[2].host,'exec-t3','wf-t2');
++    expectAttributedHost(concurrent[0].host,'exec-t4','wf-t3');
++    expectAttributedHost(concurrent[1].host,'exec-t5','wf-t3');
++    expect(concurrent[2].host).toBe(`${baseUrl}/v1/gateway/google`);
++    expectAttributedHost(other.host,'exec-t6','wf-t4');
++    const calls=[[first[0],'t1'],[first[1],'t2'],[first[2],'t3'],[concurrent[0],'t4'],[concurrent[1],'t5'],[concurrent[2],'t-none'],[other,'t6']] as const;
++    for(const [cred,model] of calls)expect((await send(cred.host,cred.apiKey,model)).status).toBe(200);
++    const mine:any=await service.getUsage('user-a',0,100);
++    const theirs:any=await service.getUsage('user-b',0,100);
++    expect(mine.entries.map((entry:any)=>[entry.model,entry.metadata??null])).toEqual([
++      ['t1',{executionId:'exec-t1',workflowId:'wf-t1'}],
++      ['t2',{executionId:'exec-t2',workflowId:'wf-t1'}],
++      ['t3',{executionId:'exec-t3',workflowId:'wf-t2'}],
++      ['t4',{executionId:'exec-t4',workflowId:'wf-t3'}],
++      ['t5',{executionId:'exec-t5',workflowId:'wf-t3'}],
++      ['t-none',null],
++    ]);
++    expect(theirs.entries.map((entry:any)=>[entry.model,entry.metadata??null])).toEqual([['t6',{executionId:'exec-t6',workflowId:'wf-t4'}]]);
++    // Reading usage reuses the same cached token.
++    expect(tokenRequests).toHaveLength(2);
++  },30000);
++});
++
++// Regression checks copied verbatim from packages/cli/src/services/__tests__/ai-gateway.service.test.ts (helpers: lines 15-77).
++const INSTANCE_BASE_URL = 'https://my-n8n.example.com';
++
++const BASE_URL = 'http://gateway.test';
++const INSTANCE_ID = 'test-instance-id';
++const USER_ID = 'user-abc';
++const LICENSE_CERT = 'cert-xyz';
++const CONSUMER_ID = 'consumer-test-uuid';
++
++const MOCK_GATEWAY_CONFIG = {
++	nodes: [
++		'@n8n/n8n-nodes-langchain.lmChatGoogleGemini',
++		'@n8n/n8n-nodes-langchain.embeddingsGoogleGemini',
++		'@n8n/n8n-nodes-langchain.googleGemini',
++	],
++	credentialTypes: ['googlePalmApi'],
++	providerConfig: {
++		googlePalmApi: { gatewayPath: '/v1/gateway/google', urlField: 'host', apiKeyField: 'apiKey' },
++	},
++};
++
++function makeService({
++	baseUrl = BASE_URL as string | null,
++	isAiGatewayLicensed = true,
++	ownershipService = mock<OwnershipService>(),
++	userRepository = mock<UserRepository>({ findOneBy: jest.fn().mockResolvedValue(null) }),
++	urlService = mock<UrlService>({
++		getInstanceBaseUrl: jest.fn().mockReturnValue(INSTANCE_BASE_URL),
++	}),
++} = {}) {
++	const globalConfig = {
++		aiAssistant: { baseUrl: baseUrl ?? undefined },
++	} as unknown as GlobalConfig;
++	const license = mock<License>({
++		loadCertStr: jest.fn().mockResolvedValue(LICENSE_CERT),
++		getConsumerId: jest.fn().mockReturnValue(CONSUMER_ID),
++	});
++	const licenseState = mock<LicenseState>({
++		isAiGatewayLicensed: jest.fn().mockReturnValue(isAiGatewayLicensed),
++	});
++	const instanceSettings = mock<InstanceSettings>({ instanceId: INSTANCE_ID });
++	return new AiGatewayService(
++		globalConfig,
++		license,
++		licenseState,
++		instanceSettings,
++		ownershipService,
++		userRepository,
++		urlService,
++	);
++}
++
++/** Mock: config fetch succeeds, then credentials fetch returns a token. */
++function mockConfigThenToken(fetchMock: jest.Mock, token = 'mock-jwt-token') {
++	fetchMock
++		.mockResolvedValueOnce({
++			ok: true,
++			json: jest.fn().mockResolvedValue(MOCK_GATEWAY_CONFIG),
++		})
++		.mockResolvedValueOnce({
++			ok: true,
++			json: jest.fn().mockResolvedValue({ token, expiresIn: 3600 }),
++		});
++}
++
++describe('AiGatewayService copied regression checks', () => {
++	let fetchMock: jest.Mock;
++	let originalFetch: typeof fetch;
++
++	beforeAll(() => {
++		originalFetch = global.fetch;
++	});
++
++	beforeEach(() => {
++		fetchMock = jest.fn();
++		global.fetch = fetchMock as unknown as typeof fetch;
++	});
++
++	afterEach(() => {
++		jest.clearAllMocks();
++	});
++
++	afterAll(() => {
++		global.fetch = originalFetch;
++	});
++
++	// P2P from packages/cli/src/services/__tests__/ai-gateway.service.test.ts:165
++	it('returns synthetic credential with apiKey (JWT) and host (gateway URL)_PRVerify', async () => {
++		mockConfigThenToken(fetchMock, 'mock-jwt-token');
++		const service = makeService();
++
++		const result = await service.getSyntheticCredential({
++			credentialType: 'googlePalmApi',
++			userId: USER_ID,
++		});
++
++		expect(result).toEqual({
++			apiKey: 'mock-jwt-token',
++			host: `${BASE_URL}/v1/gateway/google`,
++		});
++	});
++
++	// P2P from packages/cli/src/services/__tests__/ai-gateway.service.test.ts:180
++	it('fetches token from gateway with HeadersMetadataDto headers and licenseCert body_PRVerify', async () => {
++		mockConfigThenToken(fetchMock);
++		const service = makeService();
++
++		await service.getSyntheticCredential({ credentialType: 'googlePalmApi', userId: USER_ID });
++
++		expect(fetchMock).toHaveBeenNthCalledWith(
++			2,
++			`${BASE_URL}/v1/gateway/credentials`,
++			expect.objectContaining({
++				method: 'POST',
++				headers: {
++					'Content-Type': 'application/json',
++					'x-user-id': USER_ID,
++					'x-consumer-id': CONSUMER_ID,
++					'x-sdk-version': AI_ASSISTANT_SDK_VERSION,
++					'x-n8n-version': N8N_VERSION,
++					'x-instance-id': INSTANCE_ID,
++				},
++				body: JSON.stringify({ licenseCert: LICENSE_CERT, instanceUrl: INSTANCE_BASE_URL }),
++			}),
++		);
++	});
++
++	// P2P from packages/cli/src/services/__tests__/ai-gateway.service.test.ts:615
++	it('deduplicates in-flight token fetches for the same user_PRVerify', async () => {
++		const service = makeService();
++
++		// Pre-warm config cache
++		fetchMock.mockResolvedValueOnce({
++			ok: true,
++			json: jest.fn().mockResolvedValue(MOCK_GATEWAY_CONFIG),
++		});
++		await service.getGatewayConfig();
++
++		// Only one token response queued — concurrent calls must share it
++		fetchMock.mockResolvedValueOnce({
++			ok: true,
++			json: jest.fn().mockResolvedValue({ token: 'shared-token', expiresIn: 3600 }),
++		});
++
++		const [r1, r2, r3] = await Promise.all([
++			service.getSyntheticCredential({ credentialType: 'googlePalmApi', userId: USER_ID }),
++			service.getSyntheticCredential({ credentialType: 'googlePalmApi', userId: USER_ID }),
++			service.getSyntheticCredential({ credentialType: 'googlePalmApi', userId: USER_ID }),
++		]);
++
++		expect(r1.apiKey).toBe('shared-token');
++		expect(r2.apiKey).toBe('shared-token');
++		expect(r3.apiKey).toBe('shared-token');
++
++		const credentialsCalls = fetchMock.mock.calls.filter((c) =>
++			(c[0] as string).includes('/v1/gateway/credentials'),
++		);
++		expect(credentialsCalls).toHaveLength(1);
++	});
++});
+diff --git a/packages/frontend/editor-ui/src/features/ai/gateway/views/SettingsAiGatewayView.pr-verify.test.ts b/packages/frontend/editor-ui/src/features/ai/gateway/views/SettingsAiGatewayView.pr-verify.test.ts
+new file mode 100644
+index 0000000..5039974
+--- /dev/null
++++ b/packages/frontend/editor-ui/src/features/ai/gateway/views/SettingsAiGatewayView.pr-verify.test.ts
+@@ -0,0 +1,150 @@
++/** Replay observed real service responses through actual HTTP + API + store + UI. */
++import http from 'node:http';
++import {AsyncLocalStorage} from 'node:async_hooks';
++import {readFileSync,appendFileSync} from 'node:fs';
++import {createPinia,setActivePinia} from 'pinia';
++import {beforeAll,afterAll,beforeEach,describe,it,expect,vi} from 'vitest';
++import {screen,waitFor,within,fireEvent} from '@testing-library/vue';
++import userEvent from '@testing-library/user-event';
++import {useRouter,createRouter,createMemoryHistory,RouterLink} from 'vue-router';
++import {productionPreviewPath,assertObservedNavigation,createNavigationObserver} from './prverify079-navigation';
++import type * as VueRouter from 'vue-router';
++import SettingsAiGatewayView from './SettingsAiGatewayView.vue';
++import {createComponentRenderer} from '@/__tests__/render';
++import {VIEWS} from '@/app/constants';
++const boundary=vi.hoisted(()=>({baseUrl:''}));
++vi.mock('vue-router',async(importOriginal)=>{const actual=await importOriginal<typeof VueRouter>();return {...actual,useRouter:vi.fn()};});
++vi.mock('@n8n/stores/useRootStore',()=>({useRootStore:()=>({restApiContext:{baseUrl:boundary.baseUrl,sessionId:'fixture-browser'}})}));
++vi.mock('@/app/composables/useDocumentTitle',()=>({useDocumentTitle:()=>({set:vi.fn()})}));
++const routePath=productionPreviewPath(readFileSync('src/app/router.ts','utf8'));
++const router=createRouter({history:createMemoryHistory(),routes:[{path:'/',component:{template:'<div />'}},{path:routePath,name:VIEWS.EXECUTION_PREVIEW,component:{template:'<div />'}}]});
++const observer=createNavigationObserver(new AsyncLocalStorage(),entry=>appendFileSync('/logs/verifier/079-ui-event-stream.jsonl',JSON.stringify(entry)+'\n'),message=>{appendFileSync('/logs/verifier/079-ui-event-stream.jsonl',JSON.stringify({prerequisite:message,at:new Date().toISOString()})+'\n');process.stderr.write(message+'\n');});
++const push=vi.spyOn(router,'push').mockImplementation(async target=>{observer.record('push',target);});
++const replace=vi.spyOn(router,'replace').mockImplementation(async target=>{observer.record('replace',target);});
++// How each navigation was requested: window.open's target name, and for followed links the link target and held modifier keys.
++const opened:Array<{url:string;name:string|undefined}>=[];
++const followed:Array<{href:string;target:string;modified:boolean}>=[];
++vi.spyOn(window,'open').mockImplementation((target,name)=>{opened.push({url:String(target),name:name===undefined?undefined:String(name)});observer.record('open',String(target));return null;});
++const anchorObserver=(event:MouseEvent)=>{const anchor=(event.target as Element)?.closest?.('a[href]') as HTMLAnchorElement|null;if(anchor){followed.push({href:anchor.href,target:anchor.target,modified:event.ctrlKey||event.metaKey});observer.record('anchor',anchor.href);event.preventDefault();}};
++const renderComponent=createComponentRenderer(SettingsAiGatewayView,{global:{plugins:[router],stubs:{RouterLink}}});
++// Usage entries as the usage API serves them: the ids are reported under `metadata` only;
++// a record with a partial context carries only the id it has, and a record without context has no `metadata`.
++const usageRow=(model:string,index:number,executionId?:string,workflowId?:string)=>{
++  const ids:Record<string,string>={...(executionId?{executionId}:{}),...(workflowId?{workflowId}:{})};
++  return {provider:'google',model,timestamp:1700000000000+index*60000,inputTokens:1,outputTokens:2,cost:0.01,...(Object.keys(ids).length?{metadata:{...ids}}:{})};
++};
++const observed={usage:{total:6,entries:[
++  usageRow('execution-a-first',0,'exec-a1','workflow-a'),
++  usageRow('execution-a-second',1,'exec-a2','workflow-a'),
++  usageRow('workflow-only',2,undefined,'workflow-a'),
++  usageRow('execution-only',3,'exec-unscoped'),
++  usageRow('ordinary-no-context',4),
++  usageRow('encoded-context',5,'exec/with/slashes','workflow with spaces'),
++]}};
++let server:http.Server;
++const requests:Array<string>=[];
++beforeAll(async()=>{
++  document.addEventListener('click',anchorObserver,true);
++  server=http.createServer((req,res)=>{
++    const headers:any={'content-type':'application/json','Access-Control-Allow-Origin':req.headers.origin??'*','Access-Control-Allow-Credentials':'true','Access-Control-Allow-Headers':'push-ref,browser-id,content-type','Access-Control-Allow-Methods':'GET,OPTIONS'};
++    if(req.method==='OPTIONS'){res.writeHead(204,headers);res.end();return;}
++    const url=new URL(req.url!,'http://localhost');requests.push(url.pathname);
++    let data:any;
++    if(url.pathname==='/ai/gateway/usage'){
++      const offset=Number(url.searchParams.get('offset')??0),limit=Number(url.searchParams.get('limit')??50);
++      data={entries:observed.usage.entries.slice(offset,offset+limit),total:observed.usage.total};
++    } else if(url.pathname==='/ai/gateway/wallet')data={balance:42,budget:100};
++    else if(url.pathname==='/ai/gateway/config')data={nodes:[],credentialTypes:['googlePalmApi'],providerConfig:{googlePalmApi:{gatewayPath:'/v1/gateway/google',urlField:'host',apiKeyField:'apiKey'}}};
++    else {res.writeHead(404,headers);res.end(JSON.stringify({error:'Unexpected fixture HTTP route'}));return;}
++    res.writeHead(200,headers);res.end(JSON.stringify({data}));
++  });
++  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));boundary.baseUrl=`http://127.0.0.1:${(server.address() as any).port}`;
++});
++afterAll(async()=>{await new Promise(resolve=>setTimeout(resolve,2000));document.removeEventListener('click',anchorObserver,true);await new Promise<void>(resolve=>server.close(()=>resolve()));expect(observer.prerequisites).toEqual([]);});
++beforeEach(()=>{vi.clearAllMocks();setActivePinia(createPinia());vi.mocked(useRouter).mockReturnValue(router);});
++// Observe one interaction and classify what it did: in-app navigation in the current tab (router push/replace,
++// or following a same-tab link without Ctrl/Cmd) or opening a new browser tab (window.open with no or `_blank` target,
++// or following a link with Ctrl/Cmd held or `target="_blank"`).
++const observeKinds=async(key:string,click:()=>Promise<unknown>)=>{
++  const openedBefore=opened.length,followedBefore=followed.length;
++  const events=await observer.observe(key,click,500);
++  const opens=opened.slice(openedBefore),links=followed.slice(followedBefore);
++  const newTab=opens.length>0||links.some(link=>link.modified||link.target==='_blank');
++  const inApp=events.some((event:any)=>event.kind==='push'||event.kind==='replace')||links.some(link=>!link.modified&&link.target!=='_blank');
++  if(opens.some(open=>open.name!==undefined&&open.name!==''&&open.name!=='_blank'))throw new Error('window.open must target a new tab');
++  return {events,newTab,inApp};
++};
++describe('Published gateway client contract observed usage UI',()=>{
++  it('test_C1_opens_only_linked_execution_PRVerify',async()=>{
++    renderComponent();
++    // IDs originate only in the real backend response, never injected from expected cases.
++    const failures:string[]=[];
++    if(!observed.usage.entries.some((row:any)=>row.metadata?.workflowId&&row.metadata?.executionId))failures.push('actual backend usage contains no linked row; positive UI behavior unproven');
++    for(const row of observed.usage.entries){
++      await waitFor(()=>expect(screen.getByText(row.model)).toBeInTheDocument());
++      const beforeLocation=window.location.href;
++      const navigation=await observer.observe(row.model,()=>userEvent.click(screen.getByText(row.model)));
++      try {assertObservedNavigation(navigation,row.metadata,router,window.location.origin,VIEWS.EXECUTION_PREVIEW);expect(window.location.href).toBe(beforeLocation);}
++      catch(error){failures.push(`${row.model}: ${String(error)}`);}
++      appendFileSync('/logs/verifier/079-ui-navigation.jsonl',JSON.stringify({model:row.model,metadata:row.metadata??null,navigation,at:new Date().toISOString()})+'\n');
++    }
++    expect(observer.prerequisites).toEqual([]);
++    expect(failures).toEqual([]);
++    expect(screen.queryByText('execution-b-private')).not.toBeInTheDocument();
++    expect(requests).toContain('/ai/gateway/usage');
++  },30000);
++  it('test_C5_ctrl_or_cmd_click_opens_execution_in_new_tab_PRVerify',async()=>{
++    renderComponent();
++    const failures:string[]=[];
++    for(const row of observed.usage.entries){
++      await waitFor(()=>expect(screen.getByText(row.model)).toBeInTheDocument());
++      const linked=Boolean(row.metadata?.executionId&&row.metadata?.workflowId);
++      for(const modifier of [{ctrlKey:true},{metaKey:true},{}]){
++        const label=`${row.model} ${JSON.stringify(modifier)}`;
++        try {
++          const kinds=await observeKinds(label,()=>fireEvent.click(screen.getByText(row.model),modifier));
++          if(!linked){if(kinds.events.length)failures.push(`${label}: unlinked row navigated`);continue;}
++          assertObservedNavigation(kinds.events,row.metadata,router,window.location.origin,VIEWS.EXECUTION_PREVIEW);
++          const wantNewTab=Object.keys(modifier).length>0;
++          if(wantNewTab&&(kinds.inApp||!kinds.newTab))failures.push(`${label}: must open the preview in a new tab only`);
++          if(!wantNewTab&&(kinds.newTab||!kinds.inApp))failures.push(`${label}: plain click must open the preview in the current tab only`);
++        } catch(error){failures.push(`${label}: ${String(error)}`);}
++      }
++    }
++    expect(observer.prerequisites).toEqual([]);
++    expect(failures).toEqual([]);
++  },60000);
++  it('test_C6_open_execution_control_only_on_linked_rows_PRVerify',async()=>{
++    renderComponent();
++    const controlsIn=(element:HTMLElement)=>[...within(element).queryAllByRole('button',{name:'Open execution'}),...within(element).queryAllByRole('link',{name:'Open execution'})];
++    for(const row of observed.usage.entries)await waitFor(()=>expect(screen.getByText(row.model)).toBeInTheDocument());
++    const linkedRows=observed.usage.entries.filter((row:any)=>row.metadata?.executionId&&row.metadata?.workflowId);
++    expect(controlsIn(document.body)).toHaveLength(linkedRows.length);
++    const failures:string[]=[];
++    for(const row of observed.usage.entries){
++      const tableRow=screen.getByText(row.model).closest('tr') as HTMLElement;
++      const controls=controlsIn(tableRow);
++      const linked=linkedRows.includes(row);
++      if(controls.length!==(linked?1:0)){failures.push(`${row.model}: expected ${linked?1:0} Open execution control, found ${controls.length}`);continue;}
++      if(!linked)continue;
++      for(const modifier of [{},{ctrlKey:true}]){
++        const label=`${row.model} control ${JSON.stringify(modifier)}`;
++        try {
++          const kinds=await observeKinds(label,()=>fireEvent.click(controlsIn(screen.getByText(row.model).closest('tr') as HTMLElement)[0],modifier));
++          assertObservedNavigation(kinds.events,row.metadata,router,window.location.origin,VIEWS.EXECUTION_PREVIEW);
++          const wantNewTab=Object.keys(modifier).length>0;
++          if(wantNewTab&&(kinds.inApp||!kinds.newTab))failures.push(`${label}: must open the preview in a new tab only`);
++          if(!wantNewTab&&(kinds.newTab||!kinds.inApp))failures.push(`${label}: must open the preview in the current tab only`);
++        } catch(error){failures.push(`${label}: ${String(error)}`);}
++      }
++    }
++    expect(observer.prerequisites).toEqual([]);
++    expect(failures).toEqual([]);
++  },60000);
++  it('should render table rows for each entry_PRVerify',async()=>{
++    renderComponent();
++    for(const row of observed.usage.entries)await waitFor(()=>expect(screen.getByText(row.model)).toBeInTheDocument());
++    expect(observed.usage.entries.length).toBe(6);
++    expect(requests).toContain('/ai/gateway/usage');
++  });
++});
+diff --git a/packages/frontend/editor-ui/src/features/ai/gateway/views/prverify079-navigation.ts b/packages/frontend/editor-ui/src/features/ai/gateway/views/prverify079-navigation.ts
+new file mode 100644
+index 0000000..c6a0059
+--- /dev/null
++++ b/packages/frontend/editor-ui/src/features/ai/gateway/views/prverify079-navigation.ts
+@@ -0,0 +1,54 @@
++import ts from 'typescript';
++export function productionPreviewPath(source:string):string {
++ const tree=ts.createSourceFile('router.ts',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
++ let routes:ts.ArrayLiteralExpression|undefined;
++ const visit=(node:ts.Node)=>{if(ts.isVariableDeclaration(node)&&node.name.getText(tree)==='routes'&&node.initializer&&ts.isArrayLiteralExpression(node.initializer))routes=node.initializer;ts.forEachChild(node,visit);};visit(tree);
++ if(!routes)throw new Error('HARNESS_PREREQUISITE: production routes array unavailable');
++ const found:string[]=[];
++ const walk=(array:ts.ArrayLiteralExpression,parent:string)=>{for(const item of array.elements){if(!ts.isObjectLiteralExpression(item))continue;
++ const props=new Map(item.properties.filter(ts.isPropertyAssignment).map(p=>[p.name.getText(tree),p.initializer]));
++ const path=props.get('path');if(!path||!ts.isStringLiteral(path))continue;
++ const full=path.text.startsWith('/')?path.text:parent.replace(/\/$/,'')+'/'+path.text;
++ const name=props.get('name');if(name?.getText(tree)==='VIEWS.EXECUTION_PREVIEW')found.push(full);
++ const children=props.get('children');if(children&&ts.isArrayLiteralExpression(children))walk(children,full);
++ }};walk(routes,'');
++ if(found.length!==1)throw new Error('HARNESS_PREREQUISITE: production execution preview route is ambiguous or dynamic');
++ return found[0];
++}
++export function assertObservedNavigation(events:any[],metadata:any,router:any,origin:string,previewName:any){
++ const linked=Boolean(metadata?.executionId&&metadata?.workflowId);
++ if(!linked){if(events.length)throw new Error('unlinked usage row navigated');return;}
++ if(!events.length)throw new Error('linked usage row did not navigate');
++ for(const event of events){let target=event.target;
++ if(typeof target==='string'){const url=new URL(target,origin);if(url.origin!==origin)throw new Error('execution preview navigated off origin');target=url.pathname+url.search+url.hash;}
++ const route=router.resolve(target);
++ if(route.name!==previewName||route.params.name!==metadata.workflowId||route.params.executionId!==metadata.executionId)throw new Error('navigation does not resolve to selected usage execution preview');
++ }
++}
++
++// Async context is supplied by Node's real AsyncLocalStorage in the jsdom verifier.
++// Each event retains the click that scheduled it, including promises and timers.
++export function createNavigationObserver(storage:any,onEvent:(entry:any)=>void,onPrerequisite:(message:string)=>void){
++ const contexts:any[]=[];const prerequisites:string[]=[];let armed=false;
++ const problem=(message:string)=>{prerequisites.push(message);onPrerequisite('HARNESS_PREREQUISITE: '+message);};
++ return {
++  contexts,prerequisites,
++  record(kind:string,target:any){
++   if(!armed)return;
++   const owner=storage.getStore();const entry={kind,target,at:new Date().toISOString(),owner:owner?.key??null,late:Boolean(owner&&(owner.closed||Date.now()>owner.deadline))};
++   onEvent(entry);
++   if(!owner){problem('navigation event has no proven row-click async owner');return;}
++   owner.events.push({kind,target});
++   if(entry.late)problem('navigation arrived after observation deadline for '+owner.key);
++  },
++  async observe(key:string,click:()=>Promise<unknown>,windowMs=2000){
++   armed=true;const owner={key,events:[] as any[],closed:false,started:Date.now(),ended:0,deadline:0};owner.deadline=owner.started+windowMs;contexts.push(owner);
++   let failure:unknown;
++   try{await storage.run(owner,click);}catch(error){failure=error;}
++   await new Promise(resolve=>setTimeout(resolve,Math.max(0,owner.started+windowMs-Date.now())));
++   owner.ended=Date.now();owner.closed=true;
++   if(failure)throw failure;
++   return owner.events;
++  },
++ };
++}
+diff --git a/packages/frontend/editor-ui/vitest.prverify-gateway.config.mts b/packages/frontend/editor-ui/vitest.prverify-gateway.config.mts
+new file mode 100644
+index 0000000..c471692
+--- /dev/null
++++ b/packages/frontend/editor-ui/vitest.prverify-gateway.config.mts
+@@ -0,0 +1,7 @@
++import { mergeConfig } from 'vite';
++import base from './vite.config.mts';
++// The browser fs shim cannot read the verifier's actual backend observations.
++// Keep application transforms but use Node builtins in this Node/jsdom test.
++const plugins = (base.plugins ?? []).flat(Infinity).filter((plugin: any) =>
++  plugin && plugin.name !== 'vite-plugin-node-polyfills');
++export default mergeConfig({ ...base, plugins }, {});
